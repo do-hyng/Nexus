@@ -22,6 +22,8 @@ nexus apply-record --turn <RECORD_TURN_ID> [--apply]
   - Strict MCP (`--strict-mcp-config`) stays enabled. Optional explicit MCP servers may be allowlisted in `<state_root>/config.json` under `claude.delegate_mcp_servers` (empty `{}` by default); only allowlisted servers and their `mcp__<server>__*` tools are exposed.
   - Audited tasks continue to use file-only `claude.tools` and the audited `nexus` MCP server.
 - Forward additions verbatim with `delegate code --session <SESSION> --message-file <ADDITION_FILE>` before waiting again. Pass an in-scope original file directly. For chat, save once as UTF-8 and submit in the same call. Keep outstanding handles. Receipt, Claude starting work and confirmed `user_message_uuids` coverage are distinct.
+- Check each handle. Confirmed `joined_to` additions share periodic progress with the original turn. Review shared evidence once for each `accounting_turn_id`, including all covered requests. Separate responses and new turns still need coverage.
+- If `verification_warning` reports early PowerShell output selection, check whether it affected a test. Use valid independent evidence or rerun an affected check if needed. For a full log, redirect a native check to a fresh workspace log, save `$LASTEXITCODE` immediately, then summarize the completed file and return the saved code. A provider gate describes delivery and execution, never test success.
 - Works directly in the existing Git workspace without stashing, resetting, creating worktrees or committing. Post-turn delta verification also inspects Git index staging changes (`INDEX_CHANGED`) alongside working-tree edits without reverting the user's index.
 
 ## Parallel read-only research (`delegate research`)

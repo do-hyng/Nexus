@@ -121,6 +121,30 @@ def encode_user_message(text: str, msg_uuid: str) -> bytes:
     return (json.dumps(envelope, ensure_ascii=True) + "\n").encode("utf-8")
 
 
+_EARLY_LIMIT = re.compile(r"\|\s*(?:select-object|select)\s+-(?:first|head)(?:\s+|:)\d+\s*(?=$|[;|])", re.I)
+
+
+def powershell_early_limit(event: ParsedEvent) -> bool:
+    """Advisory only. A direct head limit can stop a native producer early.
+
+    Inspect tool inputs, never model prose or test output. A matching pipeline
+    may be unrelated to tests, so it cannot determine the provider gate.
+    """
+    msg = (event.raw or {}).get("message")
+    blocks = msg.get("content") if isinstance(msg, dict) else None
+    if not isinstance(blocks, list):
+        return False
+    for block in blocks:
+        if (not isinstance(block, dict) or block.get("type") != "tool_use"
+                or block.get("name") != "PowerShell"):
+            continue
+        args = block.get("input")
+        cmd = args.get("command") if isinstance(args, dict) else None
+        if isinstance(cmd, str) and any(_EARLY_LIMIT.search(line) for line in cmd.splitlines()):
+            return True
+    return False
+
+
 def _activity(content) -> str | None:
     if not isinstance(content, list):
         return None

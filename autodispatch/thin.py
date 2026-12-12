@@ -337,24 +337,28 @@ def wait_turn(ctx: Ctx, turn_id: str, *, progress=None, poll: float = 0.5,
     The per-turn waiter/caller identity is separate from the audited global owner.
     Caller loss abandons only this turn, never refreshes another session's heartbeat,
     and the controller preserves an interrupted turn as OUTCOME_UNKNOWN."""
-    from .controller import controller_status, ensure_controller
+    from .controller import ensure_controller, lease_running
     store = ctx.store
     started = time.monotonic()
     last_status, last_reason, last_line, restarts = None, None, 0.0, 0
+    joined = False
     while True:
-        turn = store.q1("SELECT status, worker_id FROM turns WHERE turn_id=?", (turn_id,))
+        # Read the three states in the same SQLite snapshot. No backoff or
+        # cached PID checks: new inputs and dead owners still need prompt handling.
+        turn = store.q1(
+            "SELECT t.status, t.worker_id, w.state AS worker_state, l.state, l.pid, l.proc_identity "
+            "FROM turns t LEFT JOIN workers w ON w.worker_id=t.worker_id "
+            "LEFT JOIN controller_lease l ON l.id=1 WHERE t.turn_id=?", (turn_id,))
         if turn is None:
             raise AutoDispatchError("UNKNOWN_TURN", f"turn {turn_id} does not exist")
-        if turn["status"] in TERMINAL_TURN:
-            worker = store.q1("SELECT state FROM workers WHERE worker_id=?", (turn["worker_id"],))
-            if not worker or worker["state"] not in ("BUSY", "STOPPING"):
-                return turn
+        if turn["status"] in TERMINAL_TURN and turn["worker_state"] not in ("BUSY", "STOPPING"):
+            return {"status": turn["status"], "worker_id": turn["worker_id"]}
         if parent is not None and not same_process_alive(*parent):
             raise AutoDispatchError("OWNER_EXITED", f"the calling process {parent[0]} exited; turn {turn_id} is "
                                     "abandoned by this waiter (in-flight work becomes OUTCOME_UNKNOWN)",
                                     turn_id=turn_id)
         t = time.monotonic()
-        if not controller_status(store)["running"]:
+        if not lease_running(turn):
             if restarts >= MAX_CONTROLLER_RESTARTS:
                 raise AutoDispatchError("CONTROLLER_DOWN", f"controller keeps stopping while turn {turn_id} is "
                                         f"{turn['status']}; see `nexus doctor` and the controller log", turn_id=turn_id)
@@ -363,16 +367,24 @@ def wait_turn(ctx: Ctx, turn_id: str, *, progress=None, poll: float = 0.5,
                            "and is never replayed)")
             ensure_controller(ctx.state_root, ctx.cfg, store)
             continue
+        if progress is None:
+            time.sleep(poll)
+            continue
+        # Only a confirmed joined input shares the root's periodic activity.
+        # An addition can instead become an independent turn after a send race.
+        if turn["status"] != last_status:
+            joined = turn["status"] == "SENT" and bool(turn_context(
+                store.q1("SELECT context_json FROM turns WHERE turn_id=?", (turn_id,))).get("joined_to"))
         reason = queued_wait_reason(store, turn_id) if turn["status"] == "QUEUED" else None
         if (turn["status"] != last_status or (reason and reason != last_reason)
-                or t - last_line >= PROGRESS_EVERY_S):
+                or (not joined and t - last_line >= PROGRESS_EVERY_S)):
             act = store.q1("SELECT last_activity FROM workers WHERE worker_id=?",
                            (turn["worker_id"],)) if turn["worker_id"] else None
             short = f"waiting: {reason}" if reason else _compact_activity(
                 act["last_activity"] if act else None, workspace)
             detail = f" {short}" if short else ""
             _say(progress, f"{turn_id} {turn['status']} {int(t - started)}s{detail}")
-            last_status, last_reason, last_line = turn["status"], reason or last_reason, t
+            last_status, last_reason, last_line = turn["status"], reason, t
         time.sleep(poll)
 
 
@@ -385,8 +397,12 @@ def result_view(ctx: Ctx, turn_id: str, *, include_response: bool = False) -> di
     res = read_json(turn["result_path"], default={}) if turn["result_path"] else {}
     post = res.get("post") or {}
     text_path = res.get("result_text_path")
-    text = Path(text_path).read_text(encoding="utf-8") if text_path and Path(text_path).is_file() else None
     code = turn["role"] in CODE_WRITER_ROLES
+    # The writer's delta, not its prose, determines receipt eligibility. Joined
+    # additions can share a large response, so open it only for a requested preview.
+    text = None
+    if (include_response or not code) and text_path and Path(text_path).is_file():
+        text = Path(text_path).read_text(encoding="utf-8")
     outcome = res.get("outcome") or {}
     errors = {k: post[k] for k in ("policy_violations", "shared_dir_changes", "case_collisions",
                                    "post_process_error") if post.get(k)}
@@ -440,9 +456,15 @@ def result_view(ctx: Ctx, turn_id: str, *, include_response: bool = False) -> di
         out.update(changed_files=changed, changed_files_count=changed_count,
                    changed_files_truncated=changed_truncated, violations=violations,
                    violations_count=violation_count, violations_truncated=violations_truncated)
-        web_search = ((outcome.get("result") or {}).get("meta") or {}).get("web_search")
+        meta = (outcome.get("result") or {}).get("meta") or {}
+        web_search = meta.get("web_search")
         if web_search:
             out["web_search"] = web_search
+        if meta.get("powershell_early_limit") is True:
+            out["verification_warning"] = (
+                "Possible early PowerShell output cutoff. If this affected a native check, "
+                "verify its full result and exit code before relying on it."
+            )
         out["note"] = ("provider work completed: consult actual check evidence; "
                        "not reviewed, accepted or committed by Codex")
     elif turn["kind"] == "research":
@@ -465,7 +487,7 @@ def result_view(ctx: Ctx, turn_id: str, *, include_response: bool = False) -> di
     elif code and ok:
         joined = out.get("joined_to")
         if joined:
-            out["next"] = f"Joined into {joined}; collect all pending handles before Codex review."
+            out["next"] = f"Joined into {joined}; collect all handles and review this shared result once."
         else:
             out["next"] = (
                 f"Review/verify independently & repair defects; queue additions via `delegate code --session {turn['task_id']}`; "

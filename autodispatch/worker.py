@@ -75,6 +75,7 @@ class TurnHandle:
         self.native_results: list[TurnResult] = []
         self.native_usage: list = []
         self.web_search: dict | None = None
+        self.powershell_early_limit = False
         self.finalizing = False
         self.write_started = False
         self.activity: str | None = None
@@ -358,6 +359,8 @@ class PersistentWorker:
                 })
                 if handle.web_search:
                     result.meta["web_search"] = dict(handle.web_search)
+                if handle.powershell_early_limit:
+                    result.meta["powershell_early_limit"] = True
             outcome = TurnOutcome(status=status, gate=gate, result=result,
                                   usage=list(handle.native_usage) if usage is None else usage, error=error,
                                   elapsed=time.monotonic() - handle.started, acked=handle.acked,
@@ -660,6 +663,8 @@ class PersistentWorker:
                         h.denials.append(ev.denial)
                     if ev.activity and h is not None and to_abort is None and not terminate_now:
                         h.activity = ev.activity
+                        if self.provider == "claude" and ev.kind == "assistant" and not h.powershell_early_limit:
+                            h.powershell_early_limit = self.adapter.powershell_early_limit(ev)
                     if (self.search_ledger is not None and (h is not None or ev.is_init)
                             and to_abort is None and not terminate_now):
                         self.search_ledger.observe(ev)

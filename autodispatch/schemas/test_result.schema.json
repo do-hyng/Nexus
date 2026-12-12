@@ -1,0 +1,19 @@
+{
+  "$id": "nexus/1/test_result",
+  "title": "Verification result recorded for one fixed snapshot",
+  "type": "object",
+  "required": ["protocol", "kind", "task_id", "snapshot_sha", "runner", "passed"],
+  "additionalProperties": false,
+  "properties": {
+    "protocol": {"const": "nexus/1"},
+    "kind": {"const": "test_result"},
+    "task_id": {"type": "string"},
+    "snapshot_sha": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+    "runner": {"enum": ["python", "codex"]},
+    "command": {"type": ["array", "null"], "items": {"type": "string"}},
+    "exit_code": {"type": ["integer", "null"]},
+    "passed": {"type": "boolean"},
+    "log_path": {"type": ["string", "null"]},
+    "note": {"type": ["string", "null"], "maxLength": 4000}
+  }
+}

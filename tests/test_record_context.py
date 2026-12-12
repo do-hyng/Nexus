@@ -1,0 +1,530 @@
+"""Offline evidence handoff checks: faithful snapshots, bounded text, no inline log dump."""
+from __future__ import annotations
+
+import codecs
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from autodispatch import record_context as rc
+from autodispatch.util import AutoDispatchError, sha256_bytes
+
+
+def context(tmp_path):
+    root = tmp_path / "state" / "tasks" / "t-local"
+    shared = root / "shared"
+    shared.mkdir(parents=True)
+    return SimpleNamespace(task_dir=lambda _: root), {"task_id": "t-local", "shared_dir": str(shared)}
+
+
+def test_snapshots_preserve_selected_evidence_without_inlining_or_mutating_workspace(tmp_path):
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    log = workspace / "checks.txt"
+    original = "command: unittest\nexit_code: 1\nFAILED: a real failure\n" + "detail\n" * 2000
+    log.write_text(original, encoding="utf-8")
+    sources = rc.load_sources([str(log), str(log.parent / "." / log.name)])
+    assert len(sources) == 1
+    log.write_text("later execution", encoding="utf-8")
+    ctx, task = context(tmp_path)
+    prompt = rc.stage_sources(ctx, task, sources)
+    manifest_path = next(Path(task["shared_dir"]).rglob("manifest.json"))
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    copied = Path(manifest["files"][0]["path"])
+    assert copied.read_text(encoding="utf-8") == original
+    assert manifest["files"][0]["sha256"] == sha256_bytes(copied.read_bytes())
+    assert original not in prompt and "FAILED: a real failure" not in prompt
+    assert json.dumps(str(copied)) in prompt and len(prompt) < 2500
+    assert log.read_text(encoding="utf-8") == "later execution"
+    assert set(workspace.iterdir()) == {log}
+    # A second pass gets a separate snapshot, preserving the first evidence.
+    rc.stage_sources(ctx, task, rc.load_sources([str(log)]))
+    assert len(list(Path(task["shared_dir"]).rglob("manifest.json"))) == 2
+    assert copied.read_text(encoding="utf-8") == original
+
+
+@pytest.mark.parametrize("encoding,bom", [("utf-8", b""), ("utf-8", codecs.BOM_UTF8),
+                                          ("utf-16-le", codecs.BOM_UTF16_LE)])
+def test_windows_text_encoding_is_normalized_once(tmp_path, encoding, bom):
+    path = tmp_path / "test-output.txt"
+    text = "테스트: 12 passed\n"
+    raw = bom + text.encode(encoding)
+    path.write_bytes(raw)
+    source = rc.load_sources([str(path)])[0]
+    assert source["data"] == text.encode("utf-8")
+    assert source["source_sha256"] == sha256_bytes(raw)
+
+
+@pytest.mark.parametrize("name,data,code", [
+    (".env", b"DO_NOT_READ", "CONTEXT_DENIED"),
+    (".git/config", b"DO_NOT_READ", "CONTEXT_DENIED"),
+    ("private.key", b"DO_NOT_READ", "CONTEXT_DENIED"),
+    ("binary.txt", b"a\x00b", "CONTEXT_NOT_TEXT"),
+    ("invalid.txt", b"\xff", "CONTEXT_NOT_TEXT"),
+])
+def test_invalid_or_protected_inputs_are_rejected(tmp_path, name, data, code):
+    path = tmp_path / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+    with pytest.raises(AutoDispatchError) as err:
+        rc.load_sources([str(path)])
+    assert err.value.code == code
+
+
+def test_bounds_and_missing_files_fail_without_truncation(tmp_path, monkeypatch):
+    monkeypatch.setattr(rc, "MAX_FILE_BYTES", 16)
+    monkeypatch.setattr(rc, "MAX_TOTAL_BYTES", 20)
+    a, b = tmp_path / "a.txt", tmp_path / "b.txt"
+    a.write_bytes(b"x" * 17)
+    with pytest.raises(AutoDispatchError, match="exceeds"):
+        rc.load_sources([str(a)])
+    a.write_bytes(b"x" * 11)
+    b.write_bytes(b"y" * 11)
+    with pytest.raises(AutoDispatchError, match="exceed"):
+        rc.load_sources([str(a), str(b)])
+    with pytest.raises(AutoDispatchError) as err:
+        rc.load_sources([str(tmp_path / "missing.txt")])
+    assert err.value.code == "CONTEXT_READ_FAILED"
+    with pytest.raises(AutoDispatchError) as err:
+        rc.load_sources([str(tmp_path)])
+    assert err.value.code == "CONTEXT_NOT_FILE"
+    with pytest.raises(AutoDispatchError, match="at most"):
+        rc.load_sources([str(a)] * (rc.MAX_FILES + 1))
+
+
+def test_empty_handoff_has_no_side_effects_and_escape_is_refused(tmp_path):
+    ctx, task = context(tmp_path)
+    assert rc.stage_sources(ctx, task, []) == ""
+    assert list(Path(task["shared_dir"]).iterdir()) == []
+    path = tmp_path / "checks.txt"
+    path.write_text("PASS", encoding="utf-8")
+    task["shared_dir"] = str(tmp_path / "outside")
+    with pytest.raises(AutoDispatchError) as err:
+        rc.stage_sources(ctx, task, rc.load_sources([str(path)]))
+    assert err.value.code == "CONTEXT_PATH_ESCAPE"
+    assert not (tmp_path / "outside").exists()
+
+
+def test_git_diff_source_captures_diff_and_new_text_while_excluding_secrets_and_binaries(tmp_path):
+    from autodispatch import gitops
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    gitops.git(["init"], repo)
+    (repo / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+    gitops.git(["add", "app.py"], repo)
+    gitops.git(["commit", "-m", "initial"], repo, identity=True)
+
+    clean_src = rc.build_git_diff_source(repo)
+    assert clean_src["kind"] == "git_diff"
+    assert "clean - no uncommitted" in clean_src["data"].decode("utf-8")
+
+    (repo / "app.py").write_text("VALUE = 42\n", encoding="utf-8")
+    (repo / "new_feature.py").write_text("def greet():\n    return 'hi'\n", encoding="utf-8")
+    (repo / ".env").write_text("SECRET_TOKEN=must-not-leak\n", encoding="utf-8")
+    (repo / "binary.dat").write_bytes(b"\x00\x01\x02binary")
+
+    src = rc.build_git_diff_source(repo)
+    rendered = src["data"].decode("utf-8")
+    assert "VALUE = 42" in rendered
+    assert "### New File: new_feature.py" in rendered
+    assert "def greet():" in rendered
+    assert "must-not-leak" not in rendered
+    assert "- protected: .env" in rendered
+    assert "- binary: binary.dat" in rendered
+
+
+def test_git_diff_source_supports_exclude_include_and_stat_only_filters(tmp_path):
+    from autodispatch import gitops
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    gitops.git(["init"], repo)
+    (repo / "app.js").write_text("const v = 1;\n", encoding="utf-8")
+    (repo / "styles.css").write_text("body { color: black; }\n", encoding="utf-8")
+    (repo / "tests").mkdir()
+    (repo / "tests" / "e2e.mjs").write_text("console.log('old');\n", encoding="utf-8")
+    gitops.git(["add", "app.js", "styles.css", "tests/e2e.mjs"], repo)
+    gitops.git(["commit", "-m", "initial"], repo, identity=True)
+
+    (repo / "app.js").write_text("const v = 2;\n", encoding="utf-8")
+    (repo / "styles.css").write_text("body { color: red; }\n", encoding="utf-8")
+    (repo / "tests" / "e2e.mjs").write_text("console.log('new e2e body');\n", encoding="utf-8")
+    (repo / "new_logic.js").write_text("export const ok = true;\n", encoding="utf-8")
+    (repo / "extra.css").write_text(".box { margin: 0; }\n", encoding="utf-8")
+    (repo / ".env").write_text("SECRET=never-expose\n", encoding="utf-8")
+
+    # 1. --diff-exclude omits CSS and tests bodies while keeping Status/Diff Stat and excluded listing.
+    excl = rc.build_git_diff_source(repo, diff_excludes=["*.css", "tests/**"])["data"].decode("utf-8")
+    assert "const v = 2;" in excl
+    assert "export const ok = true;" in excl
+    assert "color: red" not in excl
+    assert "new e2e body" not in excl
+    assert ".box { margin: 0; }" not in excl
+    assert "never-expose" not in excl
+    assert "M styles.css" in excl and "M tests/e2e.mjs" in excl and "?? extra.css" in excl
+    assert "- filtered: styles.css" in excl
+    assert "- filtered: tests/e2e.mjs" in excl
+    assert "- filtered: extra.css (" in excl
+    assert "- protected: .env" in excl
+
+    # 2. --diff-path keeps only matching paths' hunks/bodies.
+    incl = rc.build_git_diff_source(repo, diff_paths=["app.js"])["data"].decode("utf-8")
+    assert "const v = 2;" in incl
+    assert "export const ok = true;" not in incl
+    assert "color: red" not in incl
+    assert "- filtered: new_logic.js (" in incl
+    assert "- filtered: styles.css" in incl
+
+    # 3. --diff-stat-only omits all hunks and untracked bodies while keeping Status/Diff Stat/sizes.
+    stat_only = rc.build_git_diff_source(repo, diff_stat_only=True)["data"].decode("utf-8")
+    assert "## Status" in stat_only and "## Diff Stat" in stat_only
+    assert "## Unified Diff" not in stat_only and "## Untracked Text Files" not in stat_only
+    assert "const v = 2;" not in stat_only and "export const ok = true;" not in stat_only
+    assert "- stat-only: app.js" in stat_only
+    assert "- stat-only: new_logic.js (" in stat_only
+    assert "- protected: .env" in stat_only
+
+    # 4. Invalid/conflicting filter combinations fail closed.
+    with pytest.raises(AutoDispatchError) as err:
+        rc.build_git_diff_source(repo, diff_paths=["app.js"], diff_stat_only=True)
+    assert err.value.code == "BAD_CONTEXT_ARGS"
+    for bad in ("", "../outside", "/abs/path"):
+        with pytest.raises(AutoDispatchError) as err2:
+            rc.build_git_diff_source(repo, diff_excludes=[bad])
+        assert err2.value.code == "BAD_CONTEXT_ARGS"
+
+
+def test_record_filter_respects_requested_detail_and_explicit_diff_selection(tmp_path):
+    from autodispatch import gitops
+
+    gitops.git(["init"], tmp_path)
+    css = tmp_path / "theme.css"
+    css.write_text("/* before */\n", encoding="utf-8")
+    gitops.git(["add", "theme.css"], tmp_path)
+    gitops.git(["commit", "-m", "base"], tmp_path, identity=True)
+    css.write_text("/* STYLE_DETAIL */\n", encoding="utf-8")
+    (tmp_path / "검색.spec.ts").write_text("/* CASE_DETAIL */\n", encoding="utf-8")
+    (tmp_path / ".env").write_text("PRIVATE_DETAIL\n", encoding="utf-8")
+
+    def snapshot(request="verified results", **kwargs):
+        data = rc.build_git_diff_source(tmp_path, record_request=request, **kwargs)["data"].decode()
+        assert "PRIVATE_DETAIL" not in data
+        return data
+
+    # Tests and styles are primary evidence when no other implementation changed.
+    primary = snapshot()
+    assert "STYLE_DETAIL" in primary and "CASE_DETAIL" in primary
+    (tmp_path / "app.ts").write_text("/* PRODUCT_DETAIL */\n", encoding="utf-8")
+    compact = snapshot()
+    assert "PRODUCT_DETAIL" in compact and "## Diff Stat" in compact
+    assert "- filtered: theme.css" in compact and "- filtered: 검색.spec.ts" in compact
+    assert "STYLE_DETAIL" not in compact and "CASE_DETAIL" not in compact
+    assert "STYLE_DETAIL" in snapshot("CSS를 설명해 줘")
+    assert "CASE_DETAIL" in snapshot("테스트 케이스를 문서화")
+    assert "CASE_DETAIL" in snapshot("테스트를 설명해 줘")
+    assert "CASE_DETAIL" in snapshot("CSS와 테스트 변경을 모두 설명")
+    primary_with_code = rc.build_git_diff_source(tmp_path)["data"].decode()
+    assert snapshot("모든 파일의 본문을 확인해 줘") == primary_with_code
+    assert snapshot("Include the full diff") == primary_with_code
+    assert "CASE_DETAIL" in snapshot("Explain the tests")
+    named = snapshot("Summarize 검색.spec.ts")
+    assert "CASE_DETAIL" in named and "STYLE_DETAIL" not in named
+    explicit = snapshot(diff_paths=["**"])
+    assert "STYLE_DETAIL" in explicit and "CASE_DETAIL" in explicit
+    assert "CASE_DETAIL" in snapshot(diff_excludes=["theme.css"])
+    assert "PRODUCT_DETAIL" not in snapshot(diff_stat_only=True)
+
+
+def test_verification_detection_ignores_empty_logs_and_unrelated_text(tmp_path):
+    def detected(name, body):
+        file = tmp_path / name
+        file.write_text(body, encoding="utf-8")
+        return rc.has_verification_log(rc.load_sources([str(file)]))
+
+    assert not detected("final-verification.txt", " \n")
+    assert not detected("latest.txt", "checkout instructions")
+    assert not detected("notes.txt", "Please run the tests and check the layout later.")
+    assert not detected("request.txt", "검증 요청. 테스트 파일을 작성할 것.")
+    assert not detected("test-plan.txt", "Discuss planned implementation")
+    assert not detected("final-verification.txt", "실행 결과 없음")
+    assert not detected("source.txt", "if ok: pass")
+    assert not detected("test.py", "# 2 passed")
+    assert detected("results.out", "2 passed, 1 failed")
+    assert detected("results.txt", "Command ended with exit 0")
+    assert detected("실행.txt", "검증 결과 25건 통과")
+    assert detected("run.log", "exit_code: 1")
+    assert detected("results.tap", "not ok 2 - mismatch")
+    assert detected("검증.log", "pytest -q\nOK")
+
+
+@pytest.mark.parametrize("body", [
+    "OK, 테스트는 나중에",
+    "OK\n테스트는 나중에",
+    "npm test 나중에 실행\nOK",
+    "검증 성공 조건은 무엇인가요?",
+    "테스트 실패 시 대응 방법을 정리",
+    "테스트 통과",
+    "3개 실패 케이스를 추가해 주세요",
+    "25건 통과했나요?",
+    "목표: 25건 통과",
+    "통과: 3 이상",
+    "Pass the config file to the parser",
+    "FAILED tests should be listed later",
+    "12 failed login attempts lock the account",
+    "Should it finish with exit 0?",
+    "exit code 1이면 어떻게 하나요?",
+    "exit code 2 on invalid input",
+    "cleanup || exit 1",
+    "We need 10 passed, 0 failed",
+    "make sure tests are ready\nOK",
+    "예상 출력: 2 passed, 1 failed",
+    "아직 0 passed",
+    "Example: exit_code: 1",
+    "예상 결과:\n2개 통과",
+    "Expected output:\n$ pytest -q\n1 passed in 0.1s",
+    "Sample output:\nok 1 - feature works",
+])
+def test_memos_and_questions_are_not_verification_logs(body):
+    assert not rc.has_verification_log([{"source_path": "memo.txt", "data": body.encode()}])
+
+
+@pytest.mark.parametrize("body", [
+    "Ran 12 tests in 0.512s\n\nOK",
+    "Ran 0 tests\nFAILED (failures=1)",
+    "===== 1 failed, 24 passed in 3.21s =====",
+    "\x1b[32m\x1b[1m25 passed\x1b[0m\x1b[32m in 3.21s\x1b[0m",
+    "Tests:       1 failed, 2 passed, 3 total",
+    "FAILED tests/test_app.py::test_save - AssertionError",
+    "tests/test_app.py::test_save PASSED   [ 50%]",
+    "PASS src/app.test.ts (5.1 s)",
+    "FAIL src/app.test.ts",
+    "ok  \texample.com/pkg\t0.012s",
+    "--- FAIL: TestSave (0.00s)",
+    "ok 1 - saves",
+    "# pass 12\n# fail 0",
+    "test result: ok. 5 passed; 0 failed",
+    "Process exited with code 1",
+    '{"command": "pytest", "exit_code": 0}',
+    "pytest -q -> exit 0 (3.2s)",
+    "$ python scripts/check.py\nexit 0",
+    "command: npm test\nPASS",
+    "python -m pytest\n테스트 통과",
+    "통과: 25, 실패: 0",
+    "25건 통과했습니다.",
+    "나중에 추가 확인 예정\n2 passed in 0.1s",
+    "exit 0",
+    "Exit code 1",
+    "Expected results:\n1 passed\n\nActual results:\n1 failed",
+    "예상 출력:\n통과: 4\n실제 결과: 3건 통과",
+    "ℹ tests 34\nℹ pass 34\nℹ fail 0",
+])
+def test_runner_output_is_a_verification_log_even_on_failure(body):
+    assert rc.has_verification_log([{"source_path": "run.log", "data": body.encode()}])
+
+
+@pytest.mark.parametrize("request_text,kept", [
+    ("테스트별 검증 항목을 README에 표로 만들어줘", True),
+    ("테스트 소스를 읽고 사례별로 정리", True),
+    ("테스트 실행 흐름과 준비물을 설명해 줘", True),
+    ("테스트 결과만 요약하고 테스트 코드의 구조도 설명", True),
+    ("각 검증 항목을 정리", True),
+    ("각 테스트의 결과를 정리", True),
+    ("검증 결과를 항목별로 정리", True),
+    ("테스트 결과와 시나리오를 적어줘", True),
+    ("README에 테스트 섹션 추가", True),
+    ("무엇을 확인하는지 설명", True),
+    ("tests를 설명", True),
+    ("테스트가 실패하는 조건을 설명", True),
+    ("Add a table of what each test verifies", True),
+    ("Add a Testing section", True),
+    ("Summarize edge cases", True),
+    ("Explain test reporting logic and show the fixtures", True),
+    ("List what each of the 12 executed tests in this run verifies", True),
+    ("Report test results per scenario", True),
+    ("README 기능 설명을 갱신해줘", False),
+    ("테스트 결과를 README에 반영", False),
+    ("테스트 실행 결과만 요약해 주세요", False),
+    ("Explain the test results only", False),
+    ("검증 로그를 근거로 변경 사항을 기록하고 미검증 범위를 표시", False),
+    ("테스트 25건 통과 사실을 기록", False),
+    ("Update the latest notes from verified facts", False),
+    ("Use the verification log; all tests passed", False),
+    ("Record the test results and command output", False),
+    ("After review/verification, keep test reporting accurate. Do not claim skipped tests ran. "
+     "Include 12 reported tests in the last run.", False),
+    ("Record the 8 completed tests in this run and the exit code.", False),
+])
+def test_record_keeps_test_bodies_unless_only_outcomes_are_requested(tmp_path, request_text, kept):
+    paths = ["src/app.ts", "tests/app.test.ts", "theme.css"]
+    omitted = rc._record_omissions(paths, request_text)
+    assert ("tests/app.test.ts" not in omitted) is kept
+    assert "theme.css" in omitted
+
+
+def test_git_diff_source_treats_bracket_filenames_literally(tmp_path):
+    from autodispatch import gitops
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    gitops.git(["init"], repo)
+    route = repo / "[id].ts"
+    sibling = repo / "i.ts"
+    route.write_bytes(b"old route\n")
+    sibling.write_bytes(b"old sibling\n")
+    gitops.git(["add", "--all"], repo)
+
+    # Works on unborn HEAD (staged files only) without glob expansion.
+    unborn = rc.build_git_diff_source(repo, diff_paths=["[id].ts"])["data"].decode("utf-8")
+    assert "old route" in unborn
+    assert "old sibling" not in unborn
+    assert "- filtered: i.ts" in unborn
+
+    gitops.git(["commit", "-m", "routes"], repo, identity=True)
+    route.write_bytes(b"ROUTE_CHANGE\n")
+    sibling.write_bytes(b"UNRELATED_CHANGE\n")
+    rendered = rc.build_git_diff_source(repo, diff_paths=["[id].ts"])["data"].decode("utf-8")
+    assert "ROUTE_CHANGE" in rendered
+    assert "UNRELATED_CHANGE" not in rendered
+    assert "- filtered: i.ts" in rendered
+
+
+def test_git_diff_source_skips_untracked_large_binary_but_rejects_large_text(tmp_path):
+    from autodispatch import gitops
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    gitops.git(["init"], repo)
+    (repo / "app.py").write_bytes(b"VALUE = 1\n")
+    gitops.git(["add", "app.py"], repo)
+    gitops.git(["commit", "-m", "init"], repo, identity=True)
+
+    (repo / "app.py").write_bytes(b"VALUE = 2\n")
+    (repo / "image.bin").write_bytes(bytes(rc.MAX_FILE_BYTES + 1))
+    (repo / "utf16_nul.bin").write_bytes(b"\xff\xfe" + b"\x00" * (rc.MAX_FILE_BYTES + 10))
+    data = rc.build_git_diff_source(repo)["data"]
+    assert b"VALUE = 2" in data and b"\x00" not in data
+    assert b"- binary: image.bin" in data
+    assert b"- binary: utf16_nul.bin" in data
+
+    # Valid untracked text exceeding MAX_FILE_BYTES still fails closed.
+    (repo / "huge.txt").write_bytes(b"a" * (rc.MAX_FILE_BYTES + 1))
+    with pytest.raises(AutoDispatchError) as err:
+        rc.build_git_diff_source(repo)
+    assert err.value.code == "CONTEXT_TOO_LARGE"
+
+
+def test_credential_files_are_excluded_from_context_and_git_diff(tmp_path):
+    from autodispatch import gitops
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    gitops.git(["init"], repo)
+    (repo / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+    gitops.git(["add", "app.py"], repo)
+    gitops.git(["commit", "-m", "init"], repo, identity=True)
+
+    secret_files = [
+        ("credentials.json", '{"client_secret":"' + "SUPER_SECRET_CRED" + '"}\n'),
+        ("config/secrets.json", '{"token":"SUPER_SECRET_JSON"}\n'),
+        (".npmrc", "//registry.npmjs.org/:_authToken=SUPER_SECRET_NPM\n"),
+        ("sub/.pypirc", "password = " + "SUPER_SECRET_PYPI\n"),
+    ]
+    for rel, content in secret_files:
+        p = repo / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
+        with pytest.raises(AutoDispatchError) as err:
+            rc.load_sources([str(p)])
+        assert err.value.code == "CONTEXT_DENIED", rel
+
+    (repo / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
+    rendered = rc.build_git_diff_source(repo)["data"].decode("utf-8")
+    assert "VALUE = 2" in rendered
+    assert "SUPER_SECRET_" not in rendered
+    for rel, _ in secret_files:
+        assert f"- protected: {rel}" in rendered
+
+
+@pytest.mark.parametrize("unborn", [True, False])
+def test_diff_batches_preserve_filters_and_one_summary(tmp_path, monkeypatch, unborn):
+    from autodispatch import gitops
+
+    gitops.git(["init"], tmp_path)
+    names = ["한글 [id].ts", "한글 i.ts", "keep me.ts", "other.ts"]
+    for index, name in enumerate(names):
+        (tmp_path / name).write_bytes(f"OLD_{index}\n".encode())
+    gitops.git(["add", "--all"], tmp_path)
+    if not unborn:
+        gitops.git(["commit", "-m", "initial"], tmp_path, identity=True)
+    for index, name in enumerate(names):
+        (tmp_path / name).write_bytes(f"NEW_{index}\n".encode())
+    (tmp_path / "credentials.json").write_bytes(b"PRIVATE_BODY\n")
+    gitops.git(["add", "-f", "credentials.json"], tmp_path)
+    monkeypatch.setattr(gitops, "_DIFF_PATH_BUDGET", 10)
+    selected = rc.build_git_diff_source(tmp_path, diff_paths=[names[0], names[2]])["data"]
+    assert b"NEW_0" in selected and b"NEW_2" in selected
+    assert b"NEW_1" not in selected and b"NEW_3" not in selected and b"PRIVATE_BODY" not in selected
+    assert selected.count(b"4 files changed") == 1
+    stat = rc.build_git_diff_source(tmp_path, diff_stat_only=True)["data"]
+    assert b"4 files changed" in stat and b"NEW_" not in stat and b"OLD_" not in stat
+
+
+def test_oversize_text_prefix_does_not_hide_late_binary_marker(tmp_path):
+    f = tmp_path / "data"
+    for marker in (b"\0", b"\xff", b"\xe2\x82"):
+        f.write_bytes(b"x" * (rc.MAX_FILE_BYTES + 65539) + marker)
+        assert rc._read_untracked_text(f, "data") is None
+    f.write_bytes(b"x" * (rc.MAX_FILE_BYTES + 65539))
+    with pytest.raises(AutoDispatchError) as err:
+        rc._read_untracked_text(f, "data")
+    assert err.value.code == "CONTEXT_TOO_LARGE"
+
+
+def test_git_command_size_error_is_not_a_missing_executable(tmp_path, monkeypatch):
+    import errno
+    from autodispatch import gitops
+
+    def too_long(*args, **kwargs):
+        raise OSError(errno.E2BIG, "command too long")
+
+    monkeypatch.setattr(gitops.subprocess, "run", too_long)
+    with pytest.raises(AutoDispatchError) as err:
+        gitops.git(["status"], tmp_path)
+    assert err.value.code == "GIT_ARGS_TOO_LONG"
+
+
+@pytest.mark.parametrize("to_dir", [True, False])
+@pytest.mark.parametrize("name", ["route", "한글 [id]"])
+def test_diff_file_directory_transition_keeps_protected_and_excluded_children_out(tmp_path, to_dir, name):
+    from autodispatch import gitops
+
+    gitops.git(["init"], tmp_path)
+    target = tmp_path / "src" / name
+    target.parent.mkdir()
+    for i, directory in enumerate([not to_dir, to_dir]):
+        if directory:
+            if i:
+                target.unlink()
+            target.mkdir()
+            (target / "credentials.json").write_bytes(b"PRIVATE_BODY\n")
+            (target / "public.md").write_bytes(b"PUBLIC_BODY\n")
+        else:
+            if i:
+                (target / "credentials.json").unlink()
+                (target / "public.md").unlink()
+                target.rmdir()
+            target.write_bytes(b"FILE_BODY\n")
+        gitops.git(["add", "--all"], tmp_path)
+        if not i:
+            gitops.git(["commit", "-m", "base"], tmp_path, identity=True)
+
+    full = rc.build_git_diff_source(tmp_path)["data"]
+    assert b"PRIVATE_BODY" not in full
+    assert full.count(b"FILE_BODY") == full.count(b"PUBLIC_BODY") == 1
+    filtered = rc.build_git_diff_source(tmp_path, diff_excludes=[f"src/{name}/public.md"])["data"]
+    assert b"FILE_BODY" in filtered and b"PUBLIC_BODY" not in filtered and b"PRIVATE_BODY" not in filtered
+    stat = rc.build_git_diff_source(tmp_path, diff_stat_only=True)["data"]
+    assert b"credentials.json" not in stat.split(b"## Diff Stat")[1].split(b"## Excluded Paths")[0]

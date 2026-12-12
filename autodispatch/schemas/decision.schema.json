@@ -1,0 +1,16 @@
+{
+  "$id": "nexus/1/decision",
+  "title": "Explicit orchestrator decision. Only the Codex CLI path may record these.",
+  "type": "object",
+  "required": ["protocol", "kind", "task_id", "decision", "reason"],
+  "additionalProperties": false,
+  "properties": {
+    "protocol": {"const": "nexus/1"},
+    "kind": {"const": "decision"},
+    "task_id": {"type": "string"},
+    "decision": {"enum": ["fix", "accept", "block", "unblock", "fail", "extend_rounds", "dispute_review", "waive_review", "done", "resolve_violations", "complete"]},
+    "snapshot_sha": {"type": ["string", "null"], "pattern": "^[0-9a-f]{40}$"},
+    "reason": {"type": "string", "minLength": 1, "maxLength": 4000},
+    "review_id": {"type": ["string", "null"]}
+  }
+}

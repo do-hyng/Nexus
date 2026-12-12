@@ -1,0 +1,22 @@
+{
+  "$id": "nexus/1/job",
+  "title": "Task (job) record returned by `task create` / `task show`",
+  "type": "object",
+  "required": ["protocol", "kind", "task_id", "project", "base_sha", "worktree", "branch", "status", "profile", "raw_request_path"],
+  "additionalProperties": true,
+  "properties": {
+    "protocol": {"const": "nexus/1"},
+    "kind": {"const": "job"},
+    "task_id": {"type": "string"},
+    "project": {"type": "string"},
+    "base_sha": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+    "worktree": {"type": "string"},
+    "branch": {"type": "string"},
+    "shared_dir": {"type": "string"},
+    "status": {"type": "string"},
+    "profile": {"type": "string"},
+    "raw_request_path": {"type": "string"},
+    "organized_path": {"type": ["string", "null"]},
+    "dirty_policy": {"enum": ["reject", "head"]}
+  }
+}

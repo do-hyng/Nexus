@@ -1,0 +1,15 @@
+{
+  "$id": "nexus/1/support_request",
+  "title": "Asynchronous support request raised by a worker (request_support tool)",
+  "type": "object",
+  "required": ["type", "purpose"],
+  "additionalProperties": false,
+  "properties": {
+    "type": {"enum": ["image", "research", "browser_check", "test_run", "asset_convert"]},
+    "purpose": {"type": "string", "minLength": 1, "maxLength": 4000},
+    "inputs": {"type": "object"},
+    "output_contract": {"type": "string", "maxLength": 2000},
+    "blocking": {"type": "boolean"},
+    "idempotency_key": {"type": "string", "maxLength": 128}
+  }
+}

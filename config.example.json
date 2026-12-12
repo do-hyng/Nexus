@@ -1,0 +1,201 @@
+{
+  "version": 1,
+  "claude": {
+    "exe": ["claude"],
+    "model": "claude-opus-5-5",
+    "effort": "high",
+    "restricted": true,
+    "tools": ["Read", "Write", "Edit", "Glob", "Grep"],
+    "delegate_tools": [
+      "Read",
+      "Write",
+      "Edit",
+      "Glob",
+      "Grep",
+      "Bash",
+      "PowerShell",
+      "Skill",
+      "Agent",
+      "WebSearch",
+      "WebFetch"
+    ],
+    "delegate_mcp_servers": {},
+    "permission_mode": "acceptEdits",
+    "turn_timeout_seconds": 5400,
+    "version_args": ["--version"],
+    "help_args": ["--help"],
+    "auth_status_args": ["auth", "status"],
+    "user_settings_path": "~/.claude/settings.json"
+  },
+  "agy": {
+    "exe": ["agy"],
+    "effort": "xhigh",
+    "stream_args": ["--input-format", "stream-json", "--output-format", "stream-json"],
+    "fix_mode": "accept-edits",
+    "sandbox_flag": false,
+    "turn_timeout_seconds": 3600,
+    "version_args": ["--version"],
+    "help_args": ["--help"],
+    "models_args": ["models"],
+    "usage_args": ["usage", "--json"],
+    "user_settings_path": null,
+    "inherited_config_paths": [
+      "~/.gemini/hooks.json",
+      "~/.gemini/config",
+      "~/.gemini/antigravity/hooks.json",
+      "~/.gemini/antigravity/plugins",
+      "~/.agents/plugins"
+    ],
+    "repo_config_paths": [
+      ".agents/plugins",
+      ".agents/hooks.json",
+      ".gemini",
+      "hooks.json"
+    ],
+    "allow_inherited": []
+  },
+  "profiles": {
+    "default": {
+      "label": "Gemini Neon xhigh",
+      "agy_model": "gemini-4-neon-xhigh",
+      "opt_in": false
+    },
+    "hydrogen-test": {
+      "label": "Gemini Hydrogen xhigh (explicit test profile)",
+      "agy_model": "gemini-4-hydrogen-xhigh",
+      "opt_in": true
+    }
+  },
+  "default_profile": "default",
+  "workers": {
+    "idle_shutdown_seconds": 1800,
+    "max_busy_per_provider": {
+      "claude": 1,
+      "agy": 2
+    },
+    "malformed_line_limit": 200,
+    "stop_grace_seconds": 15
+  },
+  "controller": {
+    "autostart": true,
+    "idle_exit_seconds": 3600,
+    "heartbeat_seconds": 2.0,
+    "lease_stale_seconds": 30.0,
+    "poll_interval": 0.2,
+    "queued_turn_ttl_seconds": 600
+  },
+  "owner": {
+    "max_silence_seconds": 300
+  },
+  "limits": {
+    "max_message_bytes": {
+      "claude": 200000,
+      "agy": 60000
+    }
+  },
+  "tasks": {
+    "max_rounds": 3,
+    "extension_rounds": 2,
+    "dirty_policy": "reject"
+  },
+  "policy": {
+    "claude": {
+      "allow": ["**"],
+      "deny": [
+        ".git/**",
+        "**/.git/**",
+        ".env",
+        ".env.*",
+        "**/.env",
+        "**/.env.*",
+        "**/*.pem",
+        "**/*.key",
+        "**/id_rsa*",
+        "**/id_ed25519*",
+        "credentials.json",
+        "**/credentials.json",
+        "secrets.json",
+        "**/secrets.json",
+        ".npmrc",
+        "**/.npmrc",
+        ".pypirc",
+        "**/.pypirc",
+        ".github/workflows/**"
+      ]
+    },
+    "gemini_fix": {
+      "allow": ["**"],
+      "deny": [
+        ".git/**",
+        "**/.git/**",
+        ".env",
+        ".env.*",
+        "**/.env",
+        "**/.env.*",
+        "**/*.pem",
+        "**/*.key",
+        "**/id_rsa*",
+        "**/id_ed25519*",
+        "credentials.json",
+        "**/credentials.json",
+        "secrets.json",
+        "**/secrets.json",
+        ".npmrc",
+        "**/.npmrc",
+        ".pypirc",
+        "**/.pypirc",
+        ".github/workflows/**"
+      ]
+    },
+    "gemini_docs": {
+      "allow": [
+        "docs/**/*.md",
+        "*.md",
+        "**/README.md",
+        "**/CHANGELOG.md"
+      ],
+      "deny": [
+        "AGENTS.md",
+        "CLAUDE.md",
+        "GEMINI.md",
+        "**/AGENTS.md",
+        "**/CLAUDE.md",
+        "**/GEMINI.md",
+        "**/SKILL.md",
+        ".git/**",
+        "**/.git/**",
+        ".agents/**",
+        "**/.agents/**",
+        ".gemini/**",
+        "**/.gemini/**",
+        ".claude/**",
+        "**/.claude/**"
+      ]
+    }
+  },
+  "cache": {
+    "retention_days": 14,
+    "global_invalidators": [
+      "package-lock.json",
+      "pnpm-lock.yaml",
+      "yarn.lock",
+      "poetry.lock",
+      "uv.lock",
+      "requirements*.txt",
+      "pyproject.toml",
+      "setup.cfg",
+      "Cargo.lock",
+      "go.sum",
+      "AGENTS.md",
+      "CLAUDE.md",
+      "GEMINI.md"
+    ]
+  },
+  "preflight": {
+    "max_age_hours": 24,
+    "api_env_policy": "block"
+  },
+  "wait": {
+    "max_seconds": 30
+  }
+}

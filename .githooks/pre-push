@@ -1,0 +1,29 @@
+#!/bin/sh
+# Blocks a push that would publish personal emails, secrets or home paths.
+# To activate, copy this file, scripts/pre_push_check.py and scripts/check_repository.py
+# together into the directory printed by: git rev-parse --git-path hooks
+# Copies keep working when an older branch without these files is checked out.
+
+dir=$(dirname "$0")
+check="$dir/pre_push_check.py"
+[ -f "$check" ] || check="$dir/../scripts/pre_push_check.py"
+if [ ! -f "$check" ]; then
+    echo "[nexus-push-check] BLOCKED: pre_push_check.py not found" >&2
+    exit 1
+fi
+
+usable() {
+    "$@" -I -c 'import sys; sys.exit(sys.version_info < (3, 10))' </dev/null >/dev/null 2>&1
+}
+
+if [ -n "$NEXUS_PYTHON" ] && usable "$NEXUS_PYTHON"; then
+    exec "$NEXUS_PYTHON" -I -B "$check" "$@"
+elif usable python; then
+    exec python -I -B "$check" "$@"
+elif usable py -3; then
+    exec py -3 -I -B "$check" "$@"
+elif usable python3; then
+    exec python3 -I -B "$check" "$@"
+fi
+echo "[nexus-push-check] BLOCKED: Python 3.10+ not found" >&2
+exit 1

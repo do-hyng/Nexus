@@ -1,0 +1,7 @@
+interface:
+  display_name: "Nexus"
+  short_description: "Explicit $nexus multi-model orchestration via Codex"
+  default_prompt: "Use $nexus for Claude full native implementation and verification, followed by Codex independent review and defect repair, then one confirmed diff-first Gemini records pass applied with apply-record."
+
+policy:
+  allow_implicit_invocation: false

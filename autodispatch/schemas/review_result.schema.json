@@ -1,0 +1,33 @@
+{
+  "$id": "nexus/1/review_result",
+  "title": "Static code review of one fixed snapshot (recorded by local Codex review; legacy rows came from Gemini)",
+  "type": "object",
+  "required": ["protocol", "kind", "snapshot_sha", "verdict", "findings"],
+  "additionalProperties": false,
+  "properties": {
+    "protocol": {"const": "nexus/1"},
+    "kind": {"const": "review_result"},
+    "snapshot_sha": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+    "verdict": {"enum": ["pass", "changes_requested", "cannot_review"]},
+    "summary": {"type": "string", "maxLength": 4000},
+    "findings": {
+      "type": "array",
+      "maxItems": 200,
+      "items": {
+        "type": "object",
+        "required": ["id", "severity", "file", "title", "evidence"],
+        "additionalProperties": false,
+        "properties": {
+          "id": {"type": "string", "minLength": 1, "maxLength": 64},
+          "severity": {"enum": ["critical", "high", "medium", "low", "info"]},
+          "file": {"type": "string", "minLength": 1, "maxLength": 400},
+          "line": {"type": ["integer", "null"], "minimum": 0},
+          "title": {"type": "string", "minLength": 1, "maxLength": 300},
+          "evidence": {"type": "string", "minLength": 1, "maxLength": 4000},
+          "reproduction": {"type": "string", "maxLength": 2000},
+          "suggestion": {"type": "string", "maxLength": 2000}
+        }
+      }
+    }
+  }
+}

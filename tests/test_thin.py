@@ -1,0 +1,1308 @@
+"""Offline thin-delegation contracts using the real CLI/controller and fake providers.
+
+Only provider executables are replaced by the existing role-flow harness. No live
+Claude/Gemini calls, snapshot workflow, or new test runner is involved.
+"""
+from __future__ import annotations
+
+import io
+import json
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import threading
+from pathlib import Path
+
+import pytest
+
+from autodispatch import gitops, preflight, prompts, tasks, thin
+from autodispatch.config import Config, write_user_config
+from autodispatch.controller import Controller
+from autodispatch.store import open_store
+from autodispatch.util import AutoDispatchError, canonical_json, new_id, now
+from test_role_flow import Harness
+
+
+@pytest.fixture
+def h(tmp_path: Path):
+    harness = Harness(tmp_path)
+    try:
+        yield harness
+    finally:
+        harness.close()
+
+
+def message_file(h: Harness, text: str) -> str:
+    path = h.root / f"{new_id('message')}.txt"
+    path.write_text(text, encoding="utf-8")
+    return str(path)
+
+
+def delegate(h: Harness, kind: str, text: str, session: str | None = None, *,
+             include_response: bool = False, context_files: list[str] | None = None,
+             context_only: bool = False):
+    target = ["--session", session] if session else ["--project", str(h.repo)]
+    extra = ["--include-response"] if include_response else []
+    for path in context_files or []:
+        extra.extend(("--context-file", path))
+    if context_only:
+        extra.append("--context-only")
+    return h.run_cli("delegate", kind, *target, "--message-file", message_file(h, text), *extra)
+
+
+def count(h: Harness, table: str) -> int:
+    return h.store.q1(f"SELECT COUNT(*) AS n FROM {table}")["n"]
+
+
+@pytest.mark.parametrize("mode", ["thin", "audited"])
+def test_command_tools_are_enabled_only_for_default_delegation(h: Harness, mode):
+    h.start_controller()
+    if mode == "thin":
+        code, result = delegate(h, "code", "CMD:WRITE|app.py|VALUE = 2\\n")
+        assert code == 0 and result["ok"], result
+        turn = h.store.q1("SELECT message_path FROM turns WHERE turn_id=?", (result["turn_id"],))
+        sent = Path(turn["message_path"]).with_suffix(".sent.txt").read_text(encoding="utf-8")
+        assert "Bash: f=./.nexus-check-" in sent and "PowerShell: $f = Get-Item" in sent
+        assert "Write/Edit" in prompts.THIN_CLAUDE_SYSTEM and "skip dependent" in prompts.THIN_CLAUDE_SYSTEM
+        assert not list(h.repo.glob(".nexus-check-*"))
+    else:
+        h.create_draft_snapshot("VALUE = 2\\n")
+    argv = next(row["argv"] for row in h.launches() if row["provider"] == "claude")
+    enabled = set(argv[argv.index("--tools") + 1].split(","))
+    allowed = set(argv[argv.index("--allowedTools") + 1].split(","))
+    assert {"Read", "Write", "Edit", "Glob", "Grep"} <= enabled
+    assert ({"Bash", "PowerShell"} <= enabled) == (mode == "thin")
+    assert ({"Bash", "PowerShell"} <= allowed) == (mode == "thin")
+    assert "--restricted" in argv and "--strict-mcp-config" in argv
+    assert argv[argv.index("--permission-mode") + 1] == "acceptEdits"
+    assert argv[argv.index("--permission-prompts") + 1] == "none"
+    if mode == "thin":
+        mcp = Path(argv[argv.index("--mcp-config") + 1])
+        assert json.loads(mcp.read_text(encoding="utf-8")) == {"mcpServers": {}}
+
+
+def test_claude_checks_require_write_and_respect_shell_selection_and_collisions(tmp_path, monkeypatch):
+    task = {"worktree": str(tmp_path)}
+    monkeypatch.setattr(prompts, "new_id", lambda prefix: prefix + "-fixed")
+
+    def render(*tools):
+        return prompts.thin_claude_turn(task, "Implement", True, tools=list(tools))
+
+    assert "nexus-check" not in render("Bash", "PowerShell")
+    assert "nexus-check" not in render("Write")
+    assert "PowerShell:" not in render("Write", "Bash")
+    assert "Bash:" not in render("Write", "PowerShell")
+    other = tmp_path / ".nexus-check-fixed.sh"
+    other.write_text("# user file\n", encoding="utf-8")
+    assert "Bash:" not in render("Write", "Bash", "PowerShell")
+    assert other.read_text(encoding="utf-8") == "# user file\n"
+    assert list(tmp_path.iterdir()) == [other]
+
+
+def test_guarded_scratch_commands_run_only_nonempty_files(tmp_path):
+    workspace = tmp_path / "한글 project"
+    workspace.mkdir()
+    commands = prompts._verification_commands(str(workspace), ["Write", "Bash", "PowerShell"])
+    bash, powershell = (s.split(": ", 1)[1] for s in commands)
+    shells = []
+    if os.name == "nt":
+        git_bash = Path(shutil.which("git")).parents[1] / "bin" / "bash.exe"
+        if git_bash.is_file():
+            shells.append(([str(git_bash), "--noprofile", "--norc", "-c"], bash, "echo verified"))
+    elif shutil.which("bash"):
+        shells.append((["bash", "--noprofile", "--norc", "-c"], bash, "echo verified"))
+    for exe in ("powershell.exe", "pwsh"):
+        if shutil.which(exe):
+            flags = ["-ExecutionPolicy", "Bypass"] if os.name == "nt" else []
+            shells.append(([exe, "-NoProfile", "-NonInteractive", *flags, "-Command"], powershell,
+                           "Write-Output verified"))
+    assert shells
+    for argv, command, output in shells:
+        match = re.search(r"\./\.nexus-check-[0-9a-f]{12}\.(?:sh|ps1)", command)
+        assert match and len(command) < 512
+        script = workspace / match.group()
+        assert script.parent == workspace
+
+        def run():
+            return subprocess.run([*argv, command], cwd=workspace, capture_output=True, timeout=30)
+
+        assert run().returncode != 0  # missing after a denied write
+        script.mkdir()
+        assert run().returncode != 0
+        script.rmdir()
+        script.touch()
+        assert run().returncode != 0
+        script.write_bytes(b"exit 7\n")
+        assert run().returncode != 0
+        script.write_bytes(b"#" + b"x" * 40000 + b"\n" + output.encode() + b"\n")
+        result = run()
+        assert result.returncode == 0 and result.stdout.strip() == b"verified", result
+        script.unlink()
+
+
+def test_delegate_tool_permission_change_restarts_worker_in_same_conversation(h: Harness):
+    ctl = h.start_controller()
+    code, first = delegate(h, "code", "CMD:WRITE|app.py|VALUE = 2\\n")
+    assert code == 0 and first["ok"], first
+    session = first["session"]
+    original_worker = ctl._worker(session, "claude")
+    original_session = h.store.q1(
+        "SELECT provider_session_id FROM sessions WHERE task_id=? AND role='claude'", (session,))
+    file_tools = ["Read", "Write", "Edit", "Glob", "Grep"]
+    write_user_config(h.state, {"claude": {"delegate_tools": file_tools}})
+    h.seed_preflight("claude", None, "PASS")
+
+    code, second = delegate(h, "code", "CMD:WRITE|app.py|VALUE = 3\\n", session)
+    assert code == 0 and second["ok"], second
+    replacement = ctl._worker(session, "claude")
+    assert replacement.worker_id != original_worker.worker_id
+    assert h.store.q1("SELECT state FROM workers WHERE worker_id=?",
+                      (original_worker.worker_id,))["state"] == "DEAD"
+    assert h.store.q1("SELECT provider_session_id FROM sessions WHERE task_id=? AND role='claude'",
+                      (session,)) == original_session
+    argv = [row["argv"] for row in h.launches() if row["provider"] == "claude"][-1]
+    assert "--resume" in argv
+    assert argv[argv.index("--tools") + 1].split(",") == file_tools
+    assert argv[argv.index("--allowedTools") + 1].split(",") == file_tools
+
+
+def test_worker_tool_hash_is_scoped_to_the_selected_mode(h: Harness):
+    ctl = Controller(h.state, h.cfg)
+    try:
+        def plan(mode):
+            return ctl._worker_plan({"mode": mode, "shared_dir": str(h.root / "shared")},
+                                    "claude", str(h.repo))
+
+        audited = plan("audited")
+        default = plan("thin")
+        h.cfg.data["claude"]["delegate_tools"] = ["Read", "Write", "Edit", "Glob", "Grep", "Bash"]
+        assert plan("audited")["config_hash"] == audited["config_hash"]
+        assert plan("thin")["config_hash"] != default["config_hash"]
+        default = plan("thin")
+        h.cfg.data["claude"]["tools"] = ["Read", "Write", "Edit"]
+        assert plan("thin")["config_hash"] == default["config_hash"]
+        assert plan("audited")["config_hash"] != audited["config_hash"]
+        h.cfg.data["claude"]["delegate_tools"] = "Bash"
+        with pytest.raises(AutoDispatchError) as exc:
+            plan("thin")
+        assert exc.value.code == "CONFIG_INVALID"
+    finally:
+        ctl.store.close()
+
+
+def test_cli_code_continuation_and_final_record_preserve_dirty_workspace(h: Harness):
+    # Existing tracked, staged, untracked and protected files belong to the user.
+    (h.repo / "README.md").write_text("# User draft\n", encoding="utf-8")
+    gitops.git(["add", "README.md"], h.repo)
+    staged_before = gitops.git(["diff", "--cached", "--binary"], h.repo)
+    (h.repo / "notes.txt").write_text("keep me\n", encoding="utf-8")
+    (h.repo / ".env").write_text("LOCAL_ONLY=preserve\n", encoding="utf-8")
+    (h.repo / "app.py").write_text("VALUE = 7\n", encoding="utf-8")
+    h.start_controller()
+    owner_before = h.store.owner()
+
+    exit_code, first = delegate(h, "code", "CMD:WRITE|app.py|VALUE = 8\\n")
+    assert exit_code == 0 and first["ok"] is True, first
+    session = first["session"]
+    task = h.store.task(session)
+    assert task["mode"] == "thin"
+    assert tasks.workspace_key(task["worktree"]) == tasks.workspace_key(str(h.repo))
+    assert first["model"] == "claude-opus-5-5" and first["effort"] == "high"
+    assert set(first["changed_files"]) == {"app.py"}
+    assert first["changed_files_count"] == 1 and first["changed_files_truncated"] is False
+    assert "response" not in first and first["response_included"] is False
+    assert Path(first["evidence_path"]).is_file()
+    first_worker = h.store.q1("SELECT * FROM workers WHERE worker_id=(SELECT worker_id FROM turns WHERE turn_id=?)",
+                             (first["turn_id"],))
+    first_session = h.store.q1("SELECT * FROM sessions WHERE task_id=? AND role='claude'", (session,))
+
+    exit_code, second = delegate(h, "code", "CMD:WRITE|tests/test_app.py|assert True\\n", session)
+    assert exit_code == 0 and second["ok"] is True, second
+    assert second["session"] == session
+    assert set(second["changed_files"]) == {"tests/test_app.py"}
+    second_worker = h.store.q1("SELECT * FROM workers WHERE worker_id=(SELECT worker_id FROM turns WHERE turn_id=?)",
+                              (second["turn_id"],))
+    second_session = h.store.q1("SELECT * FROM sessions WHERE task_id=? AND role='claude'", (session,))
+    assert second_worker["worker_id"] == first_worker["worker_id"]
+    assert second_worker["pid"] == first_worker["pid"]
+    assert second_session["provider_session_id"] == first_session["provider_session_id"]
+    assert second_session["starts"] == 1 and second_session["resumes"] == 0
+
+    # A new request can interrupt Codex's post-handoff review. Continue the
+    # existing author on current files without losing an intervening repair.
+    (h.repo / "app.py").write_text("VALUE = 9\n", encoding="utf-8")
+    exit_code, third = delegate(h, "code", "CMD:WRITE|feature.py|ENABLED = True\\n", session)
+    assert exit_code == 0 and third["ok"] is True, third
+    assert third["session"] == session
+    assert set(third["changed_files"]) == {"feature.py"}
+    third_worker = h.store.q1("SELECT * FROM workers WHERE worker_id=(SELECT worker_id FROM turns WHERE turn_id=?)",
+                             (third["turn_id"],))
+    third_session = h.store.q1("SELECT * FROM sessions WHERE task_id=? AND role='claude'", (session,))
+    assert third_worker["worker_id"] == first_worker["worker_id"]
+    assert third_worker["pid"] == first_worker["pid"]
+    assert third_session["provider_session_id"] == first_session["provider_session_id"]
+    assert third_session["starts"] == 1 and third_session["resumes"] == 0
+    assert (h.repo / "app.py").read_text(encoding="utf-8") == "VALUE = 9\n"
+    assert (h.repo / "tests/test_app.py").read_text(encoding="utf-8") == "assert True\n"
+    assert (h.repo / "feature.py").read_text(encoding="utf-8") == "ENABLED = True\n"
+
+    workspace_before_record = gitops.worktree_fingerprint(h.repo)
+    exit_code, record = delegate(h, "record", "CMD:DOCS|README.md|# Proposed final record\\n", session)
+    assert exit_code == 0 and record["ok"] is True, record
+    assert record["session"] == session and record["provider"] == "agy"
+    assert record["model"] == "gemini-4-neon-xhigh" and record["effort"] == "xhigh"
+    assert "response" not in record
+    assert "Proposed final record" in Path(record["result_text_path"]).read_text(encoding="utf-8")
+    assert Path(record["result_path"]).is_file()
+    assert gitops.worktree_fingerprint(h.repo) == workspace_before_record
+    assert (h.repo / "README.md").read_text(encoding="utf-8") == "# User draft\n"
+    assert (h.repo / "notes.txt").read_text(encoding="utf-8") == "keep me\n"
+    assert (h.repo / ".env").read_text(encoding="utf-8") == "LOCAL_ONLY=preserve\n"
+    assert gitops.git(["diff", "--cached", "--binary"], h.repo) == staged_before
+    assert gitops.head_sha(h.repo) == h.base_sha
+    assert h.store.owner() == owner_before  # a thin waiter must not take over an audited owner
+    assert [x["provider"] for x in h.launches()] == ["claude", "agy"]
+    for table in ("snapshots", "reviews", "verifications", "decisions"):
+        assert count(h, table) == 0
+    assert h.store.q1("SELECT 1 FROM commands WHERE kind!='turn'") is None
+
+
+def test_cli_record_only_returns_text_without_launching_claude(h: Harness):
+    before = gitops.worktree_fingerprint(h.repo)
+    h.start_controller()
+    exit_code, result = delegate(h, "record", "CMD:DOCS|docs/change-log.md|Verified facts only\\n",
+                                 include_response=True)
+    assert exit_code == 0 and result["ok"] is True, result
+    assert "Verified facts only" in result["response"]
+    assert result["response_included"] is True and result["response_truncated"] is False
+    assert result["response_chars"] == len(result["response"])
+    assert gitops.worktree_fingerprint(h.repo) == before
+    assert not (h.repo / "docs" / "change-log.md").exists()
+    assert [x["provider"] for x in h.launches()] == ["agy"]
+    assert count(h, "snapshots") == count(h, "reviews") == count(h, "decisions") == 0
+
+
+@pytest.mark.parametrize("kind,message,expected_status", [
+    ("code", "CMD:FAIL_RESULT", "FAILED"),
+    ("record", "CMD:DENY_TOOL", "COMPLETED"),
+])
+def test_cli_provider_failure_or_denial_is_not_success(h: Harness, kind, message, expected_status):
+    h.start_controller()
+    exit_code, result = delegate(h, kind, message)
+    assert exit_code != 0 and result["ok"] is False, result
+    assert result["status"] == expected_status
+    if kind == "record":
+        assert result["gate"] == "PASS_WITH_DENIALS"
+        assert result["denials_count"] > 0 and result["denials"]
+    else:
+        assert "delegate code" not in result["next"] and "Inspect" in result["next"]
+    assert "response" not in result
+    assert count(h, "turns") == 1 and len(h.launches()) == 1
+
+
+def receipt_fixture(h: Harness, *, role="claude", status="COMPLETED", gate="PASS", error=None,
+                    text="Provider proposal", post=None, outcome=None):
+    task = thin.create_session(h.ctx, str(h.repo), "receipt contract")
+    turn_id = h.inject_turn(task["task_id"], role, "code" if role == "claude" else "record", status)
+    directory = h.ctx.task_dir(task["task_id"]) / "turns"
+    text_path = directory / f"{turn_id}.result.txt"
+    evidence_path = directory / f"{turn_id}.result.json"
+    text_path.write_text(text, encoding="utf-8")
+    evidence = {"result_text_path": str(text_path), "model": "claude-opus-5-5" if role == "claude" else "gemini-4-neon-xhigh",
+                "effort": "high" if role == "claude" else "xhigh", "post": post or {}, "outcome": outcome or {}}
+    evidence_path.write_text(json.dumps(evidence), encoding="utf-8")
+    h.store.update("turns", {"turn_id": turn_id}, {"gate": gate, "error": error, "result_path": str(evidence_path)})
+    return turn_id, text_path, evidence_path
+
+
+def test_receipt_omits_long_prose_and_preserves_full_evidence(h: Harness):
+    text = "한글 complete provider proposal\n" * 700
+    changed = [f"src/item_{i}.py" for i in range(27)]
+    turn_id, text_path, evidence_path = receipt_fixture(h, text=text, post={"delta_checked": True, "changed": changed})
+    before = evidence_path.read_bytes()
+    result = thin.result_view(h.ctx, turn_id)
+    assert result["ok"] is True and "response" not in result
+    assert "complete provider proposal" not in json.dumps(result)
+    assert result["changed_files_count"] == 27 and len(result["changed_files"]) == 20
+    assert result["changed_files_truncated"] is True
+    assert result["result_text_path"] == str(text_path) and result["evidence_path"] == str(evidence_path)
+    assert text_path.read_text(encoding="utf-8") == text and evidence_path.read_bytes() == before
+    assert json.loads(evidence_path.read_text(encoding="utf-8"))["post"]["changed"] == changed
+    assert "not reviewed" in result["note"]
+
+    preview = thin.result_view(h.ctx, turn_id, include_response=True)
+    assert preview["response"] == text[:thin.RESPONSE_CHARS]
+    assert preview["response_chars"] == len(text) and preview["response_truncated"] is True
+    assert preview["ok"] == result["ok"] and preview["evidence_path"] == result["evidence_path"]
+    assert evidence_path.read_bytes() == before and h.launches() == []
+
+
+@pytest.mark.parametrize("status,gate", [("FAILED", "FAIL_POLICY"), ("COMPLETED", "PASS")])
+def test_receipt_bounds_diagnostics_without_hiding_failure_or_denials(h: Harness, status, gate):
+    detail = "Important denied operation " * 500
+    denials = [{"tool": "Write", "reason": detail} for _ in range(7)]
+    turn_id, _, evidence_path = receipt_fixture(
+        h, status=status, gate=gate, error=detail,
+        post={"delta_checked": True, "policy_violations": denials, "post_process_error": detail,
+              "violations": denials},
+        outcome={"denials": denials, "result": {"permission_denials": [detail]}})
+    result = thin.result_view(h.ctx, turn_id)
+    assert result["ok"] is False and result["status"] == status and result["gate"] == gate
+    assert "delegate code" not in result["next"] and "Inspect" in result["next"]
+    assert result["error"] and result["error_truncated"] is True
+    assert set(result["checks"]) == {"policy_violations", "post_process_error"}
+    assert result["checks_truncated"] is True
+    assert result["denials_count"] == 8 and len(result["denials"]) == 5 and result["denials_truncated"] is True
+    assert result["violations_count"] == 7 and result["violations_truncated"] is True
+    assert len(json.dumps(result)) < 6000 and "response" not in result
+    evidence = json.loads(evidence_path.read_text(encoding="utf-8"))
+    assert evidence["outcome"]["denials"] == denials
+    assert evidence["post"]["post_process_error"] == detail
+
+
+def test_cli_record_context_snapshots_selected_file_without_workspace_writes(h: Harness):
+    source = h.root / "actual-test-output.txt"
+    facts = "Observed test evidence\n38 passed; no failures\n"
+    source.write_text(facts, encoding="utf-8")
+    before = gitops.worktree_fingerprint(h.repo)
+    h.start_controller()
+    exit_code, result = delegate(h, "record", "CMD:DOCS|docs/WORKLOG.md|Based on supplied evidence\\n",
+                                 context_files=[str(source)])
+    assert exit_code == 0 and result["ok"] is True, result
+    shared = h.ctx.task_dir(result["session"]) / "shared"
+    snapshots = [p for p in shared.rglob("*") if p.is_file() and p.read_text(encoding="utf-8") == facts]
+    assert len(snapshots) == 1
+    turn = h.store.q1("SELECT message_path FROM turns WHERE turn_id=?", (result["turn_id"],))
+    sent = Path(turn["message_path"]).read_text(encoding="utf-8")
+    assert str(snapshots[0]) in sent or snapshots[0].name in sent
+    source.write_text("Changed after submission", encoding="utf-8")
+    assert snapshots[0].read_text(encoding="utf-8") == facts
+    assert gitops.worktree_fingerprint(h.repo) == before
+    assert [x["provider"] for x in h.launches()] == ["agy"]
+
+
+def test_cli_code_context_rejected_before_provider_start(h: Harness):
+    exit_code, result = delegate(h, "code", "Do not deliver", context_files=[str(h.root / "missing.txt")])
+    assert exit_code != 0 and result["error"] == "BAD_CONTEXT_KIND", result
+    assert h.launches() == [] and count(h, "turns") == 0
+
+
+def test_requirements_first_records_overlap_codex_edits_and_keep_same_worker(h: Harness):
+    from autodispatch.record_context import load_sources
+
+    h.start_controller()
+    raw_request = h.root / "request-original.txt"
+    raw_request.write_text("Implement VALUE = 20. Completion requires a passing assertion.\n", encoding="utf-8")
+    before = gitops.worktree_fingerprint(h.repo)
+    code, requirements = delegate(
+        h, "record", "CMD:DOCS|requirements.md|Requirement: VALUE = 20. Completion: passing assertion.\\n",
+        context_files=[str(raw_request)], context_only=True)
+    assert code == 0 and requirements["ok"] is True and requirements["context_only"] is True, requirements
+    assert "Completion: passing assertion" in Path(requirements["result_text_path"]).read_text(encoding="utf-8")
+    assert gitops.worktree_fingerprint(h.repo) == before and not (h.repo / "requirements.md").exists()
+    session = requirements["session"]
+    requirements_worker = h.store.q1(
+        "SELECT * FROM workers WHERE worker_id=(SELECT worker_id FROM turns WHERE turn_id=?)",
+        (requirements["turn_id"],))
+    requirements_session = h.store.q1("SELECT * FROM sessions WHERE task_id=? AND role='gemini'", (session,))
+    h.wait_until(lambda: h.store.q1("SELECT state FROM workers WHERE worker_id=?",
+                                   (requirements_worker["worker_id"],))["state"] == "IDLE")
+
+    # Codex validates Neon requirements against the raw request, then routes the
+    # initial author to this same logical task; no second task or Neon reset.
+    code, draft = delegate(h, "code", "CMD:WRITE|app.py|VALUE = 20\\n", session)
+    assert code == 0 and draft["ok"] is True
+    assert draft["session"] == session and count(h, "tasks") == 1
+    assert h.ctl._worker(session, "gemini").alive()
+    # Codex owns corrections after the initial writer has completed.
+    (h.repo / "app.py").write_text("VALUE = 21\n", encoding="utf-8")
+    source = h.root / "verified-facts.txt"
+    source.write_text("Draft reviewed; final verification pending\n", encoding="utf-8")
+    ready, release = h.root / "record-ready", h.root / "record-release"
+    first = thin.submit(h.ctx, session, "record",
+                        f"CMD:WAIT_FILE|{ready}|{release}\nCMD:DOCS|docs/WORKLOG.md|Pending final checks\\n",
+                        context_sources=load_sources([str(h.repo / "app.py"), str(source)]), context_only=True)
+    h.wait_until(ready.exists)
+    turn = h.store.q1("SELECT * FROM turns WHERE turn_id=?", (first,))
+    worker = h.store.q1("SELECT * FROM workers WHERE worker_id=?", (turn["worker_id"],))
+    before_session = h.store.q1("SELECT * FROM sessions WHERE task_id=? AND role='gemini'", (session,))
+    assert worker["worker_id"] == requirements_worker["worker_id"] and worker["pid"] == requirements_worker["pid"]
+    assert before_session["provider_session_id"] == requirements_session["provider_session_id"]
+    shared = Path(h.store.task(session)["shared_dir"])
+    copied = next(p for p in shared.rglob("*.txt") if p.read_text(encoding="utf-8") == "VALUE = 21\n")
+
+    launch = [row for row in h.launches() if row["provider"] == "agy"][0]
+    reader = h.ctx.task_dir(session) / "record-reader"
+    assert tasks.workspace_key(launch["cwd"]) == tasks.workspace_key(str(reader))
+    allow = launch["settings"]["permissions"]["allow"]
+    assert f"read_file({reader.resolve().as_posix()}/**)" in allow
+    assert f"read_file({shared.resolve().as_posix()}/**)" in allow
+    assert f"read_file({h.repo.resolve().as_posix()}/**)" not in allow
+    argv = launch["argv"]
+    added = [argv[i + 1] for i, value in enumerate(argv) if value == "--add-dir"]
+    assert tasks.workspace_key(str(h.repo)) not in [tasks.workspace_key(p) for p in added]
+    assert "write_file(*)" in launch["settings"]["permissions"]["deny"]
+    sent = Path(turn["message_path"]).with_suffix(".sent.txt").read_text(encoding="utf-8")
+    assert "read_only_record_workspace:" in sent and "read_only_project:" not in sent
+
+    # Actual workspace mutations during the record turn neither alter its source
+    # snapshot nor count as a provider policy violation.
+    (h.repo / "app.py").write_text("VALUE = 22\n", encoding="utf-8")
+    (h.repo / "test_codex_fix.py").write_text("assert 22 > 20\n", encoding="utf-8")
+    source.write_text("Final checks completed afterwards\n", encoding="utf-8")
+    assert copied.read_text(encoding="utf-8") == "VALUE = 21\n"
+    release.write_text("finish record", encoding="utf-8")
+    completed = h.wait_turn(first)
+    assert completed["status"] == "COMPLETED" and completed["gate"] == "PASS", completed
+    h.wait_until(lambda: h.store.q1("SELECT state FROM workers WHERE worker_id=?", (worker["worker_id"],))["state"] == "IDLE")
+    receipt = thin.result_view(h.ctx, first)
+    assert receipt["ok"] is True and receipt["context_only"] is True
+    assert tasks.workspace_key(receipt["record_reader_path"]) == tasks.workspace_key(str(reader))
+    assert (h.repo / "app.py").read_text(encoding="utf-8") == "VALUE = 22\n"
+
+    code, followup = delegate(h, "record", "CMD:DOCS|docs/WORKLOG.md|Updated observed facts\\n", session,
+                              context_files=[str(source)], context_only=True)
+    assert code == 0 and followup["ok"] is True and followup["context_only"] is True, followup
+    after = h.store.q1("SELECT * FROM sessions WHERE task_id=? AND role='gemini'", (session,))
+    after_worker = h.store.q1("SELECT * FROM workers WHERE worker_id=(SELECT worker_id FROM turns WHERE turn_id=?)",
+                             (followup["turn_id"],))
+    assert after_worker["worker_id"] == worker["worker_id"] and after_worker["pid"] == worker["pid"]
+    assert after["provider_session_id"] == before_session["provider_session_id"]
+    assert after["starts"] == 1 and after["resumes"] == 0
+    assert copied.read_text(encoding="utf-8") == "VALUE = 21\n"
+    assert [x["provider"] for x in h.launches()] == ["agy", "claude"]
+    assert count(h, "turns") == 4 and count(h, "tasks") == 1
+    assert h.store.q1("SELECT COUNT(*) AS n FROM turns WHERE role='claude'")["n"] == 1
+
+
+def test_codex_addition_preserves_repair_and_snapshot_without_another_code_turn(h: Harness):
+    from autodispatch.record_context import load_sources
+
+    h.start_controller()
+    code, draft = delegate(h, "code", "CMD:WRITE|app.py|VALUE = 20\\n")
+    assert code == 0 and draft["ok"] is True, draft
+    session = draft["session"]
+    first_worker = h.store.q1(
+        "SELECT * FROM workers WHERE worker_id=(SELECT worker_id FROM turns WHERE turn_id=?)",
+        (draft["turn_id"],))
+    first_session = h.store.q1("SELECT * FROM sessions WHERE task_id=? AND role='claude'", (session,))
+    h.wait_until(lambda: h.store.q1("SELECT state FROM workers WHERE worker_id=?",
+                                   (first_worker["worker_id"],))["state"] == "IDLE")
+
+    # After the initial writer is idle, Codex owns both review repairs and
+    # later additions; an active record consumes only its frozen evidence.
+    (h.repo / "app.py").write_text("VALUE = 21\n", encoding="utf-8")
+    repair_test = h.repo / "test_codex_repair.py"
+    repair_test.write_text("from app import VALUE\nassert VALUE == 21\n", encoding="utf-8")
+    ready, release = h.root / "addition-record-ready", h.root / "addition-record-release"
+    record_id = thin.submit(
+        h.ctx, session, "record",
+        f"CMD:WAIT_FILE|{ready}|{release}\nCMD:DOCS|docs/WORKLOG.md|Repair observed; addition pending\\n",
+        context_sources=load_sources([str(h.repo / "app.py")]), context_only=True)
+    h.wait_until(ready.exists)
+    shared = Path(h.store.task(session)["shared_dir"])
+    snapshot = next(p for p in shared.rglob("*.txt") if p.read_text(encoding="utf-8") == "VALUE = 21\n")
+
+    try:
+        # The active Neon conversation cannot receive a simultaneous record.
+        with pytest.raises(AutoDispatchError) as exc:
+            thin.submit(h.ctx, session, "record", "another record",
+                        context_sources=load_sources([str(h.repo / "app.py")]), context_only=True)
+        assert exc.value.code == "TURN_IN_FLIGHT"
+        # This models Codex's direct workspace edit, not another provider turn.
+        (h.repo / "app.py").write_text("VALUE = 21\nADDED = 22\n", encoding="utf-8")
+        unchanged = h.store.q1("SELECT * FROM sessions WHERE task_id=? AND role='claude'", (session,))
+        assert unchanged["provider_session_id"] == first_session["provider_session_id"]
+        assert unchanged["starts"] == 1 and unchanged["resumes"] == 0
+        assert count(h, "turns") == 2
+        assert h.store.q1("SELECT COUNT(*) AS n FROM turns WHERE role='claude'")["n"] == 1
+        assert (h.repo / "app.py").read_text(encoding="utf-8") == "VALUE = 21\nADDED = 22\n"
+        assert repair_test.read_text(encoding="utf-8") == "from app import VALUE\nassert VALUE == 21\n"
+        assert snapshot.read_text(encoding="utf-8") == "VALUE = 21\n"
+        assert h.store.q1("SELECT status FROM turns WHERE turn_id=?", (record_id,))["status"] == "SENT"
+    finally:
+        release.write_text("finish record", encoding="utf-8")
+
+    completed = h.wait_turn(record_id)
+    assert completed["status"] == "COMPLETED" and completed["gate"] == "PASS", completed
+    assert thin.result_view(h.ctx, record_id)["ok"] is True
+    assert snapshot.read_text(encoding="utf-8") == "VALUE = 21\n"
+    # Only after recording settles do completed changes become new evidence in
+    # the same Neon conversation; the earlier snapshot must remain immutable.
+    record_worker_id = h.store.q1("SELECT worker_id FROM turns WHERE turn_id=?", (record_id,))["worker_id"]
+    h.wait_until(lambda: h.store.q1("SELECT state FROM workers WHERE worker_id=?", (record_worker_id,))["state"] == "IDLE")
+    # The ready file can precede the controller's session-init event. Capture
+    # the persisted identity after completion, before the continuation starts.
+    record_session = h.store.q1("SELECT * FROM sessions WHERE task_id=? AND role='gemini'", (session,))
+    assert record_session["provider_session_id"]
+    code, final_record = delegate(h, "record", "CMD:DOCS|docs/WORKLOG.md|Codex addition verified\\n", session,
+                                  context_files=[str(h.repo / "app.py")], context_only=True)
+    assert code == 0 and final_record["ok"] is True, final_record
+    continued = h.store.q1("SELECT * FROM sessions WHERE task_id=? AND role='gemini'", (session,))
+    assert continued["provider_session_id"] == record_session["provider_session_id"]
+    assert continued["starts"] == 1 and continued["resumes"] == 0
+    assert any(p.read_text(encoding="utf-8") == "VALUE = 21\nADDED = 22\n" for p in shared.rglob("*.txt"))
+    assert snapshot.read_text(encoding="utf-8") == "VALUE = 21\n"
+    assert [row["provider"] for row in h.launches()] == ["claude", "agy"]
+    assert count(h, "tasks") == 1 and count(h, "turns") == 3
+    assert h.store.q1("SELECT COUNT(*) AS n FROM turns WHERE role='claude'")["n"] == 1
+
+
+@pytest.mark.parametrize("initial_mode", [False, True])
+def test_record_scope_cannot_change_after_session_start(h: Harness, monkeypatch, initial_mode):
+    source = h.root / "facts.txt"
+    source.write_text("Observed facts", encoding="utf-8")
+    h.start_controller()
+    code, first = delegate(h, "record", "CMD:DOCS|README.md|Draft\\n", context_files=[str(source)],
+                           context_only=initial_mode)
+    assert code == 0 and first["ok"] is True
+    if not initial_mode:
+        # Old persisted plain records had no read-mode field.
+        row = h.store.q1("SELECT context_json FROM turns WHERE turn_id=?", (first["turn_id"],))
+        context = json.loads(row["context_json"])
+        context.pop("record_context_only")
+        h.store.update("turns", {"turn_id": first["turn_id"]}, {"context_json": json.dumps(context)})
+    before = tasks.shared_manifest(h.store.task(first["session"]))
+
+    def unexpected_startup(*args, **kwargs):
+        raise AssertionError("mode rejection must precede preflight/startup")
+
+    monkeypatch.setattr(thin, "ensure_preflight", unexpected_startup)
+    code, rejected = delegate(h, "record", "do not deliver", first["session"], context_files=[str(source)],
+                              context_only=not initial_mode)
+    assert code != 0 and rejected["error"] == "RECORD_CONTEXT_MODE", rejected
+    assert tasks.shared_manifest(h.store.task(first["session"])) == before
+    assert count(h, "turns") == 1 and len(h.launches()) == 1
+
+
+def test_pending_record_mode_is_pinned_but_unsent_rejection_allows_retry(h: Harness, monkeypatch):
+    from autodispatch.record_context import load_sources
+
+    source = h.root / "facts.txt"
+    source.write_text("Observed facts", encoding="utf-8")
+    task = thin.create_session(h.ctx, str(h.repo), "record request")
+    pending = thin.submit(h.ctx, task["task_id"], "record", "plain pending record")
+
+    def unexpected_startup(*args, **kwargs):
+        raise AssertionError("pending mode rejection must precede provider startup")
+
+    monkeypatch.setattr(thin, "ensure_preflight", unexpected_startup)
+    code, rejected = delegate(h, "record", "do not stage", task["task_id"], context_files=[str(source)], context_only=True)
+    assert code != 0 and rejected["error"] == "RECORD_CONTEXT_MODE"
+    assert not (Path(task["shared_dir"]) / "record-context").exists()
+    h.store.update("turns", {"turn_id": pending}, {"status": "REJECTED", "gate": "FAIL_OWNER"})
+    retry = thin.submit(h.ctx, task["task_id"], "record", "new undelivered scope",
+                        context_sources=load_sources([str(source)]), context_only=True)
+    assert thin.turn_context(h.store.q1("SELECT * FROM turns WHERE turn_id=?", (retry,)))["record_context_only"] is True
+    assert h.launches() == []
+
+
+@pytest.mark.parametrize("kind,error", [("code", "BAD_CONTEXT_KIND"), ("record", "CONTEXT_REQUIRED")])
+def test_context_only_requires_record_and_evidence_before_start(h: Harness, monkeypatch, kind, error):
+    def unexpected_startup(*args, **kwargs):
+        raise AssertionError("invalid arguments must precede provider startup")
+
+    monkeypatch.setattr(thin, "ensure_preflight", unexpected_startup)
+    code, rejected = delegate(h, kind, "do not deliver", context_only=True)
+    assert code != 0 and rejected["error"] == error
+    assert count(h, "turns") == 0 and h.launches() == []
+
+
+def test_context_only_reader_rejects_resolved_directory_escape(h: Harness, monkeypatch):
+    from autodispatch.record_context import load_sources
+
+    source = h.root / "facts.txt"
+    source.write_text("Observed facts", encoding="utf-8")
+    task = thin.create_session(h.ctx, str(h.repo), "record request")
+    reader = h.ctx.task_dir(task["task_id"]) / "record-reader"
+    outside = h.root / "outside"
+    outside.mkdir()
+    original = Path.resolve
+
+    def resolved(path, *args, **kwargs):
+        return outside if path == reader else original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", resolved)
+    with pytest.raises(AutoDispatchError) as exc:
+        thin.submit(h.ctx, task["task_id"], "record", "do not follow the link",
+                    context_sources=load_sources([str(source)]), context_only=True)
+    assert exc.value.code == "CONTEXT_PATH_ESCAPE"
+    assert not (Path(task["shared_dir"]) / "record-context").exists()
+    assert count(h, "turns") == 0 and h.launches() == []
+
+
+def test_record_attachment_waits_for_queued_and_active_writer_without_staging(h: Harness):
+    from autodispatch.record_context import load_sources
+
+    source = h.root / "observed-results.txt"
+    source.write_text("Observed checks only\n", encoding="utf-8")
+    sources = load_sources([str(source)])
+    task = thin.create_session(h.ctx, str(h.repo), "code then record")
+    shared = Path(task["shared_dir"])
+
+    def shared_files():
+        return {str(p.relative_to(shared)): p.read_bytes() for p in shared.rglob("*") if p.is_file()}
+
+    ready, release = h.root / "attach-ready", h.root / "attach-release"
+    code_turn = thin.submit(h.ctx, task["task_id"], "code",
+                            f"CMD:WRITE|app.py|VALUE = 12\\n\nCMD:WAIT_FILE|{ready}|{release}")
+    before = shared_files()
+    with pytest.raises(AutoDispatchError) as exc:
+        thin.submit(h.ctx, task["task_id"], "record", "prepare record", context_sources=sources)
+    assert exc.value.code == "CONTEXT_IN_FLIGHT"
+    assert shared_files() == before and count(h, "turns") == 1
+
+    h.start_controller()
+    h.wait_until(ready.exists)
+    exit_code, blocked = delegate(h, "record", "prepare record", task["task_id"], context_files=[str(source)])
+    assert exit_code != 0 and blocked["error"] == "CONTEXT_IN_FLIGHT", blocked
+    assert shared_files() == before and count(h, "turns") == 1
+    assert [x["provider"] for x in h.launches()] == ["claude"]
+
+    release.write_text("settle", encoding="utf-8")
+    completed = h.wait_turn(code_turn)
+    assert completed["status"] == "COMPLETED" and completed["gate"] == "PASS", completed
+    h.wait_until(lambda: h.store.q1("SELECT state FROM workers WHERE worker_id=?", (completed["worker_id"],))["state"] == "IDLE")
+    exit_code, record = delegate(h, "record", "CMD:DOCS|docs/WORKLOG.md|Recorded observed checks\\n",
+                                 task["task_id"], context_files=[str(source)])
+    assert exit_code == 0 and record["ok"] is True, record
+    assert count(h, "turns") == 2 and shared_files() != before
+    assert [x["provider"] for x in h.launches()] == ["claude", "agy"]
+
+
+def test_same_role_attachment_rejection_does_not_stage_files(h: Harness):
+    from autodispatch.record_context import load_sources
+
+    source = h.root / "facts.txt"
+    source.write_text("evidence", encoding="utf-8")
+    task = thin.create_session(h.ctx, str(h.repo), "one record at a time")
+    thin.submit(h.ctx, task["task_id"], "record", "already queued")
+    with pytest.raises(AutoDispatchError) as exc:
+        thin.submit(h.ctx, task["task_id"], "record", "must not stage", context_sources=load_sources([str(source)]))
+    assert exc.value.code == "TURN_IN_FLIGHT"
+    assert not (Path(task["shared_dir"]) / "record-context").exists()
+    assert count(h, "turns") == 1 and h.launches() == []
+
+
+def test_record_attachment_preserves_unknown_writer_reconciliation(h: Harness):
+    source = h.root / "observed-results.txt"
+    source.write_text("Observed checks only\n", encoding="utf-8")
+    task = thin.create_session(h.ctx, str(h.repo), "finish code then record")
+    ready, release = h.root / "unknown-ready", h.root / "unknown-release"
+    h.start_controller()
+    code_turn = thin.submit(h.ctx, task["task_id"], "code",
+                            f"CMD:WRITE|app.py|VALUE = 15\\n\nCMD:WAIT_FILE|{ready}|{release}")
+    h.wait_until(ready.exists)
+    thin.release_waiter(h.ctx, code_turn)
+    unknown = h.wait_turn(code_turn)
+    assert unknown["status"] == "OUTCOME_UNKNOWN"
+    h.wait_until(lambda: h.store.q1("SELECT state FROM workers WHERE worker_id=?", (unknown["worker_id"],))["state"] == "DEAD")
+    shared_before = tasks.shared_manifest(h.store.task(task["task_id"]))
+
+    exit_code, blocked = delegate(h, "record", "record inspected facts", task["task_id"], context_files=[str(source)])
+    assert exit_code != 0 and blocked["error"] == "OUTCOME_UNKNOWN_PENDING", blocked
+    assert tasks.shared_manifest(h.store.task(task["task_id"])) == shared_before
+    assert not (Path(task["shared_dir"]) / "record-context").exists()
+    assert count(h, "turns") == 1 and [x["provider"] for x in h.launches()] == ["claude"]
+
+    reconciled = tasks.reconcile(h.ctx, code_turn, "completed", "inspected preserved code; no remaining edits")
+    assert reconciled["ok"] is True and reconciled["reconciled_as"] == "completed"
+    exit_code, record = delegate(h, "record", "CMD:DOCS|docs/WORKLOG.md|Record reconciled facts\\n",
+                                 task["task_id"], context_files=[str(source)])
+    assert exit_code == 0 and record["ok"] is True, record
+    assert (Path(task["shared_dir"]) / "record-context").is_dir() and count(h, "turns") == 2
+    assert [x["provider"] for x in h.launches()] == ["claude", "agy"]
+
+
+@pytest.mark.parametrize("state", ["BUSY", "STOPPING"])
+def test_attachment_worker_guard_does_not_restrict_plain_record(h: Harness, state):
+    from autodispatch.record_context import load_sources
+
+    source = h.root / "facts.txt"
+    source.write_text("evidence", encoding="utf-8")
+    task = thin.create_session(h.ctx, str(h.repo), "record after shutdown")
+    h.store.insert("workers", {"worker_id": new_id("worker"), "task_id": task["task_id"], "role": "claude",
+                               "provider": "claude", "state": state, "cwd": task["worktree"], "started_at": now()})
+    with pytest.raises(AutoDispatchError) as exc:
+        thin.submit(h.ctx, task["task_id"], "record", "must wait", context_sources=load_sources([str(source)]))
+    assert exc.value.code == "CONTEXT_IN_FLIGHT"
+    assert not (Path(task["shared_dir"]) / "record-context").exists() and count(h, "turns") == 0
+    plain = thin.submit(h.ctx, task["task_id"], "record", "plain record remains allowed")
+    assert h.store.q1("SELECT status FROM turns WHERE turn_id=?", (plain,))["status"] == "QUEUED"
+    assert h.launches() == []
+
+
+def test_cli_postprocess_failure_is_not_provider_success(h: Harness, monkeypatch):
+    def fail_check(*args, **kwargs):
+        raise OSError("simulated filesystem inspection failure")
+
+    monkeypatch.setattr(thin, "check_turn_delta", fail_check)
+    h.start_controller()
+    exit_code, result = delegate(h, "code", "CMD:WRITE|app.py|VALUE = 9\\n")
+    assert exit_code != 0 and result["ok"] is False, result
+    turn = h.store.q1("SELECT * FROM turns WHERE turn_id=?", (result["turn_id"],))
+    evidence = json.loads(Path(turn["result_path"]).read_text(encoding="utf-8"))
+    assert "filesystem inspection failure" in evidence["post"]["post_process_error"]
+    assert (h.repo / "app.py").read_text(encoding="utf-8") == "VALUE = 9\n"
+    assert gitops.head_sha(h.repo) == h.base_sha and count(h, "turns") == 1
+
+
+def test_cli_preflight_is_internal_provider_scoped_and_reused(h: Harness, monkeypatch):
+    h.store.ex("DELETE FROM preflight_runs")
+    calls = []
+    original = preflight.run_preflight
+
+    def observed(store, cfg, providers, profile):
+        calls.append((list(providers), profile))
+        return original(store, cfg, providers, profile)
+
+    monkeypatch.setattr(preflight, "run_preflight", observed)
+    h.start_controller()
+    code, first = delegate(h, "code", "CMD:WRITE|app.py|VALUE = 2\\n")
+    assert code == 0 and first["ok"] is True, first
+    assert calls == [(["claude"], None)]
+    code, again = delegate(h, "code", "Continue without edits", first["session"])
+    assert code == 0 and again["ok"] is True, again
+    assert calls == [(["claude"], None)]
+    code, record = delegate(h, "record", "Write the final record from the supplied facts", first["session"])
+    assert code == 0 and record["ok"] is True, record
+    assert calls == [(["claude"], None), (["agy"], "default")]
+    assert [x["provider"] for x in h.launches()] == ["claude", "agy"]
+
+
+def alias_task(h: Harness, mode: str = "audited") -> dict:
+    """Legacy registration with a different ID but the same physical workspace."""
+    row = thin.create_session(h.ctx, str(h.repo), "existing work")
+    project = dict(h.store.q1("SELECT * FROM projects WHERE project_id=?", (row["project_id"],)))
+    project["project_id"] = new_id("alias")
+    project["path"] = os.path.join(str(h.repo), ".")
+    h.store.insert("projects", project)
+    h.store.update("tasks", {"task_id": row["task_id"]}, {
+        "project_id": project["project_id"], "worktree": project["path"], "mode": mode,
+    })
+    return h.store.task(row["task_id"])
+
+
+@pytest.mark.parametrize("mode,status,error", [
+    ("thin", "QUEUED", "WRITER_IN_FLIGHT"),
+    ("audited", "SENT", "WRITER_IN_FLIGHT"),
+    ("audited", "OUTCOME_UNKNOWN", "OUTCOME_UNKNOWN_PENDING"),
+])
+def test_canonical_workspace_exclusion_crosses_project_ids(h: Harness, mode, status, error):
+    target = thin.create_session(h.ctx, str(h.repo), "new work")
+    existing = alias_task(h, mode)
+    blocker = h.inject_turn(existing["task_id"], "claude", "code" if mode == "thin" else "implement", status)
+    assert target["project_id"] != existing["project_id"]
+    assert tasks.workspace_key(target["worktree"]) == tasks.workspace_key(existing["worktree"])
+    before = count(h, "turns")
+    with pytest.raises(AutoDispatchError) as exc:
+        thin.submit(h.ctx, target["task_id"], "code", "must not overlap")
+    assert exc.value.code == error
+    assert count(h, "turns") == before and h.launches() == []
+    assert h.store.q1("SELECT status FROM turns WHERE turn_id=?", (blocker,))["status"] == status
+
+
+def test_stopping_writer_of_alias_workspace_cannot_be_replaced(h: Harness):
+    h.start_controller()
+    target = thin.create_session(h.ctx, str(h.repo), "new work")
+    existing = alias_task(h)
+    wid = new_id("stopping")
+    h.store.insert("workers", {
+        "worker_id": wid, "task_id": existing["task_id"], "role": "claude", "provider": "claude",
+        "state": "STOPPING", "cwd": existing["worktree"], "started_at": now(),
+    })
+    with pytest.raises(AutoDispatchError) as exc:
+        thin.submit(h.ctx, target["task_id"], "code", "must wait for process-tree exit")
+    assert exc.value.code in ("WRITER_IN_FLIGHT", "WORKER_STOPPING")
+    assert count(h, "turns") == 0
+    assert h.launches() == []
+
+
+def test_queued_turn_whose_waiter_died_is_never_sent(h: Harness):
+    task = thin.create_session(h.ctx, str(h.repo), "abandoned request")
+    turn_id = thin.submit(h.ctx, task["task_id"], "code", "CMD:WRITE|app.py|DO NOT WRITE")
+    row = h.store.q1("SELECT context_json FROM turns WHERE turn_id=?", (turn_id,))
+    context = json.loads(row["context_json"])
+    context["waiter"] = {"pid": 2147483000, "identity": None}
+    h.store.update("turns", {"turn_id": turn_id}, {"context_json": canonical_json(context)})
+    h.start_controller()
+    result = h.wait_turn(turn_id)
+    assert result["status"] == "REJECTED"
+    assert h.launches() == [] and count(h, "turns") == 1
+    assert (h.repo / "app.py").read_text(encoding="utf-8") == "VALUE = 1\n"
+
+
+def test_waiter_exit_midturn_preserves_partial_work_and_blocks_replay(h: Harness):
+    h.start_controller()
+    task = thin.create_session(h.ctx, str(h.repo), "long request")
+    ready, release = h.root / "ready", h.root / "release"
+    turn_id = thin.submit(h.ctx, task["task_id"], "code",
+                          f"CMD:WRITE|app.py|PARTIAL\\n\nCMD:WAIT_FILE|{ready}|{release}")
+    h.wait_until(ready.exists)
+    row = h.store.q1("SELECT * FROM turns WHERE turn_id=?", (turn_id,))
+    context = json.loads(row["context_json"])
+    context["waiter"] = {"pid": 2147483000, "identity": None}
+    h.store.update("turns", {"turn_id": turn_id}, {"context_json": canonical_json(context)})
+    result = h.wait_turn(turn_id)
+    assert result["status"] == "OUTCOME_UNKNOWN" and result["gate"] == "FAIL_OWNER", result
+    assert (h.repo / "app.py").read_text(encoding="utf-8") == "PARTIAL\n"
+    h.wait_until(lambda: h.store.q1("SELECT state FROM workers WHERE worker_id=?", (result["worker_id"],))["state"] == "DEAD")
+    with pytest.raises(AutoDispatchError) as exc:
+        thin.submit(h.ctx, task["task_id"], "code", "do not retry automatically")
+    assert exc.value.code == "OUTCOME_UNKNOWN_PENDING"
+    assert count(h, "turns") == 1 and len(h.launches()) == 1
+    assert gitops.head_sha(h.repo) == h.base_sha
+
+    session_before = h.store.q1("SELECT * FROM sessions WHERE task_id=? AND role='claude'", (task["task_id"],))
+    tasks.reconcile(h.ctx, turn_id, "failed", "inspected partial file; send only remaining work")
+    exit_code, followup = delegate(h, "code", "CMD:WRITE|app.py|FINISHED\\n", task["task_id"])
+    assert exit_code == 0 and followup["ok"] is True, followup
+    session_after = h.store.q1("SELECT * FROM sessions WHERE task_id=? AND role='claude'", (task["task_id"],))
+    assert session_after["provider_session_id"] == session_before["provider_session_id"]
+    assert session_after["resumes"] == session_before["resumes"] + 1
+    assert h.store.q1("SELECT status FROM turns WHERE turn_id=?", (turn_id,))["status"] == "OUTCOME_UNKNOWN"
+    assert count(h, "turns") == 2 and len(h.launches()) == 2
+    assert (h.repo / "app.py").read_text(encoding="utf-8") == "FINISHED\n"
+
+
+def test_parent_exit_during_software_wait_does_not_launch_or_touch_audited_owner(h: Harness):
+    task = thin.create_session(h.ctx, str(h.repo), "request")
+    turn_id = thin.submit(h.ctx, task["task_id"], "code", "queued only")
+    owner = h.store.owner()
+    with pytest.raises(AutoDispatchError) as exc:
+        thin.wait_turn(h.ctx, turn_id, parent=(2147483000, "not-a-live-process"), poll=0.01)
+    assert exc.value.code == "OWNER_EXITED"
+    assert h.store.owner() == owner
+    assert count(h, "turns") == 1 and h.launches() == []
+
+
+def second_project(h: Harness) -> Path:
+    other = h.root / "other"
+    other.mkdir()
+    gitops.git(["init"], other)
+    (other / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+    gitops.git(["add", "-A"], other)
+    gitops.git(["commit", "-m", "initial"], other, identity=True)
+    return other
+
+
+def blocking_code(h: Harness, project: Path, name: str) -> tuple[dict, str, Path, Path]:
+    ready, release = h.root / f"{name}-ready", h.root / f"{name}-release"
+    task = thin.create_session(h.ctx, str(project), name)
+    turn = thin.submit(h.ctx, task["task_id"], "code",
+                       f"CMD:WRITE|{name}.py|DONE\\n\nCMD:WAIT_FILE|{ready}|{release}")
+    return task, turn, ready, release
+
+
+def test_default_limit_queues_second_project_and_reports_why(h: Harness):
+    other = second_project(h)
+    h.start_controller()
+    first, first_turn, ready, release = blocking_code(h, h.repo, "first")
+    h.wait_until(ready.exists)
+    second, second_turn, second_ready, second_release = blocking_code(h, other, "second")
+    second_release.touch()
+
+    reason = h.wait_until(lambda: tasks.queued_wait_reason(h.store, second_turn))
+    assert "claude concurrency limit reached (1/1" in reason and first["task_id"] in reason
+    _, status = h.run_cli("status", "--task", second["task_id"])
+    assert status["active_turns"][0]["waiting_for"] == reason
+    assert len(h.launches()) == 1 and not second_ready.exists()
+
+    progress = io.StringIO()
+    waiter = threading.Thread(target=thin.wait_turn, args=(h.ctx, second_turn),
+                              kwargs={"progress": progress, "poll": 0.02})
+    waiter.start()
+    h.wait_until(lambda: f"waiting: {reason}" in progress.getvalue())
+    release.touch()
+    waiter.join(timeout=15)
+    assert not waiter.is_alive()
+    assert progress.getvalue().count(f"waiting: {reason}") == 1  # not repeated on every poll
+    assert h.wait_turn(first_turn)["status"] == h.wait_turn(second_turn)["status"] == "COMPLETED"
+    assert tasks.queued_wait_reason(h.store, second_turn) is None
+    assert (other / "second.py").is_file() and not (h.repo / "second.py").exists()
+
+
+def test_raised_limit_runs_two_projects_but_keeps_one_writer_per_workspace(h: Harness):
+    other = second_project(h)
+    h.start_controller()
+    _, first_turn, ready, release = blocking_code(h, h.repo, "first")
+    h.wait_until(ready.exists)
+    _, second_turn, second_ready, second_release = blocking_code(h, other, "second")
+    h.wait_until(lambda: tasks.queued_wait_reason(h.store, second_turn))
+
+    # The running controller applies the new limit without restarting the active worker.
+    write_user_config(h.state, {"workers": {"max_busy_per_provider": {"claude": 2}}})
+    h.wait_until(second_ready.exists)
+    assert h.store.q1("SELECT status FROM turns WHERE turn_id=?", (first_turn,))["status"] == "SENT"
+    assert len(h.launches()) == 2
+
+    same_folder = thin.create_session(h.ctx, str(h.repo), "same folder")
+    with pytest.raises(AutoDispatchError) as exc:
+        thin.submit(h.ctx, same_folder["task_id"], "code", "must not overlap")
+    assert exc.value.code == "WRITER_IN_FLIGHT"
+    release.touch()
+    second_release.touch()
+    assert h.wait_turn(first_turn)["status"] == h.wait_turn(second_turn)["status"] == "COMPLETED"
+
+
+def test_unrecorded_wait_reason_does_not_stop_dispatching(h: Harness, monkeypatch):
+    other = second_project(h)
+    ctl = h.start_controller()
+    execute = ctl.store.ex
+    failed = threading.Event()
+
+    def fail_reason_write(sql, args=()):
+        if sql.startswith("UPDATE commands SET result_json"):
+            failed.set()
+            raise sqlite3.OperationalError("disk I/O error")
+        return execute(sql, args)
+
+    monkeypatch.setattr(ctl.store, "ex", fail_reason_write)
+    _, first_turn, ready, release = blocking_code(h, h.repo, "first")
+    h.wait_until(ready.exists)
+    _, second_turn, _, second_release = blocking_code(h, other, "second")
+    second_release.touch()
+    h.wait_until(failed.is_set)
+    release.touch()
+    assert h.wait_turn(first_turn)["status"] == h.wait_turn(second_turn)["status"] == "COMPLETED"
+
+
+@pytest.mark.parametrize("limits", [
+    {"claude": 0}, {"claude": -1}, {"agy": True}, {"claude": 1.5}, {"claude": "2"}, {"claude": None},
+    {"gemini": 2}, None, 2,
+])
+def test_invalid_busy_limits_are_refused_without_changing_saved_config(h: Harness, limits):
+    path = h.state / "config.json"
+    before = path.read_bytes()
+    with pytest.raises(AutoDispatchError) as exc:
+        write_user_config(h.state, {"workers": {"max_busy_per_provider": limits}})
+    assert exc.value.code == "CONFIG_INVALID" and "max_busy_per_provider" in exc.value.message
+    assert path.read_bytes() == before
+
+    edited = json.loads(before)
+    edited["workers"]["max_busy_per_provider"] = limits
+    path.write_text(json.dumps(edited), encoding="utf-8")
+    with pytest.raises(AutoDispatchError) as exc:
+        Config.load(h.state)
+    assert exc.value.code == "CONFIG_INVALID"
+
+
+def test_config_set_busy_limit_cli_and_shipped_default(h: Harness):
+    assert Config.load(h.state).get("workers.max_busy_per_provider") == {"claude": 1, "agy": 2}
+    code, bad = h.run_cli("config", "set", "workers.max_busy_per_provider.claude", "0")
+    assert code != 0 and bad["error"] == "CONFIG_INVALID", bad
+    code, _ = h.run_cli("config", "set", "workers.max_busy_per_provider.claude", "2")
+    assert code == 0
+    assert Config.load(h.state).get("workers.max_busy_per_provider") == {"claude": 2, "agy": 2}
+
+
+def test_config_set_repairs_a_saved_invalid_limit_without_relaxing_validation(h: Harness):
+    path = h.state / "config.json"
+    previous = json.loads(path.read_bytes())
+    previous["workers"]["max_busy_per_provider"] = {"claude": 0, "agy": 3}
+    path.write_text(json.dumps(previous), encoding="utf-8")
+    before = path.read_bytes()
+    code, error = h.run_cli("config", "set", "workers.max_busy_per_provider.agy", "2")
+    assert code != 0 and error["error"] == "CONFIG_INVALID"
+    assert path.read_bytes() == before
+    code, result = h.run_cli("config", "set", "workers.max_busy_per_provider.claude", "2")
+    assert code == 0 and result["ok"]
+    previous["workers"]["max_busy_per_provider"]["claude"] = 2
+    assert json.loads(path.read_bytes()) == previous
+    assert Config.load(h.state).get("workers.max_busy_per_provider") == {"claude": 2, "agy": 3}
+
+
+def test_unreadable_wait_reason_cannot_abort_the_turn(h: Harness, monkeypatch):
+    task = thin.create_session(h.ctx, str(h.repo), "queue")
+    turn = thin.submit(h.ctx, task["task_id"], "code", "run")
+    for raw in ("{", "[]", '{"waiting_for": 10}'):
+        h.store.ex("UPDATE commands SET result_json=? WHERE turn_id=?", (raw, turn))
+        assert tasks.queued_wait_reason(h.store, turn) is None
+    query = h.store.q1
+
+    def broken_diagnostic(sql, args=()):
+        if "SELECT result_json FROM commands" in sql:
+            raise sqlite3.OperationalError("transient read error")
+        return query(sql, args)
+
+    monkeypatch.setattr(h.store, "q1", broken_diagnostic)
+    assert tasks.queued_wait_reason(h.store, turn) is None
+    h.start_controller()
+    assert h.wait_turn(turn)["status"] == "COMPLETED"
+
+
+def test_thin_session_refuses_audited_commit_and_accept_steps(h: Harness):
+    task = thin.create_session(h.ctx, str(h.repo), "request")
+    for invoke in (
+        lambda: tasks.snapshot(h.ctx, task["task_id"]),
+        lambda: tasks.decide(h.ctx, task["task_id"], "accept", "must not accept thin work", h.base_sha),
+        lambda: tasks.integrate(h.ctx, task["task_id"], h.base_sha, True),
+    ):
+        with pytest.raises(AutoDispatchError) as exc:
+            invoke()
+        assert exc.value.code == "THIN_TASK"
+    assert gitops.head_sha(h.repo) == h.base_sha
+    assert count(h, "snapshots") == count(h, "decisions") == 0
+
+
+def test_unexpected_controller_exit_preserves_unknown_instead_of_canceling(h: Harness, monkeypatch):
+    ctl = Controller(h.state, Config.load(h.state))
+    failures = []
+
+    def run_and_capture():
+        try:
+            ctl.run()
+        except RuntimeError as exc:
+            failures.append(str(exc))
+
+    h.ctl = ctl
+    h.ctl_thread = threading.Thread(target=run_and_capture, daemon=True)
+    h.ctl_thread.start()
+    h.wait_until(lambda: h.store.lease()["state"] == "RUNNING" and ctl.epoch is not None)
+    task = thin.create_session(h.ctx, str(h.repo), "interrupted request")
+    ready, release = h.root / "crash-ready", h.root / "crash-release"
+    turn_id = thin.submit(h.ctx, task["task_id"], "code",
+                          f"CMD:WRITE|app.py|PARTIAL\\n\nCMD:WAIT_FILE|{ready}|{release}")
+    h.wait_until(ready.exists)
+
+    def crash():
+        raise RuntimeError("injected controller failure")
+
+    monkeypatch.setattr(ctl, "process_commands", crash)
+    result = h.wait_turn(turn_id)
+    h.wait_until(lambda: not h.ctl_thread.is_alive())
+    assert failures == ["injected controller failure"]
+    assert result["status"] == "OUTCOME_UNKNOWN", result
+    assert (h.repo / "app.py").read_text(encoding="utf-8") == "PARTIAL\n"
+    assert gitops.head_sha(h.repo) == h.base_sha
+    with pytest.raises(AutoDispatchError) as exc:
+        thin.submit(h.ctx, task["task_id"], "code", "must reconcile before continuing")
+    assert exc.value.code == "OUTCOME_UNKNOWN_PENDING"
+    assert count(h, "turns") == 1 and len(h.launches()) == 1
+
+
+def test_explicit_cancel_still_cancels_and_preserves_partial_work(h: Harness):
+    h.start_controller()
+    task = thin.create_session(h.ctx, str(h.repo), "cancelable request")
+    ready, release = h.root / "cancel-ready", h.root / "cancel-release"
+    turn_id = thin.submit(h.ctx, task["task_id"], "code",
+                          f"CMD:WRITE|app.py|PARTIAL\\n\nCMD:WAIT_FILE|{ready}|{release}")
+    h.wait_until(ready.exists)
+    tasks.cancel(h.ctx, task["task_id"], "explicit user cancellation")
+    result = h.wait_turn(turn_id)
+    assert result["status"] == "CANCELED" and result["gate"] == "CANCELED", result
+    h.wait_until(lambda: h.store.q1("SELECT state FROM workers WHERE worker_id=?", (result["worker_id"],))["state"] == "DEAD")
+    assert h.store.task(task["task_id"])["status"] == "CANCELED"
+    assert (h.repo / "app.py").read_text(encoding="utf-8") == "PARTIAL\n"
+    assert gitops.head_sha(h.repo) == h.base_sha
+    assert count(h, "turns") == 1 and len(h.launches()) == 1
+
+
+def test_presend_inspection_failure_terminates_cli_without_model_delivery(h: Harness, monkeypatch):
+    def fail_baseline(*args, **kwargs):
+        raise OSError("injected baseline read failure")
+
+    monkeypatch.setattr(thin, "capture_baseline", fail_baseline)
+    h.start_controller()
+    exit_code, result = delegate(h, "code", "CMD:WRITE|app.py|MUST NOT BE DELIVERED")
+    assert exit_code != 0 and result["ok"] is False, result
+    assert result["status"] == "REJECTED" and result["gate"] == "FAIL_DISPATCH", result
+    assert "baseline read failure" in result["error"]
+    assert (h.repo / "app.py").read_text(encoding="utf-8") == "VALUE = 1\n"
+    assert count(h, "turns") == 1
+    turn = h.store.q1("SELECT sent_at, acked FROM turns WHERE turn_id=?", (result["turn_id"],))
+    assert turn["sent_at"] is None and not turn["acked"]
+
+
+def test_prethin_database_migration_preserves_audited_work_and_unknown_turns(h: Harness):
+    tasks.activate(h.ctx, str(h.repo), None)
+    old = tasks.create_task(h.ctx, str(h.repo), "legacy request", "Existing audited work", None,
+                            "reject", new_id("request"))
+    task_before = h.store.task(old["task_id"])
+    turn_id = h.inject_turn(old["task_id"], "claude", "implement", "OUTCOME_UNKNOWN", "legacy partial work")
+    turn_before = h.store.q1("SELECT * FROM turns WHERE turn_id=?", (turn_id,))
+    # Reproduce the immediately preceding database layout, with its existing rows intact.
+    h.store.ex("ALTER TABLE tasks DROP COLUMN mode")
+    h.store.ex("UPDATE meta SET value='2' WHERE key='schema_version'")
+    h.store.close()
+    h.store = open_store(h.state)
+    h.ctx = tasks.Ctx(h.state, h.cfg, h.store)
+
+    migrated = h.store.task(old["task_id"])
+    assert migrated["mode"] == "audited"
+    assert {k: v for k, v in migrated.items() if k != "mode"} == {
+        k: v for k, v in task_before.items() if k != "mode"
+    }
+    assert h.store.q1("SELECT * FROM turns WHERE turn_id=?", (turn_id,)) == turn_before
+    assert h.store.q1("SELECT value FROM meta WHERE key='schema_version'")["value"] == "3"
+    with pytest.raises(AutoDispatchError) as exc:
+        thin.submit(h.ctx, old["task_id"], "code", "must not convert existing audited work")
+    assert exc.value.code == "NOT_THIN_SESSION"
+    reopened = open_store(h.state)
+    try:
+        assert reopened.task(old["task_id"])["mode"] == "audited"
+        assert reopened.q1("SELECT * FROM turns WHERE turn_id=?", (turn_id,)) == turn_before
+    finally:
+        reopened.close()
+    assert h.launches() == []
+
+
+def test_claude_preflight_requires_exact_high_not_xhigh(h: Harness, monkeypatch):
+    # Isolate the supported effort choice while preserving the fake CLI's normal
+    # version, required flags and first-party OAuth metadata responses.
+    monkeypatch.setattr(preflight, "api_env_present", lambda provider: [])
+    source = h.fake_py.read_text(encoding="utf-8")
+    old_choices = "--restricted --effort low|high|xhigh"
+    assert old_choices in source
+    h.fake_py.write_text(source.replace(old_choices, "--restricted --effort low|high"), encoding="utf-8")
+    high_only = preflight.check_claude(h.cfg)
+    high_checks = {c["name"]: c["status"] for c in high_only.checks}
+    assert high_only.status == "PASS"
+    assert high_checks["effort_choice"] == high_checks["auth"] == "PASS"
+
+    h.fake_py.write_text(source.replace(old_choices, "--restricted --effort low|xhigh"), encoding="utf-8")
+    xhigh_only = preflight.check_claude(h.cfg)
+    xhigh_checks = {c["name"]: c["status"] for c in xhigh_only.checks}
+    assert xhigh_only.status == "BLOCKED"
+    assert xhigh_checks["effort_choice"] == "BLOCKED"
+    assert xhigh_checks["auth"] == xhigh_checks["help_flags"] == "PASS"
+    assert xhigh_only.facts["auth_meta"] == high_only.facts["auth_meta"]
+    assert h.launches() == []  # only --version/--help/auth metadata commands ran
+
+
+def test_cli_delegate_record_diff_filter_flags_and_validation(h: Harness):
+    (h.repo / "styles.css").write_text("body { margin: 0; }\n", encoding="utf-8")
+    (h.repo / "app.py").write_text("VALUE = 99\n", encoding="utf-8")
+    h.start_controller()
+
+    # Rejects diff filter flags without --from-git-diff or on delegate code before starting providers.
+    code, err = h.run_cli("delegate", "record", "--project", str(h.repo),
+                          "--message-file", message_file(h, "need diff"),
+                          "--diff-exclude", "*.css")
+    assert code != 0 and err["error"] == "BAD_CONTEXT_ARGS", err
+    code, err2 = h.run_cli("delegate", "record", "--project", str(h.repo),
+                           "--message-file", message_file(h, "conflict"),
+                           "--from-git-diff", "--diff-stat-only", "--diff-exclude", "*.css")
+    assert code != 0 and err2["error"] == "BAD_CONTEXT_ARGS", err2
+    code, err3 = h.run_cli("delegate", "code", "--project", str(h.repo),
+                           "--message-file", message_file(h, "bad kind"),
+                           "--diff-stat-only")
+    assert code != 0 and err3["error"] == "BAD_CONTEXT_KIND", err3
+    assert h.launches() == []
+
+    # Valid --from-git-diff --diff-exclude --structured runs cleanly and trims CSS body from snapshot.
+    code, rec = h.run_cli(
+        "delegate", "record", "--project", str(h.repo),
+        "--context-only", "--from-git-diff", "--structured",
+        "--diff-exclude", "*.css",
+        "--message-file", message_file(h, 'CMD:DOCS|README.md|# Clean docs\\n'),
+    )
+    assert code == 0 and rec["ok"] is True and rec["structured"] is True, rec
+    assert "structured proposal only" in rec["note"]
+    snap = next((h.ctx.task_dir(rec["session"]) / "shared").rglob("01.txt")).read_text(encoding="utf-8")
+    assert "VALUE = 99" in snap
+    assert "margin: 0" not in snap
+    assert "- filtered: styles.css (" in snap
+
+    # Structured prompt uses schema contract instead of conflicting fenced-json instructions.
+    sent_prompt = Path(h.ctx.task_dir(rec["session"]) / "turns" / f"{rec['turn_id']}.message.sent.txt").read_text(
+        encoding="utf-8"
+    )
+    assert "schema-validated JSON" in sent_prompt
+    assert "emit ONE ```json block" not in sent_prompt
+
+
+def test_compact_activity_strips_workspace_prefix():
+    ws = r"D:\Works\outputs\sample-project" if os.name == "nt" else "/tmp/sample-project"
+    target = os.path.join(ws, "src", "app.js")
+    assert thin._compact_activity(f"tool:Edit {target}", ws) == f"tool:Edit {os.path.join('src', 'app.js')}"
+    assert thin._compact_activity("tool:read_file", ws) == "tool:read_file"
+    assert thin._compact_activity(None, ws) == ""
+
+
+def test_thin_claude_system_guides_workspace_local_artifacts_and_failure_consistency():
+    from autodispatch import prompts
+
+    assert "inside the working directory" in prompts.THIN_CLAUDE_SYSTEM
+    assert "Read` is confined to `cwd`" in prompts.THIN_CLAUDE_SYSTEM
+    assert "failure paths consistent" in prompts.THIN_CLAUDE_SYSTEM
+    assert "Collect required agent results before handoff" in prompts.THIN_CLAUDE_SYSTEM
+    assert "Independent agents and checks can still run in parallel" in prompts.THIN_CLAUDE_SYSTEM
+    assert "Never stage, commit" in prompts.THIN_CLAUDE_SYSTEM
+
+
+def test_check_turn_delta_detects_staging_only_index_changes_without_reverting(h: Harness):
+    task = thin.create_session(h.ctx, str(h.repo), "check partial staging")
+    source = h.repo / "app.py"
+    source.write_bytes(b"STAGED = 1\n")
+    gitops.git(["add", "app.py"], h.repo)
+    source.write_bytes(b"STAGED = 1\nLOCAL = 2\n")
+    deny = tasks.writer_policy(h.cfg, "claude")["deny"]
+
+    # 1. Pre-existing staged file left untouched is NOT flagged.
+    before = thin.capture_baseline(str(h.repo), deny)
+    untouched = thin.check_turn_delta(h.ctx, task, before, "claude")
+    assert untouched["ok"] is True and untouched["changed"] == [] and untouched["staged_changed"] == []
+
+    # 2. Re-staging without changing working-tree bytes IS detected as INDEX_CHANGED, without reverting index.
+    gitops.git(["add", "app.py"], h.repo)
+    staged_now = gitops.git(["show", ":app.py"], h.repo)
+    assert staged_now == "STAGED = 1\nLOCAL = 2\n"
+    report = thin.check_turn_delta(h.ctx, task, before, "claude")
+    assert report["ok"] is False
+    assert "app.py" in report["changed"]
+    assert report["staged_changed"] == ["app.py"]
+    assert {"path": "app.py", "reason": "INDEX_CHANGED"} in report["violations"]
+    assert gitops.git(["show", ":app.py"], h.repo) == staged_now
+
+    # 3. Unstaging a staged file is also detected.
+    before_unstage = thin.capture_baseline(str(h.repo), deny)
+    gitops.git(["reset", "HEAD", "--", "app.py"], h.repo)
+    unstaged = thin.check_turn_delta(h.ctx, task, before_unstage, "claude")
+    assert unstaged["ok"] is False and unstaged["staged_changed"] == ["app.py"]
+    assert {"path": "app.py", "reason": "INDEX_CHANGED"} in unstaged["violations"]
+
+
+def test_claude_policy_denies_credential_files(h: Harness):
+    from autodispatch.policy import check_paths
+
+    pol = tasks.writer_policy(h.cfg, "claude")
+    res = check_paths(str(h.repo), ["credentials.json", "nested/secrets.json", ".npmrc", ".pypirc"],
+                      pol["allow"], pol["deny"])
+    assert res["ok"] is False
+    assert {v["path"] for v in res["violations"]} == {"credentials.json", "nested/secrets.json", ".npmrc", ".pypirc"}
+
+
+def test_compact_index_preserves_legacy_and_staged_delete(h):
+    task = thin.create_session(h.ctx, str(h.repo), "baseline")
+    deny = tasks.writer_policy(h.cfg, "claude")["deny"]
+    initial = thin.capture_baseline(str(h.repo), deny)
+    assert initial["index"] == {} and initial["index_base"] == h.base_sha
+    legacy = dict(initial, index=gitops.index_entries(h.repo))
+    del legacy["index_base"]
+    assert thin.check_turn_delta(h.ctx, task, legacy, "claude")["ok"]
+    gitops.git(["rm", "--cached", "app.py"], h.repo)
+    for baseline in (initial, legacy):
+        assert thin.check_turn_delta(h.ctx, task, baseline, "claude")["staged_changed"] == ["app.py"]
+    previous = thin.capture_baseline(str(h.repo), deny)
+    assert previous["index"] == {"app.py": []}
+    assert thin.check_turn_delta(h.ctx, task, previous, "claude")["ok"]
+    gitops.git(["add", "app.py"], h.repo)
+    assert thin.check_turn_delta(h.ctx, task, previous, "claude")["staged_changed"] == ["app.py"]
+
+
+def test_unborn_index_and_mode_only_changes(h):
+    repo = h.root / "new-project"
+    repo.mkdir()
+    gitops.git(["init"], repo)
+    (repo / "app.py").write_bytes(b"new\n")
+    before = thin.capture_baseline(str(repo), [])
+    assert before["head"] is None and before["index"] == {}
+    gitops.git(["add", "app.py"], repo)
+    assert thin.turn_delta(str(repo), before, [])["staged_changed"] == ["app.py"]
+    gitops.git(["commit", "-m", "new"], repo, identity=True)
+    before = thin.capture_baseline(str(repo), [])
+    gitops.git(["update-index", "--chmod=+x", "app.py"], repo)
+    assert thin.turn_delta(str(repo), before, [])["staged_changed"] == ["app.py"]

@@ -1,0 +1,540 @@
+"""Offline tests for `--from-git-diff` record evidence and `nexus apply-record`."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from autodispatch import gitops, thin
+from autodispatch.util import sha256_bytes
+from test_role_flow import Harness
+from test_thin import delegate, message_file
+
+
+@pytest.fixture
+def h(tmp_path: Path):
+    harness = Harness(tmp_path)
+    try:
+        yield harness
+    finally:
+        harness.close()
+
+
+def _delegate_with_diff(h: Harness, kind: str, text: str, session: str | None = None, *,
+                        context_files: list[str] | None = None, context_only: bool = False,
+                        from_git_diff: bool = False, structured: bool = False):
+    target = ["--session", session] if session else ["--project", str(h.repo)]
+    extra = []
+    for path in context_files or []:
+        extra.extend(("--context-file", path))
+    if context_only:
+        extra.append("--context-only")
+    if from_git_diff:
+        extra.append("--from-git-diff")
+    if structured:
+        extra.append("--structured")
+    return h.run_cli("delegate", kind, *target, "--message-file", message_file(h, text), *extra)
+
+
+def _seed_record_turn(h: Harness, proposal_text: str, *, gate: str = "PASS", status: str = "COMPLETED",
+                      denials: list | None = None, context_files: list[str] | None = None) -> tuple[str, str]:
+    from autodispatch.record_context import load_sources, stage_sources
+
+    task = thin.create_session(h.ctx, str(h.repo), "record apply test")
+    turn_id = h.inject_turn(task["task_id"], "gemini", "record", status)
+    msg_path = h.ctx.task_dir(task["task_id"]) / "turns" / f"{turn_id}.message.txt"
+    msg_body = "Generate docs"
+    if context_files:
+        msg_body += stage_sources(h.ctx, task, load_sources(context_files))
+    msg_path.write_text(msg_body, encoding="utf-8")
+
+    turns_dir = h.ctx.task_dir(task["task_id"]) / "turns"
+    text_path = turns_dir / f"{turn_id}.result.txt"
+    ev_path = turns_dir / f"{turn_id}.result.json"
+    text_path.write_text(proposal_text, encoding="utf-8")
+    evidence = {
+        "result_text_path": str(text_path),
+        "model": "gemini-4-neon-xhigh",
+        "effort": "xhigh",
+        "post": {},
+        "outcome": {"denials": denials or [], "result": {"permission_denials": []}},
+    }
+    ev_path.write_text(json.dumps(evidence), encoding="utf-8")
+    h.store.update("turns", {"turn_id": turn_id}, {
+        "gate": gate, "result_path": str(ev_path), "message_path": str(msg_path),
+    })
+    return task["task_id"], turn_id
+
+
+def test_from_git_diff_satisfies_context_only_and_rejects_code_kind(h: Harness):
+    code_err, rejected = _delegate_with_diff(h, "code", "do not run", from_git_diff=True)
+    assert code_err != 0 and rejected["error"] == "BAD_CONTEXT_KIND", rejected
+    assert h.launches() == []
+
+    (h.repo / "app.py").write_text("VALUE = 99\n", encoding="utf-8")
+    (h.repo / ".env").write_text("API_SECRET=do-not-expose\n", encoding="utf-8")
+    h.start_controller()
+
+    exit_code, result = _delegate_with_diff(
+        h, "record", "CMD:DOCS|docs/WORKLOG.md|Updated VALUE to 99\\n",
+        context_only=True, from_git_diff=True,
+    )
+    assert exit_code == 0 and result["ok"] is True and result["context_only"] is True, result
+    shared = h.ctx.task_dir(result["session"]) / "shared"
+    manifests = list(shared.rglob("manifest.json"))
+    assert len(manifests) == 1
+    manifest = json.loads(manifests[0].read_text(encoding="utf-8"))
+    assert len(manifest["files"]) == 1
+    assert manifest["files"][0]["kind"] == "git_diff"
+    diff_text = Path(manifest["files"][0]["path"]).read_text(encoding="utf-8")
+    assert "VALUE = 99" in diff_text
+    assert "do-not-expose" not in diff_text
+    assert "- protected: .env" in diff_text
+
+
+@pytest.mark.parametrize("kind,attach_log,compact", [
+    ("record", True, True), ("record", False, False), ("research", True, False),
+])
+def test_automatic_summary_only_for_record_with_verification(h: Harness, kind, attach_log, compact):
+    (h.repo / "app.py").write_text("VALUE = 98\n", encoding="utf-8")
+    (h.repo / "test_app.py").write_text("assert PRODUCT_TEST_BODY\n", encoding="utf-8")
+    (h.repo / "ui.css").write_text("/* STYLE_BODY */\n", encoding="utf-8")
+    log = h.root / "final-verification.txt"
+    log.write_text("2 passed, 1 failed\n", encoding="utf-8")
+    before = gitops.worktree_fingerprint(h.repo)
+    h.start_controller()
+    rc, result = _delegate_with_diff(
+        h, kind, "Summarize changes and verified test commands.",
+        context_files=[str(log)] if attach_log else [], context_only=True,
+        from_git_diff=True, structured=(kind == "record"),
+    )
+    assert rc == 0 and result["ok"], result
+    shared = h.ctx.task_dir(result["session"]) / "shared"
+    files = json.loads(next(shared.rglob("manifest.json")).read_text(encoding="utf-8"))["files"]
+    diff = Path(files[0]["path"]).read_text(encoding="utf-8")
+    assert "VALUE = 98" in diff and "test_app.py" in diff and "ui.css" in diff
+    assert ("automatic record summary" in diff) == compact
+    assert ("PRODUCT_TEST_BODY" in diff) != compact and ("STYLE_BODY" in diff) != compact
+    if attach_log:
+        assert Path(files[1]["path"]).read_bytes() == log.read_bytes()
+    assert gitops.worktree_fingerprint(h.repo) == before
+
+
+def test_apply_record_dry_run_and_atomic_write_and_targeted_replacements(h: Harness):
+    readme = h.repo / "README.md"
+    readme.write_bytes(b"# Demo\r\n\r\nOld summary line.\r\n\r\nFooter.\r\n")
+    base_sha = sha256_bytes(readme.read_bytes())
+
+    proposal = "Here is the verified prose proposal:\n```json\n" + json.dumps({
+        "protocol": "nexus/1",
+        "kind": "record_proposal",
+        "files": [
+            {
+                "path": "README.md",
+                "base_sha256": base_sha,
+                "replacements": [
+                    {"old_text": "Old summary line.", "new_text": "Verified updated summary line."},
+                ],
+            },
+            {
+                "path": "docs/WORKLOG.md",
+                "base_sha256": "absent",
+                "content": "# Worklog\n\n- Verified change.\n",
+            },
+        ],
+    }) + "\n```\n"
+    _, turn_id = _seed_record_turn(h, proposal, context_files=[str(readme)])
+
+    # 1. Default invocation is dry-run: validates without writing anything.
+    code, plan = h.run_cli("apply-record", "--turn", turn_id)
+    assert code == 0 and plan["ok"] is True and plan["applied"] is False, plan
+    assert [f["path"] for f in plan["files"]] == ["README.md", "docs/WORKLOG.md"]
+    assert plan["files"][0]["mode"] == "replace" and plan["files"][0]["replacements"] == 1
+    assert plan["files"][1]["mode"] == "write" and plan["files"][1]["existed"] is False
+    assert b"Old summary line." in readme.read_bytes()
+    assert not (h.repo / "docs" / "WORKLOG.md").exists()
+
+    # 2. --apply replaces each validated file atomically and preserves README CRLF.
+    code, applied = h.run_cli("apply-record", "--turn", turn_id, "--apply")
+    assert code == 0 and applied["ok"] is True and applied["applied"] is True, applied
+    updated_raw = readme.read_bytes()
+    assert updated_raw == b"# Demo\r\n\r\nVerified updated summary line.\r\n\r\nFooter.\r\n"
+    assert (h.repo / "docs" / "WORKLOG.md").read_text(encoding="utf-8") == "# Worklog\n\n- Verified change.\n"
+
+
+def test_apply_record_rejects_modified_target_ambiguity_overlap_and_policy_atomically(h: Harness):
+    readme = h.repo / "README.md"
+    readme.write_text("# Demo\nrepeat\nrepeat\n", encoding="utf-8")
+    snap_proposal = "```json\n" + json.dumps({
+        "protocol": "nexus/1",
+        "kind": "record_proposal",
+        "files": [
+            {"path": "docs/NEW.md", "content": "must not be written\n"},
+            {"path": "README.md", "replacements": [{"old_text": "# Demo", "new_text": "# Changed"}]},
+        ],
+    }) + "\n```"
+    _, turn_drift = _seed_record_turn(h, snap_proposal, context_files=[str(readme)])
+    # User edits README.md after snapshot -> apply-record must refuse without writing docs/NEW.md.
+    readme.write_text("# Demo\nuser edit\nrepeat\nrepeat\n", encoding="utf-8")
+    code, res = h.run_cli("apply-record", "--turn", turn_drift, "--apply")
+    assert code != 0 and res["error"] == "TARGET_MODIFIED", res
+    assert not (h.repo / "docs" / "NEW.md").exists()
+
+    # Ambiguous replacement (matches twice) -> refused atomically.
+    ambig = "```json\n" + json.dumps({
+        "protocol": "nexus/1",
+        "kind": "record_proposal",
+        "files": [
+            {"path": "docs/NEW.md", "content": "must not be written\n"},
+            {"path": "README.md", "replacements": [{"old_text": "repeat", "new_text": "once"}]},
+        ],
+    }) + "\n```"
+    _, turn_ambig = _seed_record_turn(h, ambig, context_files=[str(readme)])
+    code, res = h.run_cli("apply-record", "--turn", turn_ambig, "--apply")
+    assert code != 0 and res["error"] == "REPLACEMENT_AMBIGUOUS", res
+    assert not (h.repo / "docs" / "NEW.md").exists()
+
+    # Overlapping replacements -> refused.
+    overlap = "```json\n" + json.dumps({
+        "protocol": "nexus/1",
+        "kind": "record_proposal",
+        "files": [
+            {
+                "path": "README.md",
+                "replacements": [
+                    {"old_text": "# Demo\nuser", "new_text": "A"},
+                    {"old_text": "user edit", "new_text": "B"},
+                ],
+            },
+        ],
+    }) + "\n```"
+    _, turn_overlap = _seed_record_turn(h, overlap, context_files=[str(readme)])
+    code, res = h.run_cli("apply-record", "--turn", turn_overlap, "--apply")
+    assert code != 0 and res["error"] == "REPLACEMENT_OVERLAP", res
+
+    # Protected / code path -> refused by policy.gemini_docs.
+    for forbidden in ("app.py", "AGENTS.md", ".env", "../escape.md"):
+        bad = "```json\n" + json.dumps({
+            "protocol": "nexus/1",
+            "kind": "record_proposal",
+            "files": [{"path": forbidden, "content": "nope"}],
+        }) + "\n```"
+        _, turn_bad = _seed_record_turn(h, bad)
+        code, res = h.run_cli("apply-record", "--turn", turn_bad, "--apply")
+        assert code != 0 and res["error"] == "DOCS_POLICY_VIOLATION", (forbidden, res)
+
+    # Denied record turn -> refused.
+    valid_json = "```json\n" + json.dumps({
+        "protocol": "nexus/1",
+        "kind": "record_proposal",
+        "files": [{"path": "docs/NEW.md", "content": "ok\n"}],
+    }) + "\n```"
+    _, turn_denied = _seed_record_turn(h, valid_json, denials=[{"tool_name": "write_file"}])
+    code, res = h.run_cli("apply-record", "--turn", turn_denied, "--apply")
+    assert code != 0 and res["error"] == "TURN_HAS_DENIALS", res
+    assert not (h.repo / "docs" / "NEW.md").exists()
+
+
+def test_apply_record_refuses_active_writer_or_unknown_outcome(h: Harness):
+    valid_json = "```json\n" + json.dumps({
+        "protocol": "nexus/1",
+        "kind": "record_proposal",
+        "files": [{"path": "docs/NEW.md", "content": "ok\n"}],
+    }) + "\n```"
+    session, turn_id = _seed_record_turn(h, valid_json)
+    h.inject_turn(session, "claude", "code", "SENT")
+    code, res = h.run_cli("apply-record", "--turn", turn_id, "--apply")
+    assert code != 0 and res["error"] == "TURN_IN_FLIGHT", res
+    assert not (h.repo / "docs" / "NEW.md").exists()
+
+
+def test_delegate_research_runs_read_only_in_parallel_with_active_claude_writer(h: Harness):
+    h.start_controller()
+    task = thin.create_session(h.ctx, str(h.repo), "parallel research and coding")
+    session = task["task_id"]
+    ready, release = h.root / "code-ready", h.root / "code-release"
+    code_turn = thin.submit(
+        h.ctx, session, "code",
+        f"CMD:WRITE|app.py|VALUE = 77\\n\nCMD:WAIT_FILE|{ready}|{release}",
+    )
+    h.wait_until(ready.exists)
+
+    try:
+        # Read-only research runs concurrently on its own gemini-research session while Claude writes.
+        res_code, research = _delegate_with_diff(
+            h, "research", "Summarize API constraints and relevant files.", session,
+        )
+        assert res_code == 0 and research["ok"] is True, research
+        assert research["role"] == "gemini-research" and research["provider"] == "agy"
+        assert "read-only research brief" in research["note"]
+        agy_launch = next(row for row in h.launches() if row["provider"] == "agy")
+        deny = agy_launch["settings"]["permissions"]["deny"]
+        assert "write_file(*)" in deny and "command(*)" in deny and "mcp(*)" in deny
+        assert "read_url(*)" not in deny  # web/doc research allowed
+        assert "execute_url(*)" in deny
+    finally:
+        release.write_text("go", encoding="utf-8")
+
+    completed = h.wait_turn(code_turn)
+    assert completed["status"] == "COMPLETED" and completed["gate"] == "PASS", completed
+    assert (h.repo / "app.py").read_text(encoding="utf-8") == "VALUE = 77\n"
+    assert sorted(row["provider"] for row in h.launches()) == ["agy", "claude"]
+
+
+def test_delegate_record_structured_passes_json_schema_and_rejects_non_record(h: Harness):
+    bad_code, rejected = _delegate_with_diff(h, "code", "no schema", structured=True)
+    assert bad_code != 0 and rejected["error"] == "BAD_CONTEXT_KIND", rejected
+    bad_res, rejected_r = _delegate_with_diff(h, "research", "no schema", structured=True)
+    assert bad_res != 0 and rejected_r["error"] == "BAD_CONTEXT_KIND", rejected_r
+
+    h.start_controller()
+    code, first = _delegate_with_diff(
+        h, "record", "CMD:DOCS|docs/WORKLOG.md|Structured output\\n",
+        context_only=True, from_git_diff=True, structured=True,
+    )
+    assert code == 0 and first["ok"] is True and first["structured"] is True, first
+    launches = [row for row in h.launches() if row["provider"] == "agy"]
+    assert len(launches) == 1
+    argv1 = launches[0]["argv"]
+    assert "--json-schema" in argv1
+    schema_path = Path(argv1[argv1.index("--json-schema") + 1])
+    assert schema_path.name == "record_proposal.schema.json" and schema_path.is_file()
+
+    # Switching structured off restarts agy cleanly in the same --conversation.
+    code2, second = _delegate_with_diff(
+        h, "record", "CMD:DOCS|docs/WORKLOG.md|Plain prose\\n", first["session"],
+        context_only=True, from_git_diff=True, structured=False,
+    )
+    assert code2 == 0 and second["ok"] is True and second["structured"] is False, second
+    launches2 = [row for row in h.launches() if row["provider"] == "agy"]
+    assert len(launches2) == 2
+    argv2 = launches2[1]["argv"]
+    assert "--json-schema" not in argv2 and "--conversation" in argv2
+
+
+@pytest.mark.parametrize("change", [
+    {"content": "# Rewritten\n"},
+    {"replacements": [{"old_text": "# Demo", "new_text": "# Rewritten"}]},
+])
+def test_apply_record_requires_a_known_base_for_existing_documents(h: Harness, change):
+    readme = h.repo / "README.md"
+    original = b"# Demo\nUser changes must survive.\n"
+    readme.write_bytes(original)
+    proposal = json.dumps({"protocol": "nexus/1", "kind": "record_proposal", "files": [
+        {"path": "docs/NEW.md", "base_sha256": "absent", "content": "New record\n"},
+        {"path": "README.md", **change},
+    ]})
+    _, turn_id = _seed_record_turn(h, proposal)
+    code, result = h.run_cli("apply-record", "--turn", turn_id, "--apply")
+    assert code != 0 and result["error"] == "BASE_REQUIRED", result
+    assert readme.read_bytes() == original
+    assert not (h.repo / "docs" / "NEW.md").exists()
+
+
+def test_apply_record_rechecks_all_targets_before_the_first_write(h: Harness, monkeypatch):
+    from autodispatch import record_apply
+    from autodispatch.util import AutoDispatchError
+
+    readme = h.repo / "README.md"
+    readme.write_bytes(b"# Demo\nOriginal\n")
+    proposal = json.dumps({"protocol": "nexus/1", "kind": "record_proposal", "files": [
+        {"path": "docs/NEW.md", "base_sha256": "absent", "content": "New record\n"},
+        {"path": "README.md", "base_sha256": sha256_bytes(readme.read_bytes()), "content": "# Rewritten\n"},
+    ]})
+    _, turn_id = _seed_record_turn(h, proposal)
+    check_writer = record_apply._check_writer_clear
+    calls = 0
+
+    def edit_while_waiting_for_writer_lock(ctx, task):
+        nonlocal calls
+        check_writer(ctx, task)
+        calls += 1
+        if calls == 2:
+            readme.write_bytes(b"# Demo\nConcurrent user edit\n")
+
+    monkeypatch.setattr(record_apply, "_check_writer_clear", edit_while_waiting_for_writer_lock)
+    with pytest.raises(AutoDispatchError) as error:
+        record_apply.apply_record(h.ctx, turn_id, apply=True)
+    assert error.value.code == "TARGET_MODIFIED"
+    assert readme.read_bytes() == b"# Demo\nConcurrent user edit\n"
+    assert not (h.repo / "docs" / "NEW.md").exists()
+
+
+def test_apply_record_rejects_absent_proposal_for_renamed_context_file(h: Harness):
+    readme = h.repo / "README.md"
+    proposal = json.dumps({"protocol": "nexus/1", "kind": "record_proposal", "files": [
+        {"path": "README.md", "base_sha256": "absent", "content": "# Recreated\n"},
+    ]})
+    _, turn_id = _seed_record_turn(h, proposal, context_files=[str(readme)])
+    readme.rename(h.repo / "GUIDE.md")
+    code, result = h.run_cli("apply-record", "--turn", turn_id, "--apply")
+    assert code != 0 and result["error"] == "TARGET_MODIFIED", result
+    assert not readme.exists()
+    assert (h.repo / "GUIDE.md").is_file()
+
+
+def test_apply_record_rechecks_each_file_and_creates_new_files_exclusively(h: Harness, monkeypatch):
+    from autodispatch import record_apply
+    from autodispatch.util import AutoDispatchError, atomic_create_new_text
+
+    # 1. Editor creates second (new) file after first file is written -> second file survives.
+    second = h.repo / "docs" / "notes.md"
+    proposal = json.dumps({"protocol": "nexus/1", "kind": "record_proposal", "files": [
+        {"path": "README.md", "content": "first\n"},
+        {"path": "docs/notes.md", "base_sha256": "absent", "content": "second\n"},
+    ]})
+    _, turn_id = _seed_record_turn(h, proposal, context_files=[str(h.repo / "README.md")])
+    orig_write = record_apply.atomic_write_text
+
+    def create_second_during_first(path, text):
+        orig_write(path, text)
+        if Path(path).name == "README.md":
+            second.parent.mkdir(parents=True, exist_ok=True)
+            second.write_bytes(b"EDITOR_SAVE")
+
+    monkeypatch.setattr(record_apply, "atomic_write_text", create_second_during_first)
+    code, result = h.run_cli("apply-record", "--turn", turn_id, "--apply")
+    assert code != 0 and result["error"] == "TARGET_MODIFIED", result
+    assert result["details"]["applied_files"] == ["README.md"]
+    assert second.read_bytes() == b"EDITOR_SAVE"
+
+    # 2. Editor modifies second (existing) file between writes -> second file survives.
+    guide = h.repo / "docs" / "guide.md"
+    guide.write_bytes(b"# Guide\nold\n")
+    proposal2 = json.dumps({"protocol": "nexus/1", "kind": "record_proposal", "files": [
+        {"path": "README.md", "base_sha256": sha256_bytes((h.repo / "README.md").read_bytes()), "content": "next\n"},
+        {"path": "docs/guide.md", "base_sha256": sha256_bytes(guide.read_bytes()), "content": "overwritten\n"},
+    ]})
+    _, turn_id2 = _seed_record_turn(h, proposal2)
+
+    def edit_guide_during_first(path, text):
+        orig_write(path, text)
+        if Path(path).name == "README.md":
+            guide.write_bytes(b"# Guide\neditor edit\n")
+
+    monkeypatch.setattr(record_apply, "atomic_write_text", edit_guide_during_first)
+    code2, result2 = h.run_cli("apply-record", "--turn", turn_id2, "--apply")
+    assert code2 != 0 and result2["error"] == "TARGET_MODIFIED", result2
+    assert result2["details"]["applied_files"] == ["README.md"]
+    assert guide.read_bytes() == b"# Guide\neditor edit\n"
+
+    # 3. Direct O_EXCL race right before exclusive create raises TARGET_MODIFIED without overwriting.
+    monkeypatch.setattr(record_apply, "atomic_write_text", orig_write)
+    raced = h.repo / "docs" / "raced.md"
+    proposal3 = json.dumps({"protocol": "nexus/1", "kind": "record_proposal", "files": [
+        {"path": "docs/raced.md", "base_sha256": "absent", "content": "proposal\n"},
+    ]})
+    _, turn_id3 = _seed_record_turn(h, proposal3)
+
+    def race_before_excl(path, text):
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        Path(path).write_bytes(b"RACED_CONTENT")
+        atomic_create_new_text(path, text)
+
+    monkeypatch.setattr(record_apply, "atomic_create_new_text", race_before_excl)
+    with pytest.raises(AutoDispatchError) as err3:
+        record_apply.apply_record(h.ctx, turn_id3, apply=True)
+    assert err3.value.code == "TARGET_MODIFIED"
+    assert raced.read_bytes() == b"RACED_CONTENT"
+
+
+@pytest.mark.parametrize("save_during_retry", [True, False])
+def test_record_retry_rechecks_original_base_and_reports_partial_batch(h, monkeypatch, save_during_retry):
+    from autodispatch import util
+
+    readme = h.repo / "README.md"
+    guide = h.repo / "guide.md"
+    guide.write_bytes(b"Original")
+    proposal = {"protocol": "nexus/1", "kind": "record_proposal", "files": [
+        {"path": "README.md", "content": "First"},
+        {"path": "guide.md", "content": "Second"},
+    ]}
+    _, turn = _seed_record_turn(h, json.dumps(proposal), context_files=[str(readme), str(guide)])
+    replace = util.os.replace
+    attempts = []
+
+    def locked_once(tmp, dest):
+        if Path(dest) == guide:
+            attempts.append(dest)
+            if len(attempts) == 1:
+                if save_during_retry:
+                    guide.write_bytes(b"Editor save")
+                raise PermissionError("editor holds target")
+        return replace(tmp, dest)
+
+    monkeypatch.setattr(util.os, "replace", locked_once)
+    code, res = h.run_cli("apply-record", "--turn", turn, "--apply")
+    assert readme.read_bytes() == b"First"
+    if save_during_retry:
+        assert code != 0 and res["error"] == "TARGET_MODIFIED"
+        assert res["details"]["applied_files"] == ["README.md"]
+        assert guide.read_bytes() == b"Editor save" and len(attempts) == 1
+    else:
+        assert code == 0 and guide.read_bytes() == b"Second" and len(attempts) == 2
+    assert not list(h.repo.glob("*.tmp"))
+
+
+def test_record_save_error_returns_machine_readable_partial_result(h, monkeypatch):
+    from autodispatch import util
+
+    readme = h.repo / "README.md"
+    guide = h.repo / "guide.md"
+    guide.write_bytes(b"Original")
+    proposal = {"protocol": "nexus/1", "kind": "record_proposal", "files": [
+        {"path": "README.md", "content": "First"}, {"path": "guide.md", "content": "Second"},
+    ]}
+    _, turn = _seed_record_turn(h, json.dumps(proposal), context_files=[str(readme), str(guide)])
+    replace = util.os.replace
+
+    def fail_second(tmp, dest):
+        if Path(dest) == guide:
+            raise OSError("storage unavailable")
+        return replace(tmp, dest)
+
+    monkeypatch.setattr(util.os, "replace", fail_second)
+    code, res = h.run_cli("apply-record", "--turn", turn, "--apply")
+    assert code != 0 and res["error"] == "RECORD_IO_ERROR"
+    assert res["details"]["path"] == "guide.md" and res["details"]["applied_files"] == ["README.md"]
+    assert readme.read_bytes() == b"First" and guide.read_bytes() == b"Original"
+    assert not list(h.repo.glob("*.tmp"))
+
+
+@pytest.mark.parametrize("already_exists", [True, False])
+def test_record_invalid_parent_rejected_before_any_write(h, already_exists):
+    readme = h.repo / "README.md"
+    original = readme.read_bytes()
+    parent = h.repo / "docs" / "archive.md"
+    files = [{"path": "README.md", "content": "First"},
+             {"path": "docs/archive.md/guide.md", "content": "Second"}]
+    if already_exists:
+        parent.parent.mkdir(exist_ok=True)
+        parent.write_bytes(b"existing")
+    else:
+        files.append({"path": "docs/ARCHIVE.md", "content": "Third"})
+    proposal = {"protocol": "nexus/1", "kind": "record_proposal", "files": files}
+    _, turn = _seed_record_turn(h, json.dumps(proposal), context_files=[str(readme)])
+    for flags in ([], ["--apply"]):
+        code, res = h.run_cli("apply-record", "--turn", turn, *flags)
+        assert code != 0
+        assert res["error"] == ("TARGET_PARENT_NOT_DIRECTORY" if already_exists else "DOCS_PATH_CONFLICT")
+        assert readme.read_bytes() == original
+        assert parent.is_file() == already_exists
+
+
+def test_new_record_publishes_only_after_sync_and_never_clobbers(tmp_path, monkeypatch):
+    from autodispatch import util
+
+    target = tmp_path / "new.md"
+    sync = util.os.fsync
+
+    def race_after_sync(fd):
+        sync(fd)
+        assert not target.exists()
+        target.write_bytes(b"User save")
+
+    monkeypatch.setattr(util.os, "fsync", race_after_sync)
+    with pytest.raises(FileExistsError):
+        util.atomic_create_new_text(target, "Proposal")
+    assert target.read_bytes() == b"User save"
+    assert not list(tmp_path.glob("*.tmp"))

@@ -144,8 +144,11 @@ class PackagingIntegrationTests(unittest.TestCase):
     def test_installed_launcher_decodes_paths_and_restores_console(self):
         plain = Path("runtime/run.py")
         self.assertNotIn(b"chcp", installer.render_launcher(plain, "python.exe", Path("state")))
-        for args in ((Path("도구/run.py"),), (plain, "도구/python.exe"), (plain, None, Path("상태"))):
-            self.assertIn(b"65001", installer.render_launcher(*args))
+        for args in ((Path("도구/run.py"),), (plain, None, Path("상태"))):
+            launcher = installer.render_launcher(*args)
+            self.assertTrue(launcher.isascii())
+            self.assertNotIn(b"chcp", launcher)
+        self.assertIn(b"65001", installer.render_launcher(plain, "도구/python.exe"))
         if os.name != "nt":
             return
 
@@ -184,6 +187,33 @@ class PackagingIntegrationTests(unittest.TestCase):
             self.assertEqual(missing.returncode, 1)
             self.assertIn(b"Runtime entrypoint not found", missing.stderr)
             self.assertTrue(missing.stdout.rstrip().endswith(b"437"))
+
+    @unittest.skipUnless(os.name == "nt", "Windows cmd only")
+    def test_bang_detached_unicode_and_exit_codes(self):
+        with tempfile.TemporaryDirectory(prefix="launch-test-") as td:
+            for name in ("ascii!bang", "한글 !폴더", "한글 폴더", "space & (one)", "100%real%"):
+                base = Path(td) / name
+                base.mkdir()
+                runner, marker = base / "run.py", base / "marker"
+                runner.write_text(
+                    "import os,json,sys,pathlib\n"
+                    "pathlib.Path('marker').write_text(json.dumps([sys.argv,os.getenv('NEXUS_HOME')]))\n"
+                    "sys.exit(7)\n", encoding="utf-8")
+                env = _clean_env({"USERPROFILE": td, "real": "wrong", "NEXUS_PYTHON": sys.executable})
+                for portable in (False, True):
+                    launcher = (REPO_ROOT / "nexus.cmd").read_bytes() if portable else installer.render_launcher(
+                        runner, sys.executable, base / "state")
+                    (base / "nexus.cmd").write_bytes(launcher)
+                    for flag, mode in ((subprocess.CREATE_NO_WINDOW, "/v:on"), (subprocess.DETACHED_PROCESS, "/v:off")):
+                        with self.subTest(name=name, portable=portable, flag=flag):
+                            marker.unlink(missing_ok=True)
+                            cp = subprocess.run(["cmd.exe", "/d", mode, "/c", "nexus.cmd", "two words", "한글"],
+                                                cwd=base, env=env, capture_output=True, creationflags=flag, timeout=30)
+                            self.assertEqual(cp.returncode, 7, cp.stderr)
+                            argv, home = json.loads(marker.read_text(encoding="ascii"))
+                            self.assertEqual(Path(argv[0]), runner)
+                            self.assertEqual(argv[1:], ["two words", "한글"])
+                            self.assertEqual(home, None if portable else str(base / "state"))
 
     def test_tracked_nexus_cmd_is_portable(self):
         text = (REPO_ROOT / "nexus.cmd").read_text(encoding="utf-8")

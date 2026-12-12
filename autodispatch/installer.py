@@ -10,7 +10,6 @@ import argparse
 import json
 import os
 import re
-import stat
 import sys
 from pathlib import Path
 
@@ -22,6 +21,7 @@ if __name__ == "__main__":
 from autodispatch import __version__, skillcheck
 from autodispatch.config import PRODUCT, default_state_root, resolve_state_root
 from autodispatch.policy import normalize_rel
+from autodispatch.skillcheck import is_reparse_link
 from autodispatch.util import (
     AutoDispatchError,
     atomic_write_bytes,
@@ -38,10 +38,6 @@ MANIFEST_SCHEMA = "nexus-install-manifest/1"
 LOCAL_MANIFEST_REL = "scripts/.nexus-manifest.json"
 SKILL_DIR_NAME = PRODUCT  # "nexus"
 LAUNCHER_NAME = "nexus.cmd"
-
-_IO_REPARSE_TAG_MOUNT_POINT = 0xA0000003
-_IO_REPARSE_TAG_SYMLINK = 0xA000000C
-_FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
 
 _REF_MD_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\.md$")
 _PY_MOD_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\.py$")
@@ -65,22 +61,6 @@ def default_launcher_dir() -> Path:
     if os.name == "nt":
         return Path("D:/Works")
     return Path.home() / ".local" / "bin"
-
-
-def is_reparse_link(path: Path) -> bool:
-    try:
-        st = os.lstat(path)
-    except OSError:
-        return False
-    if stat.S_ISLNK(st.st_mode):
-        return True
-    if os.name == "nt":
-        attrs = getattr(st, "st_file_attributes", 0)
-        if attrs & _FILE_ATTRIBUTE_REPARSE_POINT:
-            tag = getattr(st, "st_reparse_tag", 0)
-            if tag in (_IO_REPARSE_TAG_SYMLINK, _IO_REPARSE_TAG_MOUNT_POINT, 0):
-                return True
-    return False
 
 
 def _norm(path: Path) -> str:
@@ -439,74 +419,81 @@ def render_launcher(
     explicit_state_root: Path | None = None,
 ) -> bytes:
     """Render the installed nexus.cmd launcher with quoted paths and exact exit-code propagation."""
-    paths = [f'set "NEXUS_RUN={_cmd_escape(str(run_py))}"']
-    if python_exe:
-        paths.append(f'set "NEXUS_DEFAULT_PYTHON={_cmd_escape(str(python_exe))}"')
-    if explicit_state_root is not None:
-        paths.append(f'if not defined NEXUS_HOME set "NEXUS_HOME={_cmd_escape(str(explicit_state_root))}"')
-
-    lines = ["@echo off", "setlocal"]
-    if all(line.isascii() for line in paths):
-        lines.extend(paths)
+    # cmd may run with no console at all. Do not depend on chcp for embedded
+    # runtime or state paths: pass UTF-8 bytes as ASCII to the same Python
+    # process, keeping command arguments out of the bootstrap program.
+    lines = ["@echo off", "setlocal DisableDelayedExpansion"]
+    runtime = _cmd_escape(str(run_py))
+    home = _cmd_escape(str(explicit_state_root)) if explicit_state_root is not None else ""
+    if runtime.isascii() and home.isascii():
+        lines.append(f'set "NEXUS_RUN={runtime}"')
+        if home:
+            lines.append(f'if not defined NEXUS_HOME set "NEXUS_HOME={home}"')
+        lines.append('if not exist "%NEXUS_RUN%" goto :missing_run')
+        target = '"%NEXUS_RUN%"'
     else:
-        # cmd reads one line at a time in its active code page. Decode only
-        # the embedded paths as UTF-8, restoring the caller's page before
-        # checking files, starting Python or returning a child exit code.
-        chcp = r'"%SystemRoot%\System32\chcp.com"'
-        lines[1] = "setlocal DisableDelayedExpansion"
-        lines += [
-            'set "_NEXUS_CP="',
-            f'''for /f "tokens=2 delims=:" %%C in ('{chcp}') do set "_NEXUS_CP=%%C"''',
-            "if not defined _NEXUS_CP goto :codepage_error",
-            f"{chcp} 65001 >nul || goto :codepage_error",
-            *paths,
-            f"{chcp} %_NEXUS_CP% >nul || goto :codepage_error",
-            'set "_NEXUS_CP="',
-            "goto :paths_ready",
-            ":codepage_error",
-            ">&2 echo [nexus] Could not select or restore the console code page.",
-            "endlocal & exit /b 1",
-            ":paths_ready",
-        ]
-    lines += [
-        'if not exist "%NEXUS_RUN%" goto :missing_run',
-        "",
-        "if defined NEXUS_PYTHON goto :use_env_python",
-    ]
+        def encoded(path: Path) -> str:
+            return str(path).encode("utf-8").hex()
+
+        lines.append(f'set "_NEXUS_RUN_HEX={encoded(run_py)}"')
+        program = (
+            "import os,runpy,sys;"
+            "path=lambda key:bytes.fromhex(os.environ.pop(key)).decode();"
+            "p=path('_NEXUS_RUN_HEX');"
+            "os.path.isfile(p) or sys.exit('[nexus] Runtime entrypoint not found: '+p);"
+        )
+        if explicit_state_root is not None:
+            lines.append(f'set "_NEXUS_HOME_HEX={encoded(explicit_state_root)}"')
+            program += "os.environ.setdefault('NEXUS_HOME',path('_NEXUS_HOME_HEX'));"
+        program += "sys.path.insert(0,os.path.dirname(p));runpy.run_path(p,run_name='__main__')"
+        target = f'-I -B -X utf8 -c "{program}"'
+
+    lines.append("if defined NEXUS_PYTHON goto :use_env_python")
     if python_exe:
+        python = _cmd_escape(str(python_exe))
+        # A Unicode profile directory is already available natively in cmd.
+        profile = os.environ.get("USERPROFILE", "")
+        if not python.isascii() and profile and str(python_exe).startswith(profile + "\\"):
+            python = "%USERPROFILE%" + _cmd_escape(str(python_exe)[len(profile):])
+        assignment = f'set "NEXUS_DEFAULT_PYTHON={python}"'
+        if python.isascii():
+            lines.append(assignment)
+        else:
+            # A custom interpreter outside the profile may itself need UTF-8.
+            # Without an attached console, use the normal PATH fallback.
+            chcp = r'"%SystemRoot%\System32\chcp.com"'
+            lines += [
+                'set "_NEXUS_CP="',
+                'set "NEXUS_DEFAULT_PYTHON="',
+                f'''for /f "tokens=2 delims=:." %%C in ('{chcp}') do set "_NEXUS_CP=%%C"''',
+                "if not defined _NEXUS_CP goto :find_python",
+                f"{chcp} 65001 >nul || goto :find_python",
+                assignment,
+                f"{chcp} %_NEXUS_CP% >nul || exit /b 1",
+            ]
         lines.append('if exist "%NEXUS_DEFAULT_PYTHON%" goto :use_default_python')
     lines += [
+        ":find_python",
         "where python >nul 2>nul",
         "if %ERRORLEVEL% equ 0 goto :use_python",
         "where py >nul 2>nul",
         "if %ERRORLEVEL% equ 0 goto :use_py",
         "goto :missing_python",
         "",
-        ":use_env_python",
-        '"%NEXUS_PYTHON%" "%NEXUS_RUN%" %*',
-        'set "NEXUS_EXIT=%ERRORLEVEL%"',
-        "endlocal & exit /b %NEXUS_EXIT%",
-        "",
     ]
+    commands = [("env_python", '"%NEXUS_PYTHON%"')]
     if python_exe:
+        commands.append(("default_python", '"%NEXUS_DEFAULT_PYTHON%"'))
+    commands += [("python", "python"), ("py", "py -3")]
+    for label, interpreter in commands:
         lines += [
-            ":use_default_python",
-            '"%NEXUS_DEFAULT_PYTHON%" "%NEXUS_RUN%" %*',
+            f":use_{label}",
+            f"{interpreter} {target} %*",
             'set "NEXUS_EXIT=%ERRORLEVEL%"',
             "endlocal & exit /b %NEXUS_EXIT%",
             "",
         ]
     lines += [
-        ":use_python",
-        'python "%NEXUS_RUN%" %*',
-        'set "NEXUS_EXIT=%ERRORLEVEL%"',
-        "endlocal & exit /b %NEXUS_EXIT%",
-        "",
-        ":use_py",
-        'py -3 "%NEXUS_RUN%" %*',
-        'set "NEXUS_EXIT=%ERRORLEVEL%"',
-        "endlocal & exit /b %NEXUS_EXIT%",
-        "",
         ":missing_run",
         '>&2 echo [nexus] Runtime entrypoint not found: "%NEXUS_RUN%"',
         "endlocal & exit /b 1",

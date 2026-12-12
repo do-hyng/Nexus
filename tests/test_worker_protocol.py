@@ -349,6 +349,25 @@ def _claude_result(number, ids=None, **overrides):
 
 
 class TestClaudeActiveAdditions(unittest.TestCase):
+    def test_limit_requires_a_live_producer_and_effective_head_option(self):
+        for suffix in ("Select-Object -Skip 10 -First 30", "Select-Object -First 30 > out.txt",
+                       "Select-Object -First 30 # trim", "Select -f 30", "Select -Head:3",
+                       "Select -First 2 -Wait:$false", "\n Select-Object -First 1",
+                       "Select -First $n", 'Select -First "8"'):
+            with self.subTest(suffix=suffix):
+                self.assertTrue(claude._limits_producer("node --test | " + suffix))
+        for command in ("Get-ChildItem | Select-Object -First 10", "git log --oneline | Select -First 5",
+                        "Get-Content checks.log | Select -First 10", "node --test | Select -Last 30",
+                        "$files = Get-ChildItem | Select -First 3", "$recent = git log | Select -First 3",
+                        "& git log | Select -First 2", "git -C . log | Select -First 2",
+                        "(git log) | Select -First 2", "(node --test) | Select -First 3",
+                        "$log = node --test; $log | Select -First 2",
+                        "node --test | Select -First 30 -Wait", "node --test | Select -Wait -First 5",
+                        "Write-Output 'pytest | Select -First 3'", "node --test # | Select -First 1"):
+            with self.subTest(command=command):
+                self.assertFalse(claude._limits_producer(command))
+        self.assertTrue(claude._limits_producer("git log | select -First 1; pytest | select -First 2"))
+
     def test_early_powershell_limit_is_a_per_turn_advisory(self):
         w, _ = _claude_worker()
 

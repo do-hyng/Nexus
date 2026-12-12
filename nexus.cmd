@@ -1,5 +1,5 @@
 @echo off
-setlocal
+setlocal DisableDelayedExpansion
 set "NEXUS_RUN="
 if exist "%~dp0run.py" set "NEXUS_RUN=%~dp0run.py"
 if not defined NEXUS_RUN if exist "%~dp0scripts\runtime\run.py" set "NEXUS_RUN=%~dp0scripts\runtime\run.py"

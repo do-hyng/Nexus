@@ -439,16 +439,35 @@ def render_launcher(
     explicit_state_root: Path | None = None,
 ) -> bytes:
     """Render the installed nexus.cmd launcher with quoted paths and exact exit-code propagation."""
-    run_escaped = _cmd_escape(str(run_py))
-    lines = [
-        "@echo off",
-        "setlocal",
-        f'set "NEXUS_RUN={run_escaped}"',
-    ]
+    paths = [f'set "NEXUS_RUN={_cmd_escape(str(run_py))}"']
     if python_exe:
-        lines.append(f'set "NEXUS_DEFAULT_PYTHON={_cmd_escape(str(python_exe))}"')
+        paths.append(f'set "NEXUS_DEFAULT_PYTHON={_cmd_escape(str(python_exe))}"')
     if explicit_state_root is not None:
-        lines.append(f'if not defined NEXUS_HOME set "NEXUS_HOME={_cmd_escape(str(explicit_state_root))}"')
+        paths.append(f'if not defined NEXUS_HOME set "NEXUS_HOME={_cmd_escape(str(explicit_state_root))}"')
+
+    lines = ["@echo off", "setlocal"]
+    if all(line.isascii() for line in paths):
+        lines.extend(paths)
+    else:
+        # cmd reads one line at a time in its active code page. Decode only
+        # the embedded paths as UTF-8, restoring the caller's page before
+        # checking files, starting Python or returning a child exit code.
+        chcp = r'"%SystemRoot%\System32\chcp.com"'
+        lines[1] = "setlocal DisableDelayedExpansion"
+        lines += [
+            'set "_NEXUS_CP="',
+            f'''for /f "tokens=2 delims=:" %%C in ('{chcp}') do set "_NEXUS_CP=%%C"''',
+            "if not defined _NEXUS_CP goto :codepage_error",
+            f"{chcp} 65001 >nul || goto :codepage_error",
+            *paths,
+            f"{chcp} %_NEXUS_CP% >nul || goto :codepage_error",
+            'set "_NEXUS_CP="',
+            "goto :paths_ready",
+            ":codepage_error",
+            ">&2 echo [nexus] Could not select or restore the console code page.",
+            "endlocal & exit /b 1",
+            ":paths_ready",
+        ]
     lines += [
         'if not exist "%NEXUS_RUN%" goto :missing_run',
         "",

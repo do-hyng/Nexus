@@ -1,0 +1,46 @@
+# Private runtime data: setting backups, prompts, CLI outputs, bridge tokens.
+.runtime/
+# Default local state root when pointed inside the repo.
+.state/
+
+# Python caches and environments
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Local environment files, secrets, keys, and databases
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+id_rsa*
+id_ed25519*
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.log
+*.tmp
+*.bak
+
+# Local provider/user configuration files (keep config.example.json and schemas)
+config.json
+settings.local.json
+.claude/
+.gemini/
+.codex/
+.agents/plugins/
+
+# OS metadata
+.DS_Store
+Thumbs.db

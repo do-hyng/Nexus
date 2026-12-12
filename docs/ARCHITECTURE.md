@@ -1,0 +1,130 @@
+# Nexus 아키텍처
+
+Nexus는 `$nexus` 호출 시 **원문을 Claude에 바로 전달해 설계·초기·추가 구현과 자체 기본 검증을 같은 대화에서 수행**합니다. Codex는 메인 오케스트레이터로 실행 조건과 요청 전달을 관리하고, 인계된 결과를 자신의 기본 방식으로 검토·검증하며 오류를 수정합니다. 앞단의 Codex 설계 지시서·별도 계획 호출·초기 Neon 호출은 없습니다.
+
+Claude 구현·검증 중 추가 요청은 같은 워커의 입력 대기열로 바로 보냅니다. Claude는 실행 중인 도구 호출이 끝난 뒤 같은 턴에서 읽을 수 있고, 현재 응답이 먼저 끝났다면 다음 공급자 턴에서 이어 처리합니다. 최초·추가 요청의 구현과 Claude 자체 검증 결과를 모두 인계받은 뒤 고정 근거 사본을 준비하고 Codex 리뷰·검증·오류 수정과 Neon 기록 초안 1회를 병렬로 시작합니다. Codex 검토 중 새 기능 요청은 리뷰와 충돌 작업을 안전하게 중단해 같은 Claude에 즉시 전달하며 기존 수정과 Neon의 사본을 보존합니다. 최종 결과가 초안과 다를 때만 같은 Neon 세션에서 정정합니다. 매 Claude 턴의 초안이나 변경 없는 문서 재호출은 하지 않습니다.
+
+기본 진입점은 `nexus delegate code|record|research`와 `nexus apply-record`입니다. 명령 안에서 필요한 공급자 사전 점검, 워커 기동과 완료 대기를 처리하므로 별도 `activate`, `task create`, `wait`, 스냅샷·합격·통합 순서를 요구하지 않습니다. 기존 고정 SHA 감사 모드는 선택 기능으로 보존합니다.
+
+## 전체 구성도
+
+```mermaid
+flowchart TD
+    U[사용자 요청 원문] --> C[Claude 설계·초기·추가 구현]
+    C --> CV[Claude 자체 기본 검증·오류 수정]
+    CV --> H[접수된 모든 요청의 결과 확인·인계]
+    X[새 기능·변경 요청] --> D{현재 작업}
+    D -->|Claude 구현·검증 중| P[같은 Claude 입력 대기열로 전달]
+    P --> C
+    D -->|Codex 검토 중| I[리뷰·충돌 작업 중단]
+    I --> C
+    H --> S[완료된 구현의 고정 근거 사본 준비]
+    S --> R[Codex 기본 리뷰·검증·오류 수정]
+    S --> N[Neon 문서·기록 초안 1회]
+    R --> V[Codex 검토·수정 결과 확정]
+    V --> F{최종 사실과 초안 비교}
+    N --> F
+    F -->|정정 필요| G[같은 Neon 세션에 필요한 변경분만 전달]
+    F -->|이미 일치| END[Codex 문서 확인·반영·Git·완료]
+    G --> END
+```
+
+그림의 Codex 노드는 같은 대화의 작업이며 별도 모델·워커 호출을 의미하지 않습니다. Claude와 Codex는 각자 기본 검증 방식과 프로젝트 지침을 사용하며, 오류를 고친 담당자가 필요한 테스트도 함께 보완합니다. Nexus 전용 검증 절차나 검사 목록을 추가하지 않습니다.
+
+Claude 시작 전 요청은 초기 원문과 구분해 함께 전달합니다. 활성 Claude 작업 중에는 `delegate code --session <HANDLE> --message-file <ADDITION_FILE>`로 변경분을 같은 워커에 바로 보냅니다. 추가 명령도 완료 결과까지 기다리며, 큐 접수·입력 ACK만으로 구현 완료를 판단하지 않습니다. 공급자 결과의 `user_message_uuids`로 접수된 입력의 처리 범위를 확인하고 모든 실행 명령의 결과를 수집합니다. 실행 중인 도구나 토큰 생성을 강제로 끊거나 두 번째 작성자를 열지는 않습니다. Codex 검토 중 새 기능 요청은 검토를 중단하고 바로 같은 세션으로 전달하되 현재 파일과 Codex 오류 수정을 보존합니다. 이미 합의한 동작의 오류 제보와 상태 질문은 Codex가 처리합니다. 취소·전면 변경은 소유 작업 종료·부분 결과 정산을 먼저 수행합니다.
+
+인계 뒤 Codex가 필요한 리뷰·검증·수정을 판단합니다. 안정된 코드의 검사는 자원이 충돌하지 않는 범위에서 병행할 수 있으며 단일 코드 작성자를 유지합니다. 변경 전 결과를 변경 후 코드의 검증으로 취급하지 않습니다. Neon에는 실제 결과의 고정 사본을 전달하며 실행 핸들만으로 근거 수집 완료를 판단하지 않습니다.
+
+두 위임 명령은 내부적으로 기존 SQLite·컨트롤러·`PersistentWorker`를 공유합니다. 이는 실행·복구 기록이며, Codex가 별도의 업무 상태 머신을 순회해야 한다는 뜻은 아닙니다. Codex와 호스트 도구가 최종 Neon 기록을 남은 Git 준비와 병행하도록 배치하며, CLI가 Codex 작업을 자동 예약하거나 세 모델의 동시 실행·기능 분할을 강제하지 않습니다. 기록 중 새 요청으로 구현·검증 사실이 달라지면 기존 사본을 보존하고, 활성 턴 종료 뒤 필요한 변경분만 같은 Neon 세션에 전달합니다. [최근 동일 과제 실측](COMPARISON_FINAL_FLOW_2026-12-10.md) 22분 1초는 Neon이 초기 분석·설계를 맡던 이전 흐름의 결과이며 실제 병렬 근거와 검증 한계를 구분해 기록했습니다. 원문을 Claude에 바로 전달해 초기 분석·설계·구현을 맡기는 현재 흐름은 라이브 재측정하지 않아 성능이 미측정입니다. 과거 비교 보고서는 역사적 측정으로 보존합니다.
+
+## 모듈 맵
+
+### 핵심 런타임 (`autodispatch/` + 루트 진입점)
+
+| 경로 | 책임 |
+| --- | --- |
+| `run.py`, `nexus.cmd` | 설치·소스 양쪽 레이아웃에서 패키지 경로를 고정해 `autodispatch.cli.main()`을 호출하는 진입점 |
+| `autodispatch/__init__.py` | 버전(`__version__`), 제품명(`nexus`), 프로토콜(`nexus/1`), 스키마 버전 상수 |
+| `autodispatch/cli.py` | 단일 JSON 문서 출력 CLI 파서(`build_parser()`)와 명령 핸들러(종료 코드 `0`/`1`/`2`) |
+| `autodispatch/thin.py` | 기본 `delegate code|record`: 현재 Git 작업 폴더의 세션 생성·재사용, 공급자별 사전 점검, 자동 대기, 변경분 검사와 간결한 결과 반환 |
+| `autodispatch/record_context.py` | 읽기 전용 Neon 기록용 고정 근거 스냅샷(`--context-file`, `--from-git-diff`, `--diff-path`/`--diff-exclude`/`--diff-stat-only`) 및 비밀·바이너리 제외 검증 |
+| `autodispatch/record_apply.py` | `nexus apply-record`: 검토된 Neon 문서 제안(`content` / `replacements`)의 경로 허용목록·원본 SHA-256·유일 매칭 검증 및 원자적 적용 |
+| `autodispatch/config.py` | JSON 설정 로더(`Config`), `DEFAULT_CONFIG`, 고정 모델/effort 정책(`enforce_fixed_models`), 유료 API 환경변수 목록 |
+| `autodispatch/store.py` | SQLite WAL 스키마, `thin`/`audited` 모드·턴·역할 세션 기록, 트랜잭션(`tx()`), 컨트롤러 lease + monotonic `epoch` fencing(`fenced()`) |
+| `autodispatch/controller.py` | 상태 루트당 1개 실행되는 백그라운드 컨트롤러: 명령 큐 소비, 은퇴 경로 디스패치 차단, 워커 생명주기, 타임아웃·유휴 종료·크래시 복구 |
+| `autodispatch/tasks.py` | 공유 작업·복구·동일 폴더 작성 충돌 검사, 선택적 감사 모드의 worktree·스냅샷·리뷰·검증·문서 반영·판정·통합 |
+| `autodispatch/worker.py` | `PersistentWorker`: 공급자 지속 연결, 같은 Claude 작업의 추가 입력·결과 범위 추적, 비동기 stdout/stderr 드레인, 완료 게이트(`PASS`, `PASS_WITH_DENIALS`, `FAIL_*`, `OUTCOME_UNKNOWN`) |
+| `autodispatch/adapters/__init__.py`, `base.py` | 공급자 중립 타입(`LaunchSpec`, `ParsedEvent`, `TurnResult`), 금지 인자 검사(`FORBIDDEN_ARGS`), 어댑터 레지스트리 |
+| `autodispatch/adapters/claude.py` | Claude Code `stream-json` 명령 구성(`--restricted`, `--strict-mcp-config`, `--replay-user-messages`), 이벤트 파싱 및 권한 거부 감지 |
+| `autodispatch/adapters/agy.py` | Antigravity CLI(`agy`) `stream-json` 명령 구성(산문 읽기 전용·조사/네이티브 이미지 지원 설정; 레거시 `gemini-fix` 신규 실행은 차단), `step_update` 정책 거부 구분 |
+| `autodispatch/preflight.py` | 추론 호출 없는 메타데이터 검증: 실행 파일, 버전, 필수 플래그, 인증 상태, `agy models` 정확한 slug, 유료 API 환경변수 점검(`agy` 상속 훅/플러그인 경로 키는 설정에 정의만 되어 있으며 현재 `preflight`에서 강제하지 않음) |
+| `autodispatch/policy.py` | 역할별 allow/deny glob 검사, 상대 경로 정규화, 심볼릭 링크/리파스 탈출 차단, 디렉터리 체크섬 매니페스트, `LIMITS_NOTE` |
+| `autodispatch/prompts.py` | 기본 위임용 간결한 역할 접두부와 변경분 메시지, 감사 모드용 기존 스냅샷·문서 스키마 계약 |
+| `autodispatch/schemas.py`, `schemas/*.schema.json` | 8종 프로토콜 JSON Schema(`job`, `review_result`, `worker_result`, `test_result`, `decision`, `support_request`, `docs_export`, `record_proposal`)와 경량 stdlib 검증기 |
+| `autodispatch/gitops.py` | 안전한 Git 명령 래퍼(컨트롤러 소유 빈 hooks 디렉터리, worktree·스냅샷·검증 체크아웃·fast-forward 통합; 사용자 트리 `stash`/`reset`/`push` 금지) |
+| `autodispatch/procutil.py` | OS 프로세스 생성 시각 기반 신원 검증(PID 재사용 방어), Windows kill-on-close Job Object / POSIX 프로세스 그룹 관리 |
+| `autodispatch/support.py`, `mcp_server.py` | 선택적 감사 모드의 비동기 지원 요청 큐·워커 MCP와 기능 가용성 레지스트리(`capabilities`); 기본 코드 위임은 MCP 제출을 요구하지 않음 |
+| `autodispatch/usage.py` | 공급자 원본 사용량(`raw`) 보존, 누락값 `None` 유지, `turn` / `session_cumulative` / `turn_derived` 구분, 할당량 관측 기록 |
+| `autodispatch/views.py` | Codex 루프용 읽기 뷰: `wait`(최대 30초 제한), `result`, `status`, `usage_report` |
+| `autodispatch/cache.py` | 명시적 로컬 텍스트 분석 캐시(`get`/`put`/`prune`, 기준 SHA·경로·전역 무효화 파일 해시 키) |
+| `autodispatch/skillcheck.py` | stdlib 전용 스킬 패키지 검증기(`SKILL.md` frontmatter, `agents/openai.yaml`, 상대 링크, 금지 아티팩트 검사) |
+| `autodispatch/installer.py` | 허용 목록 기반 안전 설치·업데이트·제거, 최초 기준선 외부 백업, 소유권 매니페스트, 트랜잭션 롤백 |
+| `autodispatch/benchmark.py` | `nexus benchmark` CLI의 A/B/C·복구·지원 오프라인 벤치마크 및 명시적 `--live` A/B/C 실행기(라이브 `recovery`/`support`는 `UNSUPPORTED`, 비라이브 `--claude-exe` 거부) |
+| `autodispatch/util.py` | `AutoDispatchError`, 원자적 파일/JSON 쓰기, SHA-256 해시, 민감 문자열 마스킹 |
+
+### 스킬·설치·저장소 스크립트
+
+| 경로 | 책임 |
+| --- | --- |
+| `skill/SKILL.md`, `skill/agents/openai.yaml`, `skill/references/*.md` | 명시적 호출(`allow_implicit_invocation: false`) `$nexus` Codex 스킬 정의 및 운영/복구 참조 문서 |
+| `install.ps1`, `uninstall.ps1` | 소스 및 설치본 양쪽에서 동작하는 얇은 PowerShell 진입점(`autodispatch/installer.py` 호출) |
+| `scripts/setup.ps1` | 사전 준비 점검, 비-PATH 표준 CLI 경로의 Nexus 전용 `config.json` 계획/기록, README 동기화, `install.ps1` 위임 |
+| `scripts/sync_readme.py` | `autodispatch.cli.build_parser()`에서 `README.md` 관리 명령 표 생성 및 `--check` |
+| `scripts/check_repository.py` | 필수 파일, 로컬 문서 링크, README 신선도, `config.example.json`, PR 본문·공백, 제한적 비밀정보 제외 검사 |
+| `scripts/run_tests.py` | `python -m pytest tests` 실행 및 테스트 0건·비예정 skip 차단 |
+| `scripts/configure-github.ps1` | 기존 GitHub 저장소 설정(squash-only, 자동 삭제, auto-merge 비활성화) 및 브랜치 보호 계획/적용·플랜 제한 보고 |
+
+## 상태 및 소유권 경계
+
+### 상태 루트 구조 (`%NEXUS_HOME%` 또는 `%LOCALAPPDATA%\nexus`)
+
+- `state.db` (+ WAL/SHM): 세션·턴·사용량·복구 상태와 감사 모드의 스냅샷·리뷰·검증·지원 큐 기록
+- `config.json`: 사용자 설정 덮어쓰기(JSON 전용; `DEFAULT_CONFIG`와 병합 후 고정 모델 정책 검증)
+- `logs/controller.log`: 컨트롤러 수명주기 로그
+- `tasks/<task_id>/shared/`: 원문 요청(`request.raw.txt`), 매니페스트, 공유 자료와 `record --context-file`로 선택한 UTF-8 근거 사본(워커에게는 읽기 전용)
+- `tasks/<task_id>/turns/`: 입력 변경분, 결과 메타데이터와 전체 응답 텍스트. 기본 명령은 미리보기 없는 간결한 결과와 `result_text_path`·`evidence_path`를 반환하며, `--include-response`만 최대 4,000자 미리보기와 잘림 정보를 포함
+- 기본 `thin` 코드 작업 폴더는 사용자가 지정한 현재 Git 저장소이며, 별도 worktree·리뷰·검증 체크아웃을 만들지 않음. `record --context-only`는 별도의 안정된 기록 폴더에서 공유 근거 사본만 사용
+- `worktrees/<project_id>/<task_id>/`, `checkouts/<task_id>/{review,prose,verify}/`: 선택적 감사 모드에서만 사용하는 격리 작업·고정 SHA 체크아웃
+- `workers/`, `cache/`, `benchmarks/`: 워커 임시 설정/로그, 로컬 분석 캐시 파일, 벤치마크 산출물
+- `install/{manifests,backups}/`: 설치 소유권 매니페스트와 최초 설치 전 기준선 백업
+
+### 단일 소유권과 Fencing
+
+1. **컨트롤러 Lease:** `controller_lease` 단일 행(`id = 1`)에 `owner_id`, 단조 증가 `epoch`, `pid`, `proc_identity`, `heartbeat_at`을 기록합니다. 컨트롤러가 상태를 변경할 때는 항상 `store.fenced(owner_id, epoch)` 안에서 현재 lease를 재확인하며, 새 컨트롤러가 인수했으면 `LostLease`로 즉시 중단합니다.
+2. **호출자 생존과 대기:** 기본 `delegate` 명령은 대기 프로세스와 확인 가능한 호출자 신원을 추적하며 소프트웨어가 완료까지 기다립니다. 진행 정보는 stderr, 최종 결과 JSON은 stdout으로 분리합니다. Claude 작업 중 추가 명령도 같은 연결에 입력을 전달한 뒤 해당 입력의 결과까지 기다립니다. 여러 입력을 한 공급자 응답이 처리할 수 있으므로 입력 ACK와 결과의 처리 범위를 구분하며, Codex는 남아 있는 모든 명령 결과를 확인한 뒤 검토를 시작합니다. Codex가 `nexus wait`를 반복할 필요가 없습니다. 기존 감사 모드는 CLI 하트비트와 선택적 `--owner-pid`를 사용하며, 장시간 워커 실행 중 `wait`로 하트비트를 유지하는 규칙이 그대로 적용됩니다. 어느 모드도 결과가 불확실한 턴을 자동 재전송하지 않습니다.
+3. **프로세스 트리 소유권:** Windows에서는 워커마다 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Job Object를 부여하므로 컨트롤러가 종료되거나 작업이 취소되면 하위 MCP 서버를 포함한 자식 프로세스가 함께 정리됩니다. 실행 파일 이름으로 프로세스를 강제 종료하지 않습니다.
+
+## 기본 위임의 세션과 파일 경계
+
+- 사용자 원문을 담은 `<REQUEST_FILE>`로 `delegate code --project <PATH> --message-file <REQUEST_FILE>`를 실행합니다. Codex의 사전 프로젝트 분석·설계 지시서 없이 Claude가 실제 프로젝트와 지침을 읽고 필요한 구조·구현 방법·시각 배치·스타일·반응형 UI를 정해 초기 구현까지 수행합니다. 별도 설계 호출·계획 보고서·승인 단계는 없습니다. 일반 권한·인증·모델·작업 폴더·작성자 충돌 검사는 유지합니다. 코드 호출의 논리 세션 핸들을 `record --session <HANDLE> --context-only`에도 사용하며 Neon 기록 세션은 Claude의 현재 요청 구현이 모두 완료된 뒤 병렬 초안 때 처음 시작합니다. 이후 교정도 같은 Neon 세션·읽기 모드를 이어 씁니다. 관련 설정 변경이나 프로세스 종료 시 재기동·세션 재개가 필요할 수 있으며 캐시 적중을 보장하지 않습니다.
+- Claude는 현재 Git 작업 폴더에 최초·추가 기능과 관련 테스트를 작성하고 자체 기본 검증에서 발견한 오류를 고친 뒤 인계합니다. 기본 위임은 `claude.delegate_tools`의 `Read`, `Write`, `Edit`, `Glob`, `Grep`, `Bash`, `PowerShell`, `Skill`, `Agent`, `WebSearch`, `WebFetch`를 사용하며, Claude 서브에이전트(`Agent`)는 `CLAUDE_CODE_SUBAGENT_MODEL`로 동일 승인 모델에 고정됩니다. `claude.delegate_mcp_servers`(기본 `{}`)에 명시 허용한 MCP 서버만 엄격한 MCP 구성으로 전달합니다. 기존 감사 모드의 `claude.tools`와 셸 없는 정책은 유지합니다. 기존 미커밋 변경을 stash/reset하거나 과거 코드로 복원하지 않으며 같은 폴더의 활성/종료 중 작성자와 미정산 불확실 턴은 겹치지 않습니다. Codex는 인계 뒤 자신의 기본 방식으로 리뷰·검증·오류 수정을 하고, 새 기능 요청은 같은 Claude 세션에 전달합니다.
+- `record --context-only`는 하나 이상의 `--context-file` 또는 `--from-git-diff`를 요구합니다. `--from-git-diff`는 현재 작업 폴더의 `git status`, `git diff --stat`, 통합 diff, 추적되지 않은 텍스트 파일(비밀·Git 경로·바이너리 제외)을 읽기 전용 공유 디렉터리의 UTF-8 스냅샷으로 고정하며, `--diff-exclude`/`--diff-path`/`--diff-stat-only`로 비문서 잡음 본문을 선택적으로 생략할 수 있습니다. 첫 기록 턴 이후 같은 세션의 읽기 모드는 바꿀 수 없으며, 기본값은 Codex 검토·수정·최종 검증이 확정된 뒤 Neon을 **1회** 호출해 문서·기록을 작성하고 Codex가 내용을 확인한 뒤 `nexus apply-record --turn <TURN> --apply`로 원자적으로 반영하는 것입니다(대형 독립 문서에만 선택적 병렬 초안 허용).
+- `delegate research`는 별도 `gemini-research` 읽기 전용 `agy` 세션(`read_url` 허용, `write_file`/`command`/`execute_url`/`mcp` 차단, `max_busy_per_provider.agy = 2`)으로 Claude 코딩·Codex 검증·Neon 기록과 병렬 실행되며, 광범위 탐색 시 Antigravity 내장 읽기 전용 조사 서브에이전트를 활용해 핵심 요약만 반환합니다. `delegate record --structured`는 `agy --json-schema`로 `record_proposal.schema.json` 출력을 강제해 파싱 실패 재시도와 장황한 출력 토큰을 줄입니다.
+- 문서·기록 초안은 현재 요청된 Claude 구현·자체 검증이 인계된 뒤 한 번 시작하고 Codex 리뷰·검증·오류 수정과 병렬로 진행합니다. 공유 디렉터리 밖에서 먼저 만든 변경 불가능한 요청·선택 소스·완료 로그 사본만 첨부하고 수집 전까지 보존합니다. 활성 기록 턴에는 새 근거를 첨부하지 않으며 미완료 검증을 통과로 기록하지 않습니다. 최종 결과가 초안에 영향을 줄 때만 같은 Neon 세션에서 정정합니다. Claude와 Codex가 각각 실제 수행한 구현·수정·검증을 구분해 기록하고, Codex가 문서 확인·적용·Git·완료를 맡습니다. 기본 경로는 자동 문서 반영이나 export-docs를 실행하지 않습니다.
+- 공급자 턴의 `COMPLETED`/`PASS`는 응답 완료이며 테스트 통과·승인·커밋 성공을 뜻하지 않습니다. [에이전트 자체 기본 검증](../skill/SKILL.md#agent-native-verification)에 따라 Claude와 Codex가 각자 검증 방법을 판단하고, 오류를 고친 담당자가 필요한 테스트도 보완합니다. 별도 회귀 검증 규칙이나 고정 절차·검사 개수·필수 사용 경로·예제 실행은 두지 않습니다. 실제 명령·결과·미확인 범위를 Neon에 전달하고 Codex가 최종 문서와 완료를 판단합니다.
+- 인증·고정 모델·effort·유료 API 차단·프로세스 소유권·할당량·자동 재전송 금지 규칙은 공통으로 유지됩니다.
+
+## 선택적 감사 모드
+
+기존 `task create`와 `claude implement|continue|fix`, `gemini docs|export-docs`, `snapshot`, `review`, `verify`, `decide`, `integrate`는 고정 SHA 검증과 별도 작업 트리가 필요한 경우 사용하는 경로입니다. 이 모드의 Claude 수정 역할·동일 SHA 리뷰·검증·명시적 판정 게이트는 그대로 유지됩니다. 기본 위임의 Codex 직접 수정 흐름과 혼용하지 않습니다.
+
+지원 큐·네이티브 이미지 경로는 감사 모드에 남아 있습니다. 과거 `gemini-fix` 이력은 복구·조회용으로 보존하며 신규 Gemini 코드 작성은 허용하지 않습니다. 자세한 명령은 [감사 모드 참조](../skill/references/audited.md)를 참고합니다.
+
+## 확장 지점
+
+1. **새 공급자 어댑터 추가:** `autodispatch/adapters/<provider>.py`를 구현하고 `adapters/__init__.py`의 `ADAPTERS`에 등록한 뒤 `preflight.py`, `usage.py`, `config.py`를 연결합니다.
+2. **새 프로토콜 스키마 추가:** `autodispatch/schemas/<name>.schema.json`을 추가하고 `schemas.py`의 `SCHEMA_NAMES`에 등록합니다(`installer.py`는 `*.schema.json`을 자동 포함).
+3. **새 CLI 하위 명령 추가:** `autodispatch/cli.py`의 `build_parser()`에 등록한 뒤 `python scripts/sync_readme.py`로 `README.md` 표를 동기화합니다.
+4. **새 지원 기능(Capability) 추가:** `support.py`의 `DEFAULT_CAPABILITIES`와 `TYPE_TO_CAPABILITY`에 등록하며, 미구현 기능은 `UNAVAILABLE` 또는 `UNKNOWN`으로 유지합니다.
+
+자세한 확장 절차는 [개발 가이드](DEVELOPMENT.md)를 참고합니다.

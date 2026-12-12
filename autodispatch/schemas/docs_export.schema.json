@@ -1,0 +1,24 @@
+{
+  "$id": "nexus/1/docs_export",
+  "title": "Documentation files proposed by the language worker; exported only by the controller under the doc allowlist",
+  "type": "object",
+  "required": ["protocol", "kind", "files"],
+  "additionalProperties": false,
+  "properties": {
+    "protocol": {"const": "nexus/1"},
+    "kind": {"const": "docs_export"},
+    "files": {
+      "type": "array",
+      "maxItems": 50,
+      "items": {
+        "type": "object",
+        "required": ["path", "content"],
+        "additionalProperties": false,
+        "properties": {
+          "path": {"type": "string", "minLength": 1, "maxLength": 300},
+          "content": {"type": "string", "maxLength": 400000}
+        }
+      }
+    }
+  }
+}

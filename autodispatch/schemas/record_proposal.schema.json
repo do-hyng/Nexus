@@ -1,0 +1,39 @@
+{
+  "$id": "nexus/1/record_proposal",
+  "title": "Structured prose/documentation proposal for deterministic verified application via nexus apply-record",
+  "type": "object",
+  "required": ["protocol", "kind", "files"],
+  "additionalProperties": false,
+  "properties": {
+    "protocol": {"const": "nexus/1"},
+    "kind": {"const": "record_proposal"},
+    "files": {
+      "type": "array",
+      "maxItems": 50,
+      "items": {
+        "type": "object",
+        "required": ["path"],
+        "additionalProperties": false,
+        "properties": {
+          "path": {"type": "string", "minLength": 1, "maxLength": 300},
+          "base_sha256": {"type": "string", "minLength": 1, "maxLength": 64},
+          "expected_sha256": {"type": "string", "minLength": 1, "maxLength": 64},
+          "content": {"type": "string", "maxLength": 400000},
+          "replacements": {
+            "type": "array",
+            "maxItems": 200,
+            "items": {
+              "type": "object",
+              "required": ["old_text", "new_text"],
+              "additionalProperties": false,
+              "properties": {
+                "old_text": {"type": "string", "minLength": 1, "maxLength": 100000},
+                "new_text": {"type": "string", "maxLength": 100000}
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

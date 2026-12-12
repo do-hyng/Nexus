@@ -1,0 +1,85 @@
+# Changelog
+
+이 파일은 Nexus의 주요 변경 내역을 기록합니다. 형식은 [Keep a Changelog](https://keepachangelog.com/ko/1.1.0/) 원칙을 따릅니다.
+
+## [Unreleased]
+
+### Fixed
+
+- Claude에 긴 명령을 파일별 저장과 실행으로 나누도록 안내하고 작업 폴더 안에 임시 스크립트 경로와 저장 후 확인 명령을 제공합니다. 저장이 거부되면 해당 실행을 건너뛰도록 명시했습니다.
+- 검증 로그가 있는 `delegate record --from-git-diff`에서 구현 변경과 함께 전달하던 불필요한 스타일·테스트 본문을 줄였습니다. 명시한 필터와 읽기 전용 조사의 동작을 유지했습니다.
+- Windows에서 Nexus의 `agy` 사전 검사·사용량 조회·작업 프로세스에만 자동 업데이트 중지 환경 변수를 설정합니다.
+
+- **문서 반영·diff 스냅샷·인덱스 추적 안전성 보강 및 보호 규칙 강화:**
+  - `apply-record`는 상위 경로와 제안 간 충돌을 미리 확인하고 기존 문서 교체를 재시도할 때마다 원본 해시를 검사합니다. 새 파일은 임시 파일 저장과 동기화를 마친 뒤 목적지가 비어 있을 때만 공개합니다. 저장 오류는 `RECORD_IO_ERROR`와 실패 경로, `details.applied_files`로 보고합니다.
+  - `--context-file`로 근거에 첨부된 기존 문서가 이후 이름 변경·삭제된 상태에서 제안이 `base_sha256: "absent"`로 이전 경로 재생성을 시도하면 `TARGET_MODIFIED`로 거부하도록 수정.
+  - `--from-git-diff`는 선택한 파일명을 Git의 리터럴 경로로 지정하고 하위 경로를 별도로 제외합니다. `[id].ts` 같은 이름이 다른 파일과 일치하거나, 파일이 폴더로 바뀔 때 제외한 문서나 보호 파일 내용이 함께 수집되는 문제를 수정했습니다.
+  - 긴 경로 목록은 여러 Git 명령으로 나누고 변경 통계를 합산합니다. 운영체제의 명령 길이 초과 오류는 `GIT_ARGS_TOO_LONG`으로 구분합니다.
+  - `setup.ps1`의 설정 오류 메시지가 설치 경로 길이에 따라 종료 코드 중간에서 줄바꿈되는 현상을 수정했습니다.
+  - `--from-git-diff`의 미추적 파일 처리 시 64 KiB 단위 점진 디코딩으로 바이너리를 크기 제한 검사 전에 먼저 판별해 1 MiB 초과 바이너리가 전체 스냅샷 생성을 `CONTEXT_TOO_LARGE`로 막지 않도록 수정(1 MiB 초과 텍스트 파일은 기존대로 실패 닫힘 유지).
+  - `capture_baseline`과 `check_turn_delta`는 시작 커밋과 달라진 인덱스 항목을 비교해 스테이징 변경을 `INDEX_CHANGED`로 표시합니다. 충돌 단계와 이전 기준선 형식을 지원하며 사용자 인덱스를 수정하지 않습니다.
+  - 보호 파일 패턴(`SECRET_AND_GIT_PATTERNS`, `policy.claude.deny`, `policy.gemini_fix.deny`)에 `credentials.json`, `secrets.json`, `.npmrc`, `.pypirc`를 추가하고, `skill/SKILL.md`에 요청 유형별 라우팅 표·`D:\Works\nexus.cmd` 명시 호출·기존 미커밋 변경 혼재 시 `--diff-path`/`--diff-exclude` 스코프 안내를 추가.
+
+- **Claude CLI 도구 이름 호환:** 명시적으로 허용한 `Agent`가 CLI 초기 응답에서 `Task`로 표시돼 시작이 차단되는 문제를 수정. 두 이름만 동등하게 인정하며, 위임 도구를 허용하지 않은 설정에서는 계속 차단.
+
+- **문서 반영 시 사용자 수정 보존:** `apply-record`가 기존 문서의 원본 해시와 근거 사본을 모두 받지 못하면 덮어쓰기를 거부. 모든 대상 파일을 실제 쓰기 직전에 다시 확인해 검증 도중 생긴 사용자 변경을 보존하고, 파일별 원자적 반영과 여러 파일 전체의 트랜잭션을 구분해 안내.
+
+### Changed
+
+- Claude Code가 검색 보조 모델을 선택합니다. Nexus가 호출과 사용량을 대조해 `web_search`에 기록하며 코딩·하위 에이전트·페이지 읽기는 Opus 5.5를 유지합니다.
+- 작업 대기 이유와 제공자별 동시 실행 한도를 표시합니다. 검증 로그 판별을 보완하고 테스트별 설명에 필요한 파일을 빠뜨리지 않도록 했습니다.
+- 사용자별 런처 경로와 설치·이용 조건을 안내합니다. 배포 전 개인 이메일·인증정보와 비공개 이력을 확인하는 로컬 Git 훅을 추가했습니다.
+- **실패 경로 검증 품질 강화 및 diff 스냅샷·프롬프트·영수증 효율화:**
+  - `delegate record|research --from-git-diff`에 `--diff-exclude`, `--diff-path`, `--diff-stat-only` 옵션을 추가해 `Status`/`Diff Stat`/제외 목록은 유지하면서 문서 작성에 불필요한 대용량 CSS·테스트 본문을 생략 가능하게 함.
+  - `SKILL.md`를 기본 흐름에 대해 자급자족하도록 핵심 명령·`--from-git-diff`/`apply-record` 규칙·호스트 대기·PowerShell UTF-8 단회 읽기·충돌 없는 검증 병렬화·`delegate code ∥ research` 동시 핸들 패턴을 압축 정리해 `references/commands.md` 중복 로드를 줄이고, 고정 체크리스트 없이도 Claude(모든 상태 변경 호출부의 실패·롤백 일관성 및 작업 폴더 내 임시 검증 아티팩트 저장)와 Codex(단순 `try/catch` 눈검토 대신 핵심 실패 경로·오류 주입 검증 집중)의 네이티브 품질 기준을 강화.
+  - `delegate record --structured` 실행 시 Neon 턴 안내에서 충돌하는 마크다운 코드펜스 지시를 제거하고, 진행 출력의 작업 폴더 절대경로 접두 제거·합류 턴 영수증 간소화·Claude CLI `command_lifecycle` 이벤트 정상 인식을 반영.
+- **Claude 네이티브 코딩 능력 확장, Google `agy` 병렬 조사·스키마 강제 및 토큰 효율화:** 기본 `delegate code`의 `claude.delegate_tools`에 `Agent`, `WebSearch`, `WebFetch`를 추가하고 Claude 워커 프로세스에 `CLAUDE_CODE_SUBAGENT_MODEL`을 승인 모델로 고정. `claude.delegate_mcp_servers`(기본 `{}`)로 엄격한 MCP 구성을 유지한 채 명시 허용한 MCP 서버만 노출. `delegate research`(읽기 전용 `gemini-research` 병렬 조사, `max_busy_per_provider.agy = 2`, 광범위 탐색 시 Antigravity 내장 읽기 전용 조사 활용)와 `delegate record --structured`(`agy --json-schema` + `record_proposal.schema.json`) 추가. `delegate record --from-git-diff`로 diff·신규 텍스트 파일 고정 스냅샷을 자동 생성하고, `nexus apply-record --turn <TURN> [--apply]`로 `policy.gemini_docs`·원본 SHA-256·`old_text` 유일/비중첩 매칭을 검증한 원자적 문서 반영 추가. 기본 문서 흐름을 Codex 검증 확정 후 Neon 1회 호출로 정리하고 `SKILL.md`·`commands.md`·역할 시스템 프롬프트·결과 안내의 중복을 축소.
+- **에이전트 자체 검증:** 기본 `delegate code`에서 Claude가 구현 후 자신의 기본 검증·오류 수정을 수행한 뒤 Codex의 기본 리뷰·검증으로 전달. 별도 회귀 검증 지침 대신 오류를 고친 담당자가 필요한 테스트도 보완하는 공통 기준을 적용. 기본 위임 전용 명령 도구를 허용하며 선택적 감사 모드의 셸 제한은 유지.
+
+
+- **Claude 작업 중 추가 입력:** 같은 `delegate code --session` 명령으로 진행 중인 Claude 프로세스에 요청을 전달. 도구 호출 뒤 같은 공급자 응답에 합쳐지거나 다음 턴에서 처리되며, 각 명령은 해당 입력까지 처리한 결과를 기다림. 수신 확인과 결과의 요청 UUID를 구분해 추가 요청 누락·조기 완료를 방지하고, 여러 요청이 공유한 응답의 사용량은 한 번만 집계. 최초·추가 요청 결과를 모두 확인한 후 Codex 검토와 Neon 초안을 시작.
+- **기본 역할과 병렬 기록 변경:** 같은 원문으로 Neon의 요구사항·완료 기준 정리와 Codex의 코드·환경 조사 및 임시 구현안 준비를 병행. Neon의 범위 확대와 Codex의 요구사항 재작성을 피하고, 결과를 원문·임시안과 대조해 최종 지시를 확정한 뒤 Claude를 시작. `record --project ... --context-only`로 받은 세션에서 `code --session ...`에 원문·검토한 Neon 정리본을 그대로 포함한 메시지와 기술 지시를 전달하며 임의 결과 경로의 읽기 권한을 가정하지 않음. Claude는 초기 코드·테스트를 작성하고 인계 뒤 전체 변경 리뷰·테스트·직접 수정·추가 요청·Git은 Codex가 담당. 수정을 Claude에게 재인계하지 않음. 같은 Neon 세션·읽기 모드는 고정된 근거로 Codex 검증·수정과 문서 초안을 병행하고, 미완료 검증을 표시하며 실제 달라진 사실·새 결과가 있을 때만 최종 정합을 한 번 요청. 실행 배치는 Codex와 호스트 도구의 책임이며 CLI가 Codex 작업을 자동 예약하지 않음.
+- **워커 작업량 지침:** Claude의 초기 작성은 요청한 기능과 의미 있는 테스트에 집중하고, 선택 기능·추상화·동등 테스트의 불필요한 확대를 피함. Neon은 전달된 요청·근거로 요청한 분량의 문서를 작성하며, `--context-only`에서 부족한 사실은 변경 중인 소스를 읽는 대신 미확인으로 남김.
+- **기본 위임의 응답·문맥 출력 축소:** `delegate` 기본 결과에서 응답 미리보기를 제거하고 전체 `result_text_path`와 공급자 근거 `evidence_path`를 반환. `--include-response`는 최대 4,000자와 잘림 정보를 명시하는 선택 옵션. `record` 전용 반복 `--context-file`로 선택한 UTF-8 근거를 공유 읽기 전용 디렉터리에 복사해 Neon이 직접 읽도록 전달.
+- **검토·기록 인계 지침 보완:** 작성 완료 후 이번 변경 전체·새 파일·테스트와 관련 기존 코드를 검토하고, 후속 수정은 변경·영향 중심으로 확인. 검증 범위는 유지하며 전체 로그를 보관하고 간결한 결과만 문맥에 출력. Codex의 인계용 문서 초안·로그 재작성과 미리보기 후 원문 중복 읽기를 피하고, 기존 소프트웨어 대기와 호스트 실행 핸들을 사용. 상세 진행은 stderr로 유지하며 호스트의 대기 동작을 바꾸거나 캐시 적중·모델 무호출을 보장하지 않음.
+- **중단·오류 처리 수정:** 컨트롤러 비정상 종료 중인 턴을 `OUTCOME_UNKNOWN`으로 보존하고, 전송 전 검사 오류는 `FAIL_DISPATCH`로 종료해 무한 대기를 방지. 명시적 사용자 취소와 오류 종료를 구분하며, 권한 거부·변경 검사 실패를 정상 성공으로 반환하지 않음.
+- **기본 위임 경로 단순화:** `delegate code|record`로 현재 작업 폴더에서 작성자를 위임하고, Codex의 일반 리뷰·직접 테스트·Git 흐름을 유지. 내부 완료 대기, 역할 세션 재사용, 기존 변경 baseline과 workspace 작성자 충돌 검사를 추가. 기록 요청은 묶어서 전달하며 기존 고정 SHA/worktree 절차는 선택적 감사 모드로 보존. `$nexus` 명시 호출 정책 유지. 아래 이전 개편의 역할·snapshot/review/verify 게이트는 감사 모드에 해당.
+
+- **감사 모드의 역할 분담 및 라우팅 개편:** Codex를 유일한 가시 오케스트레이터·계획·로컬 정밀 SHA 코드 리뷰·테스트/도구/Git 실행·최종 결정 주체로, Claude(`claude-opus-5-5` / `high` 고정)를 전체 코드·테스트·수정 담당으로, Gemini(`gemini-4-neon-xhigh` / `xhigh` 기본)를 전체 산문·요구사항·기록·문서·조사·네이티브 이미지 생성 담당으로 재정의.
+- **Claude 수정 경로 및 은퇴 경로 차단:** 첫 스냅샷 전 `claude implement`/`continue`, `decide --decision fix` 이후 동일 작업·동일 세션에서 `claude fix --task <ID> --sha <SHA> --message-file <FILE>` 지원(직렬 쓰기). 신규 `gemini review`·`gemini fix`는 제출과 컨트롤러 디스패치 모두에서 `ROLE_ROUTING_POLICY`로 거부하며, 과거 이력 행은 조회·직렬 쓰기 방어·`OUTCOME_UNKNOWN` 복구를 위해 보존.
+- **Codex 로컬 코드 리뷰 및 합격 게이트 강화:** `nexus review prepare --task <ID> --sha <SHA>`(깨끗한 읽기 전용 체크아웃 반환)와 `nexus review record --task <ID> --sha <SHA> --result-file <FILE>`(`review_result` 검증, 의미 있는 `summary` 20자 이상, 중대한 지적 포함 `pass` 거부, 체크아웃 무결성 확인, `reviewer='codex'` 출처 기록) 추가. `decide --decision accept` 및 `integrate`는 동일 `<SHA>`의 신선한 Codex `PASS`와 통과 검증을 요구하며 과거 Gemini 리뷰·`waive_review`·`dispute_review`·수정 전 오래된 검증은 정상 게이트로 인정하지 않음.
+- **병행 산문 초안, 안전한 문서 반영 및 읽기 전용 완료:** `gemini docs`가 `QUEUED`/`RUNNING` 중에도 별도 읽기 전용 `prose` 체크아웃(`checkouts/<task_id>/prose`)에서 Claude 코딩과 병행해 제안을 스테이징할 수 있으며, 쓰기 정산 후 `gemini export-docs`(`docs_apply`)가 허용 경로·충돌(`DOCS_CONFLICT`)·오래된 기준(`DOCS_STALE_SOURCE`) 가드를 거쳐 반영. 완료된 읽기 전용 산문 작업 전용 `decide --decision complete` 추가.
+- **네이티브 이미지 지원 경로 및 차단 가드 완성:** 기존 `gemini-research` 세션에서 네이티브 `image-generator`만 사용하는 `nexus gemini image --support <ID> --message-file <FILE> [--task <ID>]` 지원(실제 아티팩트 경로 반환 후 `ROUTED` 유지, 권한 거부 차단, Codex 검수·공유 스테이징 복사·`support fulfill` 필수, 모델 텍스트 자동 완료 및 SDK/API/스크립트 폴백 금지, 기본 capability `UNKNOWN`/공급자 `agy` 및 명시적 재선언 시 레거시 provider 교정). 미해결 차단 지원 요청(`BLOCKED` 포함) 시 `decide complete`·`decide accept` 차단(명시적 사유 기록 `support cancel`만 허용) 및 이미지 전용 `decide complete` 지원.
+- **네이티브 스킬 지원·효율 보완·비교 기록 갱신:** `agy` 호출에서 스킬을 비활성화하는 `--disable-slash-commands` 제거 및 기존 알려진 네이티브 전역 스킬 루트 읽기 전용 허용(정확한 `--add-dir`, 셸·MCP·쓰기·비밀정보 확장 없음, 동일 고정 Neon XHigh/권한 유지). 동등한 `preflight` 갱신 시 동일 워커 PID·세션 유지 및 무관한 Gemini 문서 정책·타 프로파일 변경 시 Claude 워커 비무효화 반영(제품 타임아웃 Claude 5400s / `agy` 3600s 유지; PR #4 병합·CI 통과 완료). 동결 벤치마크(`benchmarks/inventory-reservation/`), 완료된 쌍대 비교 보고서(`docs/COMPARISON_2026-12-09.md`) 및 관련 문서 갱신(역사적 `docs/PERFORMANCE_REVIEW.md`, `0.1.0-baseline` 기록, 불변 `inputs/design-v2.md` 유지).
+
+### Verified & Known Limits
+
+- **이전 기본 위임 흐름의 중간 난도 비교:** Task Board API의 응답·문맥 출력 최적화 전 쌍은 Codex 단독 `503.061초` / Nexus `1027.064초`, 최적화 후 새 쌍은 `525.454초` / `1041.215초`. 각 비교의 양측 최종 독립 검사는 모두 **38/38 통과**이며 초기 독립 평가 포함·최종 평가 제외. 두 쌍 모두 Claude가 수정까지 맡고 Neon은 마지막에 기록한 이전 흐름의 측정으로, 현재 Codex 직접 수정·병렬 기록 흐름의 실제 성능은 미측정. 비용·품질 우위를 뜻하지 않으며 오프라인 검증과 CI 결과는 PR에 기록.
+- **PR #4 오프라인 전체 검증 기록:** `pytest` 총 90건 중 89건 통과·예정된 환경 사유(`pwsh`) 1건 생략·실패 0건(104.77초), `compileall`, `run.py skill validate`, 공식 `quick_validate`, `sync_readme.py --check`, `check_repository.py`, `git diff --check` 모두 통과, 설치본과 소스 바이트 일치 확인.
+- **라이브 기능 검증 완료:** 격리 프로젝트 네이티브 Gemini 스킬 프로브 34.108초 PASS(참조 파일 읽기 증거 확인·`DONE`·컨트롤러 정상 종료), Nexus `gemini image` 라이브 경로 57.738초 PASS(이전 단독 프로브 47.981초와 별도; 1024×1024 JPEG 네이티브 호출·디코딩·시각 확인·SHA-256 검증·`support fulfill`·이미지 전용 `decide complete` -> `DONE`; 실제 픽셀 생성 모델은 미확인).
+- **PR #4 감사 모드의 완료된 쌍대 비교 및 미실행 항목:** `benchmarks/inventory-reservation` 동결 54테스트 쌍대 비교 완료 — 양측 모두 **54/54 통과**, Codex 단독 `623.731초` 대 Nexus `977.477초`(`+353.746초` / `+56.715%` / `1.567배`), 보고 출력 토큰 합계 `25,236` 대 `109,853`(`~4.353배`, 공급자별 단위·추론 포함·요금 아님; 이전 할당량 중단 실행 `104.772초`는 별도 분리, `docs/COMPARISON_2026-12-09.md`). 별개의 실제 Claude `--live` A/B/C 마이크로벤치마크는 미실행이다.
+
+## [0.1.0-baseline] - 역사적 초기 구현 기록 (이전 역할 분담)
+
+> 아래 항목은 역할 분담 개편 이전의 초기 구현 기준선을 보존한 역사적 기록이며, 현재 운영 지침이 아닙니다.
+
+### Added
+
+- **오케스트레이션 런타임 (`autodispatch/`, `run.py`, `nexus.cmd`):**
+  - 단일 가시 Codex 터미널과 숨겨진 지속 실행 워커(`claude`, `agy`)를 연결하는 JSON CLI 및 백그라운드 컨트롤러(`SQLite WAL`, 단일 소유권 lease + fencing epoch, Windows Job Object 프로세스 트리 관리).
+  - 역할 분리 라우팅 정책: Claude(`claude-opus-5-5` / `high` 고정) 초기 구현(`implement`, `continue`), Gemini(`gemini-4-neon-xhigh` / `xhigh` 기본, `hydrogen-test` 명시 opt-in) 정리·문서·조사(`organize`, `docs`, `research`)·독립 리뷰(`review`)·초안 이후 수정(`gemini fix`, 역할 `gemini-fix`, 자가 승인 금지).
+  - 메타데이터 기반 `preflight`(구독 인증·필수 플래그·정확한 `agy models` slug·유료 API 환경변수 차단), 조기 Git Worktree 및 고정 스냅샷 SHA 검증(`snapshot`, `verify`, `decide`, `integrate`), 비동기 지원 큐 및 워커 MCP 서버(`request_support`, `get_support_result`, `report_progress`, `submit_result`), 명시적 로컬 분석 캐시(`cache`), `OUTCOME_UNKNOWN` 명시적 복구(`recover`, `reconcile`), 오프라인 A/B/C·복구·지원 벤치마크(`autodispatch/benchmark.py`, 비라이브 `--claude-exe` 거부, 라이브 `recovery`/`support` `UNSUPPORTED`).
+- **스킬 패키지 및 안전 설치 수명주기 (`skill/`, `install.ps1`, `uninstall.ps1`, `autodispatch/installer.py`, `autodispatch/skillcheck.py`):**
+  - 명시적 `$nexus` 호출 스킬(`allow_implicit_invocation: false`), 명령·복구 참조 문서, stdlib 전용 스킬 패키지 검증기.
+  - 허용 목록 기반 설치·업데이트·제거, 최초 설치 기준선 외부 백업 및 업데이트 시 보존, 트랜잭션 롤백, 충돌·심볼릭 링크 차단.
+- **저장소 자동화·CI·문서:**
+  - `scripts/setup.ps1`(사전 점검, 비-PATH 표준 CLI 경로의 Nexus 전용 `config.json` 계획/반영, README 명령 표 동기화, `install.ps1` 위임, 명시적 개발 의존성 설치).
+  - `scripts/sync_readme.py`, `scripts/check_repository.py`, `scripts/run_tests.py`, `scripts/configure-github.ps1`.
+  - `.github/workflows/ci.yml`(읽기 전용 토큰, Windows 러너, 컴파일·스킬 검증·README/저장소 검사·pytest·격리 설치 수명주기·최종 `check` 게이트) 및 `.github/pull_request_template.md`.
+  - 한국어 `README.md`, `CONTRIBUTING.md`, `AGENTS.md`, `config.example.json`, `requirements-dev.txt`, `docs/ARCHITECTURE.md`, `docs/DEVELOPMENT.md`, `docs/TROUBLESHOOTING.md`, `docs/README_RULES.md`, `docs/README_TEMPLATE.md`, `docs/PERFORMANCE_REVIEW.md`, 갱신된 `docs/REQUIREMENTS.md`.
+
+### Pending / Known Limitations
+
+- 실제 Claude `--live` A/B/C 벤치마크 및 정상 운영 비교 효과는 Claude 할당량 소진으로 실행되지 않아 미측정 상태이며(자동 라이브 실행을 전제하지 않음), 라이브 `recovery`/`support` 벤치마크는 `UNSUPPORTED`입니다.
+- GitHub Actions CI(`check`)의 원격 첫 실행 결과는 초기 PR 생성 후 기록할 예정입니다.
+- 초기 비공개 저장소 운영 당시 GitHub 플랜에서는 서버 측 브랜치 보호 API가 `HTTP 403`으로 제한되어 있었으며, PR에서 `check` 통과를 직접 확인하고 `Squash and merge`로 병합했습니다(과거 비공개 운영 기록).

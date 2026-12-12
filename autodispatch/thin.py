@@ -1,0 +1,590 @@
+"""Thin default delegation: `nexus delegate code|record`.
+
+The normal Codex flow with author substitution only.  Claude authors product code
+and tests, and performs its own verification, directly in the current project workspace (no task worktree, snapshot,
+review JSON, verification registry, acceptance, integration or commit); Gemini
+writes prose/records text once from caller-supplied verified facts and returns it
+for Codex to apply after review.  Everything reuses the existing Store, controller,
+PersistentWorker, adapters, session resume and preflight; a thin "session" is a
+task row with mode='thin' whose worktree is the project root itself.
+
+A provider completion may include that provider's checks; it is not Codex review
+or acceptance. Codex retains final completion judgment.
+"""
+from __future__ import annotations
+
+import json
+import os
+import time
+from pathlib import Path
+
+from . import gitops, preflight
+from .policy import check_paths, normcase_collisions, protected_ignored
+from .procutil import process_identity, same_process_alive
+from .store import TERMINAL_TURN
+from .tasks import (CODE_WRITER_ROLES, KIND_STATES, ROLES, Ctx, activate, is_thin, project_id_for, queue_command,
+                    queued_wait_reason, shared_changes, unreconciled_unknown, workspace_key,
+                    workspace_writer_conflict, writer_policy)
+from .util import AutoDispatchError, atomic_write_text, clip, new_id, new_uuid, now, read_json, sha256_text
+
+ROLE_FOR = {"code": "claude", "record": "gemini", "research": "gemini-research"}
+EVIDENCE_KINDS = ("record", "research")
+RESPONSE_CHARS = 4000
+PROGRESS_EVERY_S = 60.0
+MAX_CONTROLLER_RESTARTS = 2
+
+
+# ------------------------------------------------------------- waiter liveness
+def turn_context(turn: dict | None) -> dict:
+    try:
+        obj = json.loads((turn or {}).get("context_json") or "{}")
+    except (TypeError, ValueError):
+        return {}
+    return obj if isinstance(obj, dict) else {}
+
+
+def waiter_alive(context: dict) -> bool | None:
+    """True/False for the recorded `nexus delegate` process; None when none was recorded."""
+    w = context.get("waiter")
+    if not isinstance(w, dict) or not w.get("pid"):
+        return None
+    if w.get("released") or not w.get("identity"):
+        return False
+    try:
+        if not same_process_alive(int(w["pid"]), w["identity"]):
+            return False
+        caller = context.get("caller")
+        return (same_process_alive(int(caller["pid"]), caller["identity"])
+                if isinstance(caller, dict) else True)
+    except (TypeError, ValueError, KeyError):
+        return False
+
+
+# ------------------------------------------------- dirty-workspace attribution
+def _head(root: str) -> str | None:
+    return gitops.git(["rev-parse", "-q", "--verify", "HEAD"], root, check=False).strip() or None
+
+
+def capture_baseline(root: str, deny: list[str]) -> dict:
+    """Pre-turn state of the user's workspace: content ids of every already-dirty path
+    (tracked and untracked), staged index entries, protected ignored files, plus HEAD."""
+    changed = gitops.changed_paths(root)
+    prot = sorted({v["path"] for v in protected_ignored(gitops.ignored_new_files(root), deny)})
+    head = _head(root)
+    return {
+        "head": head,
+        "dirty": gitops.blob_hashes(root, changed),
+        "index_base": head,
+        "index": gitops.index_entries(root, head),
+        "protected_ignored": gitops.blob_hashes(root, prot),
+    }
+
+
+def turn_delta(root: str, baseline: dict, deny: list[str]) -> dict:
+    """Paths this turn changed relative to its baseline (pre-existing dirt is not attributed)."""
+    base = baseline.get("dirty") or {}
+    now_changed = set(gitops.changed_paths(root))
+    cur = gitops.blob_hashes(root, sorted(now_changed | set(base)))
+    changed = sorted(p for p, digest in cur.items()
+                     if p not in base or p not in now_changed or digest != base[p])
+    staged_changed: list[str] = []
+    if "index" in baseline:
+        idx_base = baseline.get("index") or {}
+        idx_now = gitops.index_entries(root, baseline.get("index_base"))
+        staged_changed = sorted(
+            p for p in (set(idx_base) | set(idx_now))
+            if idx_base.get(p) != idx_now.get(p)
+        )
+    pbase = baseline.get("protected_ignored") or {}
+    prot_now = {v["path"] for v in protected_ignored(gitops.ignored_new_files(root), deny)}
+    pcur = gitops.blob_hashes(root, sorted(prot_now | set(pbase)))
+    protected = [{"path": p, "reason": "DENIED_IGNORED_PATH"} for p, digest in sorted(pcur.items())
+                 if p not in pbase or digest != pbase[p]]
+    return {"changed": changed, "staged_changed": staged_changed, "protected": protected, "head": _head(root)}
+
+
+def check_turn_delta(ctx: Ctx, t: dict, baseline: dict | None, role: str) -> dict:
+    root = t["worktree"]
+    pol = writer_policy(ctx.cfg, role)
+    d = turn_delta(root, baseline or {}, pol["deny"])
+    all_changed = sorted(set(d["changed"]) | set(d["staged_changed"]))
+    rep = check_paths(root, all_changed, pol["allow"], pol["deny"])
+    violations = list(rep["violations"]) + d["protected"]
+    for p in d["staged_changed"]:
+        violations.append({"path": p, "reason": "INDEX_CHANGED"})
+    if baseline is None:
+        violations.append({"path": "", "reason": "NO_BASELINE (every dirty path is attributed to this turn)"})
+    elif baseline.get("head") != d["head"]:
+        violations.append({"path": ".git/HEAD", "reason": f"HEAD_MOVED ({(baseline.get('head') or '')[:12]} -> "
+                                                          f"{(d['head'] or '')[:12]})"})
+    shared = shared_changes(ctx, t["task_id"])
+    collisions = normcase_collisions(all_changed)
+    return {"ok": not violations and not shared and not collisions, "changed": all_changed,
+            "staged_changed": d["staged_changed"],
+            "violations": violations, "shared_dir_changes": shared, "review_checkout_changes": [],
+            "case_collisions": collisions}
+
+
+# ------------------------------------------------------------ session + turns
+def create_session(ctx: Ctx, project: str, first_message: str, title: str | None = None) -> dict:
+    root = gitops.repo_root(project)
+    pid = project_id_for(root)
+    proj = ctx.store.q1("SELECT * FROM projects WHERE project_id=?", (pid,))
+    if proj is None:
+        activate(ctx, root, None)
+        proj = ctx.store.q1("SELECT * FROM projects WHERE project_id=?", (pid,))
+    elif not proj["active"]:
+        raise AutoDispatchError("NOT_ACTIVE", f"Nexus was deactivated for {root}; run `nexus activate --project "
+                                f"{root}` to use it again")
+    prof = ctx.cfg.profile(proj["profile"])
+    task_id = new_id("t")
+    shared = ctx.task_dir(task_id) / "shared"
+    shared.mkdir(parents=True, exist_ok=True)
+    raw_path = shared / "request.raw.txt"
+    atomic_write_text(raw_path, first_message)
+    with ctx.store.tx():
+        ctx.store.insert("tasks", {
+            "task_id": task_id, "project_id": pid, "parent_id": None, "title": title, "status": "QUEUED",
+            "profile": prof["name"], "request_hash": sha256_text(first_message), "raw_request_path": str(raw_path),
+            "base_sha": _head(root) or "", "base_ref": gitops.current_ref(root), "branch": "",
+            "worktree": root, "shared_dir": str(shared), "dirty_policy": "preserve", "dirty_fingerprint": None,
+            "attributed_fingerprint": None, "max_rounds": int(ctx.cfg.get("tasks.max_rounds", 3)),
+            "created_at": now(), "updated_at": now(), "mode": "thin"})
+        ctx.store.notice(task_id, "task_created", mode="thin", worktree=root, profile=prof["name"])
+    return ctx.store.task(task_id)
+
+
+def validate_record_mode(ctx: Ctx, task: dict, context_only: bool, *, role: str = "gemini",
+                         exclude_turn_id: str | None = None) -> None:
+    """A Gemini conversation keeps its original read scope, including queued turns."""
+    from .record_context import reader_directory
+    rname = "research-reader" if role == "gemini-research" else "record-reader"
+    kind = "research" if role == "gemini-research" else "record"
+    reader = reader_directory(ctx, task, name=rname) if context_only else str(ctx.task_dir(task["task_id"]) / rname)
+    session = ctx.store.q1("SELECT cwd FROM sessions WHERE task_id=? AND role=?", (task["task_id"], role))
+    if session:
+        established = workspace_key(session["cwd"]) == workspace_key(reader)
+        if established != context_only:
+            raise AutoDispatchError("RECORD_CONTEXT_MODE", "this Gemini session has a different read scope; "
+                                    "continue with its original --context-only setting or start a new session")
+    previous = ctx.store.q("SELECT turn_id,context_json FROM turns WHERE task_id=? AND role=? "
+                           "AND kind=? AND (status IN ('QUEUED','SENT') OR sent_at IS NOT NULL)",
+                           (task["task_id"], role, kind))
+    for turn in previous:
+        if turn["turn_id"] != exclude_turn_id and (turn_context(turn).get("record_context_only") is True) != context_only:
+            raise AutoDispatchError("RECORD_CONTEXT_MODE", "a pending or delivered turn has a different read scope; "
+                                    "do not change scope within this Gemini conversation")
+
+
+def submit(ctx: Ctx, task_id: str, kind: str, message: str, *, waiter_pid: int | None = None,
+           parent: tuple[int, str] | None = None, context_sources: list[dict] | None = None,
+           context_only: bool = False, structured: bool = False) -> str:
+    """Queue one thin turn with its waiting process recorded; returns the turn id."""
+    if kind not in ROLE_FOR:
+        raise AutoDispatchError("BAD_KIND", f"delegate kind must be one of {sorted(ROLE_FOR)}")
+    role = ROLE_FOR[kind]
+    if not message.strip():
+        raise AutoDispatchError("EMPTY_MESSAGE", "the message is empty")
+    if context_sources and kind not in EVIDENCE_KINDS:
+        raise AutoDispatchError("BAD_CONTEXT_KIND", "context files are only supported for delegate record/research")
+    if context_only and kind not in EVIDENCE_KINDS:
+        raise AutoDispatchError("BAD_CONTEXT_KIND", "--context-only is only supported for delegate record/research")
+    if structured and kind != "record":
+        raise AutoDispatchError("BAD_CONTEXT_KIND", "--structured is only supported for delegate record")
+    if context_only and not context_sources:
+        raise AutoDispatchError("CONTEXT_REQUIRED",
+                                "--context-only requires at least one --context-file or --from-git-diff")
+    pid = waiter_pid or os.getpid()
+    waiter = {"pid": pid, "identity": process_identity(pid)}
+    context = {"waiter": waiter}
+    if kind in EVIDENCE_KINDS:
+        context["record_context_only"] = bool(context_only)
+    if kind == "record":
+        context["record_structured"] = bool(structured)
+    if parent:
+        context["caller"] = {"pid": parent[0], "identity": parent[1]}
+    if waiter_alive(context) is not True:
+        raise AutoDispatchError("OWNER_INVALID", "delegate needs a live waiting process and caller")
+    with ctx.store.tx():
+        t = ctx.store.task(task_id)
+        if not is_thin(t):
+            raise AutoDispatchError("NOT_THIN_SESSION", f"{task_id} is an audited task; use the audited commands "
+                                    "(`nexus claude|gemini ... --task`) for it", task_id=task_id)
+        proj = ctx.store.q1("SELECT active FROM projects WHERE project_id=?", (t["project_id"],))
+        if not proj or not proj["active"]:
+            raise AutoDispatchError("NOT_ACTIVE", f"Nexus is not active for {t['worktree']}")
+        if t["status"] not in KIND_STATES[kind]:
+            raise AutoDispatchError("BAD_TASK_STATE", f"thin session {task_id} is {t['status']}" + (
+                f"; `nexus resume --task {task_id}` first" if t["status"] == "PAUSED" else
+                f"; see `nexus recover --task {task_id}`"), status=t["status"])
+        active = ctx.store.q1("SELECT * FROM turns WHERE task_id=? AND role=? AND status IN "
+                              "('QUEUED','SENT') ORDER BY submitted_at, turn_id", (task_id, role))
+        append_to = None
+        if kind == "code" and active and active["kind"] == "code":
+            append_to = turn_context(active).get("joined_to") or active["turn_id"]
+            context["append_to"] = append_to
+        if role in CODE_WRITER_ROLES:
+            c = workspace_writer_conflict(ctx.store, t)
+            same_writer = (append_to and c and c["conflict"] == "WRITER_IN_FLIGHT"
+                           and c["task_id"] == task_id and c["role"] == "claude"
+                           and c.get("state") != "STOPPING")
+            if c and not same_writer:
+                hint = (f"; inspect the workspace and run `nexus reconcile --turn {c['turn_id']} --as "
+                        "completed|failed|abandoned --note <why>`" if c["conflict"] == "OUTCOME_UNKNOWN_PENDING"
+                        else "; wait for it to finish")
+                identity = c.get("turn_id") or c.get("worker_id")
+                raise AutoDispatchError(c["conflict"], f"workspace {t['worktree']} already has {c['role']} "
+                                        f"{identity} (task {c['task_id']}, {c.get('state') or c.get('status')})"
+                                        + hint, task_id=c["task_id"], conflict=c)
+        else:
+            unk = unreconciled_unknown(ctx.store, task_id, role)
+            if unk:
+                raise AutoDispatchError("OUTCOME_UNKNOWN_PENDING", f"{role} turn {unk['turn_id']} has an unknown "
+                                        "outcome; reconcile it first", turn_id=unk["turn_id"])
+        if active and not append_to:
+            raise AutoDispatchError("TURN_IN_FLIGHT", f"{role} turn {active['turn_id']} is {active['status']}",
+                                    turn_id=active["turn_id"])
+        if kind in EVIDENCE_KINDS:
+            validate_record_mode(ctx, t, context_only, role=role)
+        if context_sources:
+            # Snapshot writes affect the task's shared baseline. Fence them with
+            # submission so no running author sees caller-added evidence as its
+            # own shared-directory mutation, including worker shutdown windows.
+            for writer_role in CODE_WRITER_ROLES:
+                unknown = unreconciled_unknown(ctx.store, task_id, writer_role)
+                if unknown:
+                    raise AutoDispatchError("OUTCOME_UNKNOWN_PENDING", "reconcile this session's unknown writer "
+                                            "outcome before attaching record evidence", turn_id=unknown["turn_id"])
+            pending = ctx.store.q1("SELECT turn_id FROM turns WHERE task_id=? AND status IN ('QUEUED','SENT')",
+                                   (task_id,))
+            worker = ctx.store.q1("SELECT worker_id FROM workers WHERE task_id=? AND state IN ('BUSY','STOPPING')",
+                                  (task_id,))
+            if pending or worker:
+                raise AutoDispatchError("CONTEXT_IN_FLIGHT", "wait for this session's active turns and workers "
+                                        "to settle before attaching record evidence", task_id=task_id)
+            from .record_context import stage_sources
+            message += stage_sources(ctx, t, context_sources)
+        turn_id = new_id("u")
+        msg_path = ctx.task_dir(task_id) / "turns" / f"{turn_id}.message.txt"
+        atomic_write_text(msg_path, message)
+        ctx.store.insert("turns", {
+            "turn_id": turn_id, "task_id": task_id, "role": role, "kind": kind, "idempotency_key": turn_id,
+            "request_hash": sha256_text(message), "input_delta_hash": sha256_text(message),
+            "message_path": str(msg_path), "msg_uuid": new_uuid(), "snapshot_sha": None, "support_id": None,
+            "status": "QUEUED", "submitted_at": now(), "context_json": json.dumps(context)})
+        queue_command(ctx.store, "turn", task_id, {}, turn_id)
+        if t["status"] == "QUEUED":
+            ctx.store.set_task_status(task_id, "RUNNING")
+        ctx.store.notice(task_id, "turn_queued", turn_id, role=role, turn_kind=kind, mode="thin",
+                         append_to=append_to)
+    return turn_id
+
+
+def ensure_preflight(ctx: Ctx, provider: str, profile: str | None, progress=None) -> None:
+    """Metadata-only preflight of the one provider needed, only when no valid evidence exists."""
+    reason = preflight.require_ok(ctx.store, ctx.cfg, provider, profile, live_check=False)
+    if reason is None:
+        return
+    _say(progress, f"{provider} preflight needed ({clip(reason, 160)}); running metadata-only checks")
+    preflight.run_preflight(ctx.store, ctx.cfg, [provider], profile)
+    reason = preflight.require_ok(ctx.store, ctx.cfg, provider, profile, live_check=False)
+    if reason:
+        raise AutoDispatchError("PREFLIGHT", reason, provider=provider)
+
+
+# --------------------------------------------------------------------- waiting
+def _say(progress, text: str) -> None:
+    if progress is None:
+        return
+    try:
+        progress.write(f"nexus: {text}\n")
+        progress.flush()
+    except (OSError, ValueError):
+        pass
+
+
+def _parent() -> tuple[int, str] | None:
+    ppid = os.getppid()
+    ident = process_identity(ppid) if ppid and ppid > 1 else None
+    return (ppid, ident) if ident else None
+
+
+def _compact_activity(activity: str | None, workspace: str | None) -> str:
+    if not activity:
+        return ""
+    text = activity
+    if workspace:
+        ws_norm = os.path.normpath(workspace)
+        for prefix in (ws_norm + os.sep, ws_norm.replace("\\", "/") + "/"):
+            if prefix and len(prefix) > 1:
+                # Case-insensitive replacement on Windows; exact otherwise.
+                if os.name == "nt":
+                    low_t, low_p = text.lower(), prefix.lower()
+                    idx = low_t.find(low_p)
+                    if idx >= 0:
+                        text = text[:idx] + text[idx + len(prefix):]
+                        break
+                elif prefix in text:
+                    text = text.replace(prefix, "", 1)
+                    break
+    return clip(text, 90)
+
+
+def wait_turn(ctx: Ctx, turn_id: str, *, progress=None, poll: float = 0.5,
+              parent: tuple[int, str] | None = None, workspace: str | None = None) -> dict:
+    """Software wait until the turn is terminal, watching the controller and the caller.
+
+    The per-turn waiter/caller identity is separate from the audited global owner.
+    Caller loss abandons only this turn, never refreshes another session's heartbeat,
+    and the controller preserves an interrupted turn as OUTCOME_UNKNOWN."""
+    from .controller import controller_status, ensure_controller
+    store = ctx.store
+    started = time.monotonic()
+    last_status, last_reason, last_line, restarts = None, None, 0.0, 0
+    while True:
+        turn = store.q1("SELECT status, worker_id FROM turns WHERE turn_id=?", (turn_id,))
+        if turn is None:
+            raise AutoDispatchError("UNKNOWN_TURN", f"turn {turn_id} does not exist")
+        if turn["status"] in TERMINAL_TURN:
+            worker = store.q1("SELECT state FROM workers WHERE worker_id=?", (turn["worker_id"],))
+            if not worker or worker["state"] not in ("BUSY", "STOPPING"):
+                return turn
+        if parent is not None and not same_process_alive(*parent):
+            raise AutoDispatchError("OWNER_EXITED", f"the calling process {parent[0]} exited; turn {turn_id} is "
+                                    "abandoned by this waiter (in-flight work becomes OUTCOME_UNKNOWN)",
+                                    turn_id=turn_id)
+        t = time.monotonic()
+        if not controller_status(store)["running"]:
+            if restarts >= MAX_CONTROLLER_RESTARTS:
+                raise AutoDispatchError("CONTROLLER_DOWN", f"controller keeps stopping while turn {turn_id} is "
+                                        f"{turn['status']}; see `nexus doctor` and the controller log", turn_id=turn_id)
+            restarts += 1
+            _say(progress, "controller not running; restarting it (an in-flight turn becomes OUTCOME_UNKNOWN "
+                           "and is never replayed)")
+            ensure_controller(ctx.state_root, ctx.cfg, store)
+            continue
+        reason = queued_wait_reason(store, turn_id) if turn["status"] == "QUEUED" else None
+        if (turn["status"] != last_status or (reason and reason != last_reason)
+                or t - last_line >= PROGRESS_EVERY_S):
+            act = store.q1("SELECT last_activity FROM workers WHERE worker_id=?",
+                           (turn["worker_id"],)) if turn["worker_id"] else None
+            short = f"waiting: {reason}" if reason else _compact_activity(
+                act["last_activity"] if act else None, workspace)
+            detail = f" {short}" if short else ""
+            _say(progress, f"{turn_id} {turn['status']} {int(t - started)}s{detail}")
+            last_status, last_reason, last_line = turn["status"], reason or last_reason, t
+        time.sleep(poll)
+
+
+def result_view(ctx: Ctx, turn_id: str, *, include_response: bool = False) -> dict:
+    """A compact receipt; full provider output and evidence remain in their files."""
+    turn = ctx.store.q1("SELECT * FROM turns WHERE turn_id=?", (turn_id,))
+    if not turn:
+        raise AutoDispatchError("UNKNOWN_TURN", f"turn {turn_id} does not exist")
+    t = ctx.store.task(turn["task_id"])
+    res = read_json(turn["result_path"], default={}) if turn["result_path"] else {}
+    post = res.get("post") or {}
+    text_path = res.get("result_text_path")
+    text = Path(text_path).read_text(encoding="utf-8") if text_path and Path(text_path).is_file() else None
+    code = turn["role"] in CODE_WRITER_ROLES
+    outcome = res.get("outcome") or {}
+    errors = {k: post[k] for k in ("policy_violations", "shared_dir_changes", "case_collisions",
+                                   "post_process_error") if post.get(k)}
+    ok = (turn["status"] == "COMPLETED" and turn["gate"] == "PASS" and not errors
+          and not outcome.get("denials") and not (outcome.get("result") or {}).get("permission_denials")
+          and (post.get("delta_checked") is True if code else bool(text)))
+
+    def display(value):
+        return value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, sort_keys=True)
+
+    def bounded_items(value, limit, chars):
+        items = value if isinstance(value, list) else [value] if value else []
+        rendered = [display(item) for item in items[:limit]]
+        return ([clip(item, chars) for item in rendered], len(items),
+                len(items) > limit or any(len(item) > chars for item in rendered))
+
+    checks = {key: display(value) for key, value in errors.items()}
+    denied = []
+    for source, value in (("tool", outcome.get("denials")),
+                          ("permission", (outcome.get("result") or {}).get("permission_denials"))):
+        items = value if isinstance(value, list) else [value] if value else []
+        denied.extend({"source": source, "detail": item} for item in items)
+    denials, denial_count, denials_truncated = bounded_items(denied, 5, 240)
+    error = turn["error"]
+    out = {
+        "ok": ok, "session": t["task_id"], "turn_id": turn_id, "role": turn["role"], "status": turn["status"],
+        "gate": turn["gate"], "error": clip(error, 300), "error_truncated": isinstance(error, str) and len(error) > 300,
+        "provider": ROLES[turn["role"]],
+        "model": res.get("model"), "effort": res.get("effort"), "workspace": t["worktree"],
+        "result_path": text_path or turn["result_path"], "result_text_path": text_path,
+        "evidence_path": turn["result_path"], "response_included": include_response,
+        "checks": {key: clip(value, 300) for key, value in checks.items()},
+        "checks_truncated": any(len(value) > 300 for value in checks.values()),
+        "denials": denials, "denials_count": denial_count, "denials_truncated": denials_truncated,
+    }
+    if include_response:
+        out.update(response=text[:RESPONSE_CHARS] if text is not None else None,
+                   response_chars=len(text) if text is not None else 0,
+                   response_truncated=text is not None and len(text) > RESPONSE_CHARS)
+    if code:
+        context = turn_context(turn)
+        pending = ctx.store.q("SELECT turn_id FROM turns WHERE task_id=? AND role='claude' "
+                              "AND kind='code' AND status IN ('QUEUED','SENT') ORDER BY submitted_at",
+                              (t["task_id"],))
+        out.update(delivery=context.get("delivery", "new_turn"),
+                   joined_to=context.get("joined_to"),
+                   accounting_turn_id=res.get("turn_id", turn_id),
+                   pending_code_turns=[row["turn_id"] for row in pending])
+        changed, changed_count, changed_truncated = bounded_items(post.get("changed") or [], 20, 240)
+        violations, violation_count, violations_truncated = bounded_items(post.get("violations") or [], 5, 240)
+        out.update(changed_files=changed, changed_files_count=changed_count,
+                   changed_files_truncated=changed_truncated, violations=violations,
+                   violations_count=violation_count, violations_truncated=violations_truncated)
+        web_search = ((outcome.get("result") or {}).get("meta") or {}).get("web_search")
+        if web_search:
+            out["web_search"] = web_search
+        out["note"] = ("provider work completed: consult actual check evidence; "
+                       "not reviewed, accepted or committed by Codex")
+    elif turn["kind"] == "research":
+        out["note"] = "read-only research brief: nothing was written; verify cited facts before acting"
+        out["context_only"] = turn_context(turn).get("record_context_only") is True
+        out["record_reader_path"] = res.get("cwd") if out["context_only"] else None
+    else:
+        structured_flag = turn_context(turn).get("record_structured") is True
+        out["note"] = (
+            "structured proposal only: nothing written; verify facts then apply-record --apply"
+            if structured_flag
+            else "text proposal only: nothing was written; apply reviewed prose with normal edits"
+        )
+        out["context_only"] = turn_context(turn).get("record_context_only") is True
+        out["structured"] = structured_flag
+        out["record_reader_path"] = res.get("cwd") if out["context_only"] else None
+    if turn["status"] == "OUTCOME_UNKNOWN":
+        out["next"] = (f"inspect the workspace, then `nexus reconcile --turn {turn_id} --as "
+                       "completed|failed|abandoned --note <why>` (never replayed automatically)")
+    elif code and ok:
+        joined = out.get("joined_to")
+        if joined:
+            out["next"] = f"Joined into {joined}; collect all pending handles before Codex review."
+        else:
+            out["next"] = (
+                f"Review/verify independently & repair defects; queue additions via `delegate code --session {turn['task_id']}`; "
+                f"when docs are needed run one `delegate record --session {turn['task_id']} --context-only --from-git-diff --structured`."
+            )
+    elif code:
+        out["next"] = (
+            "Inspect failure and preserve partial changes; confirm writing stopped before continuing. "
+            "Codex repairs defects; user-requested features stay with this Claude session. Never retry automatically."
+        )
+    elif turn["kind"] == "research" and ok:
+        out["next"] = (
+            "Read result_text_path for cited findings; pass only concise relevant facts to Claude "
+            "or use them during Codex review."
+        )
+    elif ok:
+        out["next"] = (
+            f"Verify proposal against actual results, then `nexus apply-record --turn {turn_id} --apply`."
+        )
+    else:
+        out["next"] = "Inspect failure, preserve any usable proposal, and resolve the blocker before retrying."
+    return out
+
+
+def release_waiter(ctx: Ctx, turn_id: str) -> None:
+    """Abandon a wait without replaying or claiming delivered work was canceled safely."""
+    with ctx.store.tx():
+        row = ctx.store.q1("SELECT * FROM turns WHERE turn_id=?", (turn_id,))
+        if row and row["status"] in ("QUEUED", "SENT"):
+            context = turn_context(row)
+            context.setdefault("waiter", {})["released"] = True
+            ctx.store.update("turns", {"turn_id": turn_id}, {"context_json": json.dumps(context)})
+            ctx.store.notice(row["task_id"], "waiter_released", turn_id)
+
+
+def delegate(ctx: Ctx, kind: str, message: str, *, project: str | None = None, session: str | None = None,
+             title: str | None = None, progress=None, parent: tuple[int, str] | None = None,
+             include_response: bool = False, context_files: list[str] | None = None,
+             context_only: bool = False, from_git_diff: bool = False, structured: bool = False,
+             diff_paths: list[str] | None = None, diff_excludes: list[str] | None = None,
+             diff_stat_only: bool = False) -> dict:
+    """Create or continue a thin session, run one turn and wait for it (no LLM polling)."""
+    if kind not in ROLE_FOR:
+        raise AutoDispatchError("BAD_KIND", f"delegate kind must be one of {sorted(ROLE_FOR)}")
+    if not message.strip():
+        raise AutoDispatchError("EMPTY_MESSAGE", "the message is empty")
+    if context_files and kind not in EVIDENCE_KINDS:
+        raise AutoDispatchError("BAD_CONTEXT_KIND", "--context-file is only supported for delegate record/research")
+    if from_git_diff and kind not in EVIDENCE_KINDS:
+        raise AutoDispatchError("BAD_CONTEXT_KIND", "--from-git-diff is only supported for delegate record/research")
+    if (diff_paths or diff_excludes or diff_stat_only) and kind not in EVIDENCE_KINDS:
+        raise AutoDispatchError("BAD_CONTEXT_KIND",
+                                "--diff-path/--diff-exclude/--diff-stat-only are only supported for delegate record/research")
+    if (diff_paths or diff_excludes or diff_stat_only) and not from_git_diff:
+        raise AutoDispatchError("BAD_CONTEXT_ARGS",
+                                "--diff-path/--diff-exclude/--diff-stat-only require --from-git-diff")
+    if diff_stat_only and (diff_paths or diff_excludes):
+        raise AutoDispatchError("BAD_CONTEXT_ARGS",
+                                "--diff-stat-only cannot be combined with --diff-path or --diff-exclude")
+    if context_only and kind not in EVIDENCE_KINDS:
+        raise AutoDispatchError("BAD_CONTEXT_KIND", "--context-only is only supported for delegate record/research")
+    if structured and kind != "record":
+        raise AutoDispatchError("BAD_CONTEXT_KIND", "--structured is only supported for delegate record")
+    if context_only and not (context_files or from_git_diff):
+        raise AutoDispatchError("CONTEXT_REQUIRED",
+                                "--context-only requires at least one --context-file or --from-git-diff")
+    sources = []
+    if context_files:
+        from .record_context import load_sources
+        sources = load_sources(context_files)
+    role = ROLE_FOR[kind]
+    provider = ROLES[role]
+    if session:
+        t = ctx.store.task(session)
+        if not is_thin(t):
+            raise AutoDispatchError("NOT_THIN_SESSION", f"{session} is an audited task; use the audited commands")
+        if project and workspace_key(gitops.repo_root(project)) != workspace_key(t["worktree"]):
+            raise AutoDispatchError("SESSION_PROJECT_MISMATCH", f"session {session} works in {t['worktree']}, "
+                                    f"not {project}")
+        profile = t["profile"]
+        if kind in EVIDENCE_KINDS:
+            validate_record_mode(ctx, t, context_only, role=role)
+        diff_root = t["worktree"]
+    else:
+        if not project:
+            raise AutoDispatchError("PROJECT_REQUIRED", "give --project PATH for a new session or --session HANDLE")
+        diff_root = gitops.repo_root(project)
+        row = ctx.store.q1("SELECT profile FROM projects WHERE project_id=?",
+                           (project_id_for(diff_root),))
+        profile = ctx.cfg.profile(row["profile"] if row else None)["name"]
+        t = None
+    if from_git_diff:
+        from .record_context import build_git_diff_source, has_verification_log, validate_combined_sources
+        sources = [
+            build_git_diff_source(
+                diff_root,
+                diff_paths=diff_paths,
+                diff_excludes=diff_excludes,
+                diff_stat_only=diff_stat_only,
+                record_request=message if kind == "record" and has_verification_log(sources) else None,
+            ),
+            *sources,
+        ]
+        validate_combined_sources(sources)
+    ensure_preflight(ctx, provider, profile if provider == "agy" else None, progress)
+    from .controller import ensure_controller
+    ensure_controller(ctx.state_root, ctx.cfg, ctx.store)
+    if t is None:
+        t = create_session(ctx, project, message, title)
+        _say(progress, f"session {t['task_id']} in {t['worktree']}")
+    turn_id = submit(ctx, t["task_id"], kind, message, parent=parent, context_sources=sources,
+                     context_only=context_only, structured=structured)
+    submitted = ctx.store.q1("SELECT context_json FROM turns WHERE turn_id=?", (turn_id,))
+    if turn_context(submitted).get("append_to"):
+        _say(progress, f"addition {turn_id} queued for active Claude session {t['task_id']}; "
+                       "waiting for provider-confirmed completion")
+    try:
+        wait_turn(ctx, turn_id, progress=progress, parent=parent, workspace=t["worktree"])
+    except BaseException:
+        release_waiter(ctx, turn_id)
+        raise
+    return result_view(ctx, turn_id, include_response=include_response)

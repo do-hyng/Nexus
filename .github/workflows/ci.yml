@@ -1,0 +1,211 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  repo-and-skill:
+    name: Repository, README, and skill checks
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Set up Python (supported minimum 3.10+)
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.12"
+
+      - name: Compile Python sources
+        shell: pwsh
+        run: |
+          python -B -m compileall -q autodispatch scripts tests run.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Validate skill package
+        shell: pwsh
+        run: |
+          python -B run.py skill validate
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Check managed README CLI block
+        shell: pwsh
+        run: |
+          python -B scripts/sync_readme.py --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Check repository structure, links, config, secrets, and PR metadata
+        shell: pwsh
+        run: |
+          $argsList = @("-B", "scripts/check_repository.py")
+          if ("${{ github.event_name }}" -eq "pull_request") {
+            if ($env:GITHUB_EVENT_PATH) {
+              $argsList += @("--pr-event", $env:GITHUB_EVENT_PATH)
+            }
+            $baseSha = "${{ github.event.pull_request.base.sha }}"
+            if ($baseSha) {
+              $argsList += @("--diff-base", $baseSha)
+            }
+          }
+          python @argsList
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  tests:
+    name: Offline test suite
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Python (supported minimum 3.10+)
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.12"
+
+      - name: Install development-only test dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --disable-pip-version-check -r requirements-dev.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run pytest suite (fail on zero tests or unexpected skips)
+        shell: pwsh
+        run: |
+          python -B scripts/run_tests.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  installer-lifecycle:
+    name: Temporary installer lifecycle
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Python (supported minimum 3.10+)
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.12"
+
+      - name: Test setup dry-run and isolated install/update/uninstall lifecycle
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          if ([string]::IsNullOrWhiteSpace($env:RUNNER_TEMP) -or -not (Test-Path -LiteralPath $env:RUNNER_TEMP -PathType Container)) {
+            throw "RUNNER_TEMP is unset or not an existing directory."
+          }
+          $runnerRoot = [System.IO.Path]::GetFullPath($env:RUNNER_TEMP).TrimEnd('\', '/')
+          $runnerDrive = [System.IO.Path]::GetPathRoot($runnerRoot).TrimEnd('\', '/')
+          if ([string]::IsNullOrWhiteSpace($runnerRoot) -or [string]::Equals($runnerRoot, $runnerDrive, [System.StringComparison]::OrdinalIgnoreCase)) {
+            throw "RUNNER_TEMP resolved to an unsafe drive root: $runnerRoot"
+          }
+          $tmp = [System.IO.Path]::GetFullPath((Join-Path $runnerRoot ("nexus-ci-" + [guid]::NewGuid().ToString("N")))).TrimEnd('\', '/')
+          $rootPrefix = $runnerRoot + [System.IO.Path]::DirectorySeparatorChar
+          if ([string]::Equals($tmp, $runnerRoot, [System.StringComparison]::OrdinalIgnoreCase) -or -not $tmp.StartsWith($rootPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+            throw "Refusing unsafe temp directory outside RUNNER_TEMP: $tmp"
+          }
+          $skills = Join-Path $tmp "skills"
+          $launcher = Join-Path $tmp "launcher"
+          $state = Join-Path $tmp "state"
+          try {
+            New-Item -ItemType Directory -Path $tmp -Force | Out-Null
+
+            powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/setup.ps1 -DryRun -SkillsRoot $skills -LauncherDir $launcher -StateRoot $state
+            if ($LASTEXITCODE -ne 0) { throw "setup.ps1 -DryRun failed ($LASTEXITCODE)" }
+            if (Test-Path -LiteralPath (Join-Path $skills "nexus")) { throw "setup.ps1 -DryRun unexpectedly created skill dir" }
+            if (Test-Path -LiteralPath (Join-Path $launcher "nexus.cmd")) { throw "setup.ps1 -DryRun unexpectedly created launcher" }
+
+            powershell.exe -NoProfile -ExecutionPolicy Bypass -File install.ps1 -DryRun -SkillsRoot $skills -LauncherDir $launcher -StateRoot $state
+            if ($LASTEXITCODE -ne 0) { throw "install.ps1 -DryRun failed ($LASTEXITCODE)" }
+            if (Test-Path -LiteralPath (Join-Path $skills "nexus")) { throw "install.ps1 -DryRun unexpectedly created skill dir" }
+
+            powershell.exe -NoProfile -ExecutionPolicy Bypass -File install.ps1 -Apply -SkillsRoot $skills -LauncherDir $launcher -StateRoot $state
+            if ($LASTEXITCODE -ne 0) { throw "install.ps1 -Apply failed ($LASTEXITCODE)" }
+            $cmdPath = Join-Path $launcher "nexus.cmd"
+            if (-not (Test-Path -LiteralPath $cmdPath)) { throw "Installed nexus.cmd missing" }
+            if (-not (Test-Path -LiteralPath (Join-Path $skills "nexus\SKILL.md"))) { throw "Installed SKILL.md missing" }
+
+            & $cmdPath --help | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "Installed nexus.cmd --help failed ($LASTEXITCODE)" }
+            & $cmdPath --state-root $state skill validate | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "Installed nexus.cmd skill validate failed ($LASTEXITCODE)" }
+
+            powershell.exe -NoProfile -ExecutionPolicy Bypass -File install.ps1 -Apply -SkillsRoot $skills -LauncherDir $launcher -StateRoot $state
+            if ($LASTEXITCODE -ne 0) { throw "Idempotent install.ps1 -Apply failed ($LASTEXITCODE)" }
+
+            powershell.exe -NoProfile -ExecutionPolicy Bypass -File uninstall.ps1 -DryRun -SkillsRoot $skills -LauncherDir $launcher -StateRoot $state
+            if ($LASTEXITCODE -ne 0) { throw "uninstall.ps1 -DryRun failed ($LASTEXITCODE)" }
+            if (-not (Test-Path -LiteralPath $cmdPath)) { throw "uninstall.ps1 -DryRun removed launcher" }
+
+            powershell.exe -NoProfile -ExecutionPolicy Bypass -File uninstall.ps1 -Apply -SkillsRoot $skills -LauncherDir $launcher -StateRoot $state
+            if ($LASTEXITCODE -ne 0) { throw "uninstall.ps1 -Apply failed ($LASTEXITCODE)" }
+            if (Test-Path -LiteralPath $cmdPath) { throw "uninstall.ps1 -Apply left launcher behind" }
+            if (Test-Path -LiteralPath (Join-Path $skills "nexus")) { throw "uninstall.ps1 -Apply left skill dir behind" }
+            if (-not (Test-Path -LiteralPath $state)) { throw "uninstall.ps1 -Apply removed state root" }
+          } finally {
+            if (-not [string]::IsNullOrWhiteSpace($env:RUNNER_TEMP) -and -not [string]::IsNullOrWhiteSpace($tmp)) {
+              $cleanRoot = [System.IO.Path]::GetFullPath($env:RUNNER_TEMP).TrimEnd('\', '/')
+              $cleanDrive = [System.IO.Path]::GetPathRoot($cleanRoot).TrimEnd('\', '/')
+              $cleanCand = [System.IO.Path]::GetFullPath($tmp).TrimEnd('\', '/')
+              $cleanPrefix = $cleanRoot + [System.IO.Path]::DirectorySeparatorChar
+              $isStrictChild = (
+                -not [string]::IsNullOrWhiteSpace($cleanRoot) -and
+                -not [string]::Equals($cleanRoot, $cleanDrive, [System.StringComparison]::OrdinalIgnoreCase) -and
+                -not [string]::Equals($cleanCand, $cleanRoot, [System.StringComparison]::OrdinalIgnoreCase) -and
+                $cleanCand.StartsWith($cleanPrefix, [System.StringComparison]::OrdinalIgnoreCase)
+              )
+              if ($isStrictChild -and (Test-Path -LiteralPath $cleanCand -PathType Container)) {
+                $item = Get-Item -LiteralPath $cleanCand -Force -ErrorAction SilentlyContinue
+                if ($null -ne $item -and -not ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
+                  Remove-Item -LiteralPath $cleanCand -Recurse -Force -ErrorAction SilentlyContinue
+                } else {
+                  Write-Warning "Skipping recursive cleanup for reparse point: $cleanCand"
+                }
+              } elseif (-not $isStrictChild) {
+                Write-Warning "Skipping unsafe recursive cleanup path outside RUNNER_TEMP: $cleanCand"
+              }
+            }
+          }
+
+  check:
+    name: check
+    needs: [repo-and-skill, tests, installer-lifecycle]
+    if: ${{ always() }}
+    runs-on: windows-latest
+    steps:
+      - name: Verify all required jobs succeeded
+        shell: pwsh
+        run: |
+          $jobs = @(
+            @{ Name = "repo-and-skill"; Result = "${{ needs.repo-and-skill.result }}" },
+            @{ Name = "tests"; Result = "${{ needs.tests.result }}" },
+            @{ Name = "installer-lifecycle"; Result = "${{ needs.installer-lifecycle.result }}" }
+          )
+          $notSucceeded = @()
+          foreach ($job in $jobs) {
+            Write-Host ("{0}: {1}" -f $job.Name, $job.Result)
+            if ($job.Result -ne "success") {
+              $notSucceeded += $job
+            }
+          }
+          if ($notSucceeded.Count -gt 0) {
+            Write-Error "Required jobs did not all succeed (failed, skipped, or canceled)."
+            exit 1
+          }

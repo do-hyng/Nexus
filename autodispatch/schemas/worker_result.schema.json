@@ -1,0 +1,16 @@
+{
+  "$id": "nexus/1/worker_result",
+  "title": "Structured result a coding worker submits through the submit_result tool",
+  "type": "object",
+  "required": ["summary", "changed_files", "status"],
+  "additionalProperties": false,
+  "properties": {
+    "status": {"enum": ["done", "partial", "blocked"]},
+    "summary": {"type": "string", "minLength": 1, "maxLength": 8000},
+    "changed_files": {"type": "array", "maxItems": 2000, "items": {"type": "string", "maxLength": 400}},
+    "tests_added": {"type": "array", "maxItems": 500, "items": {"type": "string", "maxLength": 400}},
+    "checks_run": {"type": "array", "maxItems": 100, "items": {"type": "string", "maxLength": 400}},
+    "open_questions": {"type": "array", "maxItems": 50, "items": {"type": "string", "maxLength": 2000}},
+    "blocked_on": {"type": "array", "maxItems": 50, "items": {"type": "string", "maxLength": 200}}
+  }
+}

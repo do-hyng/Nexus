@@ -20,7 +20,7 @@ Windows용 Codex 스킬입니다. 프로젝트 폴더에서 Codex를 열고 요�
 
 ### 첫 설치
 
-쓰기 가능한 새 폴더에서 Windows CMD를 열고 아래 명령을 순서대로 실행합니다. PowerShell 7을 쓰려면 `powershell`을 `pwsh`로 바꾸면 됩니다.
+쓰기 가능한 새 폴더에서 Windows CMD를 열고 아래 명령을 순서대로 실행합니다. PowerShell 7을 쓰려면 `powershell`을 `pwsh`로 바꾸면 됩니다. 설치 경로에 한글이나 공백이 있어도 사용할 수 있습니다. 실행기는 한글 경로를 읽은 뒤 Python을 시작하기 전에 기존 콘솔 코드 페이지를 복원합니다.
 
 ```cmd
 git clone https://github.com/do-hyng/Nexus.git
@@ -99,11 +99,13 @@ $nexus 현재 프로젝트에 날짜 포맷 유틸리티와 단위 테스트를 
 
 Codex가 요청에 필요한 단계만 백그라운드 워커로 실행합니다. Claude와 Neon은 각자 허용된 범위에서 자체 하위 에이전트를 사용할 수 있습니다.
 
-| 주체 | 구분 | 모델 / 추론 (고정) | 담당 |
-| --- | --- | --- | --- |
-| **Codex** | **오케스트레이터** | 사용자 설정 | 요청 라우팅·실행 통제, 독립 리뷰·검증·오류 수정, 문서 확인/적용, 조건부 Git·완료 판단 |
-| **Claude** | 코드 구현 워커 | `claude-opus-5-5` / `high` | 분석·설계, UI/코드/테스트 구현·추가 요청 처리, 자체 기본 검증·오류 수정 |
-| **Gemini (Neon)** | 문서·조사 워커 | `gemini-4-neon-xhigh` / `xhigh` | 확정 diff·검증 근거 기반 1회 문서 작성, 병렬 읽기 전용 웹·다중 파일 조사 (파일 직접 수정·명령 불가) |
+| 주체 | 모델 / 추론 강도 | 담당 업무 |
+| --- | --- | --- |
+| ![Codex](docs/roles/codex.svg) | 사용자 설정 | **메인 오케스트레이터**<br>요청 조율, 독립 검증과 수정, 문서 검토와 적용, 완료 판단과 요청 시 Git 처리 |
+| ![Claude](docs/roles/claude.svg) | `claude-opus-5-5`<br>`high` | **Claude Code · 구현과 자체 검증**<br>분석과 설계, UI·코드·테스트 작성, 추가 요청 반영과 오류 수정 |
+| ![Antigravity](docs/roles/antigravity.svg) | `gemini-4-neon-xhigh`<br>`xhigh` | **Gemini Neon · 조사와 문서 작성**<br>웹·파일 병렬 조사, 확정된 변경과 검증 기록을 바탕으로 문서 초안 1회 작성 |
+
+Claude와 Neon은 표의 모델과 추론 강도로 실행합니다. Neon은 읽기 전용으로 조사하며 파일 편집과 명령 실행은 할 수 없습니다.
 
 | 요청 유형 | 처리 경로 |
 | --- | --- |
@@ -132,9 +134,9 @@ flowchart TD
     D -->|문서 원본 SHA 확인| P["Codex · 검토 후 적용"]
     R -->|문서 생략| F(["완료 · 요청 시 Git 반영"])
     P --> F
-    classDef codex fill:#164775,stroke:#4689C4,color:#FFFFFF
-    classDef claude fill:#883C25,stroke:#DF855D,color:#FFFFFF
-    classDef neon fill:#086459,stroke:#40AD99,color:#FFFFFF
+    classDef codex fill:#1E9B7B,stroke:#105D4B,color:#081413
+    classDef claude fill:#D97757,stroke:#93432C,color:#081413
+    classDef neon fill:#8AB4F8,stroke:#416CAB,color:#081413
     class C,R,P codex
     class A,V,M claude
     class N,S,D neon
@@ -164,10 +166,10 @@ flowchart TD
     H --> OK(["Opus로 후속 작업"])
     Q -->|미승인 모델| X["FAIL_MODEL · 중단"]
     X --> R["기록 확인 후 수동 복구"]
-    classDef model fill:#883C25,stroke:#DF855D,color:#FFFFFF
+    classDef model fill:#D97757,stroke:#93432C,color:#081413
     classDef pass fill:#086459,stroke:#40AD99,color:#FFFFFF
     classDef stop fill:#8E293F,stroke:#E7788A,color:#FFFFFF
-    class A,W model
+    class S,A,W model
     class H,OK pass
     class X,R stop
 ```

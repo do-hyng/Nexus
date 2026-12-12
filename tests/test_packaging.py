@@ -141,6 +141,50 @@ class SkillCheckTests(unittest.TestCase):
 
 
 class PackagingIntegrationTests(unittest.TestCase):
+    def test_installed_launcher_decodes_paths_and_restores_console(self):
+        plain = Path("runtime/run.py")
+        self.assertNotIn(b"chcp", installer.render_launcher(plain, "python.exe", Path("state")))
+        for args in ((Path("도구/run.py"),), (plain, "도구/python.exe"), (plain, None, Path("상태"))):
+            self.assertIn(b"65001", installer.render_launcher(*args))
+        if os.name != "nt":
+            return
+
+        with tempfile.TemporaryDirectory(prefix="nexus-launcher-") as td:
+            base = Path(td)
+            runner = base / "앱 경로" / "run.py"
+            runner.parent.mkdir()
+            state = base / "상태 폴더"
+            runner.write_text(
+                "import ctypes, json, os, sys\n"
+                "print(json.dumps([os.environ['NEXUS_HOME'], ctypes.windll.kernel32.GetConsoleOutputCP()]))\n"
+                "sys.exit(int(sys.argv[1]))\n", encoding="utf-8")
+            (base / "nexus.cmd").write_bytes(installer.render_launcher(runner, sys.executable, state))
+            (base / "probe.cmd").write_bytes(
+                b"@echo off\r\nchcp %1 >nul || exit /b 98\r\ncall nexus.cmd %2\r\n"
+                b"set result=%ERRORLEVEL%\r\nchcp\r\nexit /b %result%\r\n")
+            env = _clean_env()
+            env.pop("NEXUS_PYTHON", None)
+
+            def run(page, code):
+                # Use an isolated console so the test cannot change a developer's terminal.
+                return subprocess.run(
+                    ["cmd.exe", "/d", "/c", "probe.cmd", str(page), str(code)],
+                    cwd=base, env=env, capture_output=True, timeout=30,
+                    creationflags=subprocess.CREATE_NO_WINDOW)
+
+            for page, code in ((437, 7), (949, 0), (65001, 0)):
+                with self.subTest(page=page):
+                    proc = run(page, code)
+                    self.assertEqual(proc.returncode, code, proc.stderr)
+                    payload, restored = proc.stdout.splitlines()
+                    self.assertEqual(json.loads(payload), [str(state), page])
+                    self.assertTrue(restored.rstrip().endswith(str(page).encode()), restored)
+            runner.unlink()
+            missing = run(437, 0)
+            self.assertEqual(missing.returncode, 1)
+            self.assertIn(b"Runtime entrypoint not found", missing.stderr)
+            self.assertTrue(missing.stdout.rstrip().endswith(b"437"))
+
     def test_tracked_nexus_cmd_is_portable(self):
         text = (REPO_ROOT / "nexus.cmd").read_text(encoding="utf-8")
         self.assertNotRegex(text, r"(?i)[\\/](?:users|home)[\\/]")  # any account's home directory
@@ -216,9 +260,9 @@ class PackagingIntegrationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="nexus-e2e-pkg-") as td:
             base = Path(td)
             tmp_src = _copy_temp_source(base / "source copy")
-            skills_root = base / "skills dir"
-            launcher_dir = base / "launcher dir"
-            state_root = base / "state dir"
+            skills_root = base / "스킬 폴더"
+            launcher_dir = base / "실행기 폴더"
+            state_root = base / "상태 폴더"
             arb_cwd = base / "arbitrary cwd"
             arb_cwd.mkdir()
 

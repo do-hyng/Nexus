@@ -121,7 +121,45 @@ def encode_user_message(text: str, msg_uuid: str) -> bytes:
     return (json.dumps(envelope, ensure_ascii=True) + "\n").encode("utf-8")
 
 
-_EARLY_LIMIT = re.compile(r"\|\s*(?:select-object|select)\s+-(?:first|head)(?:\s+|:)\d+\s*(?=$|[;|])", re.I)
+# Inspect the producer and Select stage only. Ignore strings/comments and
+# common file/history browsing; -Wait drains the producer instead of stopping it.
+_PS_LITERAL = re.compile(r"""'(?:''|[^'\n])*'|"(?:\x60.|[^"\x60\n])*"|\x60.|#[^\n]*""")
+_PS_HEAD = re.compile(
+    r"(?<!\S)-(?:f|fi|fir|firs|first|head)(?:\s+|:)(?:\d+|\$[\w:]+)(?=\s|$|[)>])", re.I,
+)
+_PS_BROWSE = re.compile(
+    r"^(?:\$\w+\s*=\s*)?(?:&\s*)?(?:get-childitem|gci|ls|dir|get-content|gc|cat"
+    r"|git(?:\.exe)?\s+(?:-C\s+\S+\s+)*(?:log|status|branch|ls-files))\b", re.I,
+)
+
+
+def _mask_literal(match: re.Match) -> str:
+    value = match[0]
+    if value.startswith("#"):
+        return ""
+    if value[0] in {"'", '"'} and value[1:-1].isdigit():
+        return value[1:-1]
+    return "_"
+
+
+def _limits_producer(command: str) -> bool:
+    if "|" not in command:
+        return False
+    # PowerShell allows the next stage to begin on the following line.
+    text = _PS_LITERAL.sub(_mask_literal, re.sub(r"\x60\r?\n", "", command))
+    for pipeline in re.split(r";|\n", re.sub(r"\|[ \t\r]*\n", "|", text)):
+        stages = pipeline.split("|")
+        first = stages[0].strip()
+        if len(stages) < 2 or _PS_BROWSE.match(first):
+            continue
+        # An earlier assignment or grouped command is already materialized.
+        if re.fullmatch(r"\$[\w:]+|\(.*\)", first):
+            continue
+        for stage in stages[1:]:
+            if (re.match(r"\s*select(?:-object)?\b", stage, re.I) and _PS_HEAD.search(stage)
+                    and not re.search(r"(?<!\S)-wait\b(?!:\$false)", stage, re.I)):
+                return True
+    return False
 
 
 def powershell_early_limit(event: ParsedEvent) -> bool:
@@ -140,7 +178,7 @@ def powershell_early_limit(event: ParsedEvent) -> bool:
             continue
         args = block.get("input")
         cmd = args.get("command") if isinstance(args, dict) else None
-        if isinstance(cmd, str) and any(_EARLY_LIMIT.search(line) for line in cmd.splitlines()):
+        if isinstance(cmd, str) and _limits_producer(cmd):
             return True
     return False
 

@@ -54,6 +54,32 @@ def delegate(h: Harness, kind: str, text: str, session: str | None = None, *,
     return h.run_cli("delegate", kind, *target, "--message-file", message_file(h, text), *extra)
 
 
+def test_piped_utf8_addition_stays_in_session_and_is_sent_once(h, monkeypatch):
+    h.start_controller()
+    code, first = delegate(h, "code", "CMD:WRITE|app.py|VALUE = 2\\n")
+    assert code == 0 and first["ok"]
+    text = "추가 요청 🌱\nKeep $HOME, backticks \x60, ! and % literal."
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(text.encode("utf-8-sig"))))
+    code, second = h.run_cli("delegate", "code", "--session", first["session"], "--message-file", "-")
+    assert code == 0 and second["session"] == first["session"]
+    turn = h.store.q1("SELECT message_path FROM turns WHERE turn_id=?", (second["turn_id"],))
+    sent = Path(turn["message_path"]).with_suffix(".sent.txt").read_text(encoding="utf-8")
+    assert sent.count(text) == 1 and "CMD:WRITE" not in sent
+
+
+@pytest.mark.parametrize("input_bytes,code", [
+    (b"", "MESSAGE_REQUIRED"), (b"  ", "MESSAGE_REQUIRED"), (b"\xff", "MESSAGE_ENCODING"),
+    (b"x\x00y", "MESSAGE_REQUIRED"), (None, "MESSAGE_REQUIRED"),
+])
+def test_pipe_fails_before_provider_startup(monkeypatch, input_bytes, code):
+    from autodispatch import cli
+    stream = io.TextIOWrapper(io.BytesIO(input_bytes)) if input_bytes is not None else None
+    monkeypatch.setattr(sys, "stdin", stream)
+    with pytest.raises(AutoDispatchError) as exc:
+        cli._delegate_message(SimpleNamespace(message_file="-"))
+    assert exc.value.code == code
+
+
 def count(h: Harness, table: str) -> int:
     return h.store.q1(f"SELECT COUNT(*) AS n FROM {table}")["n"]
 

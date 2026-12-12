@@ -35,7 +35,7 @@ _FORBIDDEN_FILE_RE = re.compile(
 )
 
 
-def _is_reparse_link(path: Path) -> bool:
+def is_reparse_link(path: Path) -> bool:
     try:
         st = os.lstat(path)
     except OSError:
@@ -365,7 +365,7 @@ def validate(skill_dir: Path | str) -> dict:
     skill_body = ""
     if not skill_md.is_file():
         errors.append({"code": "MISSING_SKILL_MD", "path": "SKILL.md", "message": "required SKILL.md is missing"})
-    elif _is_reparse_link(skill_md) or not _is_within(skill_md, root):
+    elif is_reparse_link(skill_md) or not _is_within(skill_md, root):
         errors.append({"code": "PATH_ESCAPE_LINK", "path": "SKILL.md", "message": "SKILL.md escapes skill directory"})
     else:
         text = _read_utf8(skill_md, "SKILL.md", errors, warnings)
@@ -405,7 +405,7 @@ def validate(skill_dir: Path | str) -> dict:
     if not openai_yaml.is_file():
         errors.append({"code": "MISSING_OPENAI_YAML", "path": "agents/openai.yaml",
                        "message": "required agents/openai.yaml is missing"})
-    elif _is_reparse_link(openai_yaml) or not _is_within(openai_yaml, root):
+    elif is_reparse_link(openai_yaml) or not _is_within(openai_yaml, root):
         errors.append({"code": "PATH_ESCAPE_LINK", "path": "agents/openai.yaml",
                        "message": "agents/openai.yaml escapes skill directory"})
     else:
@@ -456,11 +456,11 @@ def validate(skill_dir: Path | str) -> dict:
     # 3. Local referenced resources (SKILL.md + transitive local markdown references)
     md_queue: list[tuple[Path, str]] = []
     visited_md: set[str] = set()
-    if skill_md.is_file() and _is_within(skill_md, root) and not _is_reparse_link(skill_md):
+    if skill_md.is_file() and _is_within(skill_md, root) and not is_reparse_link(skill_md):
         md_queue.append((skill_md, "SKILL.md"))
 
     refs_dir = root / "references"
-    if refs_dir.is_dir() and not _is_reparse_link(refs_dir):
+    if refs_dir.is_dir() and not is_reparse_link(refs_dir):
         for entry in sorted(refs_dir.iterdir()):
             if entry.is_file() and entry.suffix.lower() == ".md":
                 rel = entry.relative_to(root).as_posix()
@@ -493,7 +493,7 @@ def validate(skill_dir: Path | str) -> dict:
                 continue
             target = cur_path.parent / norm
             inside = _is_within(target, root)
-            reparse = _is_reparse_link(target)
+            reparse = is_reparse_link(target)
             exists = inside and not reparse and target.exists()
             checked_refs.append({"source": cur_rel, "target": link, "exists": bool(exists)})
             if not inside or reparse:
@@ -517,7 +517,7 @@ def validate(skill_dir: Path | str) -> dict:
                 errors.append({"code": "FORBIDDEN_ARTIFACT", "path": rel,
                                "message": f"forbidden directory inside skill package: {rel}"})
                 continue
-            if _is_reparse_link(dp) or not _is_within(dp, root):
+            if is_reparse_link(dp) or not _is_within(dp, root):
                 errors.append({"code": "PATH_ESCAPE_LINK", "path": rel,
                                "message": f"symlink or junction inside skill package: {rel}"})
                 continue
@@ -527,7 +527,7 @@ def validate(skill_dir: Path | str) -> dict:
         for f in sorted(filenames):
             fp = cur_dir / f
             rel = fp.relative_to(root).as_posix()
-            if _is_reparse_link(fp) or not _is_within(fp, root):
+            if is_reparse_link(fp) or not _is_within(fp, root):
                 errors.append({"code": "PATH_ESCAPE_LINK", "path": rel,
                                "message": f"symlink file inside skill package: {rel}"})
                 continue

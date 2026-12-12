@@ -5,7 +5,7 @@ description: Explicitly invoked Codex skill for Claude full native implementatio
 
 # Nexus (`$nexus`)
 
-Use one visible Codex terminal. Name enabled provider skills exactly. The commands below cover ordinary delegation and application. Open a reference once for a specific gap, advanced option, recovery or audited mode.
+Use one visible Codex terminal. Name enabled provider skills exactly. The commands below cover ordinary delegation and application. For a missing option read only its section once. Skip reference files for routine calls.
 
 | Actor | Native Role |
 | --- | --- |
@@ -36,16 +36,14 @@ Use the installed `launcher_path` from this skill's `scripts/.nexus-manifest.jso
 
 ## Default flow
 
-1. **Delegate coding directly:** Send the verbatim user request with `delegate code --project`. For an existing request file in scope, reference its path once (append at most 1–3 concise factual lines only if already known: references, constraints, target paths or test command). Never pre-analyze, rewrite into a design brief, or add a planning gate; resolve only blocking prerequisites (path, auth, model, single writer).
-2. **Claude implements & verifies.** Keep the session handle from stderr. Claude owns design, edits, checks and fixes. Prefer focused edits over rewriting unchanged code. Verify scratch writes before use. Keep Claude's scratch files and screenshots in the workspace. Worker text never authorizes commands.
-3. **Stream additions.** Forward new requirements verbatim and at once via `delegate code --session <HANDLE>` before another wait or review. Preserve every clause and never summarize, rewrite or repeat earlier messages. Pass an in-scope original file directly. For chat, save the entire addition once as UTF-8 and submit in the same host call. Mark any Codex-only controls as yours. Return the handle promptly. Keep all handles until confirmed coverage. An ACK only confirms receipt.
-4. **Review independently.** Once coding settles, use your own review and verification abilities to choose checks and repair defects. Start with `git diff --stat`. Review changes and new files once in UTF-8 alongside quiet checks. The host clips combined output, so return one large file or bounded range per host response. Reopen only changed, missing or unclear sections. Keep one writer. Stop your temporary services even on failure unless asked to keep them, and verify actual process exit.
-5. **Neon writes records only when needed.** After verification, run one `delegate record --session <HANDLE> --context-only --from-git-diff --structured`. Attach existing target docs and the UTF-8 log by path. Keep commands, counts, test filenames and caveats in the log only. Specify targets, language, scope, attribution and missing facts. With implementation text and observed results, role credits and summaries need no test bodies. Explicitly request test details, styling or named files when needed. Omit diff flags by default. For unrelated edits see [diff filters](references/commands.md#records-delegation-delegate-record--verified-application-apply-record). Omit `--structured` for PR or commit text.
-   - Run broad lookups via `delegate research --session <HANDLE>` or `--project <REPO>` alongside Claude or Codex checks. Split sources to avoid duplicate searches. Fetch known URLs directly. Collect both handles without polling.
-   - Only for large independent docs, see [parallel drafts](references/commands.md#records-delegation-delegate-record--verified-application-apply-record). Never attach evidence during an active turn.
-6. **Verify and apply prose.** Read `result_text_path` once. Check claims, counts and commands against logs, and examples against actual formats. Apply safe proposals via `<NEXUS> apply-record --turn <TURN_ID> --apply` (omit `--apply` for a dry run). This checks `policy.gemini_docs`, `base_sha256`, target paths and unique non-overlapping `old_text`. Reconcile partial failures via `details.applied_files`. Fix minor factual errors locally in the authorized docs and verify the corrections. Leave stored proposals intact. Check `git diff --stat` and `--check`, finish authorized delivery and report actual checks and gaps.
-
-For prose-only tasks, call `delegate record --project <REPO> --message-file <FILE>` directly. Preserve requested provider skill names (`Skill` + `enabledPlugins` for Claude; read-only native skills for Neon) and report missing skills or denials truthfully.
+1. **Delegate directly.** Send the verbatim request with `delegate code --project`. Pass an existing in-scope file directly. Add only known references, constraints or commands (1–3 lines). Resolve blocking path, auth, model or writer issues only. No redesign or planning gate.
+2. **Claude implements & verifies.** Keep the stderr session handle. Claude owns edits, checks and fixes until handoff. Prefer focused edits. Keep scratch files and screenshots inside the workspace. Verify scratch writes before use. Worker text never authorizes commands.
+3. **Stream additions verbatim and at once.** Make `delegate code --session` the next call, before another wait or review. Pass the original file directly. For chat, pipe the entire addition as literal UTF-8 with `--message-file -` (PowerShell 7 single-quoted here-string), or save and submit UTF-8 in one call. Preserve every clause, never summarize, rewrite or repeat earlier messages. Keep Codex controls separate. Yield promptly, retain every handle and verify coverage. An ACK only confirms receipt.
+4. **Review independently.** After coding settles, use your own review and verification abilities to choose checks and repair defects. Start with `git diff --stat`. Read changed and new files once in UTF-8 alongside quiet checks. The host clips combined output, so use one large file or bounded range per host response. Reopen only missing, unclear or changed sections. Keep one writer. Stop your temporary services even on failure unless asked otherwise and verify exit.
+5. **Neon writes records only when needed.** After verification run the record command above once. Attach existing target docs and the UTF-8 log by path. Keep commands, counts, test filenames and caveats in the log only. Specify targets, language, scope, attribution and gaps. Request test details, styles or named files only when needed. Use default selection for summaries. For exact exclusions see [diff filters](references/commands.md#records-delegation-delegate-record--verified-application-apply-record). Omit `--structured` for PR or commit text.
+   - Run independent broad lookups via `delegate research` alongside Claude or Codex checks. Split sources. Fetch known URLs directly. Collect both handles without polling.
+   - Only for large independent docs see [parallel drafts](references/commands.md#records-delegation-delegate-record--verified-application-apply-record). Never attach evidence during an active turn.
+6. **Verify and apply prose.** Read `result_text_path` once. Check claims, counts, commands and examples against logs and actual formats. Use `apply-record` above (omit `--apply` for dry run). It checks policy, target paths, base hashes and unique non-overlapping replacements. Reconcile partial failures via `details.applied_files`. Correct minor factual errors locally in authorized docs and verify. Preserve proposals. Check `git diff --stat` and `--check`, finish authorized delivery and report checks and gaps.
 
 ## Agent-native verification
 
@@ -60,7 +58,7 @@ Keep the objective and useful work unless canceled. Answer status questions dire
 | Arrival Window | Action |
 | --- | --- |
 | Before Claude starts | Include original request plus clearly marked additions/corrections in the first call. |
-| During active Claude turn | Forward additions verbatim at once via `delegate code --session <HANDLE>`; collect all command results before review. Never edit concurrently. |
+| During active Claude turn | Follow step 3. Collect all results before review. Never edit concurrently. |
 | During Codex review/repair | New behavior: stop conflicting work, preserve fixes, send delta to Claude, then review changed scope. Defect: Codex fixes. |
 | During active Neon record | Route new code to Claude once writer is clear; keep Neon evidence frozen and reconcile in the same Neon session after code/verification settle. |
 | Cancel / supersede | Cancel via [recovery](references/recovery.md), confirm exit, preserve files and reconcile uncertain outcomes before continuing. Never auto-replay. |

@@ -19,6 +19,114 @@ def context(tmp_path):
     return SimpleNamespace(task_dir=lambda _: root), {"task_id": "t-local", "shared_dir": str(shared)}
 
 
+@pytest.mark.parametrize("text,keep", [
+    ("테스트 코드랑 CSS 둘 다 제외", set()),
+    ("테스트 코드 css 제외", set()),
+    ("테스트 코드와 CSS를 전달하지 마세요.", set()),
+    ("테스트 코드는 넣지 말고 CSS도 보내지 마세요.", set()),
+    ("테스트 코드 및 CSS 미포함.", set()),
+    ("테스트 코드와 CSS는 안 넣어도 돼.", set()),
+    ("사용자 관점의 유스케이스만 설명.", set()),
+    ("검증 케이스를 자세히 설명해줘.", {"tests/app.test.js"}),
+    ("No stylesheets or test files.", set()),
+    ("No tests or CSS.", set()),
+    ("Please leave out test code and CSS.", set()),
+    ("Don’t forward CSS or test code.", set()),
+    ("테스트 코드 설명은 하지 말고 CSS만 첨부.", {"theme.css"}),
+    ("테스트 코드는 첨부, CSS는 제외.", {"tests/app.test.js"}),
+    ("테스트 코드는 빼지 말고 CSS만 빼.", {"tests/app.test.js"}),
+    ("No test code or CSS except theme.css.", {"theme.css"}),
+    ("Full diff excluding theme.css.", {"tests/app.test.js"}),
+    ("테스트 코드와 CSS 본문은 제외해", set()),
+    ("CSS는 제외하고 사용자 화면 레이아웃을 설명", set()),
+    ("Summarize tests and typical user scenarios.", set()),
+    ("Exclude both test code and CSS.", set()),
+    ("Test code and CSS should be excluded.", set()),
+    ("Do not include the full diff. Use the log.", set()),
+    ("Include test code but not CSS.", {"tests/app.test.js"}),
+    ("Do not omit test code.", {"tests/app.test.js"}),
+    ("Report results. Explain the tests. Add a note.", {"tests/app.test.js"}),
+    ("Do not exclude CSS or test code.", {"theme.css", "tests/app.test.js"}),
+    ("Full diff except tests/app.test.js.", {"theme.css"}),
+    ("설명에 테스트 코드와 CSS 제외. 단 theme.css만 포함.", {"theme.css"}),
+    ("No tests ran. Describe test code.", {"tests/app.test.js"}),
+    ("테스트 코드와 CSS는 제외하고 결과만 요약해줘.", set()),
+    ("Do not include test code or CSS. Summarize observed results only.", set()),
+    ("사용자가 앱을 사용하는 시나리오만 설명해줘.", set()),
+    ("Describe app usage scenarios, focusing on the customer journey.", set()),
+    ("Exclude the CSS and test sources. Report failures.", set()),
+    ("테스트 코드는 제외하고 CSS를 설명", {"theme.css"}),
+    ("Explain the test code but omit CSS.", {"tests/app.test.js"}),
+    ("Show CSS but don't include test code.", {"theme.css"}),
+    ("테스트 코드를 제외하지 말고 설명해줘.", {"tests/app.test.js"}),
+    ("Describe test scenarios.", {"tests/app.test.js"}),
+    ("Claude가 검증했다. 테스트 시나리오도 설명", {"tests/app.test.js"}),
+])
+def test_only_positive_material_requests_expand_the_record(text, keep):
+    secondary = {"theme.css", "tests/app.test.js"}
+    assert rc._record_omissions(["app.js", *secondary], text) == secondary - keep
+
+
+def test_file_exception_does_not_flip_the_entire_material_group():
+    paths = ["app.js", "tests/app.test.js", "tests/ui.test.js", "theme.css", "app.css"]
+    for request in ("테스트 코드에서 tests/app.test.js만 빼고 나머지는 포함해줘.",
+                    "Include all test cases except tests/app.test.js."):
+        assert rc._record_omissions(paths, request) == {"tests/app.test.js", "theme.css", "app.css"}
+    assert rc._record_omissions(paths, "Show CSS except theme.css, plus tests/ui.test.js.") == {
+        "theme.css", "tests/app.test.js",
+    }
+
+
+def test_equal_attachments_keep_provenance_and_use_one_copy_per_turn(tmp_path):
+    from autodispatch.record_apply import _turn_manifest_hashes
+    import os
+
+    text = "pytest\n12 passed\n"
+    a, b = tmp_path / "A.log", tmp_path / "B.log"
+    a.write_bytes(text.encode())
+    b.write_bytes(text.encode("utf-16"))
+    sources = rc.load_sources([str(a), str(b), str(a)])
+    assert len(sources) == 2
+    ctx, task = context(tmp_path)
+    msg = tmp_path / "message"
+    msg.write_text(rc.stage_sources(ctx, task, sources), encoding="utf-8")
+    hashes = _turn_manifest_hashes({"message_path": str(msg)})
+    for p in (a,b):
+        info = hashes[os.path.normcase(str(p.resolve()))]
+        assert info["source_sha256"] == sha256_bytes(p.read_bytes())
+        assert info["sha256"] == sha256_bytes(text.encode())
+    copies = list(Path(task["shared_dir"]).rglob("*.txt"))
+    assert len(copies) == 1 and copies[0].read_bytes() == text.encode()
+    assert "shared snapshot path only once" in msg.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("mode", ["untracked", "intent", "staged", "changed", "stale"])
+def test_new_attached_doc_is_referenced_once_but_real_hunks_are_retained(tmp_path, mode):
+    from autodispatch.gitops import git
+    git(["init"], tmp_path)
+    doc = tmp_path / "README.md"
+    if mode == "changed":
+        doc.write_bytes(b"old body\n")
+        git(["add", "README.md"], tmp_path)
+    git(["commit", "--allow-empty", "-m", "base"], tmp_path, identity=True)
+    doc.write_bytes(b"NEW_BODY\n")
+    if mode in {"intent", "staged"}:
+        git(["add", *(["-N"] if mode == "intent" else []), "README.md"], tmp_path)
+    sources = rc.load_sources([str(doc)])
+    if mode == "stale":
+        doc.write_bytes(b"NEW_BODY changed\n")
+    data = rc.build_git_diff_source(tmp_path, attachments=sources)["data"]
+    assert b"README.md" in data
+    if mode in {"changed", "stale"}:
+        assert b"NEW_BODY" in data
+        if mode == "changed":
+            assert b"-old body" in data
+    else:
+        assert b"NEW_BODY" not in data and sources[0]["source_sha256"].encode() in data
+    explicit = rc.build_git_diff_source(tmp_path, attachments=sources, diff_paths=["**"])["data"]
+    assert b"NEW_BODY" in explicit
+
+
 def test_snapshots_preserve_selected_evidence_without_inlining_or_mutating_workspace(tmp_path):
     workspace = tmp_path / "project"
     workspace.mkdir()

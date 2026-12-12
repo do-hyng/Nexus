@@ -66,8 +66,29 @@ def _autostart(ctx: tasks.Ctx, args) -> dict | None:
     return ensure_controller(ctx.state_root, ctx.cfg, ctx.store)
 
 
+def _delegate_message(args) -> str:
+    """Read one bounded pipe to EOF. Never treat a missing input as an interactive prompt."""
+    if args.message_file != "-":
+        return _read_message(args)
+    stream = getattr(sys.stdin, "buffer", None)
+    if stream is None or stream.isatty():
+        raise AutoDispatchError("MESSAGE_REQUIRED", "pipe UTF-8 text or provide a message file")
+    limit = 4 * 1024 * 1024
+    raw = stream.read(limit + 1)
+    if len(raw) > limit:
+        raise AutoDispatchError("INPUT_TOO_LARGE", f"piped message exceeds {limit} bytes")
+    try:
+        message = raw.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise AutoDispatchError("MESSAGE_ENCODING", "pipe UTF-8 text or provide a message file") from exc
+    if not message.strip() or "\x00" in message:
+        raise AutoDispatchError("MESSAGE_REQUIRED", "expected a nonempty text message")
+    return message
+
+
 def cmd_delegate(args):
     from . import thin
+    message = _delegate_message(args)
     # A thin invocation owns only its own waiter. It must not replace or refresh the
     # global audited-workflow owner (which may belong to another visible session).
     ctx = _ctx(args, touch_owner=False)
@@ -78,7 +99,7 @@ def cmd_delegate(args):
             if ident is None:
                 raise AutoDispatchError("INVALID_OWNER_PID", f"owner pid {args.owner_pid} is not running")
             parent = (args.owner_pid, ident)
-        return thin.delegate(ctx, args.kind, _read_message(args), project=args.project,
+        return thin.delegate(ctx, args.kind, message, project=args.project,
                              session=args.session, progress=sys.stderr, parent=parent,
                              include_response=args.include_response, context_files=args.context_files,
                              context_only=args.context_only, from_git_diff=args.from_git_diff,
@@ -552,7 +573,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("kind", choices=["code", "record", "research"])
     sp.add_argument("--project", help="existing Git workspace for a new session")
     sp.add_argument("--session", help="continue the same delegation conversation")
-    sp.add_argument("--message-file", required=True)
+    sp.add_argument("--message-file", required=True, help="request file, or - for piped UTF-8 text")
     sp.add_argument("--include-response", action="store_true", help="include a bounded model-response preview in the completion receipt")
     sp.add_argument("--context-file", action="append", dest="context_files", default=[],
                     help="attach an explicit UTF-8 evidence file to delegate record/research (repeatable)")

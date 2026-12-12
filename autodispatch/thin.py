@@ -588,6 +588,7 @@ def delegate(ctx: Ctx, kind: str, message: str, *, project: str | None = None, s
                 diff_excludes=diff_excludes,
                 diff_stat_only=diff_stat_only,
                 record_request=message if kind == "record" and has_verification_log(sources) else None,
+                attachments=sources if kind == "record" else None,
             ),
             *sources,
         ]

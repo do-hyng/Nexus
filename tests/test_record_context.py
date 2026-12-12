@@ -376,7 +376,7 @@ def test_runner_output_is_a_verification_log_even_on_failure(body):
     ("Use the verification log. Never fabricate verification.", False),
     ("Report actual verification and limitations. Don't make up verification.", False),
     ("검증 결과와 한계만 요약하세요. 검증 사실을 지어내지 마세요.", False),
-    ("Do not invent verification.", True),
+    ("Do not invent verification.", False),
     ("Use the verification log. Do not invent verification methods.", True),
     ("Record verification results. Never fabricate verification. Explain each test.", True),
     ("Use the verification log. Do not invent verification. Describe fixtures.", True),
@@ -394,11 +394,76 @@ def test_runner_output_is_a_verification_log_even_on_failure(body):
     ("Explain the 12 suite tests and their inputs.", True),
     ("Distinguish 12 suite tests from other checks and list scenarios.", True),
 ])
-def test_record_keeps_test_bodies_unless_only_outcomes_are_requested(tmp_path, request_text, kept):
+def test_record_selects_test_bodies_for_explicit_detail(request_text, kept):
     paths = ["src/app.ts", "tests/app.test.ts", "theme.css"]
     omitted = rc._record_omissions(paths, request_text)
     assert ("tests/app.test.ts" not in omitted) is kept
     assert "theme.css" in omitted
+
+
+@pytest.mark.parametrize("text", [
+    "Claude가 검증을 담당했다.",
+    "Claude가 확인을 담당했다.",
+    "검증을 마친 뒤 클로드와 코덱스의 역할을 구분해 기록해 줘.",
+    "테스트와 독립 검증은 담당자별로 구분하고, 확인하지 못한 범위는 밝혀 줘.",
+    "코덱스가 검증했고 Claude가 테스트를 수행했다. 사용법을 자세히 적어 줘.",
+    "verification",
+    "independent verification",
+    "After verification, explain the implementation in detail.",
+    "Implementation by Claude followed by verification.",
+    "Run the build followed by testing.",
+    "Attribute implementation and implementation-owned verification to Claude, "
+    "independent review/additional verification to Codex, and the proposal to Neon. "
+    "Return the structured proposal for Codex verification and apply-record.",
+    "Report tests run by Claude and verification by Codex.",
+    "Claude ran the test suite. Summarize the test suite totals.",
+    "검증을 담당한 사람과 테스트 통과 건수를 기록해 줘.",
+    "테스트",
+    "test",
+    "Summarize verification results and limitations for each contributor.",
+    "Use the test log and describe how to install the app.",
+])
+def test_role_and_summary_wording_does_not_select_source(text):
+    paths = ["src/app.ts", "tests/app.test.ts", "tests/auth.test.ts", "theme.css"]
+    assert rc._record_omissions(paths, text) == set(paths[1:])
+
+
+@pytest.mark.parametrize("detail", [
+    "Include tests/ in the appendix.",
+    r"Show tests\*.",
+    "Describe the test code.",
+    "Include the test cases and fixtures.",
+    "Document verification steps.",
+    "Explain why the test failed.",
+    "Why did the tests fail?",
+    "Describe how the tests work.",
+    "Include details of the tests.",
+    "Explain the test implementation.",
+    "Show the verification results in detail.",
+    "List assertions for every test.",
+    "List each unit test.",
+    "Break down results by test.",
+    "Explain how to run tests.",
+    "Explain which changes the tests cover.",
+    "Document coverage.",
+    "Show the test coverage.",
+    "Show a per-test breakdown.",
+    "테스트 코드도 함께 정리해 줘.",
+    "검증 항목별로 결과를 나눠 줘.",
+    "테스트가 왜 실패했는지 설명해 줘.",
+    "테스트가 실패한 원인을 분석해 줘.",
+    "테스트 설계와 구현을 정리해 줘.",
+    "테스트도 문서화",
+    "테스트도 README에 담아 줘.",
+    "어떤 검증을 했는지 단계별로 설명해 줘.",
+    "테스트의 준비 절차와 입력값을 포함해 줘.",
+    "시나리오와 커버리지도 설명해 줘.",
+])
+def test_explicit_detail_survives_attribution_and_results(detail):
+    paths = ["src/app.ts", "tests/app.test.ts", "tests/auth.test.ts", "theme.css"]
+    summary = "Claude가 검증을 담당했다. Report verification results and limitations."
+    for text in (detail, summary + " " + detail, detail + " " + summary):
+        assert rc._record_omissions(paths, text) == {"theme.css"}
 
 
 def test_explicit_request_for_every_file_body_preserves_styles_and_tests():
@@ -455,6 +520,8 @@ def test_naming_one_secondary_file_does_not_request_its_entire_category(tmp_path
     assert bodies("Summarize cart.test.ts and ui.css.") == {"CART", "UI"}
     assert bodies(r"Include tests\cart.test.ts with verification results.") == {"CART"}
     assert bodies("첨부한 검증 결과와 ./tests/검색.spec.ts를 요약") == {"SEARCH"}
+    assert bodies("독립 검증은 Codex 담당. tests/cart.test.ts만 포함") == {"CART"}
+    assert bodies("After verification, include tests/ and ui.css.") == {"CART", "SEARCH", "UI"}
     assert bodies("Explain all tests, including cart.test.ts.") == {"CART", "SEARCH"}
     assert bodies("Describe print-ui.css.") == {"PRINT"}
     assert bodies("Describe the layout, including print-ui.css.") == {"UI", "PRINT"}

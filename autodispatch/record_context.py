@@ -268,75 +268,37 @@ def has_verification_log(sources: list[dict]) -> bool:
     )
 
 
-# Outcome-only mentions are answered by the attached log. Any other mention of tests,
-# or outcomes broken down per item, is ambiguous enough to keep the test bodies.
-_TEST_OUTCOME = re.compile(
-    r"미검증|검증된|검증한\s*(?:결과|사실)"
-    r"|(?:테스트|검증)(?:를|을|가|이|는|은)?\s*(?:(?:전체|모두|전부|\d+\s*(?:건|개))\s*)?"
-    r"(?:실행\s*)?(?:결과|로그|완료|상태|현황|여부|증거|근거|기록|출력|명령|개수|건수"
-    r"|(?:통과|성공|실패)(?!\s*(?:하는|할|조건|기준|이유|원인|경우)))"
-    # A completed workflow, aggregate counts and reporting instructions can all occur
-    # in a records request, even when no test source is being documented.
-    r"|\b(?:review|repairs?|checks?)/verification(?=[.,;:](?:\s|$)|$)"
-    r"|\b\d+\s+(?:reported|executed|completed|successful|passing|passed)\s+tests?\b(?=\s+(?:in|during)\b|\s*\(|[.,;)]|$)"
-    # Keep counts from different runs separate without forcing their sources into a summary.
-    r"|\b(?:distinguish|separate)\s+(?:the\s+)?\d+\s+(?:(?:suite|unit|integration|browser|e2e)\s+)?tests?\b"
-    r"(?=\s+from\s+[^.\n]{0,48}\b(?:checks?|results?|totals?|runs?)\b)"
-    # Limit these exceptions to runtime distinctions and evidence caveats.
-    # Requests about requirements, setup or coverage in general need the sources.
-    r"|\btest\s+dependenc(?:y|ies)\s+from\s+[^.\n]{0,32}\bruntime\b"
-    r"|\bcoverage\s+beyond\s+(?:the\s+)?(?:attached\s+)?evidence\b"
-    r"|(?<![a-z])(?:tests?|verification)(?:\s+(?:is|are|was|were|has|have|been|all))*[\s._-]*"
-    r"(?:results?|logs?|outputs?|runs?|ran|commands?|counts?|status|summary|evidence|outcomes?|reports?|reporting|totals?"
-    r"|pass(?:ed|es|ing)?|fail(?:ed|s|ing|ures?)?|completed?|done|finished|settled|succeeded)(?![a-z])"
+# Pick source for requested artifacts, methods or individual cases. No role
+# names or summary phrases to maintain. File references are masked first.
+_TEST_SUBJECT = r"(?<![a-z])(?:tests?|testing|verification)(?![a-z])"
+_TEST_MATERIAL = (
+    r"(?:code|sources?|files?|bod(?:y|ies)|cases?|specs?|coverage|logic|internals?|methods?|procedures?"
+    r"|steps?|setup|inputs?|requirements?|details?|breakdown|section|strategy|structure|design|implementation"
+    r"|process|changes?|plan|failure (?:conditions?|causes?)|in detail)\b"
 )
-_TEST_WORD = r"(?:테스트|검증|(?<![a-z])(?:tests?|verification)(?![a-z]))"
-_PER_ITEM = (r"(?:항목|(?<=\S)별(?:로|\s)|(?<!\S)각(?:각|\s)|상세|자세|하나씩"
-             r"|(?<![a-z])(?:each|every|per|by|details?|detailed|breakdown|individual)(?![a-z]))")
 _TEST_DETAIL = re.compile(
-    rf"{_TEST_WORD}[^.\n]{{0,12}}{_PER_ITEM}|{_PER_ITEM}[^.\n]{{0,12}}{_TEST_WORD}"
-    r"|\btests?\s+(?:reporting|results?|runs?)\s+(?:code|logic|implementation|internals|fixtures|setup)\b"
-    r"|(?<![a-z])(?:what|why|how|which)(?![a-z])[^.\n]{0,40}(?<![a-z])(?:tests?|verif[a-z]+|cover(?:s|ed)?)(?![a-z])"
-)
-_TEST_MENTION = re.compile(
-    r"테스트|검증|시나리오|케이스|커버리지|확인\s*(?:항목|사항|하는지|했는지|하는\s*(?:것|내용|동작|기능))"
-    r"|(?<![a-z])(?:test(?:s|ed|ing)?|verification|verifies|specs?|coverage|scenarios?|assert(?:s|ions?)?"
-    r"|(?:edge|corner) cases?)(?![a-z])"
-)
-
-
-# Reports often end a list with the observed verification and its limits.
-# Recognize only that reporting clause. Preserve requests for methods, source,
-# fixtures or per-item information even when they occur in another sentence.
-_REPORT_LIMITS = re.compile(
-    r"(?:,|\b(?:record|report|summari[sz]e))\s+(?:final\s+)?(?:actual|observed)\s+verification"
-    r"\s+and\s+(?:honest\s+)?(?:limitations|limits|caveats)\b"
-    r"(?:\s+with\s+(?:[\w/-]+\s+){0,4}attribution)?(?=[ \t]*(?:[.;]|$))"
-)
-_REPORT_DETAIL = re.compile(
-    rf"{_PER_ITEM}|\b(?:fixtures?|inputs?|steps?|setup|source|logic|internals?|procedures?|methods?)\b"
-    r"|절차|단계별|입력값|소스|픽스처"
-)
-
-
-# A standalone warning against fabrication qualifies an outcome summary.
-# Require a clause boundary so a request for verification methods survives.
-_REPORT_CAVEAT = re.compile(
-    r"(?:\b(?:do\s+not|don['’]t|never)\s+(?:invent|fabricate|make\s+up)\s+(?:any\s+)?verification"
-    r"|검증(?:\s*사실)?을?\s*(?:지어내|꾸며내)지\s*마(?:세요|십시오)?)"
-    r"(?=[ \t]*(?:[,.;!?]|$))"
+    r"(?<![\w.-])(?:tests?|__tests__)/"
+    r"|\b(?:fixtures?|assertions?|scenarios?|(?:edge|corner) cases?|per[- ]test|by test|test[- ]by[- ]test)\b"
+    rf"|{_TEST_SUBJECT}[\s_-]+(?:(?:suite|results?|execution|reporting)\s+)?{_TEST_MATERIAL}"
+    rf"|\b{_TEST_MATERIAL}\s+(?:of|for)\s+(?:the |actual )*(?:{_TEST_SUBJECT}|each check\b)"
+    rf"|\b(?:explain|describe|document|show|list)\s+(?:the |all |actual )*{_TEST_SUBJECT}(?: suite)?(?=\s*(?:[.,;:!?]|$|and\b))"
+    rf"|\b(?:what|why|which|how)(?:\s+(?:did|does|do|the|you|performed|ran|to|run|actual)){{0,5}}\s+{_TEST_SUBJECT}"
+    r"|\b(?:each|every|individual|detailed)\s+(?:of the \d+\s+)?"
+    rf"(?:(?:unit|integration|browser|e2e|suite|executed)\s+)?{_TEST_SUBJECT}"
+    rf"|{_TEST_SUBJECT}[^.,;\n]{{0,32}}\b(?:per (?:module|file|case|check)|and their inputs)\b"
+    r"|\b(?:tests? (?:covers?|verif(?:y|ies)|validates?|asserts?|checks?)|covered by (?:the )?tests?)\b"
+    r"|\b(?:explain|describe|document|detail|show|include|list)\s+(?:the )?(?:coverage|test dependencies|source code)\b"
+    r"|시나리오|케이스|커버리지|픽스처|단계별\s*입력값|확인\s*(?:항목|사항|하는지|했는지|하는\s*(?:것|내용|동작|기능))"
+    r"|테스트[도는를]?\s*(?:(?:readme|문서|보고서)에\s*)?(?:문서화|담아|포함)"
+    r"|(?:각|어떤|무엇을|항목별|상세한?)\s*(?:테스트|검증)"
+    r"|(?:테스트|검증|(?<![a-z])tests?)(?:를|을|의|가|이|는|은)?\s*(?:실행\s*)?(?:코드|소스|파일|본문|구조|로직|구현|설계"
+    r"|절차|방법|준비|변경|의존성|섹션|설명|분석|상세|세부|자세|항목|별|마다|하나씩|왜|어떻게|흐름|순서|동작|입력값"
+    r"|실패(?:한|하는)?\s*(?:조건|원인|이유)|결과[를는]?\s*항목별)"
 )
 
 
 def _needs_test_bodies(request: str) -> bool:
-    if _TEST_DETAIL.search(request):
-        return True
-    remaining = _TEST_OUTCOME.sub(" ", request)
-    if not _REPORT_DETAIL.search(remaining):
-        remaining = _REPORT_LIMITS.sub(" ", remaining)
-        if remaining != request:
-            remaining = _REPORT_CAVEAT.sub(" ", remaining)
-    return bool(_TEST_MENTION.search(remaining))
+    return bool(_TEST_DETAIL.search(request))
 
 
 def _has_changed_lines(diff: str) -> bool:

@@ -1270,6 +1270,35 @@ def test_cli_delegate_record_diff_filter_flags_and_validation(h: Harness):
     assert "emit ONE ```json block" not in sent_prompt
 
 
+@pytest.mark.parametrize("kind,log,extra,keep_tests,keep_css", [
+    ("record", "pytest\n8 passed", [], False, False),
+    ("record", "pytest\n1 failed", [], False, False),
+    ("record", "verification pending", [], True, True),
+    ("record", None, [], True, True),
+    ("record", "pytest\n8 passed", ["--diff-path", "**"], True, True),
+    ("research", "pytest\n8 passed", [], True, True),
+])
+def test_auto_selection_requires_a_record_with_observed_results(h, kind, log, extra, keep_tests, keep_css):
+    (h.repo / "app.py").write_text("VALUE = 99\n", encoding="utf-8")
+    (h.repo / "test_app.py").write_text("assert VALUE == 99\n", encoding="utf-8")
+    (h.repo / "theme.css").write_text("body { margin: 0; }\n", encoding="utf-8")
+    text = "Attribute implementation-owned verification to Claude and independent verification to Codex."
+    evidence = ["--context-file", message_file(h, log)] if log else []
+    h.start_controller()
+    code, rec = h.run_cli(
+        "delegate", kind, "--project", str(h.repo), "--context-only", "--from-git-diff",
+        "--message-file", message_file(h, text), *evidence, *extra,
+    )
+    assert code == 0 and rec["ok"], rec
+    snap = next((h.ctx.task_dir(rec["session"]) / "shared").rglob("01.txt"))
+    body = snap.read_text(encoding="utf-8")
+    assert "VALUE = 99" in body and "test_app.py" in body and "theme.css" in body
+    assert ("assert VALUE == 99" in body) == keep_tests
+    assert ("margin: 0" in body) == keep_css
+    if log:
+        assert snap.with_name("02.txt").read_text(encoding="utf-8") == log
+
+
 def test_compact_activity_strips_workspace_prefix():
     ws = r"D:\Works\outputs\sample-project" if os.name == "nt" else "/tmp/sample-project"
     target = os.path.join(ws, "src", "app.js")

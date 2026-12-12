@@ -356,12 +356,217 @@ def test_runner_output_is_a_verification_log_even_on_failure(body):
     ("After review/verification, keep test reporting accurate. Do not claim skipped tests ran. "
      "Include 12 reported tests in the last run.", False),
     ("Record the 8 completed tests in this run and the exit code.", False),
+    ("Record 28 successful tests (24-suite rerun plus 4 independent checks). Distinguish test dependencies from "
+     "the runtime and do not claim coverage beyond evidence.", False),
+    ("Record the changes, actual verification and limitations with accurate author attribution.", False),
+    ("Summarize the fix, final observed verification and honest limitations.", False),
+    ("Report observed verification and caveats.", False),
+    ("Explain actual verification.", True),
+    ("Record observed verification and limitations per module.", True),
+    ("Record observed verification and limitations. Explain each test.", True),
+    ("Describe the fixtures for actual verification and limitations.", True),
+    ("Show how you performed the actual verification and limitations.", True),
+    ("Record actual verification and limitations. Include coverage and scenarios.", True),
+    ("Describe the procedure for actual verification and limitations.", True),
+    ("Report observed verification and limitations. Include the fixtures.", True),
+    ("Report actual verification and limitations. List source code.", True),
+    ("Record work, actual verification and limitations. Add steps for each check.", True),
+    ("Report observed verification and limitations. 각 단계별 입력값도 기록", True),
+    ("Record verification results and limitations. Do not invent verification, omit unsupported claims.", False),
+    ("Use the verification log. Never fabricate verification.", False),
+    ("Report actual verification and limitations. Don't make up verification.", False),
+    ("검증 결과와 한계만 요약하세요. 검증 사실을 지어내지 마세요.", False),
+    ("Do not invent verification.", True),
+    ("Use the verification log. Do not invent verification methods.", True),
+    ("Record verification results. Never fabricate verification. Explain each test.", True),
+    ("Use the verification log. Do not invent verification. Describe fixtures.", True),
+    ("검증 결과만 요약. 검증을 꾸며내지 마세요. 테스트 소스도 설명해 주세요.", True),
+    ("Explain the coverage of each area", True),
+    ("Explain coverage beyond the happy path", True),
+    ("List test dependencies and setup logic", True),
+    ("Explain test requirements", True),
+    ("테스트 의존성 변경 사항", True),
+    ("테스트 의존성과 시나리오를 설명", True),
+    ("Report command names. Distinguish 12 suite tests from the separate browser checks.", False),
+    ("Separate the 7 unit tests from manual results in the totals.", False),
+    ("Distinguish each of the 12 suite tests from the separate browser checks.", True),
+    ("Distinguish 12 suite tests from other checks and explain the test fixtures.", True),
+    ("Explain the 12 suite tests and their inputs.", True),
+    ("Distinguish 12 suite tests from other checks and list scenarios.", True),
 ])
 def test_record_keeps_test_bodies_unless_only_outcomes_are_requested(tmp_path, request_text, kept):
     paths = ["src/app.ts", "tests/app.test.ts", "theme.css"]
     omitted = rc._record_omissions(paths, request_text)
     assert ("tests/app.test.ts" not in omitted) is kept
     assert "theme.css" in omitted
+
+
+def test_explicit_request_for_every_file_body_preserves_styles_and_tests():
+    paths = ["src/app.ts", "tests/app.test.ts", "theme.css"]
+    for message in ("Provide the full git diff including all file bodies", "전체 Git diff를 첨부"):
+        assert not rc._record_omissions(paths, message)
+
+
+@pytest.mark.parametrize("extension", ["cjs", "mjs", "cts", "mts"])
+def test_module_tests_follow_the_same_evidence_rules_as_plain_js(tmp_path, extension):
+    rc.gitops.git(["init"], tmp_path)
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / f"browser.{extension}").write_bytes(b"// BROWSER_BODY\n")
+    (tmp_path / f"cart.test.{extension}").write_bytes(b"// CART_BODY\n")
+    (tmp_path / "ui.css").write_bytes(b"/* STYLE_BODY */\n")
+
+    def evidence(request):
+        return rc.build_git_diff_source(tmp_path, record_request=request)["data"]
+
+    summary = "Summarize the attached verification log."
+    only_tests = evidence(summary)
+    assert all(b in only_tests for b in (b"BROWSER_BODY", b"CART_BODY", b"STYLE_BODY"))
+    (tmp_path / f"cart.{extension}").write_bytes(b"// PRODUCT_BODY\n")
+    small = evidence(summary)
+    # Outcome summaries and an explicit request for details can use the same log.
+    for scope in ("검증 결과와 한계", "verification results and limitations"):
+        assert evidence(scope) == small
+        requested = evidence(f"{scope}. Explain each test in detail.")
+        assert b"BROWSER_BODY" in requested and b"CART_BODY" in requested
+        assert b"STYLE_BODY" not in requested
+    assert b"PRODUCT_BODY" in small
+    assert not any(b in small for b in (b"BROWSER_BODY", b"CART_BODY", b"STYLE_BODY"))
+    detail = evidence("Explain the test cases")
+    assert b"BROWSER_BODY" in detail and b"CART_BODY" in detail and b"STYLE_BODY" not in detail
+    named = evidence(f"Document browser.{extension}")
+    assert b"BROWSER_BODY" in named and b"CART_BODY" not in named
+
+
+def test_naming_one_secondary_file_does_not_request_its_entire_category(tmp_path):
+    rc.gitops.git(["init"], tmp_path)
+    for name, body in {
+        "app.ts": "PRODUCT_BODY", "ui.css": "UI_BODY", "print-ui.css": "PRINT_BODY",
+        "tests/cart.test.ts": "CART_BODY", "tests/검색.spec.ts": "SEARCH_BODY",
+    }.items():
+        path = tmp_path / name
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(body + "\n", encoding="utf-8")
+
+    def bodies(request):
+        snapshot = rc.build_git_diff_source(tmp_path, record_request=request)["data"]
+        assert b"PRODUCT_BODY" in snapshot
+        return {key for key in ("CART", "SEARCH", "UI", "PRINT") if f"{key}_BODY".encode() in snapshot}
+
+    assert bodies("Summarize cart.test.ts and ui.css.") == {"CART", "UI"}
+    assert bodies(r"Include tests\cart.test.ts with verification results.") == {"CART"}
+    assert bodies("첨부한 검증 결과와 ./tests/검색.spec.ts를 요약") == {"SEARCH"}
+    assert bodies("Explain all tests, including cart.test.ts.") == {"CART", "SEARCH"}
+    assert bodies("Describe print-ui.css.") == {"PRINT"}
+    assert bodies("Describe the layout, including print-ui.css.") == {"UI", "PRINT"}
+    assert bodies("Include the full git diff, especially ui.css.") == {"CART", "SEARCH", "UI", "PRINT"}
+
+
+@pytest.mark.parametrize("tracked", [True, False])
+def test_auto_summary_uses_the_same_implementation_bytes_it_checked(tmp_path, monkeypatch, tracked):
+    from autodispatch import gitops
+
+    gitops.git(["init"], tmp_path)
+    (tmp_path / "base.md").write_bytes(b"base\n")
+    gitops.git(["add", "base.md"], tmp_path)
+    gitops.git(["commit", "-m", "base"], tmp_path, identity=True)
+    (tmp_path / "app.py").write_bytes(b"print('original')\n")
+    (tmp_path / "ui.css").write_bytes(b".data{color:blue}\n")
+    if tracked:
+        gitops.git(["add", "-N", "app.py", "ui.css"], tmp_path)
+
+    reads = []
+    diff, load = gitops.diff_for_paths, rc._read_untracked_text
+
+    def changed_after_read(*args, **kwargs):
+        result = (diff if tracked else load)(*args, **kwargs)
+        if not kwargs.get("stats"):
+            reads.append(args[1])
+            (tmp_path / "app.py").write_bytes(b"")
+        return result
+
+    if tracked:
+        monkeypatch.setattr(gitops, "diff_for_paths", changed_after_read)
+    else:
+        monkeypatch.setattr(rc, "_read_untracked_text", changed_after_read)
+    data = rc.build_git_diff_source(tmp_path, record_request="검증 결과 요약")["data"]
+    assert b"original" in data and b"color:blue" not in data
+    assert len(reads) == 1
+
+
+def _without_body(state, root, git):
+    """Put app.py into a state that Git lists as changed."""
+    app = root / "app.py"
+    if state in ("mode", "rename", "deleted", "blank-lines", "tracked-binary", "modified"):
+        app.write_bytes(b"\x00old" if state == "tracked-binary" else b"print(77)\n")
+        git(["add", "app.py"], root)
+        git(["commit", "-m", "app"], root, identity=True)
+    if state == "intent-deleted":
+        app.write_bytes(b"print(77)\n")
+        git(["add", "-N", "app.py"], root)
+        app.unlink()
+    elif state == "staged-deleted":
+        app.write_bytes(b"print(77)\n")
+        git(["add", "app.py"], root)
+        app.unlink()
+    elif state == "intent-empty":
+        app.touch()
+        git(["add", "-N", "app.py"], root)
+    elif state == "untracked-empty":
+        app.write_bytes(b" \r\n")
+    elif state == "untracked-binary":
+        app.write_bytes(b"\x00\x01")
+    elif state == "tracked-binary":
+        app.write_bytes(b"\x00new")
+    elif state == "mode":
+        git(["update-index", "--chmod=+x", "app.py"], root)
+        git(["config", "core.fileMode", "false"], root)
+    elif state == "rename":
+        git(["mv", "app.py", "renamed.py"], root)
+    elif state == "blank-lines":
+        app.write_bytes(b"print(77)\n\n\n")
+    elif state == "deleted":
+        app.unlink()
+    elif state == "modified":
+        app.write_bytes(b"print(78)\n")
+    elif state == "intent":
+        app.write_bytes(b"print(77)\n")
+        git(["add", "-N", "app.py"], root)
+    elif state == "untracked":
+        app.write_bytes(b"print(77)\n")
+
+
+_NEW_FILE_STATES = [("intent-deleted", False), ("staged-deleted", False), ("intent-empty", False),
+                    ("untracked-empty", False), ("untracked-binary", False), ("intent", True), ("untracked", True)]
+_COMMITTED_STATES = [("tracked-binary", False), ("mode", False), ("rename", False), ("blank-lines", False),
+                     ("modified", True), ("deleted", True)]
+
+
+@pytest.mark.parametrize("state,compact,unborn", [
+    *((s, c, False) for s, c in _NEW_FILE_STATES + _COMMITTED_STATES), *((s, c, True) for s, c in _NEW_FILE_STATES),
+])
+def test_listed_code_without_a_body_never_hides_real_evidence(tmp_path, state, compact, unborn):
+    from autodispatch import gitops
+
+    gitops.git(["init"], tmp_path)
+    if not unborn:
+        (tmp_path / "notes.md").write_text("base\n", encoding="utf-8")
+        gitops.git(["add", "-A"], tmp_path)
+        gitops.git(["commit", "-m", "base"], tmp_path, identity=True)
+    _without_body(state, tmp_path, gitops.git)
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "case.py").write_bytes(b"print('CASE_BODY')\n")
+    (tmp_path / "ui.css").write_bytes(b".data{color:blue} /* STYLE_BODY */\n")
+    gitops.git(["add", "-N", "tests/case.py", "ui.css"], tmp_path)
+
+    data = rc.build_git_diff_source(tmp_path, record_request="변경 사항과 검증 결과를 기록")["data"].decode("utf-8")
+    assert ("CASE_BODY" not in data) is compact and ("STYLE_BODY" not in data) is compact
+    assert ("automatic record summary" in data) is compact
+    if compact:
+        assert "print(7" in data  # the implementation that justified the trimming is really there
+    # Real code next to the empty entry still allows the smaller snapshot.
+    (tmp_path / "other.py").write_bytes(b"print('OTHER_BODY')\n")
+    data = rc.build_git_diff_source(tmp_path, record_request="변경 사항과 검증 결과를 기록")["data"].decode("utf-8")
+    assert "OTHER_BODY" in data and "CASE_BODY" not in data and "STYLE_BODY" not in data
 
 
 def test_git_diff_source_treats_bracket_filenames_literally(tmp_path):

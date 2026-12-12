@@ -125,7 +125,7 @@ def test_guarded_scratch_commands_run_only_nonempty_files(tmp_path):
         script = workspace / match.group()
         assert script.parent == workspace
 
-        def run():
+        def run(argv=argv, command=command):
             return subprocess.run([*argv, command], cwd=workspace, capture_output=True, timeout=30)
 
         assert run().returncode != 0  # missing after a denied write
@@ -804,6 +804,23 @@ def test_canonical_workspace_exclusion_crosses_project_ids(h: Harness, mode, sta
     assert h.store.q1("SELECT status FROM turns WHERE turn_id=?", (blocker,))["status"] == status
 
 
+def test_dispatch_rechecks_same_workspace_after_submission_and_explains_wait(h: Harness):
+    target = thin.create_session(h.ctx, str(h.repo), "queued work")
+    turn = thin.submit(h.ctx, target["task_id"], "code", "must wait")
+    # A different project registration now resolves to this same directory.
+    existing = alias_task(h)
+    h.inject_turn(existing["task_id"], "claude", "implement", "SENT")
+    ctl = Controller(h.state, h.cfg)
+    try:
+        status, info, error = ctl.cmd_turn({"turn_id": turn}, {})
+        assert status == "DEFER" and error is None
+        assert existing["task_id"] in info["waiting_for"] and "same workspace" in info["waiting_for"]
+        assert h.launches() == []
+        assert h.store.q1("SELECT status FROM turns WHERE turn_id=?", (turn,))["status"] == "QUEUED"
+    finally:
+        ctl.store.close()
+
+
 def test_stopping_writer_of_alias_workspace_cannot_be_replaced(h: Harness):
     h.start_controller()
     target = thin.create_session(h.ctx, str(h.repo), "new work")
@@ -945,6 +962,45 @@ def test_raised_limit_runs_two_projects_but_keeps_one_writer_per_workspace(h: Ha
     release.touch()
     second_release.touch()
     assert h.wait_turn(first_turn)["status"] == h.wait_turn(second_turn)["status"] == "COMPLETED"
+
+
+def test_lasting_waits_say_what_they_wait_for(h: Harness, monkeypatch):
+    """An unexplained queue looks like a hang and invites a duplicate submission."""
+    ctl = h.start_controller()
+    reasons: dict[str, set] = {}
+    dispatch = ctl.cmd_turn
+
+    def record(command, args):
+        outcome = dispatch(command, args)
+        if outcome[0] == "DEFER":
+            reasons.setdefault(command["turn_id"], set()).add((outcome[1] or {}).get("waiting_for"))
+        return outcome
+
+    monkeypatch.setattr(ctl, "cmd_turn", record)
+
+    def waits(turn: str, text: str) -> None:
+        h.wait_until(lambda: any(text in (reason or "") for reason in list(reasons.get(turn, ()))))
+
+    other = second_project(h)
+    first, first_turn, ready, release = blocking_code(h, h.repo, "first")
+    h.wait_until(ready.exists)
+    second, second_turn, _, second_release = blocking_code(h, other, "second")
+    second_release.touch()
+    addition = thin.submit(h.ctx, second["task_id"], "code", "CMD:WRITE|more.py|MORE\\n")
+    waits(addition, f"preceding request {second_turn} has not started yet")
+    tasks.pause(h.ctx, second["task_id"], "hold")
+    waits(second_turn, f"run `nexus resume --task {second['task_id']}`")
+    tasks.resume(h.ctx, second["task_id"])
+
+    # A running writer finishes with its old settings before an addition uses the new ones.
+    write_user_config(h.state, {"claude": {"delegate_tools": ["Read", "Write", "Edit", "Glob", "Grep"]}})
+    h.seed_preflight("claude", None, "PASS")
+    changed = thin.submit(h.ctx, first["task_id"], "code", "CMD:WRITE|changed.py|CHANGED\\n")
+    waits(changed, "active work finishes before the changed config")
+    release.touch()
+    waits(changed, "restarting this session's claude worker")
+    for turn in (first_turn, second_turn, addition, changed):
+        assert h.wait_turn(turn)["status"] == "COMPLETED"
 
 
 def test_unrecorded_wait_reason_does_not_stop_dispatching(h: Harness, monkeypatch):
@@ -1228,9 +1284,79 @@ def test_thin_claude_system_guides_workspace_local_artifacts_and_failure_consist
     assert "inside the working directory" in prompts.THIN_CLAUDE_SYSTEM
     assert "Read` is confined to `cwd`" in prompts.THIN_CLAUDE_SYSTEM
     assert "failure paths consistent" in prompts.THIN_CLAUDE_SYSTEM
+    assert "Never lose user data silently" in prompts.THIN_CLAUDE_SYSTEM
+    assert "tools you judge right for this project" in prompts.THIN_CLAUDE_SYSTEM
+    assert "Codex owns its host controls" in prompts.THIN_CLAUDE_SYSTEM
+    assert "Stop temporary services you started" in prompts.THIN_CLAUDE_SYSTEM
     assert "Collect required agent results before handoff" in prompts.THIN_CLAUDE_SYSTEM
     assert "Independent agents and checks can still run in parallel" in prompts.THIN_CLAUDE_SYSTEM
     assert "Never stage, commit" in prompts.THIN_CLAUDE_SYSTEM
+
+
+def test_skill_default_flow_keeps_additions_verbatim_and_evidence_compact():
+    root = Path(thin.__file__).parents[1] / "skill"
+    skill = (root / "SKILL.md").read_text(encoding="utf-8")
+    flow = skill.split("## Default flow", 1)[1].split("\n## ", 1)[0]
+    addition = next(line for line in flow.splitlines() if line.startswith("3. "))
+    assert "verbatim and at once" in addition and "never summarize, rewrite" in addition
+    # A full-body override in the default path defeats automatic evidence selection.
+    assert "--diff-path" not in flow
+    assert '--diff-path "**"' in (root / "references" / "commands.md").read_text(encoding="utf-8")
+    # Every role plans its own verification for the user's project.
+    assert "original file directly" in addition and "entire addition" in addition
+    assert "combined output" in flow and "per host response" in flow
+    assert "test filenames and caveats in the log" in flow
+    assert "use your own review and verification abilities" in flow
+    assert "prescribes no fixed checklist" in skill
+
+
+def test_first_parallel_process_lookups_share_one_api(monkeypatch):
+    """Two threads loading the Win32 API at once used to mix ctypes types and fail."""
+    from autodispatch import procutil
+
+    def look(start, found, errors):
+        start.wait(timeout=10)
+        try:
+            found.append(procutil.process_identity(os.getpid()))
+        except Exception as exc:  # noqa: BLE001 - reported from the main thread
+            errors.append(repr(exc))
+
+    for _ in range(20):
+        monkeypatch.setattr(procutil, "_WIN", {})
+        start, found, errors = threading.Barrier(8), [], []
+        threads = [threading.Thread(target=look, args=(start, found, errors)) for _ in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        assert errors == [] and len(found) == 8 and len(set(found)) == 1
+        if procutil.IS_WINDOWS:
+            assert found[0] is not None
+
+
+@pytest.mark.parametrize("use_log", [True, False])
+def test_detached_controller_stays_detached_if_breakaway_is_denied(tmp_path, monkeypatch, use_log):
+    from types import SimpleNamespace
+    from autodispatch import procutil
+
+    calls = []
+
+    def fake_spawn(argv, **opts):
+        calls.append(opts)
+        if len(calls) == 1:
+            raise OSError("job does not allow breaking away")
+        return SimpleNamespace(pid=123)
+
+    monkeypatch.setattr(procutil, "IS_WINDOWS", True)
+    monkeypatch.setattr(procutil.subprocess, "Popen", fake_spawn)
+    log = str(tmp_path / "controller.log") if use_log else None
+    assert procutil.spawn_detached(["controller"], str(tmp_path), log_path=log) == 123
+    flags = procutil.DETACHED_PROCESS | procutil.CREATE_NEW_PROCESS_GROUP
+    assert [c["creationflags"] for c in calls] == [flags | procutil.CREATE_BREAKAWAY_FROM_JOB, flags]
+    assert all(not c["shell"] and c["stdin"] == subprocess.DEVNULL for c in calls)
+    stream = calls[0]["stdout"]
+    assert all(c["stdout"] == c["stderr"] == stream for c in calls)
+    assert stream.closed if use_log else stream == subprocess.DEVNULL
 
 
 def test_check_turn_delta_detects_staging_only_index_changes_without_reverting(h: Harness):

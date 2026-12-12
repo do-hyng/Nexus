@@ -1,0 +1,18 @@
+* text=auto eol=lf
+
+*.cmd text eol=crlf
+*.bat text eol=crlf
+
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.pdf binary
+*.zip binary
+*.exe binary
+*.db binary
+*.sqlite binary
+*.sqlite3 binary
+
+benchmarks/inventory-reservation/BENCHMARK_REQUEST.md -text whitespace=blank-at-eol,blank-at-eof,space-before-tab,cr-at-eol

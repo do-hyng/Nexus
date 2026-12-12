@@ -14,8 +14,10 @@ import os
 import signal
 import subprocess
 import sys
+import threading
+from functools import partial
 
-IS_WINDOWS = os.name == "nt"
+IS_WINDOWS = sys.platform == "win32"
 
 _STILL_ACTIVE = 259
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
@@ -30,11 +32,18 @@ CREATE_NEW_PROCESS_GROUP = 0x00000200
 CREATE_BREAKAWAY_FROM_JOB = 0x01000000
 
 _WIN: dict = {}
+_WIN_LOCK = threading.Lock()
 
 
 def _win():
-    if _WIN:
-        return _WIN
+    """Load the Win32 API once. Concurrent first calls must not mix two sets of ctypes types."""
+    with _WIN_LOCK:
+        return _WIN or _load_win()
+
+
+def _load_win() -> dict:
+    if sys.platform != "win32":
+        raise OSError("Win32 process handles are unavailable")
     import ctypes
     from ctypes import wintypes
 
@@ -164,7 +173,7 @@ class OwnedProcess:
                     return "terminated job (process tree)"
             except Exception:
                 pass
-        if not IS_WINDOWS:
+        if sys.platform != "win32":
             try:
                 os.killpg(self.proc.pid, signal.SIGKILL)
                 return "killed process group"
@@ -224,6 +233,8 @@ CREATE_SUSPENDED = 0x00000004
 
 
 def _resume_process(proc: subprocess.Popen) -> bool:
+    if sys.platform != "win32":
+        return False
     try:
         import ctypes
         ntdll = ctypes.WinDLL("ntdll")
@@ -288,22 +299,23 @@ def run_owned(argv: list[str], cwd: str, timeout: float, env: dict | None = None
 
 def spawn_detached(argv: list[str], cwd: str, env: dict | None = None, log_path: str | None = None) -> int:
     """Start a background process with no console window that outlives the caller."""
-    out = open(log_path, "ab") if log_path else subprocess.DEVNULL
+    log = open(log_path, "ab") if log_path else None
     try:
-        common = dict(cwd=cwd, env=env, shell=False, close_fds=True,
-                      stdin=subprocess.DEVNULL, stdout=out, stderr=out)
+        out = log if log is not None else subprocess.DEVNULL
+        spawn = partial(subprocess.Popen, argv, cwd=cwd, env=env, shell=False, close_fds=True,
+                        stdin=subprocess.DEVNULL, stdout=out, stderr=out)
         if IS_WINDOWS:
             flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
             try:
-                child = subprocess.Popen(argv, creationflags=flags | CREATE_BREAKAWAY_FROM_JOB, **common)
+                child = spawn(creationflags=flags | CREATE_BREAKAWAY_FROM_JOB)
             except OSError:
-                child = subprocess.Popen(argv, creationflags=flags, **common)
+                child = spawn(creationflags=flags)
         else:
-            child = subprocess.Popen(argv, start_new_session=True, **common)
+            child = spawn(start_new_session=True)
         return child.pid
     finally:
-        if log_path:
-            out.close()
+        if log is not None:
+            log.close()
 
 
 def python_argv() -> list[str]:

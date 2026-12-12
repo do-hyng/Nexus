@@ -9,6 +9,7 @@ import codecs
 import json
 import os
 import re
+from functools import cache
 from pathlib import Path
 
 from . import gitops
@@ -187,7 +188,7 @@ def _matches_diff_pattern(pattern: str, rel: str) -> bool:
 # Only trim secondary bodies when other implementation evidence is present.
 # A path or request hint can keep more detail, never bypass protected paths.
 _CODE_SUFFIXES = frozenset(
-    ".c .cc .cpp .cs .go .htm .html .java .js .jsx .kt .mjs .php .py .rb .rs .svelte .swift .ts .tsx .vue".split()
+    ".c .cc .cjs .cpp .cs .cts .go .htm .html .java .js .jsx .kt .mjs .mts .php .py .rb .rs .svelte .swift .ts .tsx .vue".split()
 )
 
 
@@ -277,7 +278,14 @@ _TEST_OUTCOME = re.compile(
     # A completed workflow, aggregate counts and reporting instructions can all occur
     # in a records request, even when no test source is being documented.
     r"|\b(?:review|repairs?|checks?)/verification(?=[.,;:](?:\s|$)|$)"
-    r"|\b\d+\s+(?:reported|executed|completed)\s+tests?\b(?=\s+(?:in|during)\b|[.,;)]|$)"
+    r"|\b\d+\s+(?:reported|executed|completed|successful|passing|passed)\s+tests?\b(?=\s+(?:in|during)\b|\s*\(|[.,;)]|$)"
+    # Keep counts from different runs separate without forcing their sources into a summary.
+    r"|\b(?:distinguish|separate)\s+(?:the\s+)?\d+\s+(?:(?:suite|unit|integration|browser|e2e)\s+)?tests?\b"
+    r"(?=\s+from\s+[^.\n]{0,48}\b(?:checks?|results?|totals?|runs?)\b)"
+    # Limit these exceptions to runtime distinctions and evidence caveats.
+    # Requests about requirements, setup or coverage in general need the sources.
+    r"|\btest\s+dependenc(?:y|ies)\s+from\s+[^.\n]{0,32}\bruntime\b"
+    r"|\bcoverage\s+beyond\s+(?:the\s+)?(?:attached\s+)?evidence\b"
     r"|(?<![a-z])(?:tests?|verification)(?:\s+(?:is|are|was|were|has|have|been|all))*[\s._-]*"
     r"(?:results?|logs?|outputs?|runs?|ran|commands?|counts?|status|summary|evidence|outcomes?|reports?|reporting|totals?"
     r"|pass(?:ed|es|ing)?|fail(?:ed|s|ing|ures?)?|completed?|done|finished|settled|succeeded)(?![a-z])"
@@ -297,36 +305,96 @@ _TEST_MENTION = re.compile(
 )
 
 
+# Reports often end a list with the observed verification and its limits.
+# Recognize only that reporting clause. Preserve requests for methods, source,
+# fixtures or per-item information even when they occur in another sentence.
+_REPORT_LIMITS = re.compile(
+    r"(?:,|\b(?:record|report|summari[sz]e))\s+(?:final\s+)?(?:actual|observed)\s+verification"
+    r"\s+and\s+(?:honest\s+)?(?:limitations|limits|caveats)\b"
+    r"(?:\s+with\s+(?:[\w/-]+\s+){0,4}attribution)?(?=[ \t]*(?:[.;]|$))"
+)
+_REPORT_DETAIL = re.compile(
+    rf"{_PER_ITEM}|\b(?:fixtures?|inputs?|steps?|setup|source|logic|internals?|procedures?|methods?)\b"
+    r"|절차|단계별|입력값|소스|픽스처"
+)
+
+
+# A standalone warning against fabrication qualifies an outcome summary.
+# Require a clause boundary so a request for verification methods survives.
+_REPORT_CAVEAT = re.compile(
+    r"(?:\b(?:do\s+not|don['’]t|never)\s+(?:invent|fabricate|make\s+up)\s+(?:any\s+)?verification"
+    r"|검증(?:\s*사실)?을?\s*(?:지어내|꾸며내)지\s*마(?:세요|십시오)?)"
+    r"(?=[ \t]*(?:[,.;!?]|$))"
+)
+
+
 def _needs_test_bodies(request: str) -> bool:
-    return bool(_TEST_DETAIL.search(request) or _TEST_MENTION.search(_TEST_OUTCOME.sub(" ", request)))
+    if _TEST_DETAIL.search(request):
+        return True
+    remaining = _TEST_OUTCOME.sub(" ", request)
+    if not _REPORT_DETAIL.search(remaining):
+        remaining = _REPORT_LIMITS.sub(" ", remaining)
+        if remaining != request:
+            remaining = _REPORT_CAVEAT.sub(" ", remaining)
+    return bool(_TEST_MENTION.search(remaining))
 
 
-def _record_omissions(paths: list[str], request: str) -> set[str]:
+def _has_changed_lines(diff: str) -> bool:
+    """True for real added or removed text, not a header-only entry (empty, mode, rename, binary)."""
+    in_hunk = False
+    for line in diff.split("\n"):
+        if line.startswith("diff --git "):
+            in_hunk = False
+        elif line.startswith("@@ "):
+            in_hunk = True
+        elif in_hunk and line[:1] in ("+", "-") and line[1:].strip():
+            return True
+    return False
+
+
+def _record_omissions(paths: list[str], request: str, has_product_body=None) -> set[str]:
+    """Secondary bodies to leave out. ``has_product_body`` confirms that the code paths carry real text."""
     request = request.casefold().replace("\\", "/")
-    if re.search(r"\b(?:full diff|all files in full)\b|전체\s*(?:diff|본문)|모든\s*파일의?\s*본문", request):
+    if re.search(r"\b(?:full diff|all files in full|all file bodies|(?:include|provide|show|attach|return|send)"
+                 r"\s+(?:the\s+)?full git diff)\b|전체\s*(?:(?:git\s*)?diff|본문)|모든\s*파일의?\s*본문", request):
         return set()
-    keep_styles = re.search(
-        r"(?<![a-z])(?:css|scss|sass|styles?|styling|stylesheets?|layout|responsive)(?![a-z])"
-        r"|스타일|레이아웃|반응형", request,
-    )
-    keep_tests = _needs_test_bodies(request)
-    other_code = False
-    omit = set()
+    scope = request
+    product = []
+    styles: set[str] = set()
+    tests: set[str] = set()
     for rel in paths:
         path = Path(rel.casefold())
         if path.suffix in {".css", ".scss", ".sass"}:
-            keep = keep_styles
+            group = styles
         elif path.suffix not in _CODE_SUFFIXES:
             continue
         elif ({"test", "tests", "__tests__"} & set(path.parts[:-1])
               or path.name.startswith("test_") or path.stem.endswith((".test", ".spec", "_test"))):
-            keep = keep_tests
+            group = tests
         else:
-            other_code = True
+            product.append(rel)
             continue
-        if not keep and path.name not in request:
-            omit.add(rel)
-    return omit if other_code else set()
+        if path.name in request:
+            # Keep named files. Mask only complete references when deciding
+            # whether the prose also requests all test or style bodies.
+            name = re.escape(path.name)
+            full = re.escape(path.as_posix())
+            ref = re.compile(rf"(?<![\w./-])(?:\./)?(?:{full}|{name})(?![a-z0-9_-]|\.[a-z0-9])")
+            if ref.search(request):
+                scope = ref.sub(" ", scope)
+                continue
+        group.add(rel)
+    if styles and re.search(
+        r"(?<![a-z])(?:css|scss|sass|styles?|styling|stylesheets?|layout|responsive)(?![a-z])"
+        r"|스타일|레이아웃|반응형", scope,
+    ):
+        styles.clear()
+    if tests and _needs_test_bodies(scope):
+        tests.clear()
+    omit = styles | tests
+    if not omit or not product or (has_product_body and not has_product_body(product)):
+        return set()
+    return omit
 
 
 def _select_diff_paths(
@@ -405,8 +473,39 @@ def build_git_diff_source(
     skipped_binary: list[str] = []
     omitted_filtered: list[str] = []
     auto_omit: set[str] = set()
+
+    @cache
+    def file_text(norm: str) -> tuple[str, str] | None:
+        """Reuse exactly the implementation text that justified an omission in this snapshot."""
+        full = root / norm
+        if full.is_symlink() or not resolves_inside(str(root), norm) or not full.is_file():
+            if norm in seen_untracked:
+                skipped_protected.append(norm)
+            return None
+        loaded = _read_untracked_text(full, norm)
+        if loaded is None:
+            if norm in seen_untracked:
+                skipped_binary.append(norm)
+            return None
+        raw, text = loaded
+        return sha256_bytes(raw), text.rstrip()
+
+    code_paths: set[str] = set()
+    code_diff = ""
     if record_request and not (include_patterns or exclude_patterns or diff_stat_only):
-        auto_omit = _record_omissions(tracked_paths + untracked_paths, record_request)
+        def has_product_body(product: list[str]) -> bool:
+            nonlocal code_diff
+            # A removed intent-to-add file can be in status with no actual diff.
+            if head:
+                code_paths.update(seen_tracked.intersection(product))
+                if code_paths:
+                    code_diff = gitops.diff_for_paths(root, sorted(code_paths), revision=head)
+                    if _has_changed_lines(code_diff):
+                        return True
+            # With no HEAD even staged files must still exist to count as implementation.
+            return any((body := file_text(p)) and body[1] for p in product if not head or p in seen_untracked)
+
+        auto_omit = _record_omissions(tracked_paths + untracked_paths, record_request, has_product_body)
     omit_label = "stat-only" if diff_stat_only else "filtered"
 
     included_tracked, omitted_tracked = _select_diff_paths(
@@ -439,9 +538,11 @@ def build_git_diff_source(
             sections.append(f"{xy} {norm}")
 
     if tracked_paths:
-        revision = "HEAD" if head else None
-        stat_out = gitops.diff_for_paths(root, tracked_paths, revision=revision, cached=not head, stats=True)
-        diff_out = gitops.diff_for_paths(root, included_tracked, revision=revision)
+        stat_out = gitops.diff_for_paths(root, tracked_paths, revision=head, cached=not head, stats=True)
+        remaining = [p for p in included_tracked if p not in code_paths] if auto_omit else included_tracked
+        diff_out = code_diff if auto_omit else ""
+        if remaining:
+            diff_out += gitops.diff_for_paths(root, remaining, revision=head)
         if not head and included_tracked:
             staged = gitops.diff_for_paths(root, included_tracked, cached=True)
             diff_out = "\n".join(part for part in (staged.rstrip(), diff_out.rstrip()) if part)
@@ -455,17 +556,11 @@ def build_git_diff_source(
     if included_untracked:
         new_blocks: list[str] = []
         for norm in included_untracked:
-            full = root / norm
-            if full.is_symlink() or not resolves_inside(str(root), norm) or not full.is_file():
-                skipped_protected.append(norm)
-                continue
-            loaded = _read_untracked_text(full, norm)
+            loaded = file_text(norm)
             if loaded is None:
-                skipped_binary.append(norm)
                 continue
-            raw_bytes, text = loaded
-            digest = sha256_bytes(raw_bytes)
-            new_blocks.append(f"### New File: {norm} (sha256: {digest})\n{text.rstrip()}")
+            digest, text = loaded
+            new_blocks.append(f"### New File: {norm} (sha256: {digest})\n{text}")
         if new_blocks:
             sections += ["", "## Untracked Text Files", *new_blocks]
 

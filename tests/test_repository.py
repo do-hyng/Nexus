@@ -94,6 +94,11 @@ def test_check_repository_passes_on_actual_repo_without_false_positives():
     assert report["error_count"] == 0
 
 
+def test_check_repository_notices_missing_privacy_guards(tmp_path):
+    errors = _load_script("check_repository").check_required_files(tmp_path)
+    assert {"scripts/pre_push_check.py", ".githooks/pre-push"} <= {error["path"] for error in errors}
+
+
 def test_check_docs_links_handles_valid_external_anchors_template_and_broken(tmp_path):
     check_mod = _load_script("check_repository")
     (tmp_path / "docs").mkdir()

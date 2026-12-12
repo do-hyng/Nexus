@@ -87,7 +87,7 @@ $nexus 현재 프로젝트에 날짜 포맷 유틸리티와 단위 테스트를 
 "%NX%\nexus.cmd" delegate code --project <REPO_PATH> --message-file <REQUEST_FILE>
 "%NX%\nexus.cmd" delegate code --session <SESSION> --message-file <ADDITION_FILE>
 "%NX%\nexus.cmd" delegate research --session <SESSION> --message-file <RESEARCH_FILE> [--context-only --from-git-diff]
-"%NX%\nexus.cmd" delegate record --session <SESSION> --context-only --from-git-diff --structured [--diff-exclude <GLOB>|--diff-path <GLOB>|--diff-stat-only] --message-file <MSG_FILE> --context-file <TEST_LOG_UTF8> [--context-file <TARGET_DOC>]
+"%NX%\nexus.cmd" delegate record --session <SESSION> --context-only --from-git-diff --structured --message-file <MSG_FILE> --context-file <TEST_LOG_UTF8> [--context-file <TARGET_DOC>]
 "%NX%\nexus.cmd" apply-record --turn <RECORD_TURN_ID> --apply
 ```
 
@@ -140,7 +140,9 @@ flowchart TD
     class N,S,D neon
 ```
 
-- 구현 원문을 Claude에 바로 전달하며, 오류를 고친 담당자가 필요한 테스트도 보완합니다. 리뷰 중 새 기능 요청이 들어오면 기존 수정을 보존한 채 같은 Claude 대화로 전달합니다.
+- Codex는 구현 요청 원문을 Claude에 전달합니다. 작업 중 기능을 추가하거나 동작을 바꾸면 같은 Claude 대화에 해당 메시지를 바로 전달합니다. 요청을 보낸 뒤에는 처리 결과까지 확인합니다.
+- 각 역할은 변경 내용에 맞춰 검증 방법을 정합니다. Claude가 구현과 자체 검증을 마치면 Codex가 독립적으로 검토하고 결함을 수정합니다. 리뷰 중 새 기능 요청을 받으면 기존 수정은 보존하고 Claude에 추가 요청을 전달합니다. 오류를 고친 담당자가 필요한 테스트도 보완합니다.
+- Neon은 조사와 문서 작성을 맡습니다. Codex는 문서에 적힌 명령과 수치를 실행 기록과 대조한 뒤 반영합니다.
 - 기존 고정 SHA·worktree 절차와 네이티브 이미지는 [선택적 감사 모드](skill/references/audited.md)로 별도 보존합니다.
 
 ### Claude 모델 고정과 WebSearch 검증
@@ -211,9 +213,16 @@ Claude가 긴 코드나 테스트를 `Write` 또는 `Edit`로 한 파일씩 저�
 
 저장이 거부되거나 실패하면 해당 파일에 의존하는 검사만 건너뛰고 미검증 범위를 보고하도록 안내합니다. 제공된 Bash·PowerShell 명령은 파일이 없거나 비어 있거나 디렉터리이면 실행을 중단합니다. Claude의 개별 도구 호출을 가로채는 후크는 추가하지 않습니다.
 
+임시 서버를 띄운 담당자는 계속 실행해 달라는 요청이 없으면 자신이 시작한 서버를 정리합니다. 셸이 닫혀도 서버 프로세스가 남을 수 있으므로 실제 종료를 확인한 뒤에만 기록합니다.
+
 ### Neon에 전달할 문서 근거 선택
 
-`delegate record --from-git-diff`는 구현 변경과 함께 첨부한 `.txt`, `.log`, `.out`, `.tap` 파일에서 `exit 0`, `2 passed`, `1 failed` 같은 실제 실행 결과를 감지합니다. 질문, 예시, 메모, 향후 계획 문구는 검증 증거로 취급하지 않습니다. 실제 검증 로그가 있는 일반 요약 요청에서는 따로 지정하지 않은 스타일·테스트 파일 본문을 생략하고 변경 목록, 첨부 로그, 실패 결과는 유지하며, 한국어나 영어로 테스트 세부 내용(예 `테스트별 검증 항목`)을 요청하면 테스트 본문을 그대로 포함합니다.
+일반적인 문서 요약은 별도 필터 없이 `delegate record --from-git-diff`를 사용합니다. 실행 로그는 `--context-file`로 첨부합니다.
+
+- **선별 조건**  첨부한 `.txt`, `.log`, `.out`, `.tap` 파일에서 `exit 0`, `2 passed`, `1 failed` 같은 실행 결과를 감지하고, 구현 파일의 추가·삭제 본문을 확인하면 요청하지 않은 스타일·테스트 본문을 생략합니다. 변경 목록과 첨부 로그는 유지합니다. 실패도 실행 결과이며, 로그 감지만으로 통과를 판정하지 않습니다.
+- **본문 보존**  스타일·테스트만 바뀌었거나 구현 변경에 본문이 없으면 스타일·테스트 본문을 보존합니다. 빈 파일 추가, 이름 변경, 권한 변경이 여기에 해당합니다. 기존 파일을 삭제해 Git diff에 삭제된 코드가 남아 있으면 그 코드도 근거로 사용합니다.
+- **결과 요약**  `검증 결과와 한계` 또는 `verification results and limitations`로 요청하면 첨부 로그에서 결과를 정리합니다. 결과 요약에 검증 사실을 지어내지 말라는 주의가 붙어도 같은 기준을 적용합니다. 검증 범위가 모호할 때는 테스트 본문이 포함될 수 있습니다.
+- **상세 설명**  `테스트별 검증 항목`이나 `CSS 레이아웃`처럼 필요한 내용을 요청하면 해당 본문을 포함합니다. 특정 테스트나 스타일 파일을 지목하면 해당 파일의 본문을 보존합니다. 파일명에 들어 있는 `test`나 `css`만으로 같은 종류의 모든 본문을 요청한 것으로 보지 않습니다. 정확한 범위를 지정하려면 아래 필터를 사용하세요.
 
 | 필요한 자료 | 지정 방법 |
 | --- | --- |

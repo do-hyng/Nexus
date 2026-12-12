@@ -349,6 +349,30 @@ def _claude_result(number, ids=None, **overrides):
 
 
 class TestClaudeActiveAdditions(unittest.TestCase):
+    def test_early_powershell_limit_is_a_per_turn_advisory(self):
+        w, _ = _claude_worker()
+
+        def emit_tool(command, name="PowerShell"):
+            _feed(w, {"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "name": name, "input": {"command": command}}]}})
+
+        first = w.send("first", "turn-1", msg_uuid="input-1")
+        w.append_message("addition", "turn-1", "input-2")
+        emit_tool("node --test private-file.js 2>&1 | Select-Object -First 110")
+        _feed(w, _claude_result(1, ["input-1"]))
+        self.assertFalse(first.done.is_set())
+        _feed(w, _claude_result(2, ["input-2"]))
+        self.assertTrue(first.outcome.result.meta["powershell_early_limit"])
+        self.assertNotIn("private-file", json.dumps(first.outcome.to_dict()))
+        self.assertEqual(first.outcome.gate, "PASS")
+
+        second = w.send("second", "turn-2", msg_uuid="input-3")
+        emit_tool("node --test | Select-Object -Last 30; exit $LASTEXITCODE")
+        emit_tool("node --test | Select-Object -First 10 -Wait")
+        emit_tool("node --test | Select-Object -First 10", "Read")
+        _feed(w, _claude_result(3, ["input-3"]))
+        self.assertNotIn("powershell_early_limit", second.outcome.result.meta)
+
     def test_legacy_single_input_without_correlation_still_finishes(self):
         w, owned = _claude_worker()
         h = w.send("original", "turn-1", msg_uuid="input-1")

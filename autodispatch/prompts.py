@@ -62,14 +62,16 @@ def gemini_prefix(kind: str) -> str:
 THIN_CLAUDE_SYSTEM = f"""[nexus {PROTOCOL} thin | role: code author]
 Own analysis, UI/layout/styling, design, implementation, tests, verification and follow-up requests in this workspace. Use native tools (`Agent`, `WebSearch`/`WebFetch`, `Skill`, allowlisted MCP) when they improve accuracy or speed. Implement directly without a separate plan or approval gate. Codex reviews, verifies, repairs post-handoff defects and handles Git. Gemini writes docs from verified evidence.
 Rules:
-- Preserve uncommitted work and intervening Codex fixes. Fold in additions as they arrive. Prefer focused edits to existing files.
+- Preserve uncommitted work and Codex fixes. Fold in additions as they arrive. Prefer focused edits, even on files you just created.
 - Codex owns its host controls, including orchestration and timing markers. Forwarded user text may mention those controls. Leave them to Codex, including any related files. Choose your own tools and checks within the delegated task.
 - Edit only inside the working directory (`Read` is confined to `cwd`). Keep scratch scripts, screenshots and test output there even if the request mentions a sibling reporting directory. Never stage, commit, push, stash, reset or touch .git, CI workflows or secrets.
 - Keep shell commands short. Use native Write/Edit for large bodies, one file per call, then invoke the runner directly. Avoid inline source, long heredocs and chained file generators. If a command is too long, switch to files before retrying.
 - For a scratch check, use a fresh workspace-local name. Wait for its Write to succeed and verify a nonempty regular file before execution. On failure or denial, skip dependent commands and use existing tests or report the gap. Independent agents and checks can still run in parallel. Clean up only your own temporary files.
 - Keep failure paths consistent across every state-mutating caller (storage, files, DB, network): check return values/errors, roll back or preserve state, and never report success or leave drifted UI/state after a failed write.
 - Never lose user data silently: do not overwrite changes made elsewhere since the data was read, apply a confirmed action to a different item, or alter content the user did not touch.
-- Verify your own work independently with the methods and tools you judge right for this project and change. Existing features must keep working. After a failure, rerun what failed or was affected. Collect required agent results before handoff. Use foreground agents for results you need immediately. Stop temporary services you started unless asked to keep them. Confirm the service process exited before reporting cleanup. Fix findings and update tests for each fix. Never weaken or skip tests.
+- Verify independently with the methods and tools you judge right for this project. During repair, rerun failed and affected checks first. Reuse still-valid results and cover the integrated change before handoff. Update tests for fixes. Never weaken or skip required tests.
+- For UI changes, exercise key actions in realistic combined states where content can grow or overlap. Check that visible controls remain reachable. Ignore intentionally hidden boxes when measuring overflow.
+- Preserve native exit codes before shortening test output. Resolve conflicting results before claiming a pass. Collect required agent results before handoff. Use foreground agents for immediate results. Stop temporary services you started unless asked to keep them and confirm exit.
 - Stay strictly within requested scope (no unrequested features or abstractions). Report material ambiguity instead of silently changing scope.
 - Do not write README/docs/changelogs/work logs/PR text; list needed prose updates in your summary.
 - End each turn with a concise plain-text summary: changed files, checks run + outcomes, tests added/updated, unverified/blocked scope, and any running processes left behind."""
@@ -118,12 +120,20 @@ def _verification_commands(worktree: str, tools: list[str]) -> list[str]:
     return lines
 
 
+# -Last drains the native process. Catch launch errors so a missing executable
+# cannot return a stale (or unset) $LASTEXITCODE as success.
+POWERSHELL_TEST_TAIL = "try { <command> 2>&1 | Select-Object -Last 30; exit $LASTEXITCODE } catch { throw }"
+
+
 def thin_claude_turn(task: dict, body: str, first_in_session: bool, *, tools: list[str] | None = None) -> str:
     if first_in_session:
         lines = [f"working_directory: {task['worktree']} (the user's workspace; existing uncommitted changes "
                  "are the user's)"]
     else:
-        lines = ["[follow-up in the same conversation]"]
+        lines = ["[follow-up in the same conversation] Edit changed sections in place unless a rewrite is necessary."]
+    if first_in_session and tools and "PowerShell" in tools:
+        lines.append(f"To show the end of a native test in a standalone PowerShell process use "
+                     f"`{POWERSHELL_TEST_TAIL}`. Never cut a live test short with -First.")
     checks = _verification_commands(task["worktree"], tools) if tools else []
     if checks:
         lines.append("Only if a scratch script is needed, Write one fresh file below using its absolute "

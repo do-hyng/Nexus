@@ -167,6 +167,13 @@ def test_two_active_additions_join_one_response_without_second_writer(h, monkeyp
     for turn in (root, first, second):
         receipt = thin.result_view(h.ctx, turn)
         assert receipt["ok"] is True
+        assert receipt["accounting_turn_id"] == root
+        message = Path(row(h, turn)["message_path"])
+        sent = message.with_suffix(".sent.txt").read_text(encoding="utf-8")
+        assert sent.endswith("\n\n" + message.read_text(encoding="utf-8").strip() + "\n")
+        if turn != root:
+            assert "Edit changed sections" in sent and "INITIAL" not in sent
+            assert "nexus-check" not in sent  # no repeat of the initial scratch paths
         assert set(receipt["changed_files"]) == {"app.py", "date.py", "backup.py"}
 
 

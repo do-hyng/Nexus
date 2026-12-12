@@ -12,12 +12,14 @@ import re
 import shutil
 import sqlite3
 import subprocess
+import sys
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
-from autodispatch import gitops, preflight, prompts, tasks, thin
+from autodispatch import gitops, installer, preflight, prompts, tasks, thin
 from autodispatch.config import Config, write_user_config
 from autodispatch.controller import Controller
 from autodispatch.store import open_store
@@ -140,6 +142,34 @@ def test_guarded_scratch_commands_run_only_nonempty_files(tmp_path):
         result = run()
         assert result.returncode == 0 and result.stdout.strip() == b"verified", result
         script.unlink()
+
+
+def test_native_powershell_check_tail_keeps_the_real_exit(tmp_path):
+    # Exercise the exact template sent to the provider, including a failing
+    # executable whose output exceeds an early selector's buffer.
+    tail = prompts.POWERSHELL_TEST_TAIL
+    task = {"worktree": str(tmp_path)}
+    assert tail in prompts.thin_claude_turn(task, "Build", True, tools=["PowerShell"])
+    assert tail not in prompts.thin_claude_turn(task, "Build", True, tools=["Bash"])
+    skill = Path(installer.detect_source_layout()["skill_src"])
+    assert tail in (skill / "SKILL.md").read_text(encoding="utf-8")
+    binary = sys.executable.replace("'", "''")
+    for shell in ("powershell.exe", "pwsh"):
+        if not shutil.which(shell):
+            continue
+        def run(command, prefix=""):
+            script = prefix + tail.replace("<command>", command)
+            return subprocess.run([shell, "-NoProfile", "-NonInteractive", "-Command", script],
+                                  cwd=tmp_path, capture_output=True, timeout=30)
+
+        for code in (0, 7):
+            proc = run(f"& '{binary}' -c 'import sys; print(*range(300), sep=chr(10)); sys.exit({code})'")
+            assert proc.returncode == code, proc
+            assert proc.stdout.splitlines() == [str(i).encode() for i in range(270, 300)]
+        # Neither a stale success nor stderr from an otherwise successful
+        # native tool can substitute for the command's actual outcome.
+        assert run("& './missing-check.exe'", f"& '{binary}' -c 'pass'; ").returncode != 0
+        assert run(f"& '{binary}' -c 'import sys; sys.stderr.write(str(42))'").returncode == 0
 
 
 def test_delegate_tool_permission_change_restarts_worker_in_same_conversation(h: Harness):
@@ -337,6 +367,56 @@ def test_receipt_omits_long_prose_and_preserves_full_evidence(h: Harness):
     assert preview["response_chars"] == len(text) and preview["response_truncated"] is True
     assert preview["ok"] == result["ok"] and preview["evidence_path"] == result["evidence_path"]
     assert evidence_path.read_bytes() == before and h.launches() == []
+
+
+def test_compact_code_receipt_avoids_prose_io_and_separates_check_warning(h, monkeypatch):
+    turn, path, _ = receipt_fixture(h, post={"delta_checked": True},
+                                    outcome={"result": {"meta": {"powershell_early_limit": True}}})
+    original = Path.read_text
+    reads = []
+
+    def track(file, *args, **kwargs):
+        if file == path:
+            reads.append(file)
+        return original(file, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", track)
+    result = thin.result_view(h.ctx, turn)
+    assert result["ok"] and result["gate"] == "PASS" and result["verification_warning"]
+    assert result["result_text_path"] == str(path) and not reads
+    assert thin.result_view(h.ctx, turn, include_response=True)["response"] == "Provider proposal"
+    assert reads == [path]
+
+
+@pytest.mark.parametrize("confirmed", [False, True])
+def test_wait_suppresses_only_confirmed_join_heartbeats(h, monkeypatch, confirmed):
+    from autodispatch import controller
+
+    task = thin.create_session(h.ctx, str(h.repo), "wait")
+    turn = h.inject_turn(task["task_id"], "claude", "code", "SENT")
+    ctx = {"append_to": "original"}
+    if confirmed:
+        ctx["joined_to"] = "original"
+    h.store.update("turns", {"turn_id": turn}, {"context_json": json.dumps(ctx)})
+    ticks, leases, output = [], [], io.StringIO()
+
+    def advance(interval):
+        ticks.append(interval)
+        if len(ticks) == 3:
+            h.store.update("turns", {"turn_id": turn}, {"status": "COMPLETED"})
+        assert len(ticks) <= 3
+
+    def alive(snapshot):
+        leases.append(snapshot["state"])
+        return True
+
+    monkeypatch.setattr(controller, "lease_running", alive)
+    monkeypatch.setattr(thin, "time", SimpleNamespace(
+        monotonic=lambda: len(ticks) * (thin.PROGRESS_EVERY_S + 1), sleep=advance))
+    waited = thin.wait_turn(h.ctx, turn, progress=output)
+    assert waited == {"status": "COMPLETED", "worker_id": None}
+    assert len(leases) == len(ticks) == 3
+    assert output.getvalue().count(" SENT ") == (1 if confirmed else 3)
 
 
 @pytest.mark.parametrize("status,gate", [("FAILED", "FAIL_POLICY"), ("COMPLETED", "PASS")])
@@ -1315,6 +1395,10 @@ def test_thin_claude_system_guides_workspace_local_artifacts_and_failure_consist
     assert "failure paths consistent" in prompts.THIN_CLAUDE_SYSTEM
     assert "Never lose user data silently" in prompts.THIN_CLAUDE_SYSTEM
     assert "tools you judge right for this project" in prompts.THIN_CLAUDE_SYSTEM
+    assert "failed and affected checks first" in prompts.THIN_CLAUDE_SYSTEM
+    assert "cover the integrated change" in prompts.THIN_CLAUDE_SYSTEM
+    assert "visible controls remain reachable" in prompts.THIN_CLAUDE_SYSTEM
+    assert "intentionally hidden boxes" in prompts.THIN_CLAUDE_SYSTEM
     assert "Codex owns its host controls" in prompts.THIN_CLAUDE_SYSTEM
     assert "Stop temporary services you started" in prompts.THIN_CLAUDE_SYSTEM
     assert "Collect required agent results before handoff" in prompts.THIN_CLAUDE_SYSTEM
@@ -1323,7 +1407,7 @@ def test_thin_claude_system_guides_workspace_local_artifacts_and_failure_consist
 
 
 def test_skill_default_flow_keeps_additions_verbatim_and_evidence_compact():
-    root = Path(thin.__file__).parents[1] / "skill"
+    root = Path(installer.detect_source_layout()["skill_src"])
     skill = (root / "SKILL.md").read_text(encoding="utf-8")
     flow = skill.split("## Default flow", 1)[1].split("\n## ", 1)[0]
     addition = next(line for line in flow.splitlines() if line.startswith("3. "))

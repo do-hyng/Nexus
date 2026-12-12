@@ -1531,9 +1531,14 @@ def _safe_argv(argv: list[str]) -> list[str]:
 
 
 # ------------------------------------------------------------------ CLI side
+def lease_running(lease: dict) -> bool:
+    """Check the live process identity even when the lease was read with a turn."""
+    return lease["state"] == "RUNNING" and same_process_alive(lease["pid"], lease["proc_identity"])
+
+
 def controller_status(store) -> dict:
     lease = store.lease()
-    alive = lease["state"] == "RUNNING" and same_process_alive(lease["pid"], lease["proc_identity"])
+    alive = lease_running(lease)
     age = None if not lease["heartbeat_at"] else round(now() - lease["heartbeat_at"], 1)
     return {"running": bool(alive), "pid": lease["pid"], "epoch": lease["epoch"], "state": lease["state"],
             "heartbeat_age_s": age, "stale_record": lease["state"] == "RUNNING" and not alive}

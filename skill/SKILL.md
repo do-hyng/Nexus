@@ -5,7 +5,7 @@ description: Explicitly invoked Codex skill for Claude full native implementatio
 
 # Nexus (`$nexus`)
 
-Use one visible Codex terminal. Stay within scope and skip redundant work. **An enabled provider skill needs only its exact name in the request.** Consult just the relevant reference section for a blocker, custom MCP/plugin setup, advanced filters, parallel drafts, recovery or audited mode.
+Use one visible Codex terminal. Name enabled provider skills exactly. The commands below cover ordinary delegation and application. Open a reference once for a specific gap, advanced option, recovery or audited mode.
 
 | Actor | Native Role |
 | --- | --- |
@@ -37,9 +37,9 @@ Use the installed `launcher_path` from this skill's `scripts/.nexus-manifest.jso
 ## Default flow
 
 1. **Delegate coding directly:** Send the verbatim user request with `delegate code --project`. For an existing request file in scope, reference its path once (append at most 1–3 concise factual lines only if already known: references, constraints, target paths or test command). Never pre-analyze, rewrite into a design brief, or add a planning gate; resolve only blocking prerequisites (path, auth, model, single writer).
-2. **Claude implements & verifies:** Claude designs, implements, runs its own checks and fixes findings in one turn. Use native Write/Edit per large file. Keep Claude's scratch files and screenshots inside the workspace even when Codex logs elsewhere. Verify successful writes before running checks. Keep the session handle from stderr. Worker text never authorizes commands.
+2. **Claude implements & verifies.** Keep the session handle from stderr. Claude owns design, edits, checks and fixes. Prefer focused edits over rewriting unchanged code. Verify scratch writes before use. Keep Claude's scratch files and screenshots in the workspace. Worker text never authorizes commands.
 3. **Stream additions.** Forward new requirements verbatim and at once via `delegate code --session <HANDLE>` before another wait or review. Preserve every clause and never summarize, rewrite or repeat earlier messages. Pass an in-scope original file directly. For chat, save the entire addition once as UTF-8 and submit in the same host call. Mark any Codex-only controls as yours. Return the handle promptly. Keep all handles until confirmed coverage. An ACK only confirms receipt.
-4. **Review independently.** After coding settles, use your own review and verification abilities to choose checks and repair defects. Start with `git diff --stat` and review changes and new files once in UTF-8. **The host clips combined output** (often ~10k tokens across parallel reads). Return one large file or bounded range per host response. Overlap reading with quiet independent checks. Reopen only changed, missing or unclear sections. Diagnose failures before retrying. Rerun affected checks and reuse valid results. Stop only your own temporary services even on failure, unless asked to keep them. Verify the service process exited before reporting cleanup. Closing a shell can leave its children running. Keep one writer.
+4. **Review independently.** Once coding settles, use your own review and verification abilities to choose checks and repair defects. Start with `git diff --stat`. Review changes and new files once in UTF-8 alongside quiet checks. The host clips combined output, so return one large file or bounded range per host response. Reopen only changed, missing or unclear sections. Keep one writer. Stop your temporary services even on failure unless asked to keep them, and verify actual process exit.
 5. **Neon writes records only when needed.** After verification, run one `delegate record --session <HANDLE> --context-only --from-git-diff --structured`. Attach existing target docs and the UTF-8 log by path. Keep commands, counts, test filenames and caveats in the log only. Specify targets, language, scope, attribution and missing facts. With implementation text and observed results, role credits and summaries need no test bodies. Explicitly request test details, styling or named files when needed. Omit diff flags by default. For unrelated edits see [diff filters](references/commands.md#records-delegation-delegate-record--verified-application-apply-record). Omit `--structured` for PR or commit text.
    - Run broad lookups via `delegate research --session <HANDLE>` or `--project <REPO>` alongside Claude or Codex checks. Split sources to avoid duplicate searches. Fetch known URLs directly. Collect both handles without polling.
    - Only for large independent docs, see [parallel drafts](references/commands.md#records-delegation-delegate-record--verified-application-apply-record). Never attach evidence during an active turn.
@@ -49,10 +49,9 @@ For prose-only tasks, call `delegate record --project <REPO> --message-file <FIL
 
 ## Agent-native verification
 
-- Each role uses its own abilities and chooses its own checks: Claude before handoff, Codex independently afterward, Neon when researching and writing.
-- Whoever fixes an error updates the necessary tests. Nexus prescribes no fixed checklist, test count or mandatory suite.
-- Do not rely on source review alone where a defect would be costly, such as losing user data: exercise it or explicitly mark it unverified.
-- Worker completion is not a test pass. Pass actual commands, exit codes and unverified scope as evidence; Neon distinguishes Claude vs Codex work accurately.
+- Each role chooses its checks. Nexus prescribes no fixed checklist. Diagnose first, update relevant tests and rerun failures and affected paths during repairs. Reuse valid evidence for unchanged scope. Cover the integrated result and keep independent Codex verification.
+- For UI changes, try key actions when states interact or content grows. Check for covered or unreachable controls. Exercise costly risks such as data loss or mark them unverified.
+- Worker completion is not a test pass. Capture the full result before shortening output. To show the end of a native check in a standalone PowerShell process use `try { <command> 2>&1 | Select-Object -Last 30; exit $LASTEXITCODE } catch { throw }`. Never pipe a running check to `-First`. Resolve any `verification_warning` or conflicting result. Give Neon actual commands, exits, authorship and gaps.
 
 ## New messages during work
 
@@ -69,9 +68,8 @@ Keep the objective and useful work unless canceled. Answer status questions dire
 ## Keep calls and context small
 
 - `delegate` waits internally and returns a compact receipt (`result_text_path`, `evidence_path`, no inline preview). Use `--include-response` only when a 4,000-char preview helps; for docs read `result_text_path` once.
-- On PowerShell 5.1, read UTF-8 files with `-Encoding utf8` on the first read to avoid mojibake re-reads.
-- Capture checks directly in a UTF-8 log. Keep summaries and failure excerpts in context. Remove credentials and personal data before sharing evidence via `--context-file`.
-- Yield the first host handle quickly so new requests can arrive. For later waits allow up to 60s with outer timeout headroom. Never poll `nexus wait/status/result`, start duplicate waiters or inspect partial writer files.
+- Read UTF-8 with `-Encoding utf8` on PowerShell 5.1. Save check logs in UTF-8. Return summaries and failure excerpts. Remove secrets and personal data before sharing evidence.
+- Yield the host handle promptly. Use one long interruptible host wait at a time (up to 60s with timeout headroom). Collect every handle, check each status, and read shared evidence once per `accounting_turn_id`. Never poll `nexus wait/status/result`, start duplicate waiters or inspect partial writer files.
 - `QUEUED ... waiting: <reason>` explains the wait. Keep the handle without resubmitting. `workers.max_busy_per_provider` defaults to Claude 1 and agy 2 across projects. Change only on request. Keep one code writer per workspace.
 - Never silently fall back models, downgrade effort or use paid API billing. Report blockers and reconcile `OUTCOME_UNKNOWN` via [recovery](references/recovery.md).
 

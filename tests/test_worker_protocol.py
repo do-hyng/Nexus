@@ -562,6 +562,30 @@ class TestClaudeActiveAdditions(unittest.TestCase):
             gemini.append_message("addition", "turn-gemini", "input-2")
         self.assertEqual(len(other_owned.proc.stdin.writes), 1)
 
+    def test_command_start_is_only_the_first_observed_start_for_that_input(self):
+        w, _ = _claude_worker()
+        h = w.send("first", "turn-1", msg_uuid="input-1")
+        w.append_message("addition", "turn-1", "input-2")
+
+        def event(key, state, msg="input-2"):
+            _feed(w, {"type": "command_lifecycle", "session_id": "session-1",
+                      "uuid": key, "state": state, "command_uuid": msg})
+
+        event("e1", "queued")
+        event("e2", "started", "foreign")
+        event("e3", "started", ["input-2"])
+        event("e4", "completed")
+        event("e1", "started")  # duplicate event id
+        self.assertEqual(h.command_started_at, {})
+        event("e5", "started")
+        first = w.last_event_at
+        event("e6", "started")
+        self.assertEqual(h.command_started_at, {"input-2": first})
+        self.assertFalse(h.acknowledged_uuids)
+        self.assertIsNone(h.outcome)
+        _feed(w, _claude_result(1, ["input-1", "input-2"]))
+        self.assertEqual(h.outcome.status, "COMPLETED")
+
     def test_claude_command_lifecycle_event_is_recognized_without_unknown_kind_warning(self):
         w, _ = _claude_worker()
         h = w.send("run check", "turn-1", msg_uuid="input-1")

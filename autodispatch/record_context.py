@@ -259,22 +259,39 @@ def _has_observed_result(text: str) -> bool:
     return False
 
 
+_LOG_EXTENSIONS = {".log", ".txt", ".tap", ".out"}
+_ATTACHED_TEXT = _LOG_EXTENSIONS | {".md", ".mdx", ".rst"}
+
+
+def _verification_logs(sources: list[dict]):
+    for index, source in enumerate(sources, 1):
+        if Path(source["source_path"]).suffix.lower() in _LOG_EXTENSIONS:
+            text = source["data"].decode("utf-8")
+            if _has_observed_result(text):
+                yield index, text
+
+
 def has_verification_log(sources: list[dict]) -> bool:
     """Size records using result-like output, never a filename or an inferred pass."""
-    return any(
-        Path(source["source_path"]).suffix.lower() in {".log", ".txt", ".tap", ".out"}
-        and _has_observed_result(source["data"].decode("utf-8"))
-        for source in sources
-    )
+    return next(_verification_logs(sources), None) is not None
+
+
+def _log_block(text: str) -> str:
+    """Frame whole lines. Preserve every space, outcome, timestamp and line order."""
+    body = text.replace("\r\n", "\n").removesuffix("\n")
+    return "\n" + body + "\n"
 
 
 # Split changes of instruction, keeping comma-separated lists and filenames intact.
 _CLAUSES = re.compile(
     r"[;\n]|[.!?](?=\s|$)|\b(?:but|however)\b|,\s*plus\b"
-    r"|(?:,|\band\b)\s*(?=(?:not|include|add|show|describe|explain|document|omit|skip|exclude)\b)"
+    r"|(?:,|\band\b)\s*(?=(?:not|include|add|show|describe|explain|document|report|record|summarize|"
+    r"omit|skip|exclude|who|including|specify|name|do not)\b)"
+    r"|(?:,|와|과)\s*(?=(?:검토\s*)?(?:작성자|담당자|점검자|검토자))"
+    r"|(?<=문서화)\s+|(?<=했)(?:고|으며|으니|는데|지만)\s+"
     r"|(?:에서|중)\s+(?=\S+만\s*(?:제외|생략|빼))"
     r"|(?:빼|(?:제외|생략)\s*하)지\s*말고"
-    r"|(?<!미)(?:설명|첨부|포함|정리|기록|요약|전달|보여)\s*(?:하고|하되|주고|주되|해\s*주고|해\s*주되|,)\s*"
+    r"|(?<!미)(?:설명|첨부|포함|정리|기록|요약|전달|보여|추가)\s*(?:하고|하되|주고|주되|해\s*주고|해\s*주되|,)\s*"
 )
 _NEGATIVE = r"\b(?:do not|don't|never)\s+"
 _OMIT_VERB = r"(?:omit|skip|exclude|leave out)\b"
@@ -282,10 +299,10 @@ _OMIT_BEFORE = re.compile(
     rf"\b{_OMIT_VERB}|\b(?:except|excluding|without)\b|^\s*not\b"
     r"|\bno(?=\s+(?:css|scss|sass|styles?|stylesheets?|test (?:code|sources?|files?|cases?|bodies))\b)"
     r"|\bno(?=\s+tests?\s*(?:\b(?:or|and|except)\b|[,/]|$))"
-    rf"|{_NEGATIVE}(?:include|attach|send|forward|show|add|provide)\b"
+    rf"|{_NEGATIVE}(?:include|attach|send|forward|show|add|provide|describe|explain|document|mention)\b"
 )
 _OMIT_AFTER = re.compile(
-    r"(?:제외|생략)(?!\s*하지)|빼(?:고|서|\s*주|\s*줘|(?=\s*[,;]|$))|없이|필요\s*없|미(?:포함|첨부)"
+    r"(?:제외|생략)(?!\s*하지)(?:하고|하되)?|빼(?:고|서|\s*주|\s*줘|(?=\s*[,;]|$))|없이|필요\s*없|불필요|미(?:포함|첨부)"
     r"|(?:넣|보내|(?:포함|첨부|전달|추가|설명)[은는을를]?\s*하)지\s*(?:마|말|않)"
     r"|안\s*(?:넣|보내|(?:포함|첨부|전달|추가)\s*[해하])|\b(?:excluded|omitted)\b"
 )
@@ -308,8 +325,7 @@ def _material_scopes(request: str) -> tuple[str, str]:
     return ".\n".join(kept), ".\n".join(excluded)
 
 
-# Pick source for requested artifacts, methods or individual cases. No role
-# names or summary phrases to maintain. File references are masked first.
+# Match actual materials, methods and individual cases after masking file references.
 _TEST_SUBJECT = r"(?<![a-z])(?:tests?|testing|verification)(?![a-z])"
 _TEST_MATERIAL = (
     r"(?:code|sources?|files?|bod(?:y|ies)|cases?|specs?|coverage|logic|internals?|methods?|procedures?"
@@ -318,10 +334,10 @@ _TEST_MATERIAL = (
 )
 _TEST_DETAIL = re.compile(
     r"(?<![\w.-])(?:tests?|__tests__)/"
-    r"|\b(?:fixtures?|assertions?|(?:edge|corner) cases?|per[- ]test|by test|test[- ]by[- ]test)\b"
+    r"|\b(?:fixtures?|assertions?|coverage details?|(?:edge|corner) cases?|per[- ]test|by test|test[- ]by[- ]test)\b"
     rf"|{_TEST_SUBJECT}[\s_-]+(?:(?:suite|results?|execution|reporting)\s+)?{_TEST_MATERIAL}"
     rf"|\b{_TEST_MATERIAL}\s+(?:of|for)\s+(?:the |actual )*(?:{_TEST_SUBJECT}|each check\b)"
-    rf"|\b(?:explain|describe|document|show|list)\s+(?:the |all |actual )*{_TEST_SUBJECT}(?: suite)?(?=\s*(?:[.,;:!?]|$|and\b))"
+    rf"|\b(?:explain|describe|document|show|list|include)\s+(?:the |all |actual )*{_TEST_SUBJECT}(?: suite)?(?=\s*(?:[.,;:!?]|$|and\b))"
     rf"|\b(?:what|why|which|how)(?:\s+(?:did|does|do|the|you|performed|ran|to|run|actual)){{0,5}}\s+{_TEST_SUBJECT}"
     r"|\b(?:each|every|individual|detailed)\s+(?:of the \d+\s+)?"
     rf"(?:(?:unit|integration|browser|e2e|suite|executed)\s+)?{_TEST_SUBJECT}"
@@ -334,13 +350,53 @@ _TEST_DETAIL = re.compile(
     r"|테스트[도는를]?\s*(?:(?:readme|문서|보고서)에\s*)?(?:문서화|담아|포함)"
     r"|(?:각|어떤|무엇을|항목별|상세한?)\s*(?:테스트|검증)"
     r"|(?:테스트|검증|(?<![a-z])tests?)(?:를|을|의|가|이|는|은)?\s*(?:실행\s*)?(?:코드|소스|파일|본문|구조|로직|구현|설계"
-    r"|절차|방법|준비|변경|의존성|섹션|설명|분석|상세|세부|자세|항목|별|마다|하나씩|왜|어떻게|흐름|순서|동작|입력값"
-    r"|실패(?:한|하는)?\s*(?:조건|원인|이유)|결과[를는]?\s*항목별)"
+    r"|절차|방법|준비|변경|내용|의존성|섹션|설명|분석|상세|세부|자세|항목|별|마다|하나씩|왜|어떻게|흐름|순서|동작|입력값"
+    r"|실패(?:한|하는)?\s*(?:조건|원인|이유)|실패했는지|결과[를는]?\s*항목별)"
+)
+_STYLE_DETAIL = re.compile(
+    r"(?<![a-z])(?:css|scss|sass|styles?|styling|stylesheets?|layout|responsive)(?![a-z])"
+    r"|스타일|레이아웃|반응형"
+)
+
+# Select the object of a request within its own clause. File references and
+# explicit diff options are handled separately, independent of these hints.
+_ASK_BEFORE = re.compile(
+    r"\b(?:include|attach|provide|send|show|add|give|list|explain|describe|document|detail|outline|"
+    r"cover|analyze|report|record|summarize|distinguish|compare|break down|use|write|need|want|"
+    r"what|why|which|how|do not|never|tell me|focus on)\b|^(?:(?:can|could) you |please )?review\b"
+)
+_ASK_AFTER = re.compile(
+    r"(?:설명|정리|포함|기록|분석|첨부|문서화|요약|추가|전달|표시|보여|적어|담아|알려|만들어|써|다뤄|"
+    r"나눠|넣어|밝혀|필요|부탁|빼지|제외하지|생략하지|(?:작성|검토|확인)(?=해|하))"
+    r"\s*(?:해|하|하세요|합니다|드립니다|시켜)?\s*(?:주|줘요?|주세요|줄래요?|달라|마|말아줘)?$"
+)
+_FACT_TARGET = re.compile(
+    r"\b(?:who|whose|whether|authorship|attribution|credit for|author|reviewer)\b|"
+    r"\b(?:results?|outcomes?) (?:of|for|only)\b|\b(?:report|record|document|note|mention) (?:only )?that\b|"
+    r"누가|(?:여부|사실|담당자?|작성자|검토자|점검자|작성 주체|결과)(?:와\s*한계)?(?:만|를|을|도)"
+)
+_TOPIC_LIST = re.compile(
+    r"(?:[\s,/&+·]|and|only|the|please|details?|examples?|changes?|scenarios?|design|is required|"
+    r"와|과|은|는|을|를|도|만|에서|상세|변경|사항|내용|예시|점|검토)*"
 )
 
 
-def _needs_test_bodies(request: str) -> bool:
-    return bool(_TEST_DETAIL.search(request))
+def _material_requests(scope: str) -> str:
+    """Keep instructions and bare selectors, independently of who did the work."""
+    parts = []
+    for clause in scope.splitlines():
+        text = clause.strip(" \t.,:!?")
+        if not text:
+            continue
+        if action := _ASK_BEFORE.search(text):
+            text = text[action.start():]
+        if _FACT_TARGET.search(text) and not re.search(r"항목별|테스트별|각 (?:테스트|검증)", text):
+            continue
+        if action or _ASK_AFTER.search(text) or re.search(r"(?<![\w.-])(?:tests?|__tests__)/", text):
+            parts.append(text)
+        elif _TOPIC_LIST.fullmatch(_STYLE_DETAIL.sub(" ", _TEST_DETAIL.sub(" ", text))):
+            parts.append(text)
+    return ".\n".join(parts)
 
 
 def _has_changed_lines(diff: str) -> bool:
@@ -356,13 +412,16 @@ def _has_changed_lines(diff: str) -> bool:
     return False
 
 
+_FULL_DIFF = re.compile(
+    r"\b(?:full diff|all files in full|all file bodies|(?:include|provide|show|attach|return|send)"
+    r"\s+(?:the\s+)?full git diff)\b|전체\s*(?:(?:git\s*)?diff|본문)|모든\s*파일의?\s*본문"
+)
+
+
 def _record_omissions(paths: list[str], request: str, has_product_body=None) -> set[str]:
-    """Secondary bodies to leave out. ``has_product_body`` confirms that the code paths carry real text."""
+    """Omit secondary bodies only when real implementation evidence is available."""
     request, excluded = _material_scopes(request.casefold().replace("\\", "/"))
-    full_diff = re.search(
-        r"\b(?:full diff|all files in full|all file bodies|(?:include|provide|show|attach|return|send)"
-        r"\s+(?:the\s+)?full git diff)\b|전체\s*(?:(?:git\s*)?diff|본문)|모든\s*파일의?\s*본문", request,
-    )
+    full_diff = _FULL_DIFF.search(request)
     named_exclusions = set()
     scope = request
     product = []
@@ -393,15 +452,13 @@ def _record_omissions(paths: list[str], request: str, has_product_body=None) -> 
                 scope = ref.sub(" ", scope)
                 continue
         group.add(rel)
+    requested = _material_requests(scope)
     if styles and not re.search(r"(?<![a-z])(?:scss|css|sass|styles?|stylesheets?)(?![a-z])|스타일", excluded) and (
-        full_diff or re.search(
-            r"(?<![a-z])(?:css|scss|sass|styles?|styling|stylesheets?|layout|responsive)(?![a-z])"
-            r"|스타일|레이아웃|반응형", scope,
-        )
+        full_diff or _STYLE_DETAIL.search(requested)
     ):
         styles.clear()
     if tests and not re.search(r"(?<![a-z])tests?(?![a-z])|테스트|검증\s*(?:코드|소스|본문)", excluded) and (
-        full_diff or _needs_test_bodies(scope)
+        full_diff or _TEST_DETAIL.search(requested)
     ):
         tests.clear()
     omit = styles | tests | named_exclusions
@@ -464,10 +521,7 @@ def build_git_diff_source(
     seen_tracked: set[str] = set()
     seen_untracked: set[str] = set()
 
-    # Only an exact, newly added file can be represented by its attached
-    # whole-file snapshot. Modified/deleted/renamed files need their actual hunks.
-    attached = {os.path.normcase(s["source_path"]): s["source_sha256"] for s in attachments or ()}
-    attachment_refs: dict[str, str] = {}
+    automatic = not (include_patterns or exclude_patterns or diff_stat_only)
     for xy, raw_rel in entries:
         if _is_protected_rel(raw_rel):
             if raw_rel not in skipped_protected:
@@ -476,18 +530,6 @@ def build_git_diff_source(
         norm = normalize_rel(raw_rel)
         assert norm is not None
         allowed_status.append((xy, norm))
-        if (attached and not (include_patterns or exclude_patterns or diff_stat_only)
-                and (xy == "??" or (head and xy in {"A ", " A", "AM"}))):
-            file = root / norm
-            digest = attached.get(os.path.normcase(str(file)))
-            if (digest and not file.is_symlink() and resolves_inside(root, norm) and file.is_file()
-                    and Path(norm).suffix.lower() in {".md", ".mdx", ".rst", ".txt", ".log", ".out", ".tap"}):
-                loaded = _read_untracked_text(file, norm)
-                if loaded and sha256_bytes(loaded[0]) == digest:
-                    attachment_refs[norm] = digest
-                    if xy != "??":
-                        tracked_paths.append(norm)
-                    continue
         if xy == "??":
             if norm not in seen_untracked:
                 seen_untracked.add(norm)
@@ -518,11 +560,50 @@ def build_git_diff_source(
                 skipped_binary.append(norm)
             return None
         raw, text = loaded
-        return sha256_bytes(raw), text.rstrip()
+        return sha256_bytes(raw), text
+
+    # Delegation supplies the selected attachments (possibly empty). Read result
+    # lines once for both the selection gate and the duplicate-log check.
+    logs = []
+    if automatic and record_request and attachments is not None:
+        logs = list(_verification_logs(attachments))
+        if not logs:
+            record_request = None
+
+    # New files can be represented by an exact attachment or by their complete
+    # output in one attached run. Never substitute for a tracked change hunk.
+    attachment_refs: dict[str, str] = {}
+    if automatic and attachments:
+        attached = {os.path.normcase(s["source_path"]): s["source_sha256"] for s in attachments}
+        message = (record_request or "").casefold().replace("\\", "/")
+        blocks = [] if _FULL_DIFF.search(message) else [(i, _log_block(text)) for i, text in logs]
+        for xy, norm in allowed_status:
+            if xy not in {"??", "A ", " A"} and not (head and xy == "AM"):
+                continue
+            path = root / norm
+            ext = path.suffix.lower()
+            digest = attached.get(os.path.normcase(str(path)))
+            if digest and ext in _ATTACHED_TEXT:
+                loaded = file_text(norm)
+                if loaded and loaded[0] == digest:
+                    attachment_refs[norm] = digest
+            elif blocks and ext in _LOG_EXTENSIONS and path.name.casefold() not in message:
+                loaded = file_text(norm)
+                if not loaded:
+                    continue
+                digest, text = loaded
+                block = _log_block(text)
+                # A status like "exit 0" alone does not identify a run.
+                if "\n" not in block.strip() or (ext == ".txt" and not _has_observed_result(text)):
+                    continue
+                for index, evidence in blocks:
+                    if block in evidence:
+                        attachment_refs[norm] = f"{digest}, in context-file {index}"
+                        break
 
     code_paths: set[str] = set()
     code_diff = ""
-    if record_request and not (include_patterns or exclude_patterns or diff_stat_only):
+    if record_request and automatic:
         def has_product_body(product: list[str]) -> bool:
             nonlocal code_diff
             # A removed intent-to-add file can be in status with no actual diff.
@@ -533,7 +614,7 @@ def build_git_diff_source(
                     if _has_changed_lines(code_diff):
                         return True
             # With no HEAD even staged files must still exist to count as implementation.
-            return any((body := file_text(p)) and body[1] for p in product if not head or p in seen_untracked)
+            return any((body := file_text(p)) and body[1].strip() for p in product if not head or p in seen_untracked)
 
         auto_omit = _record_omissions(tracked_paths + untracked_paths, record_request, has_product_body)
     omit_label = "stat-only" if diff_stat_only else "filtered"
@@ -547,6 +628,7 @@ def build_git_diff_source(
 
     if attachment_refs:
         included_tracked = [path for path in included_tracked if path not in attachment_refs]
+        included_untracked = [path for path in included_untracked if path not in attachment_refs]
 
     sections: list[str] = [
         "# Nexus Git Diff Snapshot",
@@ -593,7 +675,7 @@ def build_git_diff_source(
             if loaded is None:
                 continue
             digest, text = loaded
-            new_blocks.append(f"### New File: {norm} (sha256: {digest})\n{text}")
+            new_blocks.append(f"### New File: {norm} (sha256: {digest})\n{text.rstrip()}")
         if new_blocks:
             sections += ["", "## Untracked Text Files", *new_blocks]
 

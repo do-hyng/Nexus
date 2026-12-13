@@ -97,6 +97,9 @@ while True:
     if "EXIT_BEFORE_RESULT" in commands(root):
         sys.exit(9)
     for addition in additions:
+        if "START" in commands(addition):
+            emit({"type": "command_lifecycle", "uuid": str(uuid.uuid4()), "session_id": sid,
+                  "state": "started", "command_uuid": addition["uuid"]})
         execute(addition)
     result(additions if split else [root, *additions], "FAIL_RESULT" in commands(root))
 '''
@@ -142,7 +145,7 @@ def test_two_active_additions_join_one_response_without_second_writer(h, monkeyp
     monkeypatch.setattr(thin, "capture_baseline", capture_once)
     h.start_controller()
     task, root, go = blocked_root(h)
-    first = thin.submit(h.ctx, task["task_id"], "code", "CMD:WRITE|date.py|DATE = True\\n")
+    first = thin.submit(h.ctx, task["task_id"], "code", "  추가 요청\r\nCMD:START\r\nCMD:WRITE|date.py|DATE = True\\n\r\n   ")
     second = thin.submit(h.ctx, task["task_id"], "code", "CMD:WRITE|backup.py|BACKUP = True\\n")
     wait_received(h, 3)
     assert all(row(h, turn)["status"] == "SENT" for turn in (root, first, second))
@@ -169,11 +172,18 @@ def test_two_active_additions_join_one_response_without_second_writer(h, monkeyp
         assert receipt["ok"] is True
         assert receipt["accounting_turn_id"] == root
         message = Path(row(h, turn)["message_path"])
-        sent = message.with_suffix(".sent.txt").read_text(encoding="utf-8")
-        assert sent.endswith("\n\n" + message.read_text(encoding="utf-8").strip() + "\n")
+        sent = message.with_suffix(".sent.txt").read_bytes().decode("utf-8")
+        assert sent.endswith("\n\n" + message.read_bytes().decode("utf-8"))
         if turn != root:
+            assert receipt["delivery_ms"]["submit_to_send"] >= 0
+            if turn == first:
+                assert receipt["delivery_ms"]["send_to_start"] >= 0
+            else:
+                assert receipt["delivery_ms"]["send_to_start"] is None
             assert "Edit changed sections" in sent and "INITIAL" not in sent
             assert "nexus-check" not in sent  # no repeat of the initial scratch paths
+        else:
+            assert "delivery_ms" not in receipt
         assert set(receipt["changed_files"]) == {"app.py", "date.py", "backup.py"}
 
 

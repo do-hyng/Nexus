@@ -139,7 +139,7 @@ def thin_claude_turn(task: dict, body: str, first_in_session: bool, *, tools: li
         lines.append("Only if a scratch script is needed, Write one fresh file below using its absolute "
                      "path under working_directory. After success run its matching guard from the workspace root.")
         lines.extend(checks)
-    return "\n".join(lines + ["", body.strip()]) + "\n"
+    return "\n".join(lines) + "\n\n" + body
 
 
 def thin_gemini_turn(task: dict, body: str, first_in_session: bool, *,

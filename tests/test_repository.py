@@ -543,7 +543,12 @@ def test_setup_ps1_preserves_custom_state_on_update_and_refuses_invalid_target(t
     assert Path(written_cfg["agy"]["exe"][0]).resolve() == agy_exe.resolve()
     assert not default_state.exists()
     launcher_text = (launcher / "nexus.cmd").read_text(encoding="utf-8")
-    assert str(custom_state.resolve()).lower() in launcher_text.lower()
+    if 'set "_NEXUS_HOME_HEX=' in launcher_text:
+        encoded = launcher_text.split('set "_NEXUS_HOME_HEX=', 1)[1].split('"', 1)[0]
+        embedded = bytes.fromhex(encoded).decode("utf-8")
+    else:
+        embedded = launcher_text.split('set "NEXUS_HOME=', 1)[1].split('"', 1)[0].replace("%%", "%")
+    assert Path(embedded) == custom_state.resolve()
 
     # 4. Refused install target must fail BEFORE writing config.json
     bad_skills = tmp_path / "bad-skills"

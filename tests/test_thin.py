@@ -491,6 +491,45 @@ def test_capture_guidance_preserves_an_incoming_literal_and_no_new_permission(tm
     assert not list(tmp_path.iterdir())
 
 
+def test_denied_frozen_record_stays_in_scope_and_needs_an_explicit_delta(h):
+    h.start_controller()
+    source = message_file(h, "2 passed")
+    code, result = delegate(h, "record", "CMD:DENY_TOOL", context_only=True, context_files=[source])
+    assert code != 0 and not result["ok"] and result["gate"] == "PASS_WITH_DENIALS"
+    assert "--context-file" in result["next"] and "--context-only" in result["next"]
+    assert "--apply" not in result["note"] and "--apply" not in result["next"]
+    session = result["session"]
+    code, refusal = h.run_cli("apply-record", "--turn", result["turn_id"], "--apply")
+    assert code != 0 and refusal["error"] == "BAD_TURN"
+    code, err = delegate(h, "record", "no new input", session, context_only=True)
+    assert code != 0 and err["error"] == "CONTEXT_REQUIRED"
+    assert count(h, "turns") == len(h.launches()) == 1
+    delta = message_file(h, "1 additional check passed")
+    code, follow = delegate(h, "record", "CMD:DOCS|docs/WORKLOG.md|Checked\\n", session,
+                            context_only=True, context_files=[delta])
+    assert code == 0 and follow["ok"] and follow["record_reader_path"] == result["record_reader_path"]
+    assert len(h.launches()) == 1 and count(h, "turns") == 2
+    for receipt in (result, follow):
+        row = h.store.q1("SELECT message_path FROM turns WHERE turn_id=?", (receipt["turn_id"],))
+        sent = Path(row["message_path"]).with_suffix(".sent.txt").read_text(encoding="utf-8")
+        assert "files[].path" in sent and "Read-only native skills may help" not in sent
+        assert '"schema":"nexus-record-context/1"' in sent
+    assert "Read-only native skills" in prompts.thin_gemini_turn({"worktree": "."}, "text", True)
+
+
+@pytest.mark.parametrize("text", ["", " \r\n\t"])
+def test_blank_frozen_proposal_is_not_a_success_even_with_a_pass_gate(h, text):
+    turn, _, evidence = receipt_fixture(h, role="gemini", text=text)
+    h.store.update("turns", {"turn_id": turn}, {"context_json": json.dumps({
+        "record_context_only": True, "record_structured": True})})
+    before = evidence.read_bytes()
+    for preview in (False, True):
+        receipt = thin.result_view(h.ctx, turn, include_response=preview)
+        assert not receipt["ok"] and receipt["gate"] == "PASS"
+        assert "--apply" not in receipt["note"] and "--context-file" in receipt["next"]
+    assert evidence.read_bytes() == before and count(h, "turns") == 1 and not h.launches()
+
+
 def test_portable_record_advice_ignores_removed_text_and_targets_added_identifiers():
     task_id = "t-example"
     def changes(old, new):

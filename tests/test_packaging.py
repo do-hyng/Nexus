@@ -595,7 +595,10 @@ class PackagingIntegrationTests(unittest.TestCase):
             self.assertTrue(upd["applied"])
             self.assertTrue(upd["is_update"])
             self.assertEqual(Path(upd["state_root"]).resolve(), state1.resolve())
-            self.assertIn(str(state1.resolve()), launcher.read_text(encoding="utf-8"))
+            expected = str(state1.resolve())
+            assignment = (f'NEXUS_HOME={expected.replace("%", "%%")}"' if expected.isascii()
+                          else f'_NEXUS_HOME_HEX={expected.encode("utf-8").hex()}"')
+            self.assertIn(assignment, launcher.read_text(encoding="utf-8"))
 
             if os.name == "nt":
                 rc, doc = run_cmd("doctor")

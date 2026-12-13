@@ -284,6 +284,8 @@ def test_record_selection_reuses_one_observed_attachment_and_never_drops_unverif
 
 
 def test_snapshots_preserve_selected_evidence_without_inlining_or_mutating_workspace(tmp_path):
+    tmp_path = tmp_path / "작업 폴더"
+    tmp_path.mkdir()
     workspace = tmp_path / "project"
     workspace.mkdir()
     log = workspace / "checks.txt"
@@ -300,7 +302,7 @@ def test_snapshots_preserve_selected_evidence_without_inlining_or_mutating_works
     assert copied.read_text(encoding="utf-8") == original
     assert manifest["files"][0]["sha256"] == sha256_bytes(copied.read_bytes())
     assert original not in prompt and "FAILED: a real failure" not in prompt
-    assert json.dumps(str(copied)) in prompt and len(prompt) < 2500
+    assert json.loads(prompt.splitlines()[-1]) == manifest and len(prompt) < 2500
     assert log.read_text(encoding="utf-8") == "later execution"
     assert set(workspace.iterdir()) == {log}
     # A second pass gets a separate snapshot, preserving the first evidence.

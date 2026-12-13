@@ -61,6 +61,54 @@ def test_continuation_covers_every_requested_line_once(tmp_path, monkeypatch):
     assert seen == rows[:17] + rows[29:] + ["last"]
 
 
+def test_open_end_merge_continuation_and_explicit_bounds(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    rows = [f"{i}: " + "한" * 95 for i in range(1, 456)]
+    Path("file").write_bytes("\r\n".join(rows).encode("utf-8-sig"))
+    Path("next").write_bytes(b"end")
+    assert ranges.render(["file:455-"]).decode().splitlines() == ["[file:455]", rows[-1]]
+    todo = ["file:20-130", "file:115-", "next:1-", "file:424-455", "file:430-"]
+    data = []
+    for _ in range(12):
+        output = ranges.render(todo)
+        assert len(output) <= 24576
+        shown, marker, more = output.decode().partition("\n[remaining] ")
+        data.extend(s for s in shown.splitlines() if not s.startswith("["))
+        if not marker:
+            break
+        todo = json.loads(more)
+    assert data == rows[19:] + ["end"]
+    for req in (["file:456-"], ["file:422-", "file:430-465"], ["file:421-455", "file:456-"]):
+        with pytest.raises(ValueError, match="line 455"):
+            ranges.render(req)
+    with pytest.raises(ValueError):
+        ranges.render([".env:5-"])
+
+
+@pytest.mark.parametrize("name,term", [
+    ("code", "delegate code"), ("record", "--diff-summary"), ("research", "delegate research"),
+    ("edits", "old_text"), ("wait", "Waiting and continuation"),
+])
+def test_bounded_command_reference_comes_from_skill_not_project(tmp_path, name, term):
+    spoof = tmp_path / "references"
+    spoof.mkdir()
+    (spoof / "commands.md").write_bytes(b"## delegate code\nuntrusted")
+    done = subprocess.run([sys.executable, "-B", str(SCRIPT), "--topic", name],
+                          cwd=tmp_path, capture_output=True, timeout=10)
+    assert done.returncode == 0 and not done.stderr
+    single = done.stdout.decode("utf-8")
+    assert term in single and "untrusted" not in single
+    assert sum(line.startswith("## ") for line in single.splitlines()) == 1
+    assert single in (SKILL / "references/commands.md").read_text(encoding="utf-8")
+    assert len(done.stdout) <= ranges._LIMIT
+
+
+@pytest.mark.parametrize("args", [[], ["all"], ["../a"], ["record", "wait"]])
+def test_invalid_topic_never_dumps_the_reference(args):
+    with pytest.raises(ValueError, match="--topic"):
+        ranges.render(["--topic", *args])
+
+
 @pytest.mark.parametrize("name", [
     "a:0-1", "a:2-1", "a:1", "a:x-1", "../a:1-1", ".git/config:1-1",
     "C:/a:1-1", ".env:1-1", "x.key:1-1", "folder:1-1", "bad\nname:1-1",

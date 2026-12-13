@@ -1,15 +1,20 @@
-// Optional Node 18+ helpers for isolated test copies. No provider or network calls.
-// await checkWrites(readFresh, [preparedAction, ...], (before, replies) => expectedState)
+// Optional Node 18+ helpers for isolated tests. Project preparation stays with the caller.
+// await checkWrites(readFresh, [submitA, submitB], (before, replies) => expectedState, reloadAndRead)
 // await failReadAfterWrite(page, key, nthRead, actAndAwaitFeedback)  // localStorage
+// await checkRetry(readFresh, changeInAnotherTab, retryOriginal, reloadAndRead)
+// await blockReads(page, key, exportAndCheckFeedback)
+// const { needsReview } = await page.evaluate(checkFocus)  // inspect before scrolling
 // await locator.evaluateAll(textIssues)  // one-line labels, returns [{index, split, overflow}]
+// await withPreview({ 'index.html': html, 'js/main.js': js }, url => runTests(url))
 'use strict';
 const { isDeepStrictEqual } = require('node:util');
 
 // read() returns a fresh projection of durable state, not a cached view. Prepare
 // each writer first. Resolve actions after acknowledgement, including expected
 // conflicts. expected(before, replies) computes the target without seeing after.
-async function checkWrites(read, actions, expected) {
+async function checkWrites(read, actions, expected, reload) {
   if (typeof read !== 'function' || typeof expected !== 'function' ||
+      (reload !== undefined && typeof reload !== 'function') ||
       !Array.isArray(actions) || !actions.length || !Array.from(actions).every(fn => typeof fn === 'function')) {
     throw new TypeError('Provide a reader, prepared writers and an expected state.');
   }
@@ -20,16 +25,60 @@ async function checkWrites(read, actions, expected) {
   if (failed) throw failed.reason;
   const target = structuredClone(await expected(before, results.map(r => r.value)));
   if (target === undefined) throw new Error('Missing expected state.');
+  return verifyEffects(read, target, reload);
+}
+
+async function verifyEffects(read, target, reload) {
   const after = await read();
   if (!isDeepStrictEqual(after, target)) throw new Error('Persisted state differs from expected effects.');
-  return after;
+  if (reload) {
+    if (!isDeepStrictEqual(await reload(), target)) {
+      throw new Error('Reloaded state differs from expected effects.');
+    }
+    // Startup can render a good snapshot and then overwrite storage.
+    if (!isDeepStrictEqual(await read(), target)) {
+      throw new Error('Persisted state changed during reload.');
+    }
+  }
+  return reload ? target : after;
+}
+
+// Only for an already committed request with a lost acknowledgement. Include
+// identity, revision and relevant values. The second writer must really change
+// the projection. An old submit must leave that newer state intact.
+async function checkRetry(read, intervene, retry, reload) {
+  if (![read, intervene, retry, reload].every(fn => typeof fn === 'function')) {
+    throw new TypeError('Provide a fresh reader, intervening action, retry and reload.');
+  }
+  const committed = structuredClone(await read());
+  if (committed === undefined) throw new Error('Missing committed state.');
+  await intervene();
+  const latest = structuredClone(await read());
+  if (latest === undefined || isDeepStrictEqual(committed, latest)) {
+    throw new Error('No intervening change observed.');
+  }
+  await retry();
+  return verifyEffects(read, latest, reload);
 }
 
 // Playwright, disposable page only. Fail one localStorage read for this key,
 // counted from its first successful write. Await the visible outcome in act().
 async function failReadAfterWrite(page, key, nth, act) {
-  if (typeof key !== 'string' || !Number.isSafeInteger(nth) || nth < 1 || typeof act !== 'function') {
+  if (!Number.isSafeInteger(nth) || nth < 1) {
     throw new TypeError('Provide a storage key, positive read number and action.');
+  }
+  return readFault(page, key, nth, act);
+}
+
+// Hold a single key unreadable throughout an export. Inspect the actual
+// artifact or assert a clear refusal. Check durable state from a clean tab.
+async function blockReads(page, key, act) {
+  return readFault(page, key, null, act);
+}
+
+async function readFault(page, key, nth, act) {
+  if (typeof key !== 'string' || typeof act !== 'function') {
+    throw new TypeError('Provide a storage key and action.');
   }
   const reset = await page.evaluateHandle(([name, count]) => {
     const target = window.localStorage;
@@ -37,7 +86,8 @@ async function failReadAfterWrite(page, key, nth, act) {
     const { getItem, setItem, removeItem } = proto;
     const marker = Symbol.for('nexus.readProbe');
     if (getItem[marker]) throw new Error('A read probe is already active on this page.');
-    let armed = false, fired = false, active = true;
+    const blocked = count === null;
+    let armed = blocked, fired = false, active = true;
     function restore() {
       active = false;
       if (proto.getItem === read) proto.getItem = getItem;
@@ -53,9 +103,9 @@ async function failReadAfterWrite(page, key, nth, act) {
       };
     }
     function read(...args) {
-      if (active && armed && this === target && args[0] === name && --count === 0) {
+      if (active && armed && this === target && args[0] === name && (blocked || --count === 0)) {
         fired = true;
-        restore();
+        if (!blocked) restore();
         throw new DOMException('Simulated confirmation read failure', 'SecurityError');
       }
       return getItem.apply(this, args);
@@ -64,9 +114,11 @@ async function failReadAfterWrite(page, key, nth, act) {
     const set = wrap(setItem), remove = wrap(removeItem);
     try {
       proto.getItem = read;
-      proto.setItem = set;
-      proto.removeItem = remove;
-      if (proto.getItem !== read || proto.setItem !== set || proto.removeItem !== remove) {
+      if (!blocked) {
+        proto.setItem = set;
+        proto.removeItem = remove;
+      }
+      if (proto.getItem !== read || (!blocked && (proto.setItem !== set || proto.removeItem !== remove))) {
         throw new Error('Storage methods unavailable for testing.');
       }
       return restore;
@@ -89,6 +141,49 @@ async function failReadAfterWrite(page, key, nth, act) {
   if (errors.length) throw errors[0];
   if (!fired) throw new Error('Target read was never reached.');
   return result;
+}
+
+// Never move the target. Pointer hit testing and browser visibility are distinct
+// signals. For a review flag inspect the screen and actual key effect.
+async function checkFocus(expected) {
+  function activeTarget() {
+    let el = document.activeElement;
+    while (el?.shadowRoot?.activeElement) el = el.shadowRoot.activeElement;
+    if (!el || el === document.body || el === document.documentElement) throw new Error('No focused control.');
+    const id = el.getAttribute('aria-activedescendant');
+    return id ? el.getRootNode().getElementById(id) : el;
+  }
+  const target = activeTarget();
+  if (!target || (expected && expected !== target)) throw new Error('Unexpected focus target.');
+  let visible = null;
+  if (typeof IntersectionObserver !== 'undefined' && 'trackVisibility' in IntersectionObserver.prototype) {
+    visible = await new Promise(resolve => {
+      const observer = new IntersectionObserver(([entry]) => finish(entry.isVisible ?? null),
+        { trackVisibility: true, delay: 100 });
+      const timer = setTimeout(() => finish(null), 500);
+      function finish(value) {
+        clearTimeout(timer);
+        observer.disconnect();
+        resolve(value);
+      }
+      observer.observe(target);
+    });
+    if (target !== activeTarget()) throw new Error('Focus changed during measurement.');
+  }
+  const rect = target.getBoundingClientRect();
+  for (let node = target; node; node = node.parentElement || node.getRootNode().host) {
+    const css = getComputedStyle(node);
+    if (css.opacity === '0' || css.contentVisibility === 'hidden') throw new Error('Hidden focus target.');
+  }
+  const root = target.getRootNode();
+  let hits = 0;
+  if (rect.width && rect.height && getComputedStyle(target).visibility === 'visible') {
+    for (const x of [0.2, 0.5, 0.8]) for (const y of [0.2, 0.5, 0.8]) {
+      const px = rect.left + rect.width * x, py = rect.top + rect.height * y;
+      if (target.contains(root.elementFromPoint(px, py))) hits++;
+    }
+  }
+  return { hits, total: 9, visible, needsReview: hits !== 9 || visible !== true };
 }
 
 // Playwright locator.evaluateAll(textIssues). Select atomic labels expected on
@@ -142,4 +237,71 @@ function textIssues(nodes) {
   return issues;
 }
 
-module.exports = { checkWrites, failReadAfterWrite, textIssues };
+// A disposable static preview of supplied text or buffers only. No child
+// process, fixed port, workspace browsing or reads from request paths.
+async function withPreview(files, run) {
+  const http = require('node:http');
+  const { once } = require('node:events');
+  const types = new Map(Object.entries({
+    html: 'text/html; charset=utf-8', js: 'text/javascript', mjs: 'text/javascript',
+    css: 'text/css', json: 'application/json', svg: 'image/svg+xml', png: 'image/png',
+    jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp', woff2: 'font/woff2',
+  }));
+  const assets = new Map();
+  for (const [name, body] of Object.entries(files)) {
+    if (/[\\?#:\x00-\x1f]/.test(name) || name.split('/').some(x => !x || x === '.' || x === '..') ||
+        !(typeof body === 'string' || Buffer.isBuffer(body))) {
+      throw new TypeError('Expected relative preview names and file contents.');
+    }
+    assets.set('/' + name, {
+      data: Buffer.from(body), type: types.get(name.split('.').pop().toLowerCase()) || 'application/octet-stream',
+    });
+  }
+  const index = assets.get('/index.html');
+  if (!index?.data.length || typeof run !== 'function') throw new TypeError('Provide index.html and a test callback.');
+  let origin;
+  const server = http.createServer((req, res) => {
+    let path;
+    try { path = decodeURIComponent(req.url.split('?')[0]); }
+    catch { res.writeHead(400).end(); return; }
+    const file = assets.get(path === '/' ? '/index.html' : path);
+    if (!file || !['GET', 'HEAD'].includes(req.method) || 'http://' + req.headers.host !== origin) {
+      res.writeHead(404).end();
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': file.type, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
+    res.end(file.data);
+  });
+  const sockets = new Set();
+  server.on('connection', socket => {
+    sockets.add(socket);
+    socket.once('close', () => sockets.delete(socket));
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  try {
+    origin = 'http://127.0.0.1:' + server.address().port;
+    const url = origin + '/';
+    await new Promise((resolve, reject) => {
+      const request = http.get(url, { agent: false }, res => {
+        const chunks = [];
+        res.on('data', chunk => chunks.push(chunk));
+        res.once('error', reject);
+        res.once('end', () => {
+          if (res.statusCode === 200 && Buffer.concat(chunks).equals(index.data)) resolve();
+          else reject(new Error('Unexpected preview response.'));
+        });
+      });
+      request.once('error', reject);
+      request.setTimeout(5000, () => request.destroy(new Error('Preview did not respond.')));
+    });
+    return await run(url);
+  } finally {
+    const closed = once(server, 'close');
+    server.close();
+    for (const socket of sockets) socket.destroy();
+    await closed;
+  }
+}
+
+module.exports = { checkWrites, checkRetry, failReadAfterWrite, blockReads, checkFocus, textIssues, withPreview };

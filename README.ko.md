@@ -62,11 +62,13 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\uninstall.ps1 -Apply -Laun
 
 ### 요청 처리 흐름
 
-실선은 구현 요청의 기본 경로, 점선은 조건에 따라 달라지는 경로입니다. 문서만 요청하면 Codex는 Claude를 거치지 않고 `delegate record`를 호출합니다.
+Claude가 구현하고 테스트하는 동안 Neon은 독립적인 질문을 병렬로 조사할 수 있습니다. 설계에 필요한 조사 결과는 Codex가 구현 전에 확보합니다. 점선은 조건에 따라 선택하는 경로입니다.
 
-![Nexus 실행 구조. Codex가 Claude에 구현을, Neon에 조사와 문서를 맡기고 결과를 독립적으로 검증합니다.](docs/nexus-flow.ko.svg)
+![Codex가 요청을 분류하면 Claude는 구현하고 Neon은 병렬로 조사합니다. Codex가 결과를 확인하고 결함을 수정하며 요청한 문서를 검토합니다.](docs/nexus-flow.ko.svg)
 
-[구조도 크게 보기](docs/nexus-flow.ko.svg) · [함수 호출 경로](docs/ARCHITECTURE.md#delegate-code)
+[흐름도 크게 보기](docs/nexus-flow.ko.svg) · [함수 호출 경로](docs/ARCHITECTURE.md#delegate-code)
+
+문서만 요청하면 Codex가 바로 `delegate record`를 호출합니다. 문서 초안이 필요할 때만 Neon에 전달할 근거를 선별합니다. 배포는 요청이 있을 때만 진행합니다.
 
 ### 실행 구조와 소스 위치
 
@@ -86,13 +88,15 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\uninstall.ps1 -Apply -Laun
 
 각자 필요한 검사를 고릅니다. 변경 범위부터 읽고 유효한 근거를 재사용합니다. 새 기능은 충돌하는 편집을 멈추고 기존 수정을 보존한 뒤 같은 Claude 세션에 전달합니다.
 
-[범위 읽기](skill/scripts/ranges.py)는 요청한 UTF-8 구간의 중복을 합치고 남은 범위를 알려 줍니다. 격리한 테스트에서만 쓰는 [선택형 검사 도구](skill/scripts/probes.cjs)는 동시 저장 결과, 저장 후 읽기 실패, 확대 시 한 줄 표시를 확인합니다. 기본 실행에는 Node.js가 필요 없습니다.
+[범위 읽기](skill/scripts/ranges.py)는 겹치는 구간을 합칩니다. `FILE:START-`는 마지막 줄까지, `--topic record`는 문서 작성 명령만 읽습니다. [선택형 Node.js 검사 도구](skill/scripts/probes.cjs)는 필요한 테스트에서만 사용합니다.
 
 | 검증 예시 | 바꿔 볼 조건 | 확인할 결과 |
 | --- | --- | --- |
 | 화면 배치 | 좁은 화면, 큰 글자, 긴 내용을 조합 | 요소 안쪽의 잘림과 겹침, 조작 가능 여부 |
-| 상호작용 | 지연 이벤트 도중 빠르게 다시 열기, 클릭과 키보드 입력 | 현재 화면, 초점과 실제 입력 대상 |
-| 저장과 복구 | 동시 편집, 저장 실패와 새로고침 | 기준 상태와 저장 대상, 개수, 복구된 값 대조 |
+| 상호작용 | 빠르게 다시 열기, 키보드 이동 | `checkFocus`에서 `needsReview`가 나오면 스크롤 조정 전 화면과 실제 키 동작을 확인합니다. |
+| 동시 저장 | 두 탭에서 준비한 요청을 동시에 제출 | 새로고침 후 ID·개수·값을 대조합니다. 두 변경이 남거나 충돌 안내가 있어야 합니다. |
+| 복구 | 저장 확인 실패 후 다른 탭에서 변경·삭제하고 재시도 | 최신 상태가 유지돼야 합니다. 읽기 실패 시에도 내보낸 파일을 원본과 대조합니다. |
+| 정적 미리보기 | 선택한 파일 내용을 `withPreview`에 전달 | 로컬 전용 임시 포트에서 첫 페이지를 대조하고 테스트가 끝나면 포트를 닫습니다. |
 
 </details>
 
@@ -108,7 +112,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\uninstall.ps1 -Apply -Laun
 
 **제안이 문서로 반영되는 과정**
 
-파일 제안에는 `--structured`를 사용합니다. `record_warning`과 수치·명령을 실제 출력과 대조합니다. `--apply`를 빼면 미리보기만 합니다. 저장 도중 오류가 나면 재시도 전에 `details.applied_files`를 확인합니다.
+파일 제안에는 `--structured`를 사용합니다. `--context-only`는 후속 요청에도 근거가 필요합니다. 거부되거나 비어 있는 결과는 적용하지 않습니다. `record_warning`과 수치·명령을 실제 출력과 대조합니다. `--apply`를 빼면 미리보기만 합니다. 일부 파일만 저장됐다면 `details.applied_files`를 확인합니다.
 
 </details>
 

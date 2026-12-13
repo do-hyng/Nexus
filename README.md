@@ -62,11 +62,13 @@ The launcher supports spaces, Korean characters and `!`. If a detached process c
 
 ### Request flow
 
-Solid arrows trace a coding request. Dashed arrows show conditional paths. For docs alone, Codex skips Claude and calls `delegate record`.
+Claude builds and tests while Neon can research independent questions in parallel. Codex gathers any findings the design needs **before** implementation. Dotted arrows show conditional routes.
 
-![One request through Nexus. Codex routes it to Claude for code or Neon for research and docs, then verifies the result.](docs/nexus-flow.svg)
+![Codex routes the request. Claude implements and Neon researches in parallel. Codex checks both results, fixes defects and reviews any documentation.](docs/nexus-flow.svg)
 
 [Open the full diagram](docs/nexus-flow.svg) · [Function calls](docs/ARCHITECTURE.md#delegate-code)
+
+For docs alone, Codex goes straight to `delegate record`. Nexus selects a record snapshot only when a draft is needed. Codex publishes only on request.
 
 ### Runtime map
 
@@ -86,13 +88,15 @@ A busy provider queues work. A competing writer in the same workspace is blocked
 
 Each role chooses its checks. Read relevant ranges and reuse valid evidence. For new features, pause conflicting edits, preserve fixes and resume the same Claude session.
 
-[Range reading](skill/scripts/ranges.py) merges overlapping UTF-8 spans and reports unread ranges. [Optional probes](skill/scripts/probes.cjs) check concurrent effects, failed confirmation reads and single-line text in isolated tests. Normal operation requires no Node.js.
+[Range reading](skill/scripts/ranges.py) merges overlaps. Use `FILE:START-` through the last line or `--topic record` for a single command section. [Optional Node.js probes](skill/scripts/probes.cjs) run only in tests you choose.
 
 | When relevant | Vary | Observe |
 | --- | --- | --- |
 | Layout | Narrow widths, larger text and longer content together | Clipping and overlap inside components, reachable controls |
-| Interaction | Reopen quickly, click or use the keyboard while events settle | Active view, focus and the target of each action |
-| Persistence | Competing edits, failed saves and reloads | Compare record IDs, counts and recovered values with the baseline |
+| Interaction | Reopen quickly or navigate by keyboard | For `checkFocus.needsReview`, inspect the screen before scrolling and verify the key effect. |
+| Concurrent writes | Submit prepared actions from two tabs together | Compare IDs, counts and values after reload. Require both changes or a clear conflict. |
+| Recovery | Lose a save confirmation, edit or delete elsewhere, then retry | Preserve newer changes. Compare exports with the original, including when reads fail. |
+| Static preview | Give `withPreview` selected file contents | It verifies the index on a loopback port and closes the listener when the test settles. |
 
 </details>
 
@@ -108,7 +112,7 @@ For a verified code change, use `delegate record` with `--context-only --from-gi
 
 **How a proposal becomes a document**
 
-Use `--structured` for file proposals. Check `record_warning`, figures and commands against actual output. Preview without `--apply`. If a write fails, inspect `details.applied_files` before retrying.
+Use `--structured` for file proposals. Each `--context-only` request needs evidence, including follow-ups. Never apply denied or empty output. Check `record_warning`, figures and commands against actual output. Preview without `--apply`. After a partial write, inspect `details.applied_files`.
 
 </details>
 

@@ -1,7 +1,72 @@
 'use strict';
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { checkWrites, failReadAfterWrite, textIssues } = require('../skill/scripts/probes.cjs');
+const {
+  checkWrites, checkRetry, failReadAfterWrite, blockReads, checkFocus, textIssues, withPreview,
+} = require('../skill/scripts/probes.cjs');
+
+function request(url, options = {}) {
+  return new Promise((resolve, reject) => {
+    require('node:http').get(url, { agent: false, ...options }, res => {
+      let body = '';
+      res.setEncoding('utf8');
+      res.on('data', data => { body += data; });
+      res.on('end', () => resolve([res.statusCode, body, res.headers['content-type']]));
+      res.on('error', reject);
+    }).on('error', reject);
+  });
+}
+
+test('parallel previews bind separate loopback ports and only serve declared bytes', async () => {
+  let outer, inner;
+  const assets = { 'index.html': 'first', 'js/한 글.js': Buffer.from('export const value = 7;') };
+  const actual = await withPreview(assets, async a => {
+    outer = a;
+    assert.equal(new URL(a).hostname, '127.0.0.1');
+    assert.deepEqual(await request(a + 'js/한 글.js?v=1'), [200, 'export const value = 7;', 'text/javascript']);
+    assert.equal((await request(a + 'index.html', { method: 'HEAD' }))[1], '');
+    assert.equal((await request(a + 'index.html', { method: 'POST' }))[0], 404);
+    assert.equal((await request(a + 'missing'))[0], 404);
+    assert.equal((await request(a + '%zz'))[0], 400);
+    assert.equal((await request(a, { headers: { host: 'other.test' } }))[0], 404);
+    await withPreview({ 'index.html': 'second' }, async b => {
+      inner = b;
+      assert.notEqual(a, b);
+      assert.equal((await request(b))[1], 'second');
+      assert.equal((await request(a))[1], 'first');
+    });
+    await assert.rejects(request(inner), { code: 'ECONNREFUSED' });
+    return (await request(a))[1];
+  });
+  assert.equal(actual, 'first');
+  await assert.rejects(request(outer), { code: 'ECONNREFUSED' });
+});
+
+test('preview closes unfinished connections and preserves a failing check', { timeout: 8000 }, async () => {
+  const { once } = require('node:events');
+  let endpoint, open, closed;
+  const failure = new Error('test interrupted');
+  try {
+    await assert.rejects(withPreview({ 'index.html': 'test' }, async url => {
+      endpoint = url;
+      open = require('node:net').connect(Number(new URL(url).port), '127.0.0.1');
+      await once(open, 'connect');
+      closed = once(open, 'close');
+      throw failure;
+    }), error => error === failure);
+    await closed;
+    await assert.rejects(request(endpoint), { code: 'ECONNREFUSED' });
+  } finally { open?.destroy(); }
+});
+
+test('preview rejects missing, invalid and non-local inputs before calling back', async () => {
+  let calls = 0;
+  for (const files of [{}, { 'index.html': '' }, { 'index.html': true },
+    { 'index.html': 'html', '../other': 'file' }, { 'index.html': 'html', 'C:/asset': 'file' }]) {
+    await assert.rejects(withPreview(files, () => calls++), TypeError);
+  }
+  assert.equal(calls, 0);
+});
 
 test('two acknowledged writes must survive together, even with a shared in-memory object', async () => {
   for (const serialize of [false, true]) {
@@ -20,6 +85,53 @@ test('two acknowledged writes must survive together, even with a shared in-memor
     if (serialize) assert.deepEqual(await run, [0, 1, 2]);
     else await assert.rejects(run, /Persisted state/);
   }
+});
+
+test('independent reload reveals a lost write hidden by matching local views', async () => {
+  const cache = [];
+  const submit = id => async () => { cache.push(id); return id; };
+  const both = (base, ids) => [...base, ...ids];
+  await assert.rejects(checkWrites(() => cache, [submit(1), submit(2)], both, () => [2]), /Reloaded state/);
+  assert.deepEqual(cache, [1, 2]);
+  const result = await checkWrites(() => cache, [submit(3), submit(4)], both, () => [...cache]);
+  assert.deepEqual(result, [1, 2, 3, 4]);
+  await assert.rejects(checkWrites(() => cache, [submit(5)], both, true), TypeError);
+  assert.deepEqual(cache, result);
+});
+
+test('a good first render cannot mask a write that clears storage during reload', async () => {
+  let durable = [];
+  const read = () => durable;
+  const reload = () => {
+    const snapshot = durable;
+    durable = [];
+    return snapshot;
+  };
+  await assert.rejects(checkWrites(read, [() => durable.push(1), () => durable.push(2)],
+    () => [1, 2], reload), /changed during reload/);
+  durable = [1];
+  await assert.rejects(checkRetry(read, () => durable.push(2), () => {}, reload), /changed during reload/);
+});
+
+test('a retry after a confirmed change must preserve the latest revision, even after a deletion', async () => {
+  for (const updates of [[], [{ id: 1, rev: 2 }], [{ id: 2, rev: 1 }]]) {
+    for (const defect of ['none', 'revive', 'late']) {
+      const initial = [{ id: 1, rev: 1 }];
+      const current = [...initial];
+      const read = () => current;
+      const change = () => current.splice(0, current.length, ...updates);
+      const retry = () => { if (defect === 'revive') current.splice(0, current.length, ...initial); };
+      const probe = checkRetry(read, change, retry, () => defect === 'late' ? initial : read());
+      if (defect === 'none') assert.deepEqual(await probe, updates);
+      else await assert.rejects(probe, defect === 'late' ? /Reloaded state/ : /Persisted state/);
+    }
+  }
+  let retries = 0;
+  const retry = () => retries++;
+  await assert.rejects(checkRetry(() => [], () => {}, retry, () => []), /No intervening/);
+  await assert.rejects(checkRetry(() => undefined, () => {}, retry, () => []), /Missing committed/);
+  await assert.rejects(checkRetry(() => [], () => {}, retry), TypeError);
+  assert.equal(retries, 0);
 });
 
 test('reject stale destructive actions, even if count and identity are unchanged', async () => {
@@ -92,6 +204,65 @@ test('missing baseline, actions or expected state cannot produce an empty pass',
   assert.equal(calls, 1);
 });
 
+test('keyboard coverage measures the active target in place, including an active descendant', async () => {
+  const vm = require('node:vm');
+  const document = { body: {}, activeElement: null };
+  const context = {
+    document, getComputedStyle: node => ({ visibility: 'visible', ...node.css }),
+    setTimeout, clearTimeout,
+  };
+  const probe = vm.runInNewContext('(' + checkFocus.toString() + ')', context);
+  const child = {}, overlay = {};
+  const target = {
+    getRootNode: () => document,
+    getAttribute: () => null,
+    contains: v => v === target || v === child,
+    getBoundingClientRect: () => ({ left: 5, top: 10, width: 30, height: 30 }),
+    scrollIntoView() { assert.fail('never move focus for a measurement'); },
+  };
+  await assert.rejects(probe(), /No focused/);
+  document.activeElement = document.body;
+  await assert.rejects(probe(), /No focused/);
+  document.activeElement = target;
+  document.elementFromPoint = () => child;
+  const unsupported = await probe(target);
+  assert.equal(unsupported.hits, 9);
+  assert.equal(unsupported.visible, null);
+  assert.equal(unsupported.needsReview, true);
+  await assert.rejects(probe(child), /Unexpected focus/);
+  let visibility = true, disconnects = 0;
+  context.IntersectionObserver = class {
+    get trackVisibility() { return true; }
+    constructor(callback) { this.callback = callback; }
+    observe() { queueMicrotask(() => this.callback([{ isVisible: visibility }])); }
+    disconnect() { disconnects++; }
+  };
+  assert.equal((await probe()).needsReview, false);
+  visibility = false;
+  const covered = await probe();
+  assert.equal(covered.hits, 9);
+  assert.equal(covered.needsReview, true);
+  visibility = true;
+  document.elementFromPoint = (x, y) => y < 26 ? target : overlay;
+  assert.equal((await probe()).hits, 6);
+  document.elementFromPoint = () => overlay;
+  const blocked = await probe();
+  assert.equal(blocked.visible, true);
+  assert.equal(blocked.hits, 0);
+  assert.equal(blocked.needsReview, true);
+  document.elementFromPoint = () => null;
+  assert.equal((await probe()).needsReview, true);
+  assert.equal(disconnects, 5);
+  document.elementFromPoint = () => target;
+  document.activeElement = { ...target, getAttribute: () => 'active' };
+  document.getElementById = id => id === 'active' ? target : null;
+  assert.equal((await probe(target)).hits, 9);
+  target.parentElement = { css: { opacity: '0' } };
+  await assert.rejects(probe(), /Hidden focus/);
+  document.getElementById = () => null;
+  await assert.rejects(probe(), /Unexpected focus/);
+});
+
 // Exercise the injected function in an isolated realm without a browser dependency.
 function fakePage() {
   const vm = require('node:vm');
@@ -112,6 +283,30 @@ function fakePage() {
     },
   };
 }
+
+test('an export sees a sustained read failure for just the requested key and tab', async () => {
+  const page = fakePage(), s = page.localStorage, other = fakePage().localStorage;
+  const methods = [s.getItem, s.setItem, s.removeItem];
+  s.setItem('items', 'saved');
+  s.setItem('else', 'valid');
+  other.setItem('items', 'other tab');
+  const refused = await blockReads(page, 'items', async () => {
+    assert.throws(() => s.getItem('items'), { name: 'SecurityError' });
+    assert.equal(s.getItem('else'), 'valid');
+    assert.equal(other.getItem('items'), 'other tab');
+    assert.equal(page.sessionStorage.getItem('items'), null);
+    assert.equal(s.setItem, methods[1]);
+    assert.equal(s.removeItem, methods[2]);
+    await assert.rejects(failReadAfterWrite(page, 'items', 1, () => {}), /already active/);
+    assert.throws(() => s.getItem('items'), { name: 'SecurityError' });
+    return true;
+  });
+  assert.equal(refused, true);
+  await assert.rejects(blockReads(page, 'items', () => {}), /never reached/);
+  await assert.rejects(blockReads(page, 'items', () => s.getItem('items')), { name: 'SecurityError' });
+  assert.equal(s.getItem('items'), 'saved');
+  assert.deepEqual(methods, [s.getItem, s.setItem, s.removeItem]);
+});
 
 test('the requested late read fails once, for one key in one storage only', async () => {
   const page = fakePage();

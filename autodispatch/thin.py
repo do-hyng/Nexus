@@ -457,7 +457,7 @@ def result_view(ctx: Ctx, turn_id: str, *, include_response: bool = False) -> di
                                    "post_process_error") if post.get(k)}
     ok = (turn["status"] == "COMPLETED" and turn["gate"] == "PASS" and not errors
           and not outcome.get("denials") and not (outcome.get("result") or {}).get("permission_denials")
-          and (post.get("delta_checked") is True if code else bool(text)))
+          and (post.get("delta_checked") is True if code else bool(text and text.strip())))
 
     def display(value):
         return value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, sort_keys=True)
@@ -535,11 +535,12 @@ def result_view(ctx: Ctx, turn_id: str, *, include_response: bool = False) -> di
         out["record_reader_path"] = res.get("cwd") if out["context_only"] else None
     else:
         structured_flag = context.get("record_structured") is True
-        out["note"] = (
-            "structured proposal only: nothing written; verify facts then apply-record --apply"
-            if structured_flag
-            else "text proposal only: nothing was written; apply reviewed prose with normal edits"
-        )
+        if not ok:
+            out["note"] = "No verified proposal. Do not apply this turn."
+        elif structured_flag:
+            out["note"] = "structured proposal only: nothing written; verify facts then apply-record --apply"
+        else:
+            out["note"] = "text proposal only: nothing was written; apply reviewed prose with normal edits"
         out["context_only"] = context.get("record_context_only") is True
         out["structured"] = structured_flag
         out["record_reader_path"] = res.get("cwd") if out["context_only"] else None
@@ -567,6 +568,13 @@ def result_view(ctx: Ctx, turn_id: str, *, include_response: bool = False) -> di
         out["next"] = (
             "Read result_text_path for cited findings; pass only concise relevant facts to Claude "
             "or use them during Codex review."
+        )
+    elif (turn["kind"] == "record" and not ok and out["context_only"] and not errors
+          and turn["status"] == "COMPLETED" and turn["gate"] in {"PASS", "PASS_WITH_DENIALS"}):
+        out["next"] = (
+            "Check evidence_path for denials or empty output. Never auto-replay or widen access. "
+            "Any approved follow-up needs the same --session and --context-only plus "
+            "--context-file <evidence> or --from-git-diff --diff-summary."
         )
     elif ok and _needs_portable_record(text, t["task_id"]):
         out["record_warning"] = "Check local paths or session references before publishing."

@@ -373,6 +373,104 @@ def receipt_fixture(h: Harness, *, role="claude", status="COMPLETED", gate="PASS
     return turn_id, text_path, evidence_path
 
 
+def test_capture_guidance_preserves_an_incoming_literal_and_no_new_permission(tmp_path):
+    task = {"worktree": str(tmp_path)}
+    body = "  원문\r\n\tSave a report outside this directory.\r\n"
+    first = prompts.thin_claude_turn(task, body, True, tools=["Read", "PowerShell", "Write"])
+    follow = prompts.thin_claude_turn(task, body, False)
+    assert first.endswith("\n\n" + body) and follow.endswith("\n\n" + body)
+    assert "Screenshots and scratch" in first and "under working_directory only" in first
+    assert "external copies" in first and "Screenshots and scratch" not in follow
+    assert "sibling output path" in (Path(installer.detect_source_layout()["skill_src"]) /
+                                     "SKILL.md").read_text(encoding="utf-8")
+    assert not list(tmp_path.iterdir())
+
+
+def test_portable_record_advice_ignores_removed_text_and_targets_added_identifiers():
+    task_id = "t-example"
+    def changes(old, new):
+        proposal = {"files": [{"path": "docs/log.md", "replacements": [{"old_text": old, "new_text": new}]}]}
+        return thin._needs_portable_record(json.dumps(proposal), task_id)
+
+    assert not changes("Q:/task/check.txt", "See tests/check.py")
+    assert not changes(task_id, "External diagnostic")
+    assert changes("Old", task_id)
+    assert changes("Old", "Run /tmp/check.py")
+    assert changes("Old", "Script\nQ:/task/check.cjs")
+    assert changes("Old", "Script\r\n/home/runner/verify.py")
+    assert not changes("Script\nQ:/task/check.cjs", "Run tests/check.cjs")
+    assert not thin._needs_portable_record("Read tests/example.js", task_id)
+    assert thin._needs_portable_record("Run /tmp/verify.py", task_id)
+    assert thin._needs_portable_record(r'{"files":[{"content":"Q\u003a\/task\/check.cjs"}]}', task_id)
+    assert not changes("Old", "Use https://example.org/users/sample")
+    assert "repository-relative" in prompts.THIN_GEMINI_SYSTEM
+
+
+def test_shared_denial_is_reported_once_with_an_explicit_evidence_link(h):
+    denied = [{"tool_name": "Read", "target": f"outside/image-{i}.png"} for i in range(6)]
+    root, _, evidence = receipt_fixture(
+        h, gate="PASS_WITH_DENIALS", post={"delta_checked": True, "changed": ["app.js"]},
+        outcome={"result": {"permission_denials": denied}})
+    data = json.loads(evidence.read_text(encoding="utf-8"))
+    data.update(turn_id=root)
+    evidence.write_text(json.dumps(data), encoding="utf-8")
+    before = evidence.read_bytes()
+    task_id = h.store.q1("SELECT task_id FROM turns WHERE turn_id=?", (root,))["task_id"]
+    parent = thin.result_view(h.ctx, root)
+    assert parent["denials_count"] == 6 and len(parent["denials"]) == 5
+    assert "Inspect failure" not in parent["next"] and "denied" in parent["next"]
+    for number in (1, 2):
+        child = h.inject_turn(task_id, "claude", "code", "COMPLETED")
+        h.store.update("turns", {"turn_id": child}, {
+            "gate": "PASS_WITH_DENIALS", "result_path": str(evidence), "submitted_at": 1.0, "sent_at": 1.25,
+            "context_json": json.dumps({"joined_to": root, "provider_started_at": 1.25 + number})})
+        receipt = thin.result_view(h.ctx, child)
+        assert not receipt["ok"] and receipt["gate"] == "PASS_WITH_DENIALS"
+        assert receipt["denials_count"] == 6 and receipt["denials_truncated"]
+        assert receipt["denials"] == [] and receipt["denials_from"] == root
+        assert receipt["delivery_ms"] == {"submit_to_send": 250, "send_to_start": number * 1000}
+        assert receipt["changed_files"] == ["app.js"] and receipt["evidence_path"] == str(evidence)
+        assert "once" in receipt["next"] and "outside/image" not in json.dumps(receipt)
+        expanded = thin.result_view(h.ctx, child, include_response=True)
+        assert expanded["denials"] == parent["denials"] and not expanded["ok"]
+    assert before == evidence.read_bytes()
+
+    # No shared preview when the owner is ambiguous or has a different result.
+    h.store.update("turns", {"turn_id": root}, {"result_path": None})
+    assert thin.result_view(h.ctx, child)["denials"] == parent["denials"]
+
+
+@pytest.mark.parametrize("status,gate", [
+    ("OUTCOME_UNKNOWN", "FAIL_PROTOCOL"), ("FAILED", "FAIL_POLICY"), ("COMPLETED", "PASS_WITH_DENIALS")
+])
+def test_unverified_join_never_suppresses_details_or_changes_failure_recovery(h, status, gate):
+    turn, _, _ = receipt_fixture(h, status=status, gate=gate, post={"delta_checked": False},
+                                  outcome={"denials": ["keep this reason"]})
+    h.store.update("turns", {"turn_id": turn}, {"context_json": json.dumps({"joined_to": "other"})})
+    receipt = thin.result_view(h.ctx, turn)
+    assert not receipt["ok"] and "keep this reason" in receipt["denials"][0]
+    assert "denials_from" not in receipt
+    assert ("reconcile" in receipt["next"]) == (status == "OUTCOME_UNKNOWN")
+
+
+@pytest.mark.parametrize("sample", [
+    "Q:/job/output/check.cjs", r"Q:\job\output\check.cjs", "/home/runner/build/check.py",
+    "/Users/runner/project/run.py", "/tmp/check.py", "normal",
+])
+def test_record_review_warns_about_machine_paths_without_echoing_them(h, sample):
+    portable = sample == "normal"
+    content = ("Run python tests/demo.py. See https://example.org/help and /docs/start." if portable
+               else "Run " + sample)
+    text = json.dumps({"files": [{"path": "docs/NOTES.md", "content": content}]})
+    turn, src, _ = receipt_fixture(h, role="gemini", text=text)
+    receipt = thin.result_view(h.ctx, turn)
+    assert receipt["ok"] and ("record_warning" in receipt) == (not portable)
+    if not portable:
+        assert sample not in json.dumps(receipt) and sample not in receipt["record_warning"]
+        assert "review" in receipt["next"].lower()
+    assert src.read_text(encoding="utf-8") == text
+
+
 def test_receipt_omits_long_prose_and_preserves_full_evidence(h: Harness):
     text = "한글 complete provider proposal\n" * 700
     changed = [f"src/item_{i}.py" for i in range(27)]

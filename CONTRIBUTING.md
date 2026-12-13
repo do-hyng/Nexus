@@ -56,7 +56,7 @@ Co-authored-by: Gemini <218312386+gemini-cli[bot]@users.noreply.github.com>
 
 1. 작업 브랜치에서 `main`으로 PR을 엽니다.
 2. PR의 `변경 내용`과 `확인 방법과 결과`에 변경 이유·동작, 실제로 실행한 검증 명령·결과, 실행하지 않은 항목과 사유를 사실대로 적습니다. 미실행 항목을 통과로 적지 않습니다.
-3. 매 PR에서 [README.md](README.md)를 확인하고 기능, 사용자 흐름, 설정, 설치 또는 검증 명령이 바뀌면 관련 설명을 함께 수정합니다. CLI 파서가 바뀌면 `python scripts/sync_readme.py`로 관리 명령 표를 갱신합니다. 자세한 기준은 [README 작성·유지 규칙](docs/README_RULES.md)을 따릅니다.
+3. 매 PR에서 [영어판](README.md)과 [한국어판](README.ko.md)을 확인하고 기능, 사용자 흐름, 설정, 설치 또는 검증 명령이 바뀌면 관련 설명을 함께 수정합니다. CLI 파서가 바뀌면 `KO_HELP`를 확인하고 `python scripts/sync_readme.py`로 두 명령 표를 갱신합니다. 자세한 기준은 [README 작성·유지 규칙](docs/README_RULES.md)을 따릅니다.
 4. `Files changed`에서 변경 사항을 직접 확인하고 GitHub Actions 필수 검사 `check`의 통과를 확인합니다.
 5. [공개 배포 절차](#공개-배포-절차)에 따라 검토한 변경을 한 커밋으로 병합합니다. 별도의 외부 승인 인원은 요구하지 않습니다.
 6. 병합된 원격 작업 브랜치는 자동 삭제됩니다. 다음 작업은 다시 최신 `main`에서 새 브랜치로 시작합니다.

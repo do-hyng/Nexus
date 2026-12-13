@@ -19,6 +19,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 REQUIRED_FILES = (
     "README.md",
+    "README.ko.md",
     "CONTRIBUTING.md",
     "AGENTS.md",
     "CHANGELOG.md",
@@ -148,7 +149,7 @@ def check_required_files(repo_root: Path) -> list[dict]:
 def check_docs_links(repo_root: Path) -> list[dict]:
     errors: list[dict] = []
     md_files: list[Path] = []
-    for name in ("README.md", "CONTRIBUTING.md", "AGENTS.md", "CHANGELOG.md"):
+    for name in ("README.md", "README.ko.md", "CONTRIBUTING.md", "AGENTS.md", "CHANGELOG.md"):
         p = repo_root / name
         if p.is_file():
             md_files.append(p)
@@ -206,10 +207,12 @@ def check_readme_freshness(repo_root: Path) -> list[dict]:
         sys.path.insert(0, scripts_dir)
     import sync_readme
 
-    ok, msg = sync_readme.sync_readme(repo_root / "README.md", check=True)
-    if not ok:
-        return [{"check": "readme_sync", "path": "README.md", "message": msg}]
-    return []
+    errors = []
+    for name in sync_readme.README_NAMES:
+        ok, msg = sync_readme.sync_readme(repo_root / name, check=True)
+        if not ok:
+            errors.append({"check": "readme_sync", "path": name, "message": msg})
+    return errors
 
 
 def check_config_example(repo_root: Path) -> list[dict]:

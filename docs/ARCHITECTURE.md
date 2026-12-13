@@ -2,7 +2,7 @@
 
 Nexus는 `$nexus` 호출 시 **원문을 Claude에 바로 전달해 설계·초기·추가 구현과 자체 기본 검증을 같은 대화에서 수행**합니다. Codex는 메인 오케스트레이터로 실행 조건과 요청 전달을 관리하고, 인계된 결과를 자신의 기본 방식으로 검토·검증하며 오류를 수정합니다. 앞단의 Codex 설계 지시서·별도 계획 호출·초기 Neon 호출은 없습니다.
 
-Claude 구현·검증 중 추가 요청은 같은 워커의 입력 대기열로 바로 보냅니다. Claude는 실행 중인 도구 호출이 끝난 뒤 같은 턴에서 읽을 수 있고, 현재 응답이 먼저 끝났다면 다음 공급자 턴에서 이어 처리합니다. 최초·추가 요청의 구현과 Claude 자체 검증 결과를 모두 인계받은 뒤 고정 근거 사본을 준비하고 Codex 리뷰·검증·오류 수정과 Neon 기록 초안 1회를 병렬로 시작합니다. Codex 검토 중 새 기능 요청은 리뷰와 충돌 작업을 안전하게 중단해 같은 Claude에 즉시 전달하며 기존 수정과 Neon의 사본을 보존합니다. 최종 결과가 초안과 다를 때만 같은 Neon 세션에서 정정합니다. 매 Claude 턴의 초안이나 변경 없는 문서 재호출은 하지 않습니다.
+Claude가 작업 중이면 추가 요청을 같은 입력 대기열로 보냅니다. 현재 도구가 끝난 뒤 한 응답에 합류하거나 다음 차례에 이어갈 수 있습니다. 인계 후 Codex가 독립적으로 검토하고 결함을 수정합니다. 독립 조사는 구현·검증과 병행할 수 있습니다. 문서가 필요하면 최종 변경과 검증 로그를 확정한 뒤 Neon에 한 번 요청합니다.
 
 기본 진입점은 `nexus delegate code|record|research`와 `nexus apply-record`입니다. 명령 안에서 필요한 공급자 사전 점검, 워커 기동과 완료 대기를 처리하므로 별도 `activate`, `task create`, `wait`, 스냅샷·합격·통합 순서를 요구하지 않습니다. 기존 고정 SHA 감사 모드는 선택 기능으로 보존합니다.
 
@@ -10,23 +10,26 @@ Claude 구현·검증 중 추가 요청은 같은 워커의 입력 대기열로 
 
 ```mermaid
 flowchart TD
-    U[사용자 요청 원문] --> C[Claude 설계·초기·추가 구현]
-    C --> CV[Claude 자체 기본 검증·오류 수정]
-    CV --> H[접수된 모든 요청의 결과 확인·인계]
-    X[새 기능·변경 요청] --> D{현재 작업}
-    D -->|Claude 구현·검증 중| P[같은 Claude 입력 대기열로 전달]
-    P --> C
-    D -->|Codex 검토 중| I[리뷰·충돌 작업 중단]
-    I --> C
-    H --> S[완료된 구현의 고정 근거 사본 준비]
-    S --> R[Codex 기본 리뷰·검증·오류 수정]
-    S --> N[Neon 문서·기록 초안 1회]
-    R --> V[Codex 검토·수정 결과 확정]
-    V --> F{최종 사실과 초안 비교}
-    N --> F
-    F -->|정정 필요| G[같은 Neon 세션에 필요한 변경분만 전달]
-    F -->|이미 일치| END[Codex 문서 확인·반영·Git·완료]
-    G --> END
+    U["사용자 요청"] --> C["Codex · 작업 배분"]
+    C -->|요청 원문| A["Claude · 설계와 구현"]
+    M["추가 요청"] -.->|같은 세션| A
+    C -.->|독립 조사| N["Neon · 읽기 전용 조사"]
+    A --> V["Claude · 자체 검증과 수정"]
+    N -.-> S["Neon · 출처별 병렬 조사"]
+    V --> H["Codex · 요청별 결과 확인"]
+    H --> R["Codex · 독립 검증과 수정"]
+    S -.->|조사 결과| R
+    R --> E["Codex · 최종 근거 확정"]
+    E -.->|문서 필요| D["Neon · 문서 초안 1회"]
+    D -.-> P["Codex · 대조와 적용"]
+    E -->|문서 생략| F(["완료 · 요청 시 Git 반영"])
+    P -.-> F
+    classDef codex fill:#1E9B7B,stroke:#105D4B,color:#081413
+    classDef claude fill:#D97757,stroke:#93432C,color:#081413
+    classDef neon fill:#8AB4F8,stroke:#416CAB,color:#081413
+    class C,H,R,E,P codex
+    class A,V claude
+    class N,S,D neon
 ```
 
 그림의 Codex 노드는 같은 대화의 작업이며 별도 모델·워커 호출을 의미하지 않습니다. Claude와 Codex는 각자 기본 검증 방식과 프로젝트 지침을 사용하며, 오류를 고친 담당자가 필요한 테스트도 함께 보완합니다. Nexus 전용 검증 절차나 검사 목록을 추가하지 않습니다.
@@ -35,7 +38,7 @@ Claude 시작 전 요청은 초기 원문과 구분해 함께 전달합니다. �
 
 인계 뒤 Codex가 필요한 리뷰·검증·수정을 판단합니다. 안정된 코드의 검사는 자원이 충돌하지 않는 범위에서 병행할 수 있으며 단일 코드 작성자를 유지합니다. 변경 전 결과를 변경 후 코드의 검증으로 취급하지 않습니다. Neon에는 실제 결과의 고정 사본을 전달하며 실행 핸들만으로 근거 수집 완료를 판단하지 않습니다.
 
-두 위임 명령은 내부적으로 기존 SQLite·컨트롤러·`PersistentWorker`를 공유합니다. 이는 실행·복구 기록이며, Codex가 별도의 업무 상태 머신을 순회해야 한다는 뜻은 아닙니다. Codex와 호스트 도구가 최종 Neon 기록을 남은 Git 준비와 병행하도록 배치하며, CLI가 Codex 작업을 자동 예약하거나 세 모델의 동시 실행·기능 분할을 강제하지 않습니다. 기록 중 새 요청으로 구현·검증 사실이 달라지면 기존 사본을 보존하고, 활성 턴 종료 뒤 필요한 변경분만 같은 Neon 세션에 전달합니다. [최근 동일 과제 실측](COMPARISON_FINAL_FLOW_2026-12-10.md) 22분 1초는 Neon이 초기 분석·설계를 맡던 이전 흐름의 결과이며 실제 병렬 근거와 검증 한계를 구분해 기록했습니다. 원문을 Claude에 바로 전달해 초기 분석·설계·구현을 맡기는 현재 흐름은 라이브 재측정하지 않아 성능이 미측정입니다. 과거 비교 보고서는 역사적 측정으로 보존합니다.
+세 가지 위임 명령은 SQLite 상태 저장소, 컨트롤러와 `PersistentWorker` 구현을 공유합니다. 이는 실행·복구 기록이며, Codex가 별도의 업무 상태 머신을 순회해야 한다는 뜻은 아닙니다. Codex와 호스트 도구가 최종 Neon 기록을 남은 Git 준비와 병행하도록 배치하며, CLI가 Codex 작업을 자동 예약하거나 세 모델의 동시 실행·기능 분할을 강제하지 않습니다. 기록 중 새 요청으로 구현·검증 사실이 달라지면 기존 사본을 보존하고, 활성 턴 종료 뒤 필요한 변경분만 같은 Neon 세션에 전달합니다. [최근 동일 과제 실측](COMPARISON_FINAL_FLOW_2026-12-10.md) 22분 1초는 Neon이 초기 분석·설계를 맡던 이전 흐름의 결과이며 실제 병렬 근거와 검증 한계를 구분해 기록했습니다. 이 측정값은 현재 설치본의 속도와 사용량을 나타내지 않습니다. 과거 비교 보고서는 역사적 측정으로 보존합니다.
 
 ## 모듈 맵
 
@@ -79,7 +82,7 @@ Claude 시작 전 요청은 초기 원문과 구분해 함께 전달합니다. �
 | `skill/SKILL.md`, `skill/agents/openai.yaml`, `skill/references/*.md` | 명시적 호출(`allow_implicit_invocation: false`) `$nexus` Codex 스킬 정의 및 운영/복구 참조 문서 |
 | `install.ps1`, `uninstall.ps1` | 소스 및 설치본 양쪽에서 동작하는 얇은 PowerShell 진입점(`autodispatch/installer.py` 호출) |
 | `scripts/setup.ps1` | 사전 준비 점검, 비-PATH 표준 CLI 경로의 Nexus 전용 `config.json` 계획/기록, README 동기화, `install.ps1` 위임 |
-| `scripts/sync_readme.py` | `autodispatch.cli.build_parser()`에서 `README.md` 관리 명령 표 생성 및 `--check` |
+| `scripts/sync_readme.py` | `autodispatch.cli.build_parser()`에서 영문·한국어 명령 표 생성 및 `--check` |
 | `scripts/check_repository.py` | 필수 파일, 로컬 문서 링크, README 신선도, `config.example.json`, PR 본문·공백, 제한적 비밀정보 제외 검사 |
 | `scripts/run_tests.py` | `python -m pytest tests` 실행 및 테스트 0건·비예정 skip 차단 |
 | `scripts/configure-github.ps1` | 기존 GitHub 저장소 설정(squash-only, 자동 삭제, auto-merge 비활성화) 및 브랜치 보호 계획/적용·플랜 제한 보고 |
@@ -106,11 +109,11 @@ Claude 시작 전 요청은 초기 원문과 구분해 함께 전달합니다. �
 
 ## 기본 위임의 세션과 파일 경계
 
-- 사용자 원문을 담은 `<REQUEST_FILE>`로 `delegate code --project <PATH> --message-file <REQUEST_FILE>`를 실행합니다. Codex의 사전 프로젝트 분석·설계 지시서 없이 Claude가 실제 프로젝트와 지침을 읽고 필요한 구조·구현 방법·시각 배치·스타일·반응형 UI를 정해 초기 구현까지 수행합니다. 별도 설계 호출·계획 보고서·승인 단계는 없습니다. 일반 권한·인증·모델·작업 폴더·작성자 충돌 검사는 유지합니다. 코드 호출의 논리 세션 핸들을 `record --session <HANDLE> --context-only`에도 사용하며 Neon 기록 세션은 Claude의 현재 요청 구현이 모두 완료된 뒤 병렬 초안 때 처음 시작합니다. 이후 교정도 같은 Neon 세션·읽기 모드를 이어 씁니다. 관련 설정 변경이나 프로세스 종료 시 재기동·세션 재개가 필요할 수 있으며 캐시 적중을 보장하지 않습니다.
+- 사용자 원문을 담은 `<REQUEST_FILE>`로 `delegate code --project <PATH> --message-file <REQUEST_FILE>`를 실행합니다. Codex의 사전 프로젝트 분석·설계 지시서 없이 Claude가 실제 프로젝트와 지침을 읽고 필요한 구조·구현 방법·시각 배치·스타일·반응형 UI를 정해 초기 구현까지 수행합니다. 별도 설계 호출·계획 보고서·승인 단계는 없습니다. 일반 권한·인증·모델·작업 폴더·작성자 충돌 검사는 유지합니다. 코드 호출의 논리 세션 핸들을 `record --session <HANDLE> --context-only`에도 사용하며 일반적인 구현 요청에서는 Codex가 최종 검증을 마친 뒤 Neon 기록 세션을 시작합니다. 이후 교정도 같은 Neon 세션·읽기 모드를 이어 씁니다. 관련 설정 변경이나 프로세스 종료 시 재기동·세션 재개가 필요할 수 있으며 캐시 적중을 보장하지 않습니다.
 - Claude는 현재 Git 작업 폴더에 최초·추가 기능과 관련 테스트를 작성하고 자체 기본 검증에서 발견한 오류를 고친 뒤 인계합니다. 기본 위임은 `claude.delegate_tools`의 `Read`, `Write`, `Edit`, `Glob`, `Grep`, `Bash`, `PowerShell`, `Skill`, `Agent`, `WebSearch`, `WebFetch`를 사용하며, Claude 서브에이전트(`Agent`)는 `CLAUDE_CODE_SUBAGENT_MODEL`로 동일 승인 모델에 고정됩니다. `claude.delegate_mcp_servers`(기본 `{}`)에 명시 허용한 MCP 서버만 엄격한 MCP 구성으로 전달합니다. 기존 감사 모드의 `claude.tools`와 셸 없는 정책은 유지합니다. 기존 미커밋 변경을 stash/reset하거나 과거 코드로 복원하지 않으며 같은 폴더의 활성/종료 중 작성자와 미정산 불확실 턴은 겹치지 않습니다. Codex는 인계 뒤 자신의 기본 방식으로 리뷰·검증·오류 수정을 하고, 새 기능 요청은 같은 Claude 세션에 전달합니다.
-- `record --context-only`는 하나 이상의 `--context-file` 또는 `--from-git-diff`를 요구합니다. `--from-git-diff`는 현재 작업 폴더의 `git status`, `git diff --stat`, 통합 diff, 추적되지 않은 텍스트 파일(비밀·Git 경로·바이너리 제외)을 읽기 전용 공유 디렉터리의 UTF-8 스냅샷으로 고정하며, `--diff-exclude`/`--diff-path`/`--diff-stat-only`로 비문서 잡음 본문을 선택적으로 생략할 수 있습니다. 첫 기록 턴 이후 같은 세션의 읽기 모드는 바꿀 수 없으며, 기본값은 Codex 검토·수정·최종 검증이 확정된 뒤 Neon을 **1회** 호출해 문서·기록을 작성하고 Codex가 내용을 확인한 뒤 `nexus apply-record --turn <TURN> --apply`로 원자적으로 반영하는 것입니다(대형 독립 문서에만 선택적 병렬 초안 허용).
+- `record --context-only`는 하나 이상의 `--context-file` 또는 `--from-git-diff`를 요구합니다. `--from-git-diff`는 현재 작업 폴더의 `git status`, `git diff --stat`, 통합 diff, 추적되지 않은 텍스트 파일(비밀·Git 경로·바이너리 제외)을 읽기 전용 공유 디렉터리의 UTF-8 스냅샷으로 고정하며, `--diff-exclude`/`--diff-path`/`--diff-stat-only`로 비문서 잡음 본문을 선택적으로 생략할 수 있습니다. 첫 기록 턴 이후 같은 세션의 읽기 모드는 바꿀 수 없으며, 기본값은 Codex 검토·수정·최종 검증이 확정된 뒤 Neon을 **1회** 호출해 문서·기록을 작성하고 Codex가 내용을 확인한 뒤 `nexus apply-record --turn <TURN> --apply`로 반영하는 것입니다(대형 독립 문서에만 선택적 병렬 초안 허용).
 - `delegate research`는 별도 `gemini-research` 읽기 전용 `agy` 세션(`read_url` 허용, `write_file`/`command`/`execute_url`/`mcp` 차단, `max_busy_per_provider.agy = 2`)으로 Claude 코딩·Codex 검증·Neon 기록과 병렬 실행되며, 광범위 탐색 시 Antigravity 내장 읽기 전용 조사 서브에이전트를 활용해 핵심 요약만 반환합니다. `delegate record --structured`는 `agy --json-schema`로 `record_proposal.schema.json` 출력을 강제해 파싱 실패 재시도와 장황한 출력 토큰을 줄입니다.
-- 문서·기록 초안은 현재 요청된 Claude 구현·자체 검증이 인계된 뒤 한 번 시작하고 Codex 리뷰·검증·오류 수정과 병렬로 진행합니다. 공유 디렉터리 밖에서 먼저 만든 변경 불가능한 요청·선택 소스·완료 로그 사본만 첨부하고 수집 전까지 보존합니다. 활성 기록 턴에는 새 근거를 첨부하지 않으며 미완료 검증을 통과로 기록하지 않습니다. 최종 결과가 초안에 영향을 줄 때만 같은 Neon 세션에서 정정합니다. Claude와 Codex가 각각 실제 수행한 구현·수정·검증을 구분해 기록하고, Codex가 문서 확인·적용·Git·완료를 맡습니다. 기본 경로는 자동 문서 반영이나 export-docs를 실행하지 않습니다.
+- 대규모 독립 문서에 한해 Claude 인계 뒤 Codex 검토와 초안 작성을 병행할 수 있습니다. 공유 디렉터리 밖에서 먼저 만든 변경 불가능한 요청·선택 소스·완료 로그 사본만 첨부하고 수집 전까지 보존합니다. 활성 기록 턴에는 새 근거를 첨부하지 않으며 미완료 검증을 통과로 기록하지 않습니다. 최종 결과가 초안에 영향을 줄 때만 같은 Neon 세션에서 정정합니다. Claude와 Codex가 각각 실제 수행한 구현·수정·검증을 구분해 기록하고, Codex가 문서 확인·적용·Git·완료를 맡습니다. 기본 경로는 자동 문서 반영이나 export-docs를 실행하지 않습니다.
 - 공급자 턴의 `COMPLETED`/`PASS`는 응답 완료이며 테스트 통과·승인·커밋 성공을 뜻하지 않습니다. [에이전트 자체 기본 검증](../skill/SKILL.md#agent-native-verification)에 따라 Claude와 Codex가 각자 검증 방법을 판단하고, 오류를 고친 담당자가 필요한 테스트도 보완합니다. 별도 회귀 검증 규칙이나 고정 절차·검사 개수·필수 사용 경로·예제 실행은 두지 않습니다. 실제 명령·결과·미확인 범위를 Neon에 전달하고 Codex가 최종 문서와 완료를 판단합니다.
 - 인증·고정 모델·effort·유료 API 차단·프로세스 소유권·할당량·자동 재전송 금지 규칙은 공통으로 유지됩니다.
 
@@ -124,7 +127,7 @@ Claude 시작 전 요청은 초기 원문과 구분해 함께 전달합니다. �
 
 1. **새 공급자 어댑터 추가:** `autodispatch/adapters/<provider>.py`를 구현하고 `adapters/__init__.py`의 `ADAPTERS`에 등록한 뒤 `preflight.py`, `usage.py`, `config.py`를 연결합니다.
 2. **새 프로토콜 스키마 추가:** `autodispatch/schemas/<name>.schema.json`을 추가하고 `schemas.py`의 `SCHEMA_NAMES`에 등록합니다(`installer.py`는 `*.schema.json`을 자동 포함).
-3. **새 CLI 하위 명령 추가:** `autodispatch/cli.py`의 `build_parser()`에 등록한 뒤 `python scripts/sync_readme.py`로 `README.md` 표를 동기화합니다.
+3. **새 CLI 하위 명령 추가:** `autodispatch/cli.py`의 `build_parser()`에 등록하고 `KO_HELP`에 설명을 추가한 뒤 `python scripts/sync_readme.py`로 두 언어의 표를 동기화합니다.
 4. **새 지원 기능(Capability) 추가:** `support.py`의 `DEFAULT_CAPABILITIES`와 `TYPE_TO_CAPABILITY`에 등록하며, 미구현 기능은 `UNAVAILABLE` 또는 `UNKNOWN`으로 유지합니다.
 
 자세한 확장 절차는 [개발 가이드](DEVELOPMENT.md)를 참고합니다.

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 from pathlib import Path
 
@@ -394,6 +395,48 @@ def _elapsed_ms(start, end) -> int | None:
     return None
 
 
+def _shared_denial_owner(ctx: Ctx, turn: dict, result: dict, joined: str | None) -> str | None:
+    """Reference only the same completed result, never a planned or abandoned join."""
+    if not joined or joined == turn["turn_id"] or joined != result.get("turn_id"):
+        return None
+    owner = ctx.store.q1(
+        "SELECT result_path FROM turns WHERE turn_id=? AND task_id=? AND role='claude' "
+        "AND kind='code' AND status='COMPLETED' AND gate='PASS_WITH_DENIALS'",
+        (joined, turn["task_id"]))
+    if owner and owner["result_path"] and owner["result_path"] == turn["result_path"]:
+        return joined
+    return None
+
+
+_LOCAL_DOC_PATH = re.compile(
+    r"(?i)(?<![\w:/])(?:[a-z]:[\\/]|/(?:users|home|private/tmp|tmp|var/folders|mnt/[a-z])/)")
+
+
+def _needs_portable_record(text: str, task_id: str) -> bool:
+    """Advisory only. Check proposed prose, excluding old text removed by a replacement."""
+    def local(part):
+        return isinstance(part, str) and (task_id in part or bool(_LOCAL_DOC_PATH.search(part)))
+
+    # Decode first. A JSON newline before a drive letter otherwise looks like a word prefix.
+    try:
+        proposal = json.loads(text) if text.lstrip().startswith("{") else None
+    except (ValueError, RecursionError):
+        return local(text)
+    if not isinstance(proposal, dict) or not isinstance(proposal.get("files"), list):
+        return local(text)
+    for entry in proposal["files"]:
+        if not isinstance(entry, dict):
+            return local(text)
+        if local(entry.get("content")):
+            return True
+        replacements = entry.get("replacements", [])
+        if not isinstance(replacements, list):
+            return local(text)
+        if any(local(r.get("new_text")) for r in replacements if isinstance(r, dict)):
+            return True
+    return False
+
+
 def result_view(ctx: Ctx, turn_id: str, *, include_response: bool = False) -> dict:
     """A compact receipt; full provider output and evidence remain in their files."""
     turn = ctx.store.q1("SELECT * FROM turns WHERE turn_id=?", (turn_id,))
@@ -431,8 +474,15 @@ def result_view(ctx: Ctx, turn_id: str, *, include_response: bool = False) -> di
                           ("permission", (outcome.get("result") or {}).get("permission_denials"))):
         items = value if isinstance(value, list) else [value] if value else []
         denied.extend({"source": source, "detail": item} for item in items)
-    denials, denial_count, denials_truncated = bounded_items(denied, 5, 240)
     error = turn["error"]
+    context = turn_context(turn)
+    denied_only = (code and turn["status"] == "COMPLETED" and turn["gate"] == "PASS_WITH_DENIALS"
+                   and bool(denied) and not error and not errors and not post.get("violations")
+                   and post.get("delta_checked") is True)
+    owner = None
+    if denied_only and not include_response:
+        owner = _shared_denial_owner(ctx, turn, res, context.get("joined_to"))
+    denials, denial_count, denials_truncated = bounded_items(denied, 0 if owner else 5, 240)
     out = {
         "ok": ok, "session": t["task_id"], "turn_id": turn_id, "role": turn["role"], "status": turn["status"],
         "gate": turn["gate"], "error": clip(error, 300), "error_truncated": isinstance(error, str) and len(error) > 300,
@@ -449,7 +499,8 @@ def result_view(ctx: Ctx, turn_id: str, *, include_response: bool = False) -> di
                    response_chars=len(text) if text is not None else 0,
                    response_truncated=text is not None and len(text) > RESPONSE_CHARS)
     if code:
-        context = turn_context(turn)
+        if owner:
+            out["denials_from"] = owner
         pending = ctx.store.q("SELECT turn_id FROM turns WHERE task_id=? AND role='claude' "
                               "AND kind='code' AND status IN ('QUEUED','SENT') ORDER BY submitted_at",
                               (t["task_id"],))
@@ -480,21 +531,24 @@ def result_view(ctx: Ctx, turn_id: str, *, include_response: bool = False) -> di
                        "not reviewed, accepted or committed by Codex")
     elif turn["kind"] == "research":
         out["note"] = "read-only research brief: nothing was written; verify cited facts before acting"
-        out["context_only"] = turn_context(turn).get("record_context_only") is True
+        out["context_only"] = context.get("record_context_only") is True
         out["record_reader_path"] = res.get("cwd") if out["context_only"] else None
     else:
-        structured_flag = turn_context(turn).get("record_structured") is True
+        structured_flag = context.get("record_structured") is True
         out["note"] = (
             "structured proposal only: nothing written; verify facts then apply-record --apply"
             if structured_flag
             else "text proposal only: nothing was written; apply reviewed prose with normal edits"
         )
-        out["context_only"] = turn_context(turn).get("record_context_only") is True
+        out["context_only"] = context.get("record_context_only") is True
         out["structured"] = structured_flag
         out["record_reader_path"] = res.get("cwd") if out["context_only"] else None
     if turn["status"] == "OUTCOME_UNKNOWN":
         out["next"] = (f"inspect the workspace, then `nexus reconcile --turn {turn_id} --as "
                        "completed|failed|abandoned --note <why>` (never replayed automatically)")
+    elif denied_only:
+        out["next"] = (f"Shared result with {owner}. Review denied tools once via evidence_path. Never retry automatically."
+                       if owner else "Inspect denied tools and verify affected work. Never retry automatically.")
     elif code and ok:
         joined = out.get("joined_to")
         if joined:
@@ -514,6 +568,10 @@ def result_view(ctx: Ctx, turn_id: str, *, include_response: bool = False) -> di
             "Read result_text_path for cited findings; pass only concise relevant facts to Claude "
             "or use them during Codex review."
         )
+    elif ok and _needs_portable_record(text, t["task_id"]):
+        out["record_warning"] = "Check local paths or session references before publishing."
+        out["next"] = ("Review proposed text. Use repository-relative commands and describe external checks. "
+                       "Apply reviewed edits locally if the proposal needs changes.")
     elif ok:
         out["next"] = (
             f"Verify proposal against actual results, then `nexus apply-record --turn {turn_id} --apply`."

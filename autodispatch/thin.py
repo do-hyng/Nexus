@@ -597,7 +597,7 @@ def delegate(ctx: Ctx, kind: str, message: str, *, project: str | None = None, s
              include_response: bool = False, context_files: list[str] | None = None,
              context_only: bool = False, from_git_diff: bool = False, structured: bool = False,
              diff_paths: list[str] | None = None, diff_excludes: list[str] | None = None,
-             diff_stat_only: bool = False) -> dict:
+             diff_stat_only: bool = False, diff_summary: bool = False) -> dict:
     """Create or continue a thin session, run one turn and wait for it (no LLM polling)."""
     if kind not in ROLE_FOR:
         raise AutoDispatchError("BAD_KIND", f"delegate kind must be one of {sorted(ROLE_FOR)}")
@@ -607,15 +607,17 @@ def delegate(ctx: Ctx, kind: str, message: str, *, project: str | None = None, s
         raise AutoDispatchError("BAD_CONTEXT_KIND", "--context-file is only supported for delegate record/research")
     if from_git_diff and kind not in EVIDENCE_KINDS:
         raise AutoDispatchError("BAD_CONTEXT_KIND", "--from-git-diff is only supported for delegate record/research")
+    if diff_summary and kind != "record":
+        raise AutoDispatchError("BAD_CONTEXT_KIND", "--diff-summary is only supported for delegate record")
     if (diff_paths or diff_excludes or diff_stat_only) and kind not in EVIDENCE_KINDS:
         raise AutoDispatchError("BAD_CONTEXT_KIND",
                                 "--diff-path/--diff-exclude/--diff-stat-only are only supported for delegate record/research")
-    if (diff_paths or diff_excludes or diff_stat_only) and not from_git_diff:
+    if (diff_paths or diff_excludes or diff_stat_only or diff_summary) and not from_git_diff:
         raise AutoDispatchError("BAD_CONTEXT_ARGS",
-                                "--diff-path/--diff-exclude/--diff-stat-only require --from-git-diff")
-    if diff_stat_only and (diff_paths or diff_excludes):
+                                "--diff-path/--diff-exclude/--diff-stat-only/--diff-summary require --from-git-diff")
+    if diff_stat_only and (diff_paths or diff_excludes or diff_summary):
         raise AutoDispatchError("BAD_CONTEXT_ARGS",
-                                "--diff-stat-only cannot be combined with --diff-path or --diff-exclude")
+                                "--diff-stat-only cannot be combined with path filters or --diff-summary")
     if context_only and kind not in EVIDENCE_KINDS:
         raise AutoDispatchError("BAD_CONTEXT_KIND", "--context-only is only supported for delegate record/research")
     if structured and kind != "record":
@@ -656,6 +658,7 @@ def delegate(ctx: Ctx, kind: str, message: str, *, project: str | None = None, s
                 diff_paths=diff_paths,
                 diff_excludes=diff_excludes,
                 diff_stat_only=diff_stat_only,
+                diff_summary=diff_summary,
                 record_request=message if kind == "record" else None,
                 attachments=sources if kind == "record" else None,
             ),

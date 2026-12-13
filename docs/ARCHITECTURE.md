@@ -44,6 +44,37 @@ Claude 시작 전 요청은 초기 원문과 구분해 함께 전달합니다. �
 
 추가 요청은 4 MiB 이내의 원본 파일 또는 UTF-8 표준 입력으로 보냅니다. 잘못된 입력은 세션을 열기 전에 거부합니다. 프로그램이 받는 `delegate`와 `apply-record` 응답은 JSON 필드와 종료 코드를 유지하면서 들여쓰기를 생략합니다. 같은 문서 세션에서 `--structured` 사용 여부가 바뀌면 출력 규칙만 다시 보내고 읽기 범위를 유지합니다.
 
+## delegate code
+
+아래는 한 구현 요청이 실행되는 경로입니다. [전체 역할과 실행 단계](../README.ko.md#실행-구조와-소스-위치)에서 선택한 구현 경로를 함수 단위로 따라갈 수 있습니다.
+
+```mermaid
+flowchart TD
+    C["Codex · delegate code"] --> I["cli.cmd_delegate"]
+    I --> T["thin.delegate"]
+    T --> P["thin.ensure_preflight"]
+    P --> Q["thin.submit"]
+    Q --> D["Controller.cmd_turn"]
+    D -->|새 구현 작업| B["thin.capture_baseline"]
+    B --> S["PersistentWorker.send"]
+    D -->|활성 작업에 합류| M["_append_code_message"]
+    M --> A["PersistentWorker.append_message"]
+    S --> W["Claude · 구현과 검증"]
+    A --> W
+    W --> F["Controller._finish_turn"]
+    F --> G["thin.check_turn_delta"]
+    G --> R["thin.result_view"]
+    R --> V["Codex · 독립 검증"]
+    classDef codex fill:#1E9B7B,stroke:#105D4B,color:#081413
+    classDef claude fill:#D97757,stroke:#93432C,color:#081413
+    class C,V codex
+    class W claude
+```
+
+- [CLI](../autodispatch/cli.py)에서 받은 요청을 [세션 코드](../autodispatch/thin.py)가 제출하면 `wait_turn`이 결과를 기다립니다. [컨트롤러](../autodispatch/controller.py)는 등록된 작업을 별도로 처리합니다. 화살표는 처리 순서를 나타냅니다.
+- 첫 입력은 [워커](../autodispatch/worker.py)의 `send`를 거칩니다. 실행 중인 작업에 합류할 수 있는 추가 입력은 `append_message`로 전달합니다. 접수와 완료를 구별하고, 응답을 공유한 요청은 `accounting_turn_id`를 대조해 같은 근거를 한 번만 읽습니다.
+- 인계 전에는 `_post_process`와 `_thin_writer_report`를 통해 변경분을 계산합니다. 결과가 불명확하면 파일을 보존하고 [복구 절차](../skill/references/recovery.md)를 따릅니다.
+
 ## 모듈 맵
 
 ### 핵심 런타임 (`autodispatch/` + 루트 진입점)
@@ -52,21 +83,21 @@ Claude 시작 전 요청은 초기 원문과 구분해 함께 전달합니다. �
 | --- | --- |
 | `run.py`, `nexus.cmd` | 설치·소스 양쪽 레이아웃에서 패키지 경로를 고정해 `autodispatch.cli.main()`을 호출하는 진입점 |
 | `autodispatch/__init__.py` | 버전(`__version__`), 제품명(`nexus`), 프로토콜(`nexus/1`), 스키마 버전 상수 |
-| `autodispatch/cli.py` | 단일 JSON 문서 출력 CLI 파서(`build_parser()`)와 명령 핸들러(종료 코드 `0`/`1`/`2`) |
-| `autodispatch/thin.py` | 기본 `delegate code|record`: 현재 Git 작업 폴더의 세션 생성·재사용, 공급자별 사전 점검, 자동 대기, 변경분 검사와 간결한 결과 반환 |
-| `autodispatch/record_context.py` | 읽기 전용 Neon 기록용 고정 근거 스냅샷(`--context-file`, `--from-git-diff`, `--diff-path`/`--diff-exclude`/`--diff-stat-only`) 및 비밀·바이너리 제외 검증 |
-| `autodispatch/record_apply.py` | `nexus apply-record`: 검토된 Neon 문서 제안(`content` / `replacements`)의 경로 허용목록·원본 SHA-256·유일 매칭 검증 및 원자적 적용 |
+| [`autodispatch/cli.py`](../autodispatch/cli.py) | 단일 JSON 문서 출력 CLI 파서(`build_parser()`)와 명령 핸들러(종료 코드 `0`/`1`/`2`) |
+| [`autodispatch/thin.py`](../autodispatch/thin.py) | `delegate code`, `delegate record`, `delegate research`의 세션 생성·재사용, 공급자별 사전 점검, 자동 대기와 결과 반환 |
+| [`autodispatch/record_context.py`](../autodispatch/record_context.py) | 읽기 전용 Neon 기록용 고정 근거 스냅샷(`--context-file`, `--from-git-diff`, `--diff-path`/`--diff-exclude`/`--diff-summary`/`--diff-stat-only`) 및 비밀·바이너리 제외 검증 |
+| [`autodispatch/record_apply.py`](../autodispatch/record_apply.py) | `nexus apply-record`: 검토된 Neon 문서 제안(`content` / `replacements`)의 경로 허용목록·원본 SHA-256·유일 매칭 검증 및 원자적 적용 |
 | `autodispatch/config.py` | JSON 설정 로더(`Config`), `DEFAULT_CONFIG`, 고정 모델/effort 정책(`enforce_fixed_models`), 유료 API 환경변수 목록 |
-| `autodispatch/store.py` | SQLite WAL 스키마, `thin`/`audited` 모드·턴·역할 세션 기록, 트랜잭션(`tx()`), 컨트롤러 lease + monotonic `epoch` fencing(`fenced()`) |
-| `autodispatch/controller.py` | 상태 루트당 1개 실행되는 백그라운드 컨트롤러: 명령 큐 소비, 은퇴 경로 디스패치 차단, 워커 생명주기, 타임아웃·유휴 종료·크래시 복구 |
+| [`autodispatch/store.py`](../autodispatch/store.py) | SQLite WAL 스키마, `thin`/`audited` 모드·턴·역할 세션 기록, 트랜잭션(`tx()`), 컨트롤러 lease + monotonic `epoch` fencing(`fenced()`) |
+| [`autodispatch/controller.py`](../autodispatch/controller.py) | 상태 루트당 1개 실행되는 백그라운드 컨트롤러: 명령 큐 소비, 은퇴 경로 디스패치 차단, 워커 생명주기, 타임아웃·유휴 종료·크래시 복구 |
 | `autodispatch/tasks.py` | 공유 작업·복구·동일 폴더 작성 충돌 검사, 선택적 감사 모드의 worktree·스냅샷·리뷰·검증·문서 반영·판정·통합 |
-| `autodispatch/worker.py` | `PersistentWorker`: 공급자 지속 연결, 같은 Claude 작업의 추가 입력·결과 범위 추적, 비동기 stdout/stderr 드레인, 완료 게이트(`PASS`, `PASS_WITH_DENIALS`, `FAIL_*`, `OUTCOME_UNKNOWN`) |
+| [`autodispatch/worker.py`](../autodispatch/worker.py) | `PersistentWorker`: 공급자 지속 연결, 같은 Claude 작업의 추가 입력·결과 범위 추적, 비동기 stdout/stderr 드레인, 완료 게이트(`PASS`, `PASS_WITH_DENIALS`, `FAIL_*`, `OUTCOME_UNKNOWN`) |
 | `autodispatch/adapters/__init__.py`, `base.py` | 공급자 중립 타입(`LaunchSpec`, `ParsedEvent`, `TurnResult`), 금지 인자 검사(`FORBIDDEN_ARGS`), 어댑터 레지스트리 |
 | `autodispatch/adapters/claude.py` | Claude Code `stream-json` 명령 구성(`--restricted`, `--strict-mcp-config`, `--replay-user-messages`), 이벤트 파싱 및 권한 거부 감지 |
 | `autodispatch/adapters/agy.py` | Antigravity CLI(`agy`) `stream-json` 명령 구성(산문 읽기 전용·조사/네이티브 이미지 지원 설정; 레거시 `gemini-fix` 신규 실행은 차단), `step_update` 정책 거부 구분 |
-| `autodispatch/preflight.py` | 추론 호출 없는 메타데이터 검증: 실행 파일, 버전, 필수 플래그, 인증 상태, `agy models` 정확한 slug, 유료 API 환경변수 점검(`agy` 상속 훅/플러그인 경로 키는 설정에 정의만 되어 있으며 현재 `preflight`에서 강제하지 않음) |
+| [`autodispatch/preflight.py`](../autodispatch/preflight.py) | 추론 호출 없는 메타데이터 검증: 실행 파일, 버전, 필수 플래그, 인증 상태, `agy models` 정확한 slug, 유료 API 환경변수 점검(`agy` 상속 훅/플러그인 경로 키는 설정에 정의만 되어 있으며 현재 `preflight`에서 강제하지 않음) |
 | `autodispatch/policy.py` | 역할별 allow/deny glob 검사, 상대 경로 정규화, 심볼릭 링크/리파스 탈출 차단, 디렉터리 체크섬 매니페스트, `LIMITS_NOTE` |
-| `autodispatch/prompts.py` | 기본 위임용 간결한 역할 접두부와 변경분 메시지, 감사 모드용 기존 스냅샷·문서 스키마 계약 |
+| [`autodispatch/prompts.py`](../autodispatch/prompts.py) | 기본 위임용 간결한 역할 접두부와 변경분 메시지, 감사 모드용 기존 스냅샷·문서 스키마 계약 |
 | `autodispatch/schemas.py`, `schemas/*.schema.json` | 8종 프로토콜 JSON Schema(`job`, `review_result`, `worker_result`, `test_result`, `decision`, `support_request`, `docs_export`, `record_proposal`)와 경량 stdlib 검증기 |
 | `autodispatch/gitops.py` | 안전한 Git 명령 래퍼(컨트롤러 소유 빈 hooks 디렉터리, worktree·스냅샷·검증 체크아웃·fast-forward 통합; 사용자 트리 `stash`/`reset`/`push` 금지) |
 | `autodispatch/procutil.py` | OS 프로세스 생성 시각 기반 신원 검증(PID 재사용 방어), Windows kill-on-close Job Object / POSIX 프로세스 그룹 관리 |
@@ -116,6 +147,7 @@ Claude 시작 전 요청은 초기 원문과 구분해 함께 전달합니다. �
 - 사용자 원문을 담은 `<REQUEST_FILE>`로 `delegate code --project <PATH> --message-file <REQUEST_FILE>`를 실행합니다. Codex의 사전 프로젝트 분석·설계 지시서 없이 Claude가 실제 프로젝트와 지침을 읽고 필요한 구조·구현 방법·시각 배치·스타일·반응형 UI를 정해 초기 구현까지 수행합니다. 별도 설계 호출·계획 보고서·승인 단계는 없습니다. 일반 권한·인증·모델·작업 폴더·작성자 충돌 검사는 유지합니다. 코드 호출의 논리 세션 핸들을 `record --session <HANDLE> --context-only`에도 사용하며 일반적인 구현 요청에서는 Codex가 최종 검증을 마친 뒤 Neon 기록 세션을 시작합니다. 이후 교정도 같은 Neon 세션·읽기 모드를 이어 씁니다. 관련 설정 변경이나 프로세스 종료 시 재기동·세션 재개가 필요할 수 있으며 캐시 적중을 보장하지 않습니다.
 - Claude는 현재 Git 작업 폴더에 최초·추가 기능과 관련 테스트를 작성하고 자체 기본 검증에서 발견한 오류를 고친 뒤 인계합니다. 기본 위임은 `claude.delegate_tools`의 `Read`, `Write`, `Edit`, `Glob`, `Grep`, `Bash`, `PowerShell`, `Skill`, `Agent`, `WebSearch`, `WebFetch`를 사용하며, Claude 서브에이전트(`Agent`)는 `CLAUDE_CODE_SUBAGENT_MODEL`로 동일 승인 모델에 고정됩니다. `claude.delegate_mcp_servers`(기본 `{}`)에 명시 허용한 MCP 서버만 엄격한 MCP 구성으로 전달합니다. 기존 감사 모드의 `claude.tools`와 셸 없는 정책은 유지합니다. 기존 미커밋 변경을 stash/reset하거나 과거 코드로 복원하지 않으며 같은 폴더의 활성/종료 중 작성자와 미정산 불확실 턴은 겹치지 않습니다. Codex는 인계 뒤 자신의 기본 방식으로 리뷰·검증·오류 수정을 하고, 새 기능 요청은 같은 Claude 세션에 전달합니다.
 - `record --context-only`는 하나 이상의 `--context-file` 또는 `--from-git-diff`를 요구합니다. `--from-git-diff`는 현재 작업 폴더의 `git status`, `git diff --stat`, 통합 diff, 추적되지 않은 텍스트 파일(비밀·Git 경로·바이너리 제외)을 읽기 전용 공유 디렉터리의 UTF-8 스냅샷으로 고정하며, `--diff-exclude`/`--diff-path`/`--diff-stat-only`로 비문서 잡음 본문을 선택적으로 생략할 수 있습니다. 첫 기록 턴 이후 같은 세션의 읽기 모드는 바꿀 수 없으며, 기본값은 Codex 검토·수정·최종 검증이 확정된 뒤 Neon을 **1회** 호출해 문서·기록을 작성하고 Codex가 내용을 확인한 뒤 `nexus apply-record --turn <TURN> --apply`로 반영하는 것입니다(대형 독립 문서에만 선택적 병렬 초안 허용).
+- `delegate record --from-git-diff --diff-summary`는 먼저 경로 범위를 정한 뒤 그 안에 실제 구현 변경과 결과 로그가 있을 때 보조 스타일·테스트 본문을 선별합니다. 검증 방식이나 담당자만 언급하면 해당 본문을 요청한 것으로 보지 않습니다. 구체적인 자료 요청과 범위에 든 개별 파일 지정은 유지합니다. 프로젝트 루트의 `.nexus-captures-<id>/`에서 결과 로그를 첨부하면 같은 폴더의 미추적 임시 파일을 개수로 표시합니다. 미추적 의존성·캐시·소스 맵과 주요 바이너리는 본문을 열기 전 거릅니다. 추적 파일은 상태에 남기고 포함한 파일만 줄 수를 계산합니다. 첨부 근거는 별도로 보냅니다. 기존 수동 경로 선택과 조사는 그대로 동작합니다.
 - `delegate research`는 별도 `gemini-research` 읽기 전용 `agy` 세션(`read_url` 허용, `write_file`/`command`/`execute_url`/`mcp` 차단, `max_busy_per_provider.agy = 2`)으로 Claude 코딩·Codex 검증·Neon 기록과 병렬 실행되며, 광범위 탐색 시 Antigravity 내장 읽기 전용 조사 서브에이전트를 활용해 핵심 요약만 반환합니다. `delegate record --structured`는 `agy --json-schema`로 `record_proposal.schema.json` 출력을 강제해 파싱 실패 재시도와 장황한 출력 토큰을 줄입니다.
 - 대규모 독립 문서에 한해 Claude 인계 뒤 Codex 검토와 초안 작성을 병행할 수 있습니다. 공유 디렉터리 밖에서 먼저 만든 변경 불가능한 요청·선택 소스·완료 로그 사본만 첨부하고 수집 전까지 보존합니다. 활성 기록 턴에는 새 근거를 첨부하지 않으며 미완료 검증을 통과로 기록하지 않습니다. 최종 결과가 초안에 영향을 줄 때만 같은 Neon 세션에서 정정합니다. Claude와 Codex가 각각 실제 수행한 구현·수정·검증을 구분해 기록하고, Codex가 문서 확인·적용·Git·완료를 맡습니다. 기본 경로는 자동 문서 반영이나 export-docs를 실행하지 않습니다.
 - 공급자 턴의 `COMPLETED`/`PASS`는 응답 완료이며 테스트 통과·승인·커밋 성공을 뜻하지 않습니다. [에이전트 자체 기본 검증](../skill/SKILL.md#agent-native-verification)에 따라 Claude와 Codex가 각자 검증 방법을 판단하고, 오류를 고친 담당자가 필요한 테스트도 보완합니다. 별도 회귀 검증 규칙이나 고정 절차·검사 개수·필수 사용 경로·예제 실행은 두지 않습니다. 실제 명령·결과·미확인 범위를 Neon에 전달하고 Codex가 최종 문서와 완료를 판단합니다.

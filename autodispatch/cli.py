@@ -109,7 +109,8 @@ def cmd_delegate(args):
                              include_response=args.include_response, context_files=args.context_files,
                              context_only=args.context_only, from_git_diff=args.from_git_diff,
                              structured=args.structured, diff_paths=args.diff_paths,
-                             diff_excludes=args.diff_excludes, diff_stat_only=args.diff_stat_only)
+                             diff_excludes=args.diff_excludes, diff_stat_only=args.diff_stat_only,
+                             diff_summary=args.diff_summary)
     finally:
         ctx.store.close()
 
@@ -588,6 +589,8 @@ def build_parser() -> argparse.ArgumentParser:
                     help="include full diff/body only for matching relative path/glob with --from-git-diff (repeatable)")
     sp.add_argument("--diff-exclude", action="append", dest="diff_excludes", default=[],
                     help="omit full diff/body for matching relative path/glob with --from-git-diff while keeping status/stat (repeatable)")
+    sp.add_argument("--diff-summary", action="store_true",
+                    help="retain automatic record selection within path filters, keeping exact files and requested details")
     sp.add_argument("--diff-stat-only", action="store_true",
                     help="with --from-git-diff, attach status, diff --stat and file sizes without full diff hunks or file bodies")
     sp.add_argument("--context-only", action="store_true",

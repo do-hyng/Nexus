@@ -1554,6 +1554,15 @@ def test_cli_delegate_record_diff_filter_flags_and_validation(h: Harness):
                            "--message-file", message_file(h, "bad kind"),
                            "--diff-stat-only")
     assert code != 0 and err3["error"] == "BAD_CONTEXT_KIND", err3
+    for kind, flags, why in (
+        ("record", [], "BAD_CONTEXT_ARGS"),
+        ("record", ["--from-git-diff", "--diff-stat-only"], "BAD_CONTEXT_ARGS"),
+        ("research", ["--from-git-diff"], "BAD_CONTEXT_KIND"),
+        ("code", [], "BAD_CONTEXT_KIND"),
+    ):
+        code, error = h.run_cli("delegate", kind, "--project", str(h.repo),
+                                "--message-file", message_file(h, "summary"), "--diff-summary", *flags)
+        assert code != 0 and error["error"] == why, error
     assert h.launches() == []
 
     # Valid --from-git-diff --diff-exclude --structured runs cleanly and trims CSS body from snapshot.
@@ -1584,6 +1593,10 @@ def test_cli_delegate_record_diff_filter_flags_and_validation(h: Harness):
     ("record", "verification pending", [], True, True),
     ("record", None, [], True, True),
     ("record", "pytest\n8 passed", ["--diff-path", "**"], True, True),
+    ("record", "pytest\n8 passed", ["--diff-summary", "--diff-path", "**"], False, False),
+    ("record", "pytest\n8 passed", ["--diff-summary", "--diff-path", "**", "--diff-path", "theme.css"], False, True),
+    ("record", "pytest\n8 passed", ["--diff-summary", "--diff-exclude", "scratch/**"], False, False),
+    ("record", "verification pending", ["--diff-summary", "--diff-path", "**"], True, True),
     ("research", "pytest\n8 passed", [], True, True),
 ])
 def test_auto_selection_requires_a_record_with_observed_results(h, kind, log, extra, keep_tests, keep_css):
@@ -1643,15 +1656,31 @@ def test_skill_default_flow_keeps_additions_verbatim_and_evidence_compact():
     assert "verbatim and at once" in addition and "never summarize, rewrite" in addition
     # A full-body override in the default path defeats automatic evidence selection.
     assert "--diff-path" not in flow
+    assert "delegate record --session" in skill and "--from-git-diff --diff-summary" in skill
     assert '--diff-path "**"' in (root / "references" / "commands.md").read_text(encoding="utf-8")
     # Every role plans its own verification for the user's project.
     assert "original file directly" in addition and "entire addition" in addition
     assert "combined output" in flow and "per host response" in flow
     assert "test filenames and caveats in the log" in flow
+    assert "only relevant UTF-8 ranges" in flow and "--diff-exclude" in flow
+    assert "Read only relevant files and ranges" in prompts.THIN_CLAUDE_SYSTEM
+    assert "Read only needed evidence once" in prompts.THIN_GEMINI_SYSTEM
     assert "use your own review and verification abilities" in flow
     assert "prescribes no fixed checklist" in skill
     assert "new or changed UI" in skill and "known baseline" in skill
     assert skill.count("## Agent-native verification") == 1
+
+
+def test_ui_review_covers_rapid_transitions_and_persisted_identity():
+    from autodispatch import prompts
+
+    skill = Path(installer.detect_source_layout()["skill_src"]) / "SKILL.md"
+    verification = skill.read_text(encoding="utf-8").split("## Agent-native verification", 1)[1].split("\n## ", 1)[0]
+    for guidance in (verification, prompts.THIN_CLAUDE_SYSTEM):
+        assert "rapid re-entry" in guidance
+        assert "identity and count after reload" in guidance
+        assert "clipping and overlap inside components" in guidance
+        assert "keyboard focus" in guidance and "delayed events" in guidance
 
 
 def test_first_parallel_process_lookups_share_one_api(monkeypatch):

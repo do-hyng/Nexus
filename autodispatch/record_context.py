@@ -354,7 +354,6 @@ _TEST_DETAIL = re.compile(
     r"|실패(?:한|하는)?\s*(?:조건|원인|이유)|실패했는지|결과[를는]?\s*항목별)"
 )
 _STYLE = r"(?<![a-z])(?:s?css|sass|styles?|styling|stylesheets?|layout|responsive)(?![a-z])|스타일|레이아웃|반응형"
-_STYLE_DETAIL = re.compile(_STYLE)
 # The subject of an observed result is evidence metadata. Keep the result
 # phrase itself so a request for individual checks can still select tests.
 _RESULT_SUBJECT = re.compile(
@@ -367,7 +366,7 @@ _RESULT_SUBJECT = re.compile(
 # explicit diff options are handled separately, independent of these hints.
 _ASK_BEFORE = re.compile(
     r"\b(?:include|attach|provide|send|show|add|give|list|explain|describe|document|detail|outline|"
-    r"cover|analyze|report|record|summarize|distinguish|compare|break down|use|write|need|want|"
+    r"verify|cover|analyze|report|record|summarize|distinguish|compare|break down|use|write|need|want|"
     r"what|why|which|how|do not|never|tell me|focus on)\b|^(?:(?:can|could) you |please )?review\b"
 )
 _ASK_AFTER = re.compile(
@@ -375,6 +374,32 @@ _ASK_AFTER = re.compile(
     r"나눠|넣어|밝혀|필요|부탁|빼지|제외하지|생략하지|(?:작성|검토|확인)(?=해|하))"
     r"\s*(?:해|하|하세요|합니다|드립니다|시켜)?\s*(?:주|줘요?|주세요|줄래요?|달라|마|말아줘)?$"
 )
+_STYLE_TOPIC = re.compile(_STYLE)
+_STYLE_MATERIAL = re.compile(
+    rf"(?:{_STYLE})(?:\s*(?:design|디자인))?\s*(?:"
+    r"(?:code|styling|sources?|files?|rules?|changes?|examples?|details?|implementation|selectors?|properties|"
+    r"variables?|breakpoints?|classes|structure|behavior)\b|"
+    r"(?:의\s*)?(?:변경|수정|규칙|코드|소스|파일|변수|원본|본문|예시|상세|구현|구조|설명))"
+)
+_MEASUREMENT = re.compile(
+    r"\b(?:tests?|testing|checks?|checked|verification|reviews?|reviewed|validation|audits?|measurements?|results?|outcomes?|"
+    r"coverage|evidence|screenshots?|(?:font|text)[ -](?:size|scaling|enlargement)|enlarged|zoom)\b|테스트|검증|점검|검사|측정|결과|확대"
+)
+
+
+def _requests_styles(request: str) -> bool:
+    """Keep style topics and details. Measurement notes alone need only the log."""
+    for clause in request.splitlines():
+        clause = " ".join(clause.split())
+        if not _STYLE_TOPIC.search(clause):
+            continue
+        # Treat a parallel request for test sources as a separate topic.
+        topics = _TEST_DETAIL.sub(" ", _ASK_BEFORE.sub(" ", clause))
+        if _STYLE_MATERIAL.search(clause) or not _MEASUREMENT.search(topics):
+            return True
+    return False
+
+
 _FACT_TARGET = re.compile(
     r"\b(?:who|whose|whether|authorship|attribution|credit for|author|reviewer)\b|"
     r"\b(?:results?|outcomes?) (?:of|for|only)\b|\b(?:report|record|document|note|mention) (?:only )?that\b|"
@@ -400,7 +425,7 @@ def _material_requests(scope: str) -> str:
         text = _RESULT_SUBJECT.sub(" ", text)
         if action or _ASK_AFTER.search(text) or re.search(r"(?<![\w.-])(?:tests?|__tests__|e2e)/", text):
             parts.append(text)
-        elif _TOPIC_LIST.fullmatch(_STYLE_DETAIL.sub(" ", _TEST_DETAIL.sub(" ", text))):
+        elif _TOPIC_LIST.fullmatch(_STYLE_TOPIC.sub(" ", _TEST_DETAIL.sub(" ", text))):
             parts.append(text)
     return ".\n".join(parts)
 
@@ -424,7 +449,9 @@ _FULL_DIFF = re.compile(
 )
 
 
-def _record_omissions(paths: list[str], request: str, has_product_body=None) -> set[str]:
+def _record_omissions(
+    paths: list[str], request: str, has_product_body=None, *, exact: set[str] | None = None,
+) -> set[str]:
     """Omit secondary bodies only when real implementation evidence is available."""
     request, excluded = _material_scopes(request.casefold().replace("\\", "/"))
     full_diff = _FULL_DIFF.search(request)
@@ -462,7 +489,7 @@ def _record_omissions(paths: list[str], request: str, has_product_body=None) -> 
     excluded = masked_exclusions
     requested = _material_requests(scope)
     if styles and not re.search(r"(?<![a-z])(?:scss|css|sass|styles?|stylesheets?)(?![a-z])|스타일", excluded) and (
-        full_diff or _STYLE_DETAIL.search(requested)
+        full_diff or _requests_styles(requested)
     ):
         styles.clear()
     if tests and not re.search(r"(?<![a-z])tests?(?![a-z])|테스트|검증\s*(?:코드|소스|본문)", excluded) and (
@@ -470,32 +497,61 @@ def _record_omissions(paths: list[str], request: str, has_product_body=None) -> 
     ):
         tests.clear()
     omit = styles | tests | named_exclusions
+    if exact:
+        omit = {p for p in omit if os.path.normcase(p) not in exact}
     if not omit or not product or (has_product_body and not has_product_body(product)):
         return set()
     return omit
 
 
 def _select_diff_paths(
-    paths: list[str],
-    include_patterns: list[str],
-    exclude_patterns: list[str],
-    *,
-    stat_only: bool,
-    auto_omit: set[str],
+    paths: list[str], include_patterns: list[str], exclude_patterns: list[str], *, stat_only: bool
 ) -> tuple[list[str], list[str]]:
+    """Restrict bodies first, before inspecting or reusing any implementation diff."""
     if stat_only:
         return [], list(paths)
     included: list[str] = []
     omitted: list[str] = []
     for rel in paths:
-        if include_patterns and not any(_matches_diff_pattern(pat, rel) for pat in include_patterns):
+        if ((include_patterns and not any(_matches_diff_pattern(pat, rel) for pat in include_patterns))
+                or any(_matches_diff_pattern(pat, rel) for pat in exclude_patterns)):
             omitted.append(rel)
-            continue
-        if rel in auto_omit or any(_matches_diff_pattern(pat, rel) for pat in exclude_patterns):
-            omitted.append(rel)
-            continue
-        included.append(rel)
+        else:
+            included.append(rel)
     return included, omitted
+
+
+# Avoid opening generated or binary inputs just to discard them. Only applies
+# to untracked paths in a record summary backed by actual results.
+_GENERATED_DIRS = frozenset({
+    "node_modules", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".venv",
+    ".tox", ".nyc_output", ".turbo", ".vite", ".parcel-cache", ".gradle",
+})
+_BINARY_SUFFIXES = frozenset(
+    ".png .jpg .jpeg .gif .webp .avif .ico .bmp .woff .woff2 .ttf .otf .mp3 .mp4 .webm .wav "
+    ".zip .gz .7z .rar .pdf .pyc .class .dll .exe .wasm".split()
+)
+
+
+def _summary_artifact(rel: str, scratch: set[str]) -> bool:
+    parts = rel.split("/")
+    if parts[0] in scratch or not _GENERATED_DIRS.isdisjoint(parts[:-1]):
+        return True
+    file = parts[-1].lower()
+    return (file.endswith((".tsbuildinfo", ".js.map", ".css.map")) or
+            os.path.splitext(file)[1] in _BINARY_SUFFIXES)
+
+
+def _capture_roots(root: Path, attachments: list[dict], logs: list[tuple[int, str]]) -> set[str]:
+    """Only a selected result log can identify its own workspace scratch folder."""
+    result = set()
+    for index, _ in logs:
+        source = Path(attachments[index - 1]["source_path"])
+        if source.is_relative_to(root):
+            parts = source.relative_to(root).parts
+            if len(parts) > 1 and re.fullmatch(r"\.nexus-captures-[a-zA-Z0-9_-]+", parts[0]):
+                result.add(parts[0])
+    return result
 
 
 def build_git_diff_source(
@@ -504,6 +560,7 @@ def build_git_diff_source(
     diff_paths: list[str] | None = None,
     diff_excludes: list[str] | None = None,
     diff_stat_only: bool = False,
+    diff_summary: bool = False,
     record_request: str | None = None,
     attachments: list[dict] | None = None,
 ) -> dict:
@@ -515,8 +572,8 @@ def build_git_diff_source(
     """
     include_patterns = _normalize_diff_patterns(diff_paths, flag="--diff-path")
     exclude_patterns = _normalize_diff_patterns(diff_excludes, flag="--diff-exclude")
-    if diff_stat_only and (include_patterns or exclude_patterns):
-        raise AutoDispatchError("BAD_CONTEXT_ARGS", "--diff-stat-only cannot be combined with --diff-path or --diff-exclude")
+    if diff_stat_only and (include_patterns or exclude_patterns or diff_summary):
+        raise AutoDispatchError("BAD_CONTEXT_ARGS", "--diff-stat-only cannot be combined with path filters or --diff-summary")
 
     root = Path(gitops.repo_root(repo_root)).resolve()
     head = gitops.git(["rev-parse", "-q", "--verify", "HEAD"], root, check=False).strip() or None
@@ -529,7 +586,21 @@ def build_git_diff_source(
     seen_tracked: set[str] = set()
     seen_untracked: set[str] = set()
 
-    automatic = not (include_patterns or exclude_patterns or diff_stat_only)
+    automatic = diff_summary or not (include_patterns or exclude_patterns or diff_stat_only)
+    # Verify the evidence once. An explicit body selection keeps its original semantics.
+    logs = []
+    if automatic and record_request and (attachments is not None or diff_summary):
+        logs = list(_verification_logs(attachments or []))
+        if not logs:
+            record_request = None
+    message = (record_request or "").casefold().replace("\\", "/")
+    # Keep the original request for attribution and individual file exceptions.
+    positive = _material_scopes(message)[0] if logs else ""
+    full_request = bool(_FULL_DIFF.search(positive))
+    compact = bool(logs) and not full_request
+    scratch = _capture_roots(root, attachments, logs) if attachments and compact else set()
+    skipped_scratch = 0
+    exact = {os.path.normcase(p) for p in include_patterns} if diff_summary else set()
     for xy, raw_rel in entries:
         if _is_protected_rel(raw_rel):
             if raw_rel not in skipped_protected:
@@ -537,6 +608,10 @@ def build_git_diff_source(
             continue
         norm = normalize_rel(raw_rel)
         assert norm is not None
+        if (xy == "??" and compact and _summary_artifact(norm, scratch)
+                and os.path.normcase(norm) not in exact and norm.casefold() not in positive):
+            skipped_scratch += 1
+            continue
         allowed_status.append((xy, norm))
         if xy == "??":
             if norm not in seen_untracked:
@@ -570,23 +645,23 @@ def build_git_diff_source(
         raw, text = loaded
         return sha256_bytes(raw), text
 
-    # Delegation supplies the selected attachments (possibly empty). Read result
-    # lines once for both the selection gate and the duplicate-log check.
-    logs = []
-    if automatic and record_request and attachments is not None:
-        logs = list(_verification_logs(attachments))
-        if not logs:
-            record_request = None
+    included_tracked, omitted_tracked = _select_diff_paths(
+        tracked_paths, include_patterns, exclude_patterns, stat_only=diff_stat_only
+    )
+    included_untracked, omitted_untracked = _select_diff_paths(
+        untracked_paths, include_patterns, exclude_patterns, stat_only=diff_stat_only
+    )
+    candidates = included_tracked + included_untracked
 
     # New files can be represented by an exact attachment or by their complete
     # output in one attached run. Never substitute for a tracked change hunk.
     attachment_refs: dict[str, str] = {}
     if automatic and attachments:
         attached = {os.path.normcase(s["source_path"]): s["source_sha256"] for s in attachments}
-        message = (record_request or "").casefold().replace("\\", "/")
-        blocks = [] if _FULL_DIFF.search(message) else [(i, _log_block(text)) for i, text in logs]
+        blocks = [] if full_request else [(i, _log_block(text)) for i, text in logs]
+        selected = set(candidates)
         for xy, norm in allowed_status:
-            if xy not in {"??", "A ", " A"} and not (head and xy == "AM"):
+            if norm not in selected or (xy not in {"??", "A ", " A"} and not (head and xy == "AM")):
                 continue
             path = root / norm
             ext = path.suffix.lower()
@@ -624,15 +699,13 @@ def build_git_diff_source(
             # With no HEAD even staged files must still exist to count as implementation.
             return any((body := file_text(p)) and body[1].strip() for p in product if not head or p in seen_untracked)
 
-        auto_omit = _record_omissions(tracked_paths + untracked_paths, record_request, has_product_body)
+        auto_omit = _record_omissions(candidates, record_request, has_product_body, exact=exact)
+        if auto_omit:
+            omitted_tracked.extend(auto_omit.intersection(included_tracked))
+            omitted_untracked.extend(auto_omit.intersection(included_untracked))
+            included_tracked = [p for p in included_tracked if p not in auto_omit]
+            included_untracked = [p for p in included_untracked if p not in auto_omit]
     omit_label = "stat-only" if diff_stat_only else "filtered"
-
-    included_tracked, omitted_tracked = _select_diff_paths(
-        tracked_paths, include_patterns, exclude_patterns, stat_only=diff_stat_only, auto_omit=auto_omit
-    )
-    included_untracked, omitted_untracked = _select_diff_paths(
-        untracked_paths, include_patterns, exclude_patterns, stat_only=diff_stat_only, auto_omit=auto_omit
-    )
 
     if attachment_refs:
         included_tracked = [path for path in included_tracked if path not in attachment_refs]
@@ -646,7 +719,7 @@ def build_git_diff_source(
         sections.append("filter: stat-only (diff hunks and untracked file bodies omitted)")
     elif auto_omit:
         sections.append("filter: automatic record summary (see excluded paths for omitted test/style bodies)")
-    elif include_patterns or exclude_patterns:
+    if include_patterns or exclude_patterns:
         parts = []
         if include_patterns:
             parts.append("include=" + ",".join(include_patterns))
@@ -654,14 +727,18 @@ def build_git_diff_source(
             parts.append("exclude=" + ",".join(exclude_patterns))
         sections.append("filter: " + "; ".join(parts))
     sections += ["", "## Status"]
-    if not allowed_status:
+    if skipped_scratch:
+        sections.append(f"({skipped_scratch} untracked scratch, cache or binary files omitted, selected evidence attached separately)")
+    if not allowed_status and not skipped_scratch:
         sections.append("(clean - no uncommitted non-protected changes)")
     else:
         for xy, norm in allowed_status:
             sections.append(f"{xy} {norm}")
 
     if tracked_paths:
-        stat_out = gitops.diff_for_paths(root, tracked_paths, revision=head, cached=not head, stats=True)
+        # Even Git --stat reads the files. Keep status names for omitted paths.
+        stat_paths = included_tracked if diff_summary or compact else tracked_paths
+        stat_out = gitops.diff_for_paths(root, stat_paths, revision=head, cached=not head, stats=True)
         remaining = [p for p in included_tracked if p not in code_paths] if auto_omit else included_tracked
         diff_out = code_diff if auto_omit else ""
         if remaining:
@@ -670,7 +747,8 @@ def build_git_diff_source(
             staged = gitops.diff_for_paths(root, included_tracked, cached=True)
             diff_out = "\n".join(part for part in (staged.rstrip(), diff_out.rstrip()) if part)
         if stat_out.strip():
-            sections += ["", "## Diff Stat", stat_out.rstrip()]
+            label = "## Diff Stat" if stat_paths == tracked_paths else "## Diff Stat (included paths only)"
+            sections += ["", label, stat_out.rstrip()]
         if diff_out.strip():
             sections += ["", "## Unified Diff", diff_out.rstrip()]
         for norm in omitted_tracked:

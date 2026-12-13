@@ -734,6 +734,23 @@ def test_attribution_does_not_expand_a_separate_request(context):
     ("왜 테스트가 실패했는지 설명해줘.", {"tests/a.js"}),
     ("Which test cases failed?", {"tests/a.js"}),
     ("Explain how the layout works.", {"theme.css"}),
+    ("Document styles for high contrast.", {"theme.css"}),
+    ("Describe CSS variables.", {"theme.css"}),
+    ("Explain layout constraints and spacing.", {"theme.css"}),
+    ("Verify CSS naming changes.", {"theme.css"}),
+    ("Include the responsive design rationale.", {"theme.css"}),
+    ("CSS의 주요 변경 내용을 설명해줘.", {"theme.css"}),
+    ("레이아웃 구성 방식을 설명해줘.", {"theme.css"}),
+    ("스타일시트 세부사항을 설명해줘.", {"theme.css"}),
+    ("CSS가 어떻게 바뀌었는지 알려 줘.", {"theme.css"}),
+    ("반응형 디자인 변경 요약", {"theme.css"}),
+    ("스타일을 단계별로 분석해 주세요.", {"theme.css"}),
+    ("반응형 레이아웃을 검토해 주세요.", {"theme.css"}),
+    ("문서에 테스트 코드와 CSS를 모두 넣어주세요.", {"theme.css", "tests/a.js"}),
+    ("Describe the layout and list test methods.", {"theme.css", "tests/a.js"}),
+    ("CSS도 알려주세요.", {"theme.css"}),
+    ("실제 CSS 파일을 포함시켜주세요.", {"theme.css"}),
+    ("Test code and responsive design", {"theme.css", "tests/a.js"}),
     ("CSS 변경점", {"theme.css"}), ("테스트 코드 예시", {"tests/a.js"}),
     ("테스트 코드가 필요합니다.", {"tests/a.js"}),
     ("테스트 코드 작성자만 기록하고 CSS 추가해줘.", {"theme.css"}),
@@ -879,6 +896,33 @@ def test_auto_summary_uses_the_same_implementation_bytes_it_checked(tmp_path, mo
     data = rc.build_git_diff_source(tmp_path, record_request="검증 결과 요약")["data"]
     assert b"original" in data and b"color:blue" not in data
     assert len(reads) == 1
+
+
+def test_scoped_summary_keeps_explicit_style_and_reads_product_only_once(tmp_path, monkeypatch):
+    git = rc.gitops.git
+    git(["init"], tmp_path)
+    git(["commit", "--allow-empty", "-m", "base"], tmp_path, identity=True)
+    (tmp_path / "widget.js").write_bytes(b"const initial = 1;\n")
+    (tmp_path / "style.css").write_bytes(b".box{color:blue}\n")
+    git(["add", "."], tmp_path)
+    log = tmp_path / "checks.log"
+    log.write_bytes(b"2 passed\n")
+    reader = rc.gitops.diff_for_paths
+    reads = []
+
+    def capture(*args, **kwargs):
+        data = reader(*args, **kwargs)
+        if not kwargs.get("stats"):
+            reads.extend(args[1])
+        return data
+
+    monkeypatch.setattr(rc.gitops, "diff_for_paths", capture)
+    data = rc.build_git_diff_source(
+        tmp_path, record_request="Summarize results", attachments=rc.load_sources([str(log)]),
+        diff_paths=["**", "style.css"], diff_summary=True,
+    )["data"]
+    assert b"color:blue" in data and b"initial" in data
+    assert sorted(reads) == ["style.css", "widget.js"]
 
 
 def _without_body(state, root, git):
@@ -1121,3 +1165,202 @@ def test_diff_file_directory_transition_keeps_protected_and_excluded_children_ou
     assert b"FILE_BODY" in filtered and b"PUBLIC_BODY" not in filtered and b"PRIVATE_BODY" not in filtered
     stat = rc.build_git_diff_source(tmp_path, diff_stat_only=True)["data"]
     assert b"credentials.json" not in stat.split(b"## Diff Stat")[1].split(b"## Excluded Paths")[0]
+
+
+@pytest.mark.parametrize("text", [
+    "Report responsive/enlarged-text and keyboard checks. Distinguish CSS font enlargement from browser zoom.",
+    "Describe CSS text scaling vs page zoom. Include responsive check results.",
+    "Summarize responsive layout checks and timing.",
+    "Report CSS and testing outcomes.",
+    "Summarize the responsive, layout and keyboard checks.",
+    "Describe layout validation and responsive measurements.",
+    "Record CSS and test verification results, commands and gaps.",
+    "확대는 CSS 방식이라고 기록해줘.",
+    "Report layout verification and keyboard checks. Include CSS zoom measurements.",
+    "Record the responsive design review results.",
+    "반응형/키보드 점검을 기록해 줘. CSS 글자 확대와 브라우저 확대를 구분해서 설명.",
+    "레이아웃 점검과 키보드 검증을 요약해 줘.",
+])
+def test_verification_method_is_not_a_request_for_style_source(text):
+    paths = ["app.js", "theme.css", "tests/a.js"]
+    assert rc._record_omissions(paths, text) == set(paths[1:])
+    assert rc._record_omissions(paths, text + " Explain the CSS rules.") == {"tests/a.js"}
+    assert rc._record_omissions(paths, text + " 테스트 코드도 보여줘.") == {"theme.css"}
+
+
+@pytest.mark.parametrize("mode", ["untracked", "staged", "mixed", "tracked"])
+def test_scoped_summary_keeps_proof_and_never_uses_an_excluded_product(tmp_path, mode):
+    git = lambda args, **kw: rc.gitops.git(args, tmp_path, **kw)
+    git(["init"])
+    files = {"src/ok.ts": "PRODUCT", "lib/other.ts": "OUT_OF_SCOPE", "a.css": "STYLE_BODY",
+             "tests/a.test.ts": "TEST_BODY", "tests/b.test.ts": "OTHER_TEST"}
+    if mode == "tracked":
+        for rel in files:
+            p = tmp_path / rel
+            p.parent.mkdir(exist_ok=True)
+            p.write_bytes(b"old\n")
+        git(["add", "."])
+    if mode != "staged":
+        git(["commit", "--allow-empty", "-m", "base"], identity=True)
+    for rel, data in files.items():
+        p = tmp_path / rel
+        p.parent.mkdir(exist_ok=True)
+        p.write_bytes((data + "\n").encode())
+    if mode == "mixed":
+        git(["add", "--", "src", "lib", "tests/a.test.ts"])
+    elif mode == "staged":
+        git(["add", "."])
+    log = tmp_path / "run.log"
+    log.write_bytes(b"pytest\n2 passed\n")
+    sources = rc.load_sources([str(log)])
+    globs = ["src/**", "*.css", "tests/**"]
+
+    def bodies(paths=globs, excludes=None, request="Report verification results.", **kw):
+        data = rc.build_git_diff_source(
+            tmp_path, diff_summary=True, diff_paths=paths, diff_excludes=excludes, record_request=request,
+            attachments=kw.get("logs", sources),
+        )["data"].decode()
+        assert all(name in data for name in files)
+        return {value for value in files.values() if value in data}
+
+    all_scoped = set(files.values()) - {"OUT_OF_SCOPE"}
+    secondary = all_scoped - {"PRODUCT"}
+    assert bodies() == {"PRODUCT"}
+    assert bodies(["**"], ["lib/**"]) == {"PRODUCT"}
+    assert bodies(["**"], ["lib/**", "src/**"]) == secondary
+    assert bodies(["tests/**", "*.css"]) == secondary
+    assert bodies(globs + ["tests/a.test.ts"]) == {"PRODUCT", "TEST_BODY"}
+    assert bodies(globs + ["a.css"], ["tests/**"]) == {"PRODUCT", "STYLE_BODY"}
+    assert bodies(request="Document responsive layout changes.") == {"PRODUCT", "STYLE_BODY"}
+    assert bodies(request="Explain test cases.") == all_scoped - {"STYLE_BODY"}
+    assert bodies(request="Full diff.") == all_scoped
+    assert bodies(logs=[]) == all_scoped
+    log.write_bytes(b"Plan: 2 tests pending\n")
+    assert bodies(logs=rc.load_sources([str(log)])) == all_scoped
+    manual = rc.build_git_diff_source(tmp_path, diff_paths=globs, record_request="Results.", attachments=sources)
+    assert {v for v in files.values() if v.encode() in manual["data"]} == all_scoped
+
+
+def test_summary_only_skips_untracked_scratch_bound_to_actual_evidence(tmp_path):
+    rc.gitops.git(["init"], tmp_path)
+    scratch = tmp_path / ".nexus-captures-run_1"
+    scratch.mkdir()
+    (scratch / "tracked.md").write_bytes(b"tracked material\n")
+    rc.gitops.git(["add", "."], tmp_path)
+    log = scratch / "verified.log"
+    log.write_bytes(b"pytest\n3 passed\n")
+    (scratch / "draft.txt").write_bytes(b"repeated instruction\n")
+    (scratch / "check.js").write_bytes(b"temporary program\n")
+    (tmp_path / "theme.css").write_bytes(b"STYLE_TEXT\n")
+    for rel in (".nexus-captures-other", "src/.nexus-captures-run_1", ".nexus-captures-"):
+        folder = tmp_path / rel
+        folder.mkdir(parents=True)
+        (folder / "notes.md").write_bytes(b"unrelated notes\n")
+
+    def snapshot(request="Describe verified changes.", evidence=log, **kw):
+        return rc.build_git_diff_source(tmp_path, record_request=request,
+                                        attachments=rc.load_sources([str(evidence)]), **kw)["data"]
+
+    small = snapshot()
+    assert small.count(b"unrelated notes") == 3 and b"tracked material" in small
+    assert b"repeated instruction" not in small and b"temporary program" not in small
+    assert b"STYLE_TEXT" in small  # The scratch script cannot justify trimming the primary stylesheet.
+    assert b"draft.txt" not in small and b"scratch" in small
+    assert b"repeated instruction" in snapshot("Include the full diff.")
+    assert b"repeated instruction" not in snapshot("Do not include the full diff.")
+    assert b"repeated instruction" in snapshot("Include .nexus-captures-run_1/draft.txt.")
+    assert b"repeated instruction" in snapshot(diff_paths=["**"])
+    assert b"repeated instruction" in snapshot(diff_paths=["**", ".nexus-captures-run_1/draft.txt"], diff_summary=True)
+    assert b"repeated instruction" not in snapshot(diff_paths=["**"], diff_summary=True)
+    other = tmp_path / "other.log"
+    other.write_bytes(log.read_bytes())
+    assert b"repeated instruction" in snapshot(evidence=other)
+    log.write_bytes(b"Results pending\n")
+    assert b"repeated instruction" in snapshot()
+
+
+def test_scoped_summary_ignores_oversized_text_outside_scope(tmp_path, monkeypatch):
+    rc.gitops.git(["init"], tmp_path)
+    (tmp_path / "app.js").write_bytes(b"PRODUCT\n")
+    (tmp_path / "app.css").write_bytes(b"STYLE_BODY\n")
+    (tmp_path / "large.log").write_bytes(b"x" * 8192)
+    log = tmp_path / "ok.log"
+    log.write_bytes(b"pytest\n3 passed\n")
+    monkeypatch.setattr(rc, "MAX_FILE_BYTES", 4096)
+    data = rc.build_git_diff_source(tmp_path, diff_excludes=["large.log"], diff_summary=True,
+                                    record_request="Summarize.", attachments=rc.load_sources([str(log)]))["data"]
+    assert b"PRODUCT" in data and b"STYLE_BODY" not in data and b"large.log" in data
+
+
+@pytest.mark.parametrize("staging", ["tracked", "untracked", "mixed"])
+def test_summary_avoids_opening_secondary_files_even_for_stats(tmp_path, monkeypatch, staging):
+    git = rc.gitops.git
+    git(["init"], tmp_path)
+    products = ["src/main.py", "src/settings.json"]
+    secondary = ["assets/main.css", "assets/print.scss", "tests/test_main.py", "tests/ui.test.ts"]
+    ignored = ["unused/log.txt", "unused/big.css", "unused/data.json"]
+    extras = ["node_modules/demo/lib.js", "lib/__pycache__/data.pyc", ".pytest_cache/v/cache/nodeids",
+              "docs/.mypy_cache/types.json", ".nexus-captures-proof/raw.txt", "photos/result.png"]
+    changed = products + secondary + ignored
+    for name in changed + extras:
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"before\n")
+    tracked = changed if staging == "tracked" else changed[::2] if staging == "mixed" else []
+    if tracked:
+        git(["add", "--", *tracked], tmp_path)
+    git(["commit", "--allow-empty", "-m", "base"], tmp_path, identity=True)
+    for name in changed + extras:
+        (tmp_path / name).write_text("body for " + name + "\n", encoding="utf-8")
+    log = tmp_path / ".nexus-captures-proof" / "verified.log"
+    log.write_bytes(b"pytest\n3 passed\n")
+    sources = rc.load_sources([str(log)])
+    seen = []
+    reader, diff = rc._read_untracked_text, rc.gitops.diff_for_paths
+
+    def untracked(path, rel):
+        seen.append(("read", rel))
+        return reader(path, rel)
+
+    def git_read(root, paths, **kwargs):
+        seen.extend(("stat" if kwargs.get("stats") else "diff", rel) for rel in paths)
+        return diff(root, paths, **kwargs)
+
+    monkeypatch.setattr(rc, "_read_untracked_text", untracked)
+    monkeypatch.setattr(rc.gitops, "diff_for_paths", git_read)
+
+    def summary(request="Summarize verified changes.", **opts):
+        seen.clear()
+        return rc.build_git_diff_source(tmp_path, diff_summary=True, record_request=request, attachments=sources,
+                                        diff_excludes=["unused/**"], **opts)["data"].decode()
+
+    data = summary()
+    assert {name for _, name in seen} == set(products), seen
+    assert all("body for " + name in data for name in products)
+    assert all(name in data and "body for " + name not in data for name in secondary + ignored)
+    assert all("body for " + name not in data for name in extras)
+    assert "3 passed" not in data
+    assert "body for assets/main.css" in summary("Explain the CSS.")
+    assert "body for tests/test_main.py" in summary("Describe the test cases.")
+    assert "body for node_modules/demo/lib.js" in summary(diff_paths=["**", extras[0]])
+    assert "body for node_modules/demo/lib.js" in summary("Provide the full diff.")
+    assert all(name not in ignored for _, name in seen)
+
+
+def test_summary_does_not_use_generated_files_as_implementation(tmp_path):
+    rc.gitops.git(["init"], tmp_path)
+    library = tmp_path / "node_modules" / "tool" / "entry.js"
+    library.parent.mkdir(parents=True)
+    library.write_bytes(b"generated module\n")
+    (tmp_path / "theme.css").write_bytes(b"PRIMARY_STYLE\n")
+    (tmp_path / "test_a.py").write_bytes(b"PRIMARY_TEST\n")
+    log = tmp_path / "results.log"
+    log.write_bytes(b"1 failed\n")
+    evidence = rc.load_sources([str(log)])
+    data = rc.build_git_diff_source(tmp_path, record_request="Report results.", attachments=evidence,
+                                    diff_summary=True)["data"]
+    assert b"PRIMARY_STYLE" in data and b"PRIMARY_TEST" in data
+    assert b"generated module" not in data
+    manual = rc.build_git_diff_source(tmp_path, record_request="Report results.", attachments=evidence,
+                                     diff_paths=["**"])["data"]
+    assert b"generated module" in manual

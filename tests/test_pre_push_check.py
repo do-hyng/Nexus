@@ -23,7 +23,7 @@ sys.modules[_spec.name] = gate
 _spec.loader.exec_module(gate)
 
 PUBLIC = "https://github.com/do-hyng/Nexus.git"
-PRIVATE = "https://github.com/do-hyng/Nexus-private.git"
+RETIRED = "https://github.com/do-hyng/Nexus-private.git"
 ZERO = "0" * 40
 NOREPLY = "1234+dev" + "@users.noreply.github.com"
 PERSONAL = "jane.roe" + "@" + "gmail.com"
@@ -84,18 +84,22 @@ def _rules(findings) -> set[str]:
     return {f.rule for f in findings}
 
 
-@pytest.mark.parametrize("url", [
-    PRIVATE,
+RETIRED_URLS = [
+    RETIRED,
     "https://github.com/do-hyng/Nexus-private",
     "https://user:pw" + "@github.com/DO-HYNG/nexus-PRIVATE.git/",
     "git@github.com:do-hyng/Nexus-private.git",
     "ssh://git@github.com/do-hyng/Nexus-private.git",
-])
-def test_private_remote_forms_are_recognized(url):
-    assert gate.github_repo(url) == gate.PRIVATE_REPO
+]
+
+
+@pytest.mark.parametrize("url", RETIRED_URLS)
+def test_retired_remote_forms_are_recognized(url):
+    assert gate.github_repo(url) == "do-hyng/nexus-private"
 
 
 @pytest.mark.parametrize("url", [
+    *RETIRED_URLS,
     PUBLIC,
     "git@github.com:do-hyng/Nexus.git",
     "https://github.com/do-hyng/Nexus-private2.git",
@@ -108,14 +112,12 @@ def test_private_remote_forms_are_recognized(url):
     "git@work-alias:do-hyng/Nexus-private.git",
     "../Nexus-private",
 ])
-def test_every_other_remote_gets_the_full_history_check(repo, url):
+def test_every_remote_gets_the_full_history_check(repo, url):
     repo.commit({"a.txt": "a\n"}, author=PERSONAL)
     old = repo.head()
     new = repo.commit({"a.txt": "b\n"})
 
-    assert gate.github_repo(url) != gate.PRIVATE_REPO
     assert "personal_email" in _rules(_push(url, new, old))
-    assert _push(PRIVATE, new, old) == []
 
 
 def test_email_rules_allow_shared_and_reserved_addresses_only():
@@ -211,26 +213,26 @@ def test_merging_private_main_into_the_public_branch_is_blocked(repo):
     assert ("private_history", f"commit {private_root[:12]}") in lineage
 
 
-def test_lineage_rule_blocks_clean_private_history_only_outside_private(repo):
+def test_lineage_rule_blocks_clean_private_history_on_every_remote(repo):
     root = frozenset({repo.commit({"a.txt": "a\n"})})
     tip = repo.commit({"a.txt": "b\n"})
     assert _rules(_push(PUBLIC, tip, private_roots=root)) == {"private_history"}
-    assert _push(PRIVATE, tip, private_roots=root) == []
+    assert _rules(_push(RETIRED, tip, private_roots=root)) == {"private_history"}
 
 
-def test_private_push_checks_only_commits_the_private_remote_lacks(repo):
+def test_tracking_refs_never_exempt_old_commits_from_inspection(repo):
     old = repo.commit({"a.txt": "a\n"}, author=PERSONAL)
-    repo.git("remote", "add", "origin", PRIVATE)
+    repo.git("remote", "add", "origin", RETIRED)
     repo.git("update-ref", "refs/remotes/origin/main", old)
     clean = repo.commit({"a.txt": "b\n"})
-    assert _push(PRIVATE, clean, ref="refs/heads/feat/new") == []
+    assert "personal_email" in _rules(_push(RETIRED, clean, ref="refs/heads/feat/new"))
 
     leaking = repo.commit({"a.txt": f"{PERSONAL}\n"}, author=PERSONAL)
-    assert {f.where.split()[0] for f in _push(PRIVATE, leaking, old)} == {"commit", "file"}
+    assert {f.where.split()[0] for f in _push(RETIRED, leaking, old)} == {"commit", "file"}
 
-    # Tracking refs of any other remote never count as already published on the private one.
+    # Changing the configured origin must not change the result either.
     repo.git("remote", "set-url", "origin", PUBLIC)
-    assert "personal_email" in _rules(_push(PRIVATE, clean, ref="refs/heads/feat/new"))
+    assert "personal_email" in _rules(_push(RETIRED, clean, ref="refs/heads/feat/new"))
 
 
 def test_file_added_only_by_a_merge_commit_is_checked(repo):
@@ -313,8 +315,9 @@ def test_uninspectable_pushes_fail_closed(repo, tmp_path):
     repo.commit({"a.txt": "b\n"})
     repo.git("clone", "-q", "--depth", "1", repo.path.as_uri(), str(tmp_path / "shallow"))
     os.chdir(tmp_path / "shallow")
-    cp = _run_script(line.replace(tip, repo.head()), "origin", PUBLIC)
-    assert cp.returncode == 1 and b"shallow" in cp.stderr
+    for url in (PUBLIC, RETIRED):
+        cp = _run_script(line.replace(tip, repo.head()), "origin", url)
+        assert cp.returncode == 1 and b"shallow" in cp.stderr
 
 
 def test_ordinary_git_push_runs_the_copied_hook(repo, tmp_path, monkeypatch):

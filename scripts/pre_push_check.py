@@ -1,9 +1,8 @@
-"""Pre-push privacy gate for the Nexus repositories (called by .githooks/pre-push).
+"""Pre-push privacy gate for Nexus (called by .githooks/pre-push).
 
 Scans what a push would publish: author/committer/tagger, messages, ref names, file
-names and file contents. Only a push to exactly PRIVATE_REPO is limited to new commits.
-Every other remote, including the public repository and unrecognized URLs, is checked
-for its whole history and must not descend from the private history.
+names and file contents. Check the entire reachable history for every destination,
+including former remotes. Never publish legacy private ancestry.
 
 Standard library only (Python 3.10+) and offline. Output never contains matched text.
 Anything that cannot be inspected blocks the push.
@@ -23,7 +22,7 @@ from typing import NamedTuple
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from check_repository import _FORBIDDEN_FILE_RE, _SAFE_HOME_NAMES, _SECRET_RULES, ensure_python_version  # noqa: E402
 
-PRIVATE_REPO = "do-hyng/nexus-private"  # compared in lower case; GitHub ignores case
+PUBLIC_OWNER = "do-hyng"
 # Reject private ancestry without publishing a private commit ID in the distribution.
 _PRIVATE_ROOT_DIGEST = "745b4006bc0ca7c4bc8e33622b1953fd9465cf7c356de5f020a432942c96047e"
 
@@ -192,7 +191,7 @@ def local_accounts(env: dict[str, str], owner: str | None) -> frozenset[str]:
     """Names of the account running the push, so it never has to be written in this repository."""
     names = {env.get(key, "") for key in ("USERNAME", "USER", "LOGNAME")}
     names |= {re.split(r"[\\/]", env.get(key, "").rstrip("\\/"))[-1] for key in ("USERPROFILE", "HOME")}
-    owners = {(owner or "").lower(), PRIVATE_REPO.split("/")[0]}
+    owners = {(owner or "").lower(), PUBLIC_OWNER}
     return frozenset(
         n.lower() for n in names if len(n) >= 4 and n.lower() not in _GENERIC_ACCOUNTS and n.lower() not in owners
     )
@@ -205,9 +204,9 @@ def _git_env() -> dict[str, str]:
     return {**os.environ, "GIT_NO_REPLACE_OBJECTS": "1", "GIT_NO_LAZY_FETCH": "1", "GIT_TERMINAL_PROMPT": "0"}
 
 
-def _git(args: list[str], stdin: str = "", *, ok_codes: tuple[int, ...] = (0,)) -> bytes:
+def _git(args: list[str], stdin: str = "") -> bytes:
     cp = subprocess.run(["git", *args], input=stdin.encode(), capture_output=True, env=_git_env())
-    if cp.returncode not in ok_codes:
+    if cp.returncode != 0:
         raise CheckError(f"git {args[0]} failed (exit {cp.returncode})")
     return cp.stdout
 
@@ -255,20 +254,6 @@ def parse_updates(raw: str) -> list[Update]:
         if set(parts[1]) != {"0"}:
             updates.append(Update(parts[1], parts[2], parts[3]))
     return updates
-
-
-def _already_on_private(updates: list[Update]) -> set[str]:
-    """Commits the private repository already has: pushed-over tips and its tracking refs."""
-    known = {u.remote_oid for u in updates if set(u.remote_oid) != {"0"}}
-    for remote in _git(["remote"]).decode().split():
-        urls = _git(["remote", "get-url", "--all", remote]) + _git(["remote", "get-url", "--push", "--all", remote])
-        if all(github_repo(url) == PRIVATE_REPO for url in urls.decode(errors="replace").splitlines()):
-            known |= set(_git(["for-each-ref", "--format=%(objectname)", f"refs/remotes/{remote}/"]).decode().split())
-    if not known:
-        return known
-    # A tip that was never fetched cannot be excluded; more commits are scanned instead.
-    checked = _git(["cat-file", "--batch-check"], "".join(f"{oid}\n" for oid in sorted(known))).decode()
-    return {line.split()[0] for line in checked.splitlines() if line.split()[1:2] in (["commit"], ["tag"])}
 
 
 # --- object checks ----------------------------------------------------------
@@ -328,8 +313,7 @@ def check_push(
     if not updates:
         return findings
 
-    full_history = repo != PRIVATE_REPO
-    if full_history and _git(["rev-parse", "--is-shallow-repository"]).strip() != b"false":
+    if _git(["rev-parse", "--is-shallow-repository"]).strip() != b"false":
         raise CheckError("shallow clone: the complete history is required for this remote")
 
     with ObjectReader() as reader:
@@ -346,8 +330,8 @@ def check_push(
             if kind != "commit":
                 raise CheckError("only branches and tags that point to commits can be inspected")
 
-        exclude = set() if full_history else _already_on_private(updates)
-        revs = "".join(f"{u.local_oid}\n" for u in updates) + "".join(f"^{oid}\n" for oid in sorted(exclude))
+        # A remote name, reported old tip or local tracking ref cannot prove privacy.
+        revs = "".join(f"{u.local_oid}\n" for u in updates)
         names: dict[str, str] = {}
         for line in _git(["rev-list", "--objects", "--stdin"], revs).decode("utf-8", "replace").splitlines():
             oid, _, name = line.partition(" ")
@@ -366,10 +350,9 @@ def check_push(
                 shown = "<redacted name>" if scan_path(name, accounts) else ascii(name)
                 findings += _scan_blob(oid, data, shown, accounts)
 
-    if full_history:
-        for oid in commits:
-            if oid in private_roots or hashlib.sha256(oid.encode("ascii")).hexdigest() == _PRIVATE_ROOT_DIGEST:
-                findings.append(Finding("private_history", f"commit {oid[:12]}"))
+    for oid in commits:
+        if oid in private_roots or hashlib.sha256(oid.encode("ascii")).hexdigest() == _PRIVATE_ROOT_DIGEST:
+            findings.append(Finding("private_history", f"commit {oid[:12]}"))
 
     # rev-list names each blob once, so collect every added or changed path separately.
     if commits:

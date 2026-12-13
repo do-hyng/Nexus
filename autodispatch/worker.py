@@ -71,6 +71,7 @@ class TurnHandle:
         self.acked = False
         self.message_uuids = [msg_uuid]
         self.acknowledged_uuids: set[str] = set()
+        self.command_started_at: dict[str, float] = {}
         self.completed_message_uuids: set[str] = set()
         self.native_results: list[TurnResult] = []
         self.native_usage: list = []
@@ -640,6 +641,14 @@ class PersistentWorker:
                             to_abort = (h, gate, reason)
                         else:
                             terminate_now = True
+                    # Observation only. A start never acknowledges delivery or completes an input.
+                    if (ev.kind == "command_lifecycle" and self.provider == "claude" and h is not None
+                            and to_abort is None and not terminate_now and ev.session_id
+                            and ev.session_id == self.session_id):
+                        command = (ev.raw or {}).get("command_uuid")
+                        if (isinstance(command, str) and command in h.message_uuids
+                                and ev.raw.get("state") == "started"):
+                            h.command_started_at.setdefault(command, self.last_event_at)
                     if ev.is_ack and h is not None and to_abort is None and not terminate_now:
                         ack_uuid = ev.uuid if self.provider == "claude" else h.msg_uuid
                         if ack_uuid in h.message_uuids and ack_uuid not in h.acknowledged_uuids:

@@ -675,7 +675,10 @@ class Controller:
                 return self._reject(turn, "FAIL_START", clip(f"{type(exc).__name__}: {exc}", 500))
         sess = self.store.q1("SELECT * FROM sessions WHERE task_id=? AND role=?", (task["task_id"], role))
         first = sess is None or sess["last_turn_id"] is None
-        message = Path(turn["message_path"]).read_text(encoding="utf-8")
+        message_path = Path(turn["message_path"])
+        # Preserve LF/CRLF and indentation in both normal and streaming code requests.
+        message = (message_path.read_bytes().decode("utf-8") if is_thin and role == "claude"
+                   else message_path.read_text(encoding="utf-8"))
         attachments = args.get("attachments") or []
         if is_thin:  # compact delta; the stable role prompt is the system prompt / first message only
             if role == "claude":
@@ -842,7 +845,7 @@ class Controller:
         if self._worker_stale(w, task, "claude", task["worktree"], plan,
                               preflight.qualification_evidence(pf)):
             return _defer("active work finishes before the changed config or preflight applies")
-        text = prompts.thin_claude_turn(task, Path(turn["message_path"]).read_text(encoding="utf-8"), False)
+        text = prompts.thin_claude_turn(task, Path(turn["message_path"]).read_bytes().decode("utf-8"), False)
         atomic_write_text(Path(turn["message_path"]).with_suffix(".sent.txt"), text)
         with self.fenced():
             fresh = self.store.q1("SELECT * FROM turns WHERE turn_id=?", (turn["turn_id"],))
@@ -1246,13 +1249,16 @@ class Controller:
             messages = set(getattr(handle, "message_uuids", [handle.msg_uuid]))
             for child in self.store.q("SELECT * FROM turns WHERE worker_id=? AND status='SENT' AND turn_id!=?",
                                       (w.worker_id, turn["turn_id"])):
-                if (child["msg_uuid"] in messages
-                        and thin.turn_context(child).get("joined_to") == turn["turn_id"]):
+                context = thin.turn_context(child)
+                if child["msg_uuid"] in messages and context.get("joined_to") == turn["turn_id"]:
                     child_acked = child["msg_uuid"] in getattr(handle, "acknowledged_uuids", set())
+                    started = handle.command_started_at.get(child["msg_uuid"])
+                    if started is not None:
+                        context["provider_started_at"] = started
                     self.store.update("turns", {"turn_id": child["turn_id"]}, {
                         "status": outcome.status, "gate": outcome.gate, "finished_at": now(),
                         "acked": int(child_acked or child["acked"]), "result_path": str(result_path),
-                        "error": outcome.error})
+                        "context_json": canonical_json(context), "error": outcome.error})
                     self.store.notice(task["task_id"], "turn_finished", child["turn_id"],
                                       status=outcome.status, gate=outcome.gate, role=child["role"],
                                       turn_kind=child["kind"], joined_to=turn["turn_id"])

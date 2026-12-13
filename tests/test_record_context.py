@@ -127,6 +127,119 @@ def test_new_attached_doc_is_referenced_once_but_real_hunks_are_retained(tmp_pat
     assert b"NEW_BODY" in explicit
 
 
+@pytest.mark.parametrize("state", ["untracked", "intent", "staged", "mixed", "changed", "unborn"])
+def test_source_log_inside_aggregate_is_referenced_only_when_complete(tmp_path, state):
+    git = rc.gitops.git
+    git(["init"], tmp_path)
+    log = tmp_path / "ui.log"
+    if state == "changed":
+        log.write_bytes(b"original\n")
+        git(["add", "ui.log"], tmp_path)
+    if state != "unborn":
+        git(["commit", "--allow-empty", "-m", "base"], tmp_path, identity=True)
+    (tmp_path / "app.js").write_bytes(b"// PRODUCT\n")
+    log.write_bytes(b"CHECK_UI\r\n3 passed, 1 failed\r\n")
+    if state in {"intent", "staged", "mixed", "unborn"}:
+        git(["add", *(["-N"] if state == "intent" else []), log.name], tmp_path)
+    if state == "mixed":
+        log.write_bytes(b"CHECK_UI\n3 passed, 1 failed\nEXTRA_FAILURE\n")
+    aggregate = tmp_path / "report.log"
+    aggregate.write_bytes(("pytest\nCHECK_UI\n3 passed, 1 failed\n" +
+                           ("EXTRA_FAILURE\n" if state == "mixed" else "") + "exit 1\n").encode("utf-16"))
+    sources = rc.load_sources([str(aggregate)])
+    assert rc.has_verification_log(sources)
+
+    def snapshot(msg="Report the outcome", **flags):
+        return rc.build_git_diff_source(tmp_path, attachments=sources, record_request=msg, **flags)["data"]
+
+    data = snapshot()
+    assert b"PRODUCT" in data and b"ui.log" in data
+    if state == "changed":
+        assert b"-original" in data and b"+CHECK_UI" in data
+        return
+    assert b"CHECK_UI" not in data and sha256_bytes(log.read_bytes()).encode() in data
+    assert b"CHECK_UI\n3 passed, 1 failed\n" in sources[0]["data"]
+    for text in ("Show ui.log.", "Include the full git diff.", "전체 본문", None):
+        assert b"CHECK_UI" in snapshot(text)
+    assert b"CHECK_UI" in snapshot(diff_paths=["**"])
+    assert b"CHECK_UI" in snapshot(diff_excludes=["*.css"])
+    assert b"CHECK_UI" not in snapshot(diff_stat_only=True)
+    log.write_bytes(b"CHECK_UI\n3 passed, 1 failed\nNEW_ERROR\n")
+    assert b"NEW_ERROR" in snapshot()
+
+
+def test_aggregate_dedup_never_guesses_from_similar_or_fragmented_results(tmp_path):
+    rc.gitops.git(["init"], tmp_path)
+    folder = tmp_path / "tests"
+    folder.mkdir()
+    (tmp_path / "app.ts").write_bytes(b"PRODUCT\n")
+    aggregate = tmp_path / "combined.log"
+    aggregate.write_bytes(b"pytest\nFIRST\nSECOND\n2 passed\nexit 0\n")
+    bodies = {
+        "matching.log": b"FIRST\r\nSECOND\r\n2 passed\r\n",
+        "matching.tap": b"FIRST\nSECOND\n2 passed",
+        "matching.out": b"FIRST\nSECOND\n2 passed\n",
+        "fragment.log": b"IRST\nSECOND\n2 passed\n",
+        "truncated.log": b"FIRST\nSECOND\n2 pass",
+        "whitespace.log": b"FIRST \nSECOND\n2 passed",
+        "extra.log": b"FIRST\nSECOND\n2 passed\nfailed\n",
+        "changed.log": b"FIRST\nSECOND\n3 passed",
+        "common.log": b"exit 0\n",
+        "readme.md": b"FIRST\nSECOND\n2 passed\n",
+    }
+    for name, value in bodies.items():
+        (folder / name).write_bytes(value)
+    sources = rc.load_sources([str(aggregate)])
+    data = rc.build_git_diff_source(tmp_path, record_request="results", attachments=sources)["data"]
+    for name, value in bodies.items():
+        header = f"### New File: tests/{name} ".encode()
+        assert (header not in data) == name.startswith("matching."), name
+        if name.startswith("matching."):
+            assert sha256_bytes(value).encode() in data
+    # Separate evidence files cannot jointly imply a complete run.
+    other = tmp_path / "extra.log"
+    aggregate.write_bytes(b"pytest\nFIRST\n")
+    other.write_bytes(b"SECOND\n2 passed\n")
+    sources = rc.load_sources([str(aggregate), str(other)])
+    data = rc.build_git_diff_source(tmp_path, record_request="results", attachments=sources)["data"]
+    assert b"### New File: tests/matching.log " in data
+
+
+def test_record_selection_reuses_one_observed_attachment_and_never_drops_unverified_sources(tmp_path, monkeypatch):
+    rc.gitops.git(["init"], tmp_path)
+    for path, body in {"app.js": b"PRODUCT", "test_it.py": b"CASES", "theme.css": b"STYLE",
+                       "raw.log": b"RUN\n2 failed\n", "note.txt": b"section\nbody\n"}.items():
+        (tmp_path / path).write_bytes(body)
+    memo = tmp_path / "notes.md"
+    memo.write_bytes(b"Section\nRUN\n2 failed\n")
+    log = tmp_path / "evidence.log"
+    log.write_bytes(b"pytest\nRUN\n2 failed\nsection\nbody\n")
+    sources = rc.load_sources([str(memo), str(log)])
+
+    def snapshot(files):
+        return rc.build_git_diff_source(tmp_path, record_request="Report results", attachments=files)["data"]
+
+    for files in ([], sources[:1]):
+        data = snapshot(files)
+        assert all(fragment in data for fragment in (b"PRODUCT", b"STYLE", b"CASES", b"### New File: raw.log"))
+    checks = []
+    detect = rc._has_observed_result
+
+    def inspect(text):
+        checks.append(text)
+        return detect(text)
+
+    monkeypatch.setattr(rc, "_has_observed_result", inspect)
+    data = snapshot(sources)
+    assert checks.count(sources[1]["data"].decode()) == 1
+    assert b"PRODUCT" in data and b"STYLE" not in data and b"CASES" not in data
+    assert b"### New File: note.txt" in data and b"### New File: raw.log" not in data
+    assert b"in context-file 2" in data and b"2 failed" in sources[1]["data"]
+    (tmp_path / "app.js").write_bytes(b"  \n")
+    data = snapshot(sources)
+    assert b"STYLE" in data and b"CASES" in data
+
+
 def test_snapshots_preserve_selected_evidence_without_inlining_or_mutating_workspace(tmp_path):
     workspace = tmp_path / "project"
     workspace.mkdir()
@@ -534,6 +647,63 @@ def test_record_selects_test_bodies_for_explicit_detail(request_text, kept):
 def test_role_and_summary_wording_does_not_select_source(text):
     paths = ["src/app.ts", "tests/app.test.ts", "tests/auth.test.ts", "theme.css"]
     assert rc._record_omissions(paths, text) == set(paths[1:])
+
+
+@pytest.mark.parametrize("context", [
+    "Claude가 테스트 코드를 작성했다. 결과만 요약해줘.",
+    "Claude가 레이아웃을 점검했다. 검증 결과만 기록해줘.",
+    "Claude가 반응형 화면을 점검했다. 검증 결과만 기록해줘.",
+    "테스트 코드는 개발자가 작성했고 CSS는 리뷰어가 검토했습니다.",
+    "구현 담당자가 테스트 케이스를 설계하고 반응형 레이아웃을 확인했음.",
+    "Claude wrote the test code. Summarize the results only.",
+    "The test code was written by the developer and the layout was checked independently.",
+    "Codex inspected the responsive layout. Summarize the verification results only.",
+    "The author added test cases and a reviewer checked the CSS.",
+    "Implementation included CSS, test code and fixtures. Report totals only.",
+    "Claude는 테스트 코드 작성, Codex는 CSS 검토. 결과만 기록해줘.",
+    "테스트 코드와 CSS 점검 결과를 요약해줘.",
+    "테스트 코드를 누가 작성했는지 알려 줘.",
+    "CSS 담당자와 테스트 코드 작성자만 알려줘.",
+    "Claude가 작성한 테스트 코드의 통과 여부만 기록.",
+    "Report who wrote the test code. Record the results of the layout review.",
+    "Record whether the CSS and test code passed.",
+    "Document that the developer wrote test code and checked CSS.",
+])
+def test_attribution_does_not_expand_a_separate_request(context):
+    paths = ["src/app.ts", "tests/a.test.ts", "tests/b.test.ts", "app.css", "print.scss"]
+    tests, styles = set(paths[1:3]), set(paths[3:])
+    for instruction, omitted in [
+        ("", tests | styles), ("Show the CSS.", tests), ("테스트 코드를 자세히 설명해 줘.", styles),
+        ("Explain both the test code and responsive layout.", set()),
+        ("Include tests/a.test.ts.", styles | {paths[2]}), ("Show print.scss.", tests | {paths[3]}),
+    ]:
+        for text in (f"{context} {instruction}", f"{instruction} {context}"):
+            assert rc._record_omissions(paths, text) == omitted, text
+
+
+@pytest.mark.parametrize("text,keep", [
+    ("Claude가 테스트 코드를 작성했으니 결과만 적어 줘.", set()),
+    ("Claude가 레이아웃을 확인했고 테스트 코드만 보여줘.", {"tests/a.js"}),
+    ("Claude wrote test code and checked CSS, show the layout.", {"theme.css"}),
+    ("After reviewing the CSS, explain the test cases.", {"tests/a.js"}),
+    ("테스트 코드", {"tests/a.js"}), ("CSS 레이아웃", {"theme.css"}),
+    ("Test code and CSS", {"tests/a.js", "theme.css"}),
+    ("왜 테스트가 실패했는지 설명해줘.", {"tests/a.js"}),
+    ("Which test cases failed?", {"tests/a.js"}),
+    ("Explain how the layout works.", {"theme.css"}),
+    ("CSS 변경점", {"theme.css"}), ("테스트 코드 예시", {"tests/a.js"}),
+    ("테스트 코드가 필요합니다.", {"tests/a.js"}),
+    ("테스트 코드 작성자만 기록하고 CSS 추가해줘.", {"theme.css"}),
+    ("CSS 설명과 테스트 코드 예시를 보여주세요.", {"tests/a.js", "theme.css"}),
+    ("Include tests and explain the CSS layout.", {"tests/a.js", "theme.css"}),
+    ("Explain the test code, including who wrote it.", {"tests/a.js"}),
+    ("Show CSS and name the test code author.", {"theme.css"}),
+    ("Do not describe the test code.", set()),
+    ("테스트 코드와 CSS 본문은 불필요해.", set()),
+])
+def test_material_is_the_object_of_the_request(text, keep):
+    paths = ["app.ts", "tests/a.js", "theme.css"]
+    assert rc._record_omissions(paths, text) == set(paths[1:]) - keep
 
 
 @pytest.mark.parametrize("detail", [

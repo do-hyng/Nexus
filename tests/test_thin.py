@@ -58,13 +58,13 @@ def test_piped_utf8_addition_stays_in_session_and_is_sent_once(h, monkeypatch):
     h.start_controller()
     code, first = delegate(h, "code", "CMD:WRITE|app.py|VALUE = 2\\n")
     assert code == 0 and first["ok"]
-    text = "추가 요청 🌱\nKeep $HOME, backticks \x60, ! and % literal."
+    text = "  추가 요청 🌱\r\nKeep $HOME, backticks \x60, ! and % literal.\r\n  \t"
     monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(text.encode("utf-8-sig"))))
     code, second = h.run_cli("delegate", "code", "--session", first["session"], "--message-file", "-")
     assert code == 0 and second["session"] == first["session"]
     turn = h.store.q1("SELECT message_path FROM turns WHERE turn_id=?", (second["turn_id"],))
-    sent = Path(turn["message_path"]).with_suffix(".sent.txt").read_text(encoding="utf-8")
-    assert sent.count(text) == 1 and "CMD:WRITE" not in sent
+    sent = Path(turn["message_path"]).with_suffix(".sent.txt").read_bytes().decode("utf-8")
+    assert sent.endswith("\n\n" + text) and sent.count(text) == 1 and "CMD:WRITE" not in sent
 
 
 @pytest.mark.parametrize("input_bytes,code", [

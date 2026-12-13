@@ -388,6 +388,12 @@ def wait_turn(ctx: Ctx, turn_id: str, *, progress=None, poll: float = 0.5,
         time.sleep(poll)
 
 
+def _elapsed_ms(start, end) -> int | None:
+    if isinstance(start, (int, float)) and isinstance(end, (int, float)) and end >= start:
+        return round((end - start) * 1000)
+    return None
+
+
 def result_view(ctx: Ctx, turn_id: str, *, include_response: bool = False) -> dict:
     """A compact receipt; full provider output and evidence remain in their files."""
     turn = ctx.store.q1("SELECT * FROM turns WHERE turn_id=?", (turn_id,))
@@ -451,6 +457,11 @@ def result_view(ctx: Ctx, turn_id: str, *, include_response: bool = False) -> di
                    joined_to=context.get("joined_to"),
                    accounting_turn_id=res.get("turn_id", turn_id),
                    pending_code_turns=[row["turn_id"] for row in pending])
+        if context.get("joined_to"):
+            out["delivery_ms"] = {
+                "submit_to_send": _elapsed_ms(turn["submitted_at"], turn["sent_at"]),
+                "send_to_start": _elapsed_ms(turn["sent_at"], context.get("provider_started_at")),
+            }
         changed, changed_count, changed_truncated = bounded_items(post.get("changed") or [], 20, 240)
         violations, violation_count, violations_truncated = bounded_items(post.get("violations") or [], 5, 240)
         out.update(changed_files=changed, changed_files_count=changed_count,
@@ -580,14 +591,14 @@ def delegate(ctx: Ctx, kind: str, message: str, *, project: str | None = None, s
         profile = ctx.cfg.profile(row["profile"] if row else None)["name"]
         t = None
     if from_git_diff:
-        from .record_context import build_git_diff_source, has_verification_log, validate_combined_sources
+        from .record_context import build_git_diff_source, validate_combined_sources
         sources = [
             build_git_diff_source(
                 diff_root,
                 diff_paths=diff_paths,
                 diff_excludes=diff_excludes,
                 diff_stat_only=diff_stat_only,
-                record_request=message if kind == "record" and has_verification_log(sources) else None,
+                record_request=message if kind == "record" else None,
                 attachments=sources if kind == "record" else None,
             ),
             *sources,

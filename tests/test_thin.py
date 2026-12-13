@@ -352,6 +352,7 @@ def test_cli_code_continuation_and_final_record_preserve_dirty_workspace(h: Harn
     assert set(first["changed_files"]) == {"app.py"}
     assert first["changed_files_count"] == 1 and first["changed_files_truncated"] is False
     assert "response" not in first and first["response_included"] is False
+    assert "--from-git-diff --diff-summary" in first["next"] and "--diff-path" not in first["next"]
     assert Path(first["evidence_path"]).is_file()
     first_worker = h.store.q1("SELECT * FROM workers WHERE worker_id=(SELECT worker_id FROM turns WHERE turn_id=?)",
                              (first["turn_id"],))
@@ -1681,6 +1682,10 @@ def test_ui_review_covers_rapid_transitions_and_persisted_identity():
         assert "identity and count after reload" in guidance
         assert "clipping and overlap inside components" in guidance
         assert "keyboard focus" in guidance and "delayed events" in guidance
+        for term in ("digit splits", "lost acknowledgements", "before retry or rollback", "baseline",
+                     "corrupt records", "duplicate IDs", "invalid derived values"):
+            assert term in guidance
+    assert "revisions and confirmed targets before commit" in prompts.THIN_CLAUDE_SYSTEM
 
 
 def test_first_parallel_process_lookups_share_one_api(monkeypatch):

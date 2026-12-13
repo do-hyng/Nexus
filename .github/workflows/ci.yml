@@ -33,7 +33,7 @@ jobs:
       - name: Compile Python sources
         shell: pwsh
         run: |
-          python -B -m compileall -q autodispatch scripts tests run.py
+          python -B -m compileall -q autodispatch scripts skill/scripts tests run.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Validate skill package
@@ -88,6 +88,12 @@ jobs:
         shell: pwsh
         run: |
           python -B scripts/run_tests.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Test optional verification helpers offline
+        shell: pwsh
+        run: |
+          node --test tests/test_probes.cjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   installer-lifecycle:

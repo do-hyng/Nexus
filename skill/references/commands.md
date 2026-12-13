@@ -1,15 +1,6 @@
 # Default delegation commands
 
-Run from the visible Codex terminal. Global options precede the subcommand:
-
-```text
-nexus [--state-root <PATH>] <command> ...
-nexus delegate code --project <REPO_PATH> --message-file <REQUEST_FILE>
-nexus delegate code --session <SESSION> --message-file <ADDITION_FILE>
-nexus delegate research --session <SESSION> --message-file <RESEARCH_FILE> [--context-only --from-git-diff]
-nexus delegate record --session <SESSION> --context-only --from-git-diff --diff-summary --structured --message-file <INSTRUCTIONS_FILE> --context-file <TEST_LOG_UTF8> [--context-file <TARGET_DOC>]
-nexus apply-record --turn <RECORD_TURN_ID> [--apply]
-```
+Use the [core commands](../SKILL.md#core-commands) from the visible Codex terminal. Put global options first, e.g. `nexus --state-root <PATH> delegate code ...`.
 
 ## Coding delegation (`delegate code`)
 
@@ -25,19 +16,19 @@ nexus apply-record --turn <RECORD_TURN_ID> [--apply]
 - Check every handle. Confirmed `joined_to` additions share progress and evidence. Review all covered requests once per `accounting_turn_id`. For joined inputs, `delivery_ms` reports `submit_to_send` and `send_to_start` (first matching Claude CLI `started` event observed locally, otherwise `null`). A busy batch may delay start. Never infer completion or resend.
 - `PASS_WITH_DENIALS` still exits nonzero. A shared preview may point to `denials_from` and `evidence_path`. Counts and gate stay visible. Use `--include-response` for the bounded preview.
 - A gate never proves test success. Resolve `verification_warning` with independent evidence or rerun affected checks. Redirect full output to a fresh workspace log, save `$LASTEXITCODE` immediately, then summarize and return the saved code.
-- Works directly in the existing Git workspace without stashing, resetting, creating worktrees or committing. Post-turn delta verification also inspects Git index staging changes (`INDEX_CHANGED`) alongside working-tree edits without reverting the user's index.
+- Uses the current Git workspace. Checks working-tree and index changes (`INDEX_CHANGED`). No stash, reset, commit or extra worktree.
 
 ## Parallel read-only research (`delegate research`)
 
 - Runs on a dedicated `gemini-research` Antigravity (`agy`) session with read-only permissions (`read_url` + workspace/evidence read + read-only native skills; `write_file`/`command`/`execute_url`/`mcp` remain hard-denied).
 - On Windows, Nexus sets `AGY_CLI_DISABLE_AUTO_UPDATE=true` for its own `agy` checks and workers to avoid launching a separate update console. Direct `agy` launches keep the user’s settings.
-- Because `workers.max_busy_per_provider.agy` defaults to `2` and `gemini-research` is strictly read-only, launch `delegate research` in a separate concurrent host execution handle alongside active Claude coding (`delegate code`) or Codex verification/Neon documentation, then collect both handles (no polling).
-- For broad multi-file or multi-source lookups, Neon may use Antigravity's native read-only research subagent fan-out, keeping verbose web/repo exploration out of Codex and Claude's main context windows and returning one concise cited brief.
+- Run research alongside Claude, Codex verification or Neon docs in a separate handle. Collect both without polling. Default `agy` concurrency is 2.
+- Neon may fan out broad lookups through native read-only Antigravity subagents. Return one concise cited brief.
 - Supports `--context-only` with `--from-git-diff` / `--context-file` when inspecting frozen snapshots independently of live workspace edits.
 
 ## Records delegation (`delegate record`) & verified application (`apply-record`)
 
-- **Default:** For needed docs, after final Codex review and verification run one `delegate record --session <SESSION> --context-only --from-git-diff --structured`. Omit `--structured` for PR or commit prose.
+- **Default:** For needed docs, after final Codex verification use one `delegate record --session <SESSION> --context-only --from-git-diff --diff-summary --structured`. Omit `--structured` for PR or commit prose.
 - **`--structured`:** Uses `agy --json-schema <record_proposal.schema.json>` for proposals. Switching formats refreshes the contract. Check `record_warning` and omit local paths and session IDs.
 - `--from-git-diff` freezes UTF-8 status, stats, hunks and untracked text in the read-only shared `record-context/` folder. Protected Git and secret paths stay out, including `credentials.json`, `secrets.json`, `.npmrc` and `.pypirc`. Untracked binary detection scans 64 KiB chunks beyond the text limit. Large text fails closed. Literal Git batches protect paths like `[id].ts` and file/directory swaps. Counts are summed and renames appear as deletion plus addition.
 - **Record summaries.** Supply an observed result such as `exit 0`, `2 passed` or `1 failed` in a `.txt`, `.log`, `.out` or `.tap` attachment. This controls size only. With real implementation evidence, summaries can skip secondary style and test bodies. Role attribution and measurement methods need no source code. Request styling, test code, procedures, per-case results or specific files to retain details.

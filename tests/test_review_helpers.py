@@ -1,0 +1,118 @@
+"""Offline coverage for the optional verification helpers (no CLI or model session)."""
+from __future__ import annotations
+
+import importlib.util
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+import pytest
+
+from autodispatch import installer
+
+SKILL = Path(installer.detect_source_layout()["skill_src"])
+SCRIPT = SKILL / "scripts" / "ranges.py"
+spec = importlib.util.spec_from_file_location("review_ranges", SCRIPT)
+assert spec and spec.loader
+ranges = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(ranges)
+
+
+def test_helpers_ship_from_the_allowlist_without_adding_a_runtime_dependency():
+    layout = installer.detect_source_layout()
+    payload = installer.collect_payload(layout)
+    for name in ("ranges.py", "probes.cjs"):
+        key = "scripts/" + name
+        assert payload[key] == (SKILL / key).read_bytes()
+    assert "scripts/runtime/autodispatch/probes.cjs" not in payload
+    assert not any(key.startswith("scripts/node_modules/") for key in payload)
+    text = (SKILL / "SKILL.md").read_text(encoding="utf-8")
+    for name in ("checkWrites", "failReadAfterWrite", "textIssues", "scripts/ranges.py"):
+        assert name in text
+
+
+def test_range_union_order_encoding_and_reload(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    file = Path("한 글.txt")
+    file.write_bytes("일\r\n이\r\n삼\r\n사\r\n오".encode("utf-8-sig"))
+    Path("b.txt").write_bytes(b"skipped\nselected\n")
+    parts = ["한 글.txt:3-4", "b.txt:2-2", "./한 글.txt:1-2", "한 글.txt:2-5", "한 글.txt:1-1"]
+    assert ranges.render(parts).decode() == "[한 글.txt:1]\n일\n이\n삼\n사\n오\n[b.txt:2]\nselected\n"
+    file.write_bytes(b"new\nold")
+    assert ranges.render(["한 글.txt:1-1"]).decode().endswith("\nnew\n")
+
+
+def test_continuation_covers_every_requested_line_once(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    rows = [f"행{i} " + ("한글 " * 33) for i in range(307)]
+    Path("표.txt").write_text("\n".join(rows), encoding="utf-8")
+    Path("tail").write_bytes(b"last")
+    todo = ["표.txt:1-17", "표.txt:30-199", "표.txt:80-307", "tail:1-1"]
+    seen = []
+    for _ in range(10):
+        output = ranges.render(todo)
+        assert len(output) <= 24576
+        content, marker, more = output.decode().rpartition("\n[remaining] ")
+        seen.extend(x for x in (content if marker else more).splitlines() if not x.startswith("["))
+        if not marker:
+            break
+        todo = json.loads(more)
+    assert seen == rows[:17] + rows[29:] + ["last"]
+
+
+@pytest.mark.parametrize("name", [
+    "a:0-1", "a:2-1", "a:1", "a:x-1", "../a:1-1", ".git/config:1-1",
+    "C:/a:1-1", ".env:1-1", "x.key:1-1", "folder:1-1", "bad\nname:1-1",
+])
+def test_invalid_or_private_paths(tmp_path, monkeypatch, name):
+    monkeypatch.chdir(tmp_path)
+    for path in ("a", ".env", "x.key"):
+        Path(path).write_bytes(b"data")
+    Path("folder").mkdir()
+    with pytest.raises((ValueError, OSError)):
+        ranges.render([name])
+
+
+def test_resolved_outside_file_rejected_before_open(tmp_path, monkeypatch):
+    inside = tmp_path / "in"
+    inside.mkdir()
+    outside = tmp_path / "x"
+    outside.write_bytes(b"private")
+    monkeypatch.chdir(inside)
+    real = Path.resolve
+    monkeypatch.setattr(Path, "resolve", lambda p, **kw: outside if p.name == "linked" else real(p, **kw))
+    with pytest.raises(ValueError, match="inside the project"):
+        ranges.render(["linked:1-1"])
+
+
+@pytest.mark.parametrize("name", ["Secrets.JSON", "id_rsa.private", "id_ed25519", ".env.local", "credentials.json"])
+def test_private_names_are_rejected_even_through_a_local_alias(tmp_path, monkeypatch, name):
+    monkeypatch.chdir(tmp_path)
+    private_file = tmp_path / name
+    private_file.write_bytes(b"fixture")
+    with pytest.raises(ValueError):
+        ranges.render([f"{name}:1-1"])
+    real = Path.resolve
+    monkeypatch.setattr(Path, "resolve", lambda p, **kw: private_file if p.name == "alias" else real(p, **kw))
+    with pytest.raises(ValueError, match="Private metadata"):
+        ranges.render(["alias:1-1"])
+
+
+@pytest.mark.parametrize("data", [b"x" * 50000, b"\x00bin", b"\xffbad", b""],
+                         ids=["long-line", "binary", "bad-utf8", "empty"])
+def test_unreadable_data_never_returns_partial_success(tmp_path, monkeypatch, data):
+    monkeypatch.chdir(tmp_path)
+    Path("good").write_bytes(b"ok\n")
+    Path("bad").write_bytes(data)
+    with pytest.raises(ValueError):
+        ranges.render(["good:1-1", "bad:1-1"])
+
+
+def test_cli_reports_out_of_range_and_preserves_utf8(tmp_path):
+    (tmp_path / "테스트.txt").write_bytes("하나\n둘".encode())
+    params = dict(cwd=tmp_path, capture_output=True, timeout=10)
+    ok = subprocess.run([sys.executable, "-B", str(SCRIPT), "테스트.txt:2-2"], **params)
+    assert ok.returncode == 0 and ok.stdout.decode("utf-8").endswith("\n둘\n")
+    bad = subprocess.run([sys.executable, "-B", str(SCRIPT), "테스트.txt:1-8"], **params)
+    assert bad.returncode and not bad.stdout and b"ranges:" in bad.stderr

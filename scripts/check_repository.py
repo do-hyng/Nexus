@@ -50,6 +50,8 @@ REQUIRED_FILES = (
     "run.py",
     "skill/SKILL.md",
     "skill/agents/openai.yaml",
+    "skill/scripts/probes.cjs",
+    "skill/scripts/ranges.py",
 )
 
 REQUIRED_PR_HEADINGS = ("## 변경 내용", "## 확인 방법과 결과")

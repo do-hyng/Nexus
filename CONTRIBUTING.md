@@ -95,7 +95,7 @@ Co-authored-by: Gemini <218312386+gemini-cli[bot]@users.noreply.github.com>
 GitHub Actions [CI 워크플로](.github/workflows/ci.yml)는 `main` 대상 PR, `main` 푸시, 수동 실행(`workflow_dispatch`)에서 읽기 전용 토큰으로 오프라인 검증만 수행합니다(비밀값·라이브 공급자 호출 없음).
 
 1. `repo-and-skill`: Python 바이트코드 컴파일, `run.py skill validate`, `scripts/sync_readme.py --check`, `scripts/check_repository.py`(필수 파일, 로컬 링크, 설정 예시, 비밀정보 제외, PR 본문·공백 검사)
-2. `tests`: 개발 전용 `requirements-dev.txt`(`pytest`) 설치 후 `scripts/run_tests.py` 실행(테스트 0건 또는 비예정 skip 시 실패)
+2. `tests`: 개발 전용 `requirements-dev.txt`(`pytest`) 설치 후 `scripts/run_tests.py` 실행(테스트 0건 또는 비예정 skip 시 실패) 후 `node --test tests/test_probes.cjs`로 선택형 검증 도구 확인
 3. `installer-lifecycle`: 임시 격리 경로에서 `scripts/setup.ps1 -DryRun` 및 `install.ps1` / `uninstall.ps1` 설치·업데이트·제거 수명주기 확인
 4. `check`: 위 세 작업이 모두 `success`일 때만 통과(취소·생략 포함 시 실패)
 

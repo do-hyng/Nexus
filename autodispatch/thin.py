@@ -555,8 +555,8 @@ def result_view(ctx: Ctx, turn_id: str, *, include_response: bool = False) -> di
             out["next"] = f"Joined into {joined}; collect all handles and review this shared result once."
         else:
             out["next"] = (
-                f"Review/verify independently & repair defects; queue additions via `delegate code --session {turn['task_id']}`; "
-                f"when docs are needed run one `delegate record --session {turn['task_id']} --context-only --from-git-diff --structured`."
+                f"Review bounded ranges, verify and repair independently. Additions via `delegate code --session {turn['task_id']}`. "
+                f"For docs use one `delegate record --session {turn['task_id']} --context-only --from-git-diff --diff-summary --structured`."
             )
     elif code:
         out["next"] = (

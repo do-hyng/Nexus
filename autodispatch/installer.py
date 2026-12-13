@@ -257,6 +257,13 @@ def collect_payload(layout: dict[str, Path | str]) -> dict[str, bytes]:
             if entry.is_file() and _REF_MD_RE.match(entry.name):
                 add_file(f"references/{entry.name}", entry, skill_src)
 
+    # Ship only the two opt-in helpers. Never copy an arbitrary scripts tree.
+    helpers = skill_src / "scripts"
+    if is_reparse_link(helpers):
+        raise AutoDispatchError("UNSAFE_SOURCE_LINK", f"scripts dir is unsafe: {helpers}")
+    for name in ("probes.cjs", "ranges.py"):
+        add_file(f"scripts/{name}", helpers / name, skill_src)
+
     # 2. Installer scripts (so installed skill is self-contained for updates/uninstall)
     add_file("scripts/install.ps1", scripts_src / "install.ps1", scripts_src)
     add_file("scripts/uninstall.ps1", scripts_src / "uninstall.ps1", scripts_src)

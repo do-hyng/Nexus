@@ -550,6 +550,153 @@ def test_portable_record_advice_ignores_removed_text_and_targets_added_identifie
     assert "repository-relative" in prompts.THIN_GEMINI_SYSTEM
 
 
+@pytest.mark.parametrize("source", [
+    "panel.onclose = clean; panel.showModal();",
+    "node.showModal(); node.addEventListener('close', clear);",
+    'ui.ref.current?.showModal(); ui.ref.current.addEventListener(\n"close", clear);',
+    "let tmpl = '<form>...</form>'; $modal.onclose = () => clear(); $modal.showModal();",
+    "<dialog></dialog><script>dialog.onclose = reset; dialog.showModal()</script>",
+])
+def test_dialog_reentry_pairs_the_same_receiver_in_either_order(source):
+    assert thin._dialog_reentry("사용자 화면/index.html", source.encode())
+
+
+@pytest.mark.parametrize("source", [
+    "a.showModal(); b.onclose = reset;",
+    "a.panel.showModal(); b.panel.onclose = reset;",
+    "a.showModal(); a.onclose === handler;",
+    "a.showModal(); a.onclose = null;",
+    "a.showModal(); a.addEventListener('cancel', clear);",
+    "a.showModal(); a.removeEventListener('close', clear);",
+    'a.showModal(); "a.onclose = reset";',
+    "a.showModal(); // a.onclose = reset;\n",
+    '/* a.showModal(); */ a.onclose = reset;',
+    "a.onclose = reset; const example = /showModal/;",
+    "a.showModal(); a.onclose = reset;\0",
+])
+def test_dialog_reentry_ignores_unrelated_mentions(source):
+    assert not thin._dialog_reentry("app.js", source.encode())
+
+
+@pytest.mark.parametrize("path", [
+    "styles.css", "notes.md", "dist/app.js", "vendor/a.js", ".nexus-captures-t/scratch.js",
+    "bundle.min.js", "view.d.ts", "App.spec.tsx", "foo/__tests__/dialog.js", "e2e/reopen.js",
+])
+def test_dialog_reentry_is_limited_to_application_sources(path):
+    assert not thin._dialog_reentry(path, b"d.showModal(); d.onclose = reset;")
+
+
+def test_dialog_reentry_bounds_and_legacy_evidence(h):
+    content = b"d.showModal(); d.onclose = reset; //"
+    limit = content.ljust(1024 * 1024)
+    assert thin._dialog_reentry("app.js", limit)
+    assert not thin._dialog_reentry("app.js", limit + b" ")
+    # A prose reference or a filename alone cannot produce a hint.
+    turn, _, _ = receipt_fixture(h, text=content.decode(), post={"delta_checked": True, "changed": ["app.js"]})
+    receipt = thin.result_view(h.ctx, turn, include_response=True)
+    assert receipt["ok"] and "review_hint" not in receipt
+
+
+def test_dialog_reentry_reuses_writer_hash_read_and_ignores_unchanged_dirt(h, monkeypatch):
+    task = thin.create_session(h.ctx, str(h.repo), "review delivery")
+    source = h.repo / "view.js"
+    source.write_bytes(b"box.onclose = reset; box.showModal();")
+    deny = tasks.writer_policy(h.cfg, "claude")["deny"]
+    before = thin.capture_baseline(str(h.repo), deny)
+    turn = {"role": "claude", "context_json": json.dumps({"baseline": before})}
+    ctl = SimpleNamespace(ctx=h.ctx)
+    (h.repo / "main.py").write_bytes(b"print(2)")
+    first = Controller._thin_writer_report(ctl, turn, task)
+    assert first["changed"] == ["main.py"] and "dialog_reentry" not in first
+    source.write_bytes(b"box.onclose = release; box.showModal();")
+    reads = []
+    original = Path.read_bytes
+
+    def track(path):
+        if path == source:
+            reads.append(path)
+        return original(path)
+
+    monkeypatch.setattr(Path, "read_bytes", track)
+    post = Controller._thin_writer_report(ctl, turn, task)
+    assert reads == [source] and post["dialog_reentry"] is True
+    assert post["delta_checked"] and post["changed"] == ["main.py", "view.js"]
+    assert "release" not in json.dumps(post)
+    turn_id, _, _ = receipt_fixture(h, post=post)
+    receipt = thin.result_view(h.ctx, turn_id)
+    assert receipt["ok"] and receipt["gate"] == "PASS"
+    assert "reopen" in receipt["review_hint"] and "focus" in receipt["review_hint"]
+    assert "verification_warning" not in receipt and h.launches() == []
+
+
+@pytest.mark.parametrize("patch", [
+    {"delta_checked": False}, {"policy_violations": 1}, {"post_process_error": "no delta"},
+    {"violations": [{"path": "bad", "reason": "denied"}]}, {"dialog_reentry": "true"},
+])
+def test_dialog_hint_requires_a_checked_turn_without_violations(h, patch):
+    post = {"delta_checked": True, "changed": ["app.js"], "dialog_reentry": True, **patch}
+    turn, _, _ = receipt_fixture(h, post=post)
+    assert "review_hint" not in thin.result_view(h.ctx, turn)
+
+
+@pytest.mark.parametrize("gate", ["PASS", "PASS_WITH_DENIALS"])
+def test_joined_change_preview_prioritizes_source_and_keeps_all_evidence(h, gate):
+    scratch = [f".nexus-captures-x_y-{i}/shot.png" for i in range(22)] + [r".nexus-captures-id\out.log"]
+    files = ["src/app.js", "README.md", ".nexus-captures-old.txt", "src/.nexus-captures-a/lib.js",
+             ".nexus-captures-/a", "tests/check.js"]
+    root, _, proof = receipt_fixture(
+        h, gate=gate, post={"delta_checked": True, "changed": scratch + files, "dialog_reentry": True},
+        outcome={"denials": ["check"]} if gate.endswith("DENIALS") else {})
+    data = json.loads(proof.read_text(encoding="utf-8"))
+    data.update(turn_id=root)
+    proof.write_text(json.dumps(data), encoding="utf-8")
+    before = proof.read_bytes()
+    main = thin.result_view(h.ctx, root)
+    assert main["ok"] == (gate == "PASS")
+    assert main["changed_files"] == files
+    assert main["capture_files_count"] == 23 and main["changed_files_count"] == 29
+    assert main["changed_files_truncated"] and "changed_files_from" not in main
+    child = h.inject_turn(main["session"], "claude", "code", "COMPLETED")
+    h.store.update("turns", {"turn_id": child}, {
+        "gate": gate, "result_path": str(proof), "context_json": json.dumps({"joined_to": root})})
+    joined = thin.result_view(h.ctx, child)
+    assert joined["changed_files"] == files[:3] and joined["changed_files_from"] == root
+    assert main["review_hint"] and "review_hint" not in joined
+    assert joined["changed_files_count"] == 29 and joined["changed_files_truncated"]
+    assert joined["ok"] == main["ok"] and joined["denials_count"] == main["denials_count"]
+    expanded = thin.result_view(h.ctx, child, include_response=True)
+    assert "changed_files_from" not in expanded and expanded["changed_files"] == scratch[:20]
+    assert expanded["review_hint"] == main["review_hint"]
+    assert before == proof.read_bytes()
+    h.store.update("turns", {"turn_id": root}, {"result_path": None})
+    unmatched = thin.result_view(h.ctx, child)
+    assert unmatched["changed_files"] == files and "changed_files_from" not in unmatched
+    assert unmatched["review_hint"] == main["review_hint"]
+
+
+def test_capture_names_cannot_hide_failed_checks_or_violations(h):
+    filename = ".nexus-captures-x/blocked"
+    turn, _, _ = receipt_fixture(h, status="FAILED", gate="FAIL_POLICY",
+        post={"delta_checked": False, "changed": [filename], "violations": [filename],
+              "policy_violations": [filename]})
+    report = thin.result_view(h.ctx, turn)
+    assert not report["ok"] and report["changed_files"] == [filename]
+    assert report["violations"] == [filename] and filename in report["checks"]["policy_violations"]
+
+
+def test_denial_preview_preserves_tool_name_and_direct_evidence_locator(h):
+    denied = {"target": "task " * 300, "tool_name": "Bash"}
+    turn, _, proof = receipt_fixture(
+        h, gate="PASS_WITH_DENIALS", post={"delta_checked": True},
+        outcome={"denials": [{"reason": "x" * 900, "tool": "Read"}],
+                 "result": {"permission_denials": [denied]}})
+    report = thin.result_view(h.ctx, turn)
+    assert "Read" in report["denials"][0] and "Bash" in report["denials"][1]
+    assert report["denials_truncated"] and not report["ok"]
+    assert "outcome.denials" in report["next"] and "outcome.result.permission_denials" in report["next"]
+    assert json.loads(proof.read_text(encoding="utf-8"))["outcome"]["result"]["permission_denials"] == [denied]
+
+
 def test_shared_denial_is_reported_once_with_an_explicit_evidence_link(h):
     denied = [{"tool_name": "Read", "target": f"outside/image-{i}.png"} for i in range(6)]
     root, _, evidence = receipt_fixture(
@@ -1725,6 +1872,7 @@ def test_ui_review_covers_rapid_transitions_and_persisted_identity():
                      "corrupt records", "duplicate IDs", "invalid derived values"):
             assert term in guidance
     assert "revisions and confirmed targets before commit" in prompts.THIN_CLAUDE_SYSTEM
+    assert "review_hint" in verification and "report gaps" in verification
 
 
 def test_first_parallel_process_lookups_share_one_api(monkeypatch):

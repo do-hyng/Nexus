@@ -8,7 +8,7 @@
 - **런타임 의존성:** Python 표준 라이브러리만 사용(설치·일반 실행 사용자는 외부 패키지가 필요 없음)
 - **개발·테스트 전용 의존성:** [requirements-dev.txt](../requirements-dev.txt)에 선언된 `pytest`
   - 이유: 프로토콜 테스트는 `unittest.TestCase` 클래스이고 역할 라우팅·설치기·저장소 테스트는 `pytest` 함수/픽스처로 작성되어 있습니다. `python -m pytest tests`를 사용해야 두 종류의 테스트가 모두 수집됩니다. `unittest discover`만 단독 실행해 역할 테스트를 누락하지 마십시오.
-- **기타 도구:** Git, Windows PowerShell 5.1+(또는 PowerShell 7)
+- Git과 Windows PowerShell 5.1 또는 PowerShell 7을 사용합니다. 선택형 검사 도구의 테스트에는 Node.js 18 이상이 필요합니다.
 
 ## 2. 로컬 개발 환경 준비
 
@@ -28,7 +28,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\setup.ps1 -Apply -In
 아래 모든 검증은 오프라인으로 동작하며 공급자 CLI, GitHub API, 개인 자격증명에 접근하지 않습니다.
 
 ```cmd
-python -B -m compileall -q autodispatch scripts tests run.py
+python -B -m compileall -q autodispatch scripts skill/scripts tests run.py
 python -B run.py skill validate
 python -B scripts\sync_readme.py --check
 python -B scripts\check_repository.py
@@ -44,6 +44,23 @@ python -B -m pytest tests
 - `scripts/run_tests.py`는 `pytest`를 JUnit XML 출력과 함께 실행해 **테스트 0건**, **실패/오류**, **비예정 skip**이 있으면 실패(종료 코드 1)로 처리합니다.
 - 로컬 Windows 머신에 선택적 PowerShell 7(`pwsh`)이 없는 경우 등 허용된 환경 사유 skip만 예외로 허용되며, 그 외 임의 skip은 즉시 실패합니다.
 
+### 선택형 검증 도구
+
+Node.js 18 이상에서 [도구](../skill/scripts/probes.cjs)의 [오프라인 테스트](../tests/test_probes.cjs)를 실행할 수 있습니다. 실제 화면 검사는 프로젝트에 맞는 페이지와 예상 동작을 별도로 준비합니다.
+
+```cmd
+node --test tests/test_probes.cjs
+python skill/scripts/ranges.py --locate "checkKeys|checkRetry" skill/scripts/probes.cjs
+python skill/scripts/ranges.py --topic code,wait,receipts
+```
+
+- `checkKeys`에 `[['Enter', 'Escape', 'Enter']]`를 넘기면 중간 확인 없이 누른 뒤 화면 갱신을 기다립니다. 호출자가 제공한 함수에서 새 창의 버튼과 실제 동작을 대조합니다. 초점이 가려졌는지는 스크롤하기 전에 확인합니다.
+- `checkRetry`의 두 번째 인수가 `null`이면 한 탭에서 재시도합니다. 이때 마지막 인수 `matchesView(state, phase)`는 필수입니다. `settled`와 `reload`에서 저장 결과와 화면을 대조합니다. 다른 탭이 개입하는 경우는 별도로 검사합니다.
+- `checkRecords`에는 각 행이 차지하는 키 목록과 독립적인 검증 함수를 넘깁니다. 중복 키, 한 자원을 동시에 점유한 행, 잘못된 과거 계산값을 정상 사례와 비교합니다.
+- `--locate`는 대소문자를 구분하는 문자열과 행 번호를 찾고 본문은 출력하지 않습니다. 전체 길이가 확실하지 않으면 `파일:시작행-` 형식을 사용합니다. 파일 끝을 넘는 명시적 범위는 실패합니다.
+
+자체 검사의 세부 방법은 프로젝트에 맞춰 고릅니다. [인계 결과](ARCHITECTURE.md#인계-결과-읽기)와 실제 명령 종료 코드를 함께 확인합니다.
+
 ## 4. 확장 절차
 
 ### 기본 위임과 감사 모드의 구분
@@ -56,7 +73,8 @@ python -B -m pytest tests
 - Claude는 설계·초기 UI/코드/테스트와 이후 새 기능을 같은 대화에서 구현합니다. 활성 작업 중 추가 요청은 `delegate code --session <HANDLE> --message-file <ADDITION_FILE>`로 같은 워커 입력 대기열에 바로 전달합니다. 도구 호출 뒤 같은 공급자 턴에서 읽거나 현재 응답이 먼저 끝나면 다음 턴에서 이어 처리하며, 각 명령은 해당 입력의 결과까지 기다립니다. 큐 접수·입력 ACK와 처리 완료를 구분하고 모든 접수 요청의 결과 확인 전 Codex 리뷰를 시작하지 않습니다. Codex 리뷰·테스트 중 새 동작 요청이 오면 검토를 중단하고 충돌하는 자체 편집·검사를 안전하게 멈춘 뒤 같은 Claude에 즉시 전달합니다. 이미 고친 코드와 사용자 변경을 보존하고 반환 뒤 변경·영향 범위를 검토합니다. Codex는 기존 합의 동작의 오류만 수정하며 새 기능을 구현하지 않습니다. 상태 질문은 작업을 중단하지 않습니다. 취소·전면 변경과 불확실 결과 정산을 유지하고 자동 재전송하지 않습니다.
 - Claude와 Codex는 각자의 기본 검증 방식과 해당 프로젝트 지침을 사용합니다. Claude든 Codex든 오류를 고친 담당자가 필요한 테스트도 함께 보완합니다. Nexus 전용 검증 절차·체크리스트·고정 개수·필수 사용 경로·예제 실행을 두지 않습니다. 안정된 코드에서 검사를 병행할 수 있으나 자원 충돌과 단일 작성자 조건을 지키며 변경 전 결과를 변경 후 결과로 쓰지 않습니다.
 - 대기·진행 확인은 명령 안에서 처리하고, 중간 진행은 stderr와 로그에, 미리보기 없는 간결한 최종 JSON과 `result_text_path`·`evidence_path`는 stdout에 반환합니다. `--include-response`만 최대 4,000자 미리보기와 길이·잘림 정보를 포함합니다. 작업마다 반복 `wait/status/result` 호출이나 호스트의 중간 반환이 전혀 없다는 전제를 두지 않습니다.
-- `record --context-only`는 하나 이상의 `--context-file` 또는 `--from-git-diff`를 요구합니다. 기본값은 Codex 검토·오류 수정·최종 검증이 끝난 뒤 `--from-git-diff`와 검증 로그·대상 문서를 붙여 Neon을 1회 호출하고, Codex 확인 후 `nexus apply-record --turn <TURN> --apply`로 원본 해시·경로 정책·유일 매칭을 검증해 원자적으로 반영하는 흐름입니다(대형 독립 문서에만 선택적 병렬 초안 허용). 변경 중인 프로젝트를 읽는 기존 기록 모드와 구분하며, 첫 기록 턴 이후 모드를 바꾸지 않습니다. 파일 검증은 공급자 시작 전에 수행하고, Codex의 재작성된 인계 문서 대신 실제 요청·diff·로그·산출물을 전달합니다.
+- `record --context-only`는 요청마다 `--context-file` 또는 `--from-git-diff`로 새 근거를 받습니다. 일반적인 기록에는 `--from-git-diff --diff-summary`와 검증 로그, 대상 문서를 사용합니다. 첫 기록 이후 읽기 모드를 유지하고 [자료 선별 규칙](../skill/references/commands.md#evidence-options)을 확인합니다.
+- `nexus apply-record --turn <TURN>`으로 먼저 미리 봅니다. Codex가 확인한 제안에만 `--apply`를 붙입니다. 원본 해시·경로 정책·유일 매칭을 검사하며, 일부 문서만 저장된 경우 `details.applied_files`와 현재 파일을 대조합니다.
 - 최종 Neon 기록 중 새 코드 요청은 같은 Claude 세션으로 전달하며 기존 고정 근거를 보호합니다. Claude 추가 구현·자체 검증과 Codex 검토·수정 뒤 결과가 문서에 영향을 줄 때만 활성 기록 턴 종료 후 같은 Neon 세션·읽기 모드로 필요한 부분을 갱신합니다. Neon은 실제 명령·관찰 결과를 사용하며 확인하지 않은 사실은 미확인으로 남깁니다. Claude와 Codex가 실제 수행한 구현·수정·검증을 구분하고 문서는 Neon 작성으로 기록합니다. Codex가 문서와 최종 상태의 일치를 확인하며, 대상 문서의 기존 변경을 보존하고 오래된 제안을 최종본으로 적용하지 않습니다.
 - 기존 `tasks.py`의 감사 모드는 별도로 보존합니다. 두 모드의 명령 혼용 거부, 같은 폴더의 작성 충돌, 호출자 종료·불확실 결과의 자동 재전송 금지를 회귀 검증합니다.
 - 기본 동작 테스트에는 가짜 공급자 CLI를 사용합니다. 기존 미커밋 변경, Claude 초기 작성과 같은 워커·공급자 세션의 추가 구현, 중간 Codex 오류 수정 보존, 이후 Neon 기록과 고정 근거 보호, 호출자 종료·복구·불확실 결과 정산을 확인합니다. 출력 크기 제한·근거 선택·읽기 전용 경계·활성 턴 중 첨부 거부·읽기 모드 고정도 검증합니다. 호스트가 새 요청을 전달한 뒤 Codex가 리뷰를 중단하는 판단은 스킬 규칙이며 CLI 자체의 자동 메시지 주입 기능이 아닙니다. 라이브 공급자 테스트는 명시된 요청 범위에서만 실행합니다. [이전 흐름 비교](COMPARISON_FINAL_FLOW_2026-12-10.md)는 역사적 결과이며 현재 Claude 추가 구현 흐름의 성능으로 사용하지 않습니다.

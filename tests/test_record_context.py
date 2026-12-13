@@ -12,6 +12,94 @@ from autodispatch import record_context as rc
 from autodispatch.util import AutoDispatchError, sha256_bytes
 
 
+@pytest.mark.parametrize("ending", [b"\n", b"\r\n"])
+@pytest.mark.parametrize("tail", [b"", b"end"])
+def test_snapshot_read_ranges_are_contiguous_and_lossless(ending, tail):
+    data = (("행" * 80).encode() + ending) * 600 + b"x" * 40000 + ending + b"after" + ending + tail
+    rows = data.splitlines(keepends=True)
+    parts = rc._read_ranges(data)
+    assert 3 <= len(parts) <= 9
+    pos = 1
+    for part in parts:
+        first, last = map(int, part.split("-"))
+        assert first == pos <= last <= len(rows)
+        assert first == last or sum(map(len, rows[first - 1:last])) <= 32 * 1024
+        pos = last + 1
+    assert pos == len(rows) + 1
+    assert rc._read_ranges(b"") == rc._read_ranges(b"short\n") == []
+    assert rc._read_ranges(b"\n" * 32768) == []
+    assert rc._read_ranges(b"a\r" * 30000) == []
+    assert rc._read_ranges(b"a" * 88000) == []
+    assert len(rc._read_ranges(b"\n" * rc.MAX_FILE_BYTES)) <= 32
+
+
+def test_condensed_record_keeps_write_bases_and_the_original_manifest(tmp_path):
+    from autodispatch import prompts
+    from autodispatch.record_apply import _turn_manifest_hashes
+    a, b = tmp_path / "one.md", tmp_path / "two.md"
+    data = ("규칙\n" * 7100)
+    a.write_bytes(data.encode())
+    b.write_bytes(data.encode("utf-16"))
+    src = rc.load_sources([str(a), str(b)])
+    src.insert(0, dict(src[0], kind="git_diff", source_path="git-diff:source"))
+    ctx, task = context(tmp_path)
+    prefix = 'Report facts.\n{"schema":"nexus-record-context/1","files":[]}'
+    body = prefix + rc.stage_sources(ctx, task, src)
+    full = json.loads(body.splitlines()[-1])
+    msg = tmp_path / "msg"
+    msg.write_text(body, encoding="utf-8")
+    sent = prompts.thin_gemini_turn(task, body, True, context_only=True, cwd="reader")
+    tiny = json.loads(sent.splitlines()[-1])
+    assert prefix in sent and len(sent.splitlines()[-1]) < len(body.splitlines()[-1])
+    assert "source_path" not in tiny["files"][0] and tiny["files"][0]["kind"] == "git_diff"
+    assert "source_sha256" not in tiny["files"][1]
+    assert tiny["files"][2]["source_sha256"] == sha256_bytes(b.read_bytes())
+    assert full == json.loads(next(Path(task["shared_dir"]).rglob("manifest.json")).read_text(encoding="utf-8"))
+    for before, after in zip(full["files"], tiny["files"]):
+        assert before["path"] == after["path"] and before["sha256"] == after["sha256"]
+        assert len(after["ranges"]) == 2 and after["ranges"][-1].endswith("-7100")
+    assert len(_turn_manifest_hashes({"message_path": str(msg)})) == 2
+    assert all("source_sha256" in row for row in full["files"])
+    assert prompts._record_index(prefix) == prefix
+    assert prompts._record_index("raw request") == "raw request"
+    assert prompts._record_index(body + "late instruction") == body + "late instruction"
+    assert prompts._record_index('request\n{"files":[42],"schema":"nexus-record-context/1"}') == (
+        'request\n{"files":[42],"schema":"nexus-record-context/1"}')
+
+
+def test_snapshot_identity_in_one_git_call(tmp_path, monkeypatch):
+    git = rc.gitops.git
+    project = tmp_path / "한글 project !"
+    subdir = project / "src"
+    subdir.mkdir(parents=True)
+    with pytest.raises(AutoDispatchError) as exc:
+        rc.gitops.repo_identity(subdir)
+    assert exc.value.code == "GIT_FAILED"
+    git(["init"], project)
+    (project / "HEAD").write_text("example\n", encoding="utf-8")
+    calls = []
+
+    def count(args, *a, **kw):
+        calls.append(args[0])
+        return git(args, *a, **kw)
+
+    monkeypatch.setattr(rc.gitops, "git", count)
+    for state in ("unborn", "normal", "detached"):
+        if state == "normal":
+            git(["add", "--", "HEAD"], project)
+            git(["commit", "-m", "sample"], project, identity=True)
+        elif state == "detached":
+            git(["checkout", "--detach"], project)
+        expected = git(["rev-parse", "-q", "--verify", "HEAD"], project, check=False).strip() or None
+        calls.clear()
+        root, head = rc.gitops.repo_identity(subdir)
+        assert Path(root).samefile(project) and head == expected
+        assert calls == ["rev-parse"]
+        calls.clear()
+        rc.build_git_diff_source(subdir)
+        assert calls.count("rev-parse") == 1 and calls.count("status") == 1
+
+
 def context(tmp_path):
     root = tmp_path / "state" / "tasks" / "t-local"
     shared = root / "shared"
@@ -65,6 +153,85 @@ def context(tmp_path):
 def test_only_positive_material_requests_expand_the_record(text, keep):
     secondary = {"theme.css", "tests/app.test.js"}
     assert rc._record_omissions(["app.js", *secondary], text) == secondary - keep
+
+
+@pytest.mark.parametrize("line,keep", [
+    ("Test command is node --test tests/pay.test.js tests/unit.py.", set()),
+    ("테스트 명령은 node --test tests/pay.test.js tests/unit.py 입니다. 결과만 기록.", set()),
+    ("Include the literal command `node --test tests/pay.test.js` in the guide.", set()),
+    ("Run python -m pytest -k smoke tests/unit.py and note the exit code.", set()),
+    ("node --test --test-name-pattern=pay tests/pay.test.js", set()),
+    ("테스트 파일명과 명령만 기록해 줘. node --test tests/pay.test.js", set()),
+    ("테스트 파일 이름과 결과를 적어 줘. npx stylelint css/main.css", set()),
+    ("Show the command and tests/unit.py.", {"tests/unit.py"}),
+    ("Run npx jest tests/pay.test.js, then explain tests/pay.test.js.", {"tests/pay.test.js"}),
+    ("Use node --test tests/pay.test.js. Also show the CSS code.", {"css/main.css", "theme.css"}),
+    ("Include the full diff except tests/unit.py. Command: pytest tests/unit.py.",
+     {"tests/pay.test.js", "css/main.css", "theme.css"}),
+    ("Run tests with python -m pytest -q tests/unit.py; report counts only.", set()),
+    ("$ pytest tests/unit.py::test_item -q", set()),
+    (r"검사 명령: npx stylelint .\css\main.css", set()),
+    ("Build command is npx postcss css/main.css -o bundle.css.", set()),
+    ("Document `pnpm exec vitest run tests/pay.test.js` and `npx stylelint css/main.css`.", set()),
+    ('Command: toolcheck --input "css/main.css" tests/unit.py', set()),
+    ("```sh\nnode --test tests/pay.test.js\nnpx stylelint css/main.css\n```", set()),
+    ("Say how to run `node --test tests/pay.test.js` without sending test code.", set()),
+    ("Use node --test tests/pay.test.js. Do not include test code.", set()),
+    ("Include tests/pay.test.js. Run pytest tests/unit.py.", {"tests/pay.test.js"}),
+    ("node --test tests/pay.test.js and explain tests/unit.py.", {"tests/unit.py"}),
+    ("`node --test tests/pay.test.js` 실행 후 tests/unit.py만 첨부.", {"tests/unit.py"}),
+    ("Explain css/main.css after `npx stylelint css/main.css`.", {"css/main.css"}),
+    ("Run npx stylelint css/main.css, then include theme.css.", {"theme.css"}),
+    ("Explain test cases. Command: node --test tests/pay.test.js.", {"tests/pay.test.js", "tests/unit.py"}),
+    ("Explain CSS rules. Run npx stylelint css/main.css.", {"css/main.css", "theme.css"}),
+    ("Explain Python test coverage.", {"tests/pay.test.js", "tests/unit.py"}),
+    ("Show Python test code and CSS rules.", None),
+    ("Explain pytest test cases.", {"tests/pay.test.js", "tests/unit.py"}),
+    ("Run python -m pytest --maxfail 1 tests/unit.py.", set()),
+    ("node --test --test-concurrency 1 tests/pay.test.js", set()),
+    ("node --test --test-reporter spec tests/pay.test.js", set()),
+    ("Run pytest --maxfail 1 and include tests/unit.py.", {"tests/unit.py"}),
+    ("Document pytest --maxfail 1 tests/pay.test.js and describe Python test code.",
+     {"tests/pay.test.js", "tests/unit.py"}),
+    ("Show the full diff. Command: node --test tests/unit.py.", None),
+])
+def test_commands_are_not_body_requests_and_preserve_separate_instructions(line, keep):
+    paths = ["app.js", "tests/pay.test.js", "tests/unit.py", "css/main.css", "theme.css"]
+    assert rc._record_omissions(paths, line) == (set(paths[1:]) - keep if keep is not None else set())
+
+
+def test_command_paths_do_not_open_secondary_bodies_or_override_evidence_guards(tmp_path, monkeypatch):
+    rc.gitops.git(["init"], tmp_path)
+    for rel, body in {"app.js": "IMPLEMENTATION", "tests/a.test.js": "TEST_ONE", "theme.css": "STYLE_ONE"}.items():
+        file = tmp_path / rel
+        file.parent.mkdir(exist_ok=True)
+        file.write_text(body + "\n", encoding="utf-8")
+    log = tmp_path / "results.log"
+    log.write_text("node --test tests/a.test.js\n3 passed\n", encoding="utf-8")
+    sources = rc.load_sources([str(log)])
+    message = "Document the command: node --test tests/a.test.js. CSS check: npx stylelint theme.css."
+    opened = []
+    orig = rc._read_untracked_text
+
+    def observe(file, rel):
+        opened.append(rel)
+        return orig(file, rel)
+
+    def snapshot(evidence=sources, **kw):
+        opened.clear()
+        return rc.build_git_diff_source(tmp_path, record_request=message, attachments=evidence,
+                                        diff_summary=True, **kw)["data"].decode()
+
+    monkeypatch.setattr(rc, "_read_untracked_text", observe)
+    body = snapshot()
+    assert "IMPLEMENTATION" in body and "TEST_ONE" not in body and "STYLE_ONE" not in body
+    assert "tests/a.test.js" not in opened and "theme.css" not in opened
+    assert "tests/a.test.js" in body and "theme.css" in body
+    for explicit in (snapshot([]), snapshot(diff_paths=["app.js", "theme.css", "tests/a.test.js"])):
+        assert "TEST_ONE" in explicit and "STYLE_ONE" in explicit
+    assert "TEST_ONE" not in snapshot(diff_paths=["app.js", "tests/a.test.js"], diff_excludes=["tests/**"])
+    (tmp_path / "app.js").unlink()
+    assert "TEST_ONE" in snapshot() and "STYLE_ONE" in snapshot()
 
 
 def test_file_exception_does_not_flip_the_entire_material_group():

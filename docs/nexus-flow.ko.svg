@@ -95,7 +95,7 @@
   <g class="annotation"><rect x="523" y="805" width="56" height="28" fill="#F0F0F0"/><text class="edge" x="551" y="825">인계</text></g>
   <g id="result">
     <rect class="nexus" x="386" y="850" width="330" height="82" rx="0" stroke-width="1.6"/>
-    <text class="main" x="551" y="883">요청별 완료 상태 확인</text>
+    <text class="main" x="551" y="883">요청별 결과와 검토 안내 확인</text>
     <text class="code" x="551" y="911">thin.py · result_view</text>
   </g>
   <path id="uncertain" class="optional" d="M716 891 H750"/>
@@ -115,7 +115,7 @@
   <g id="verify">
     <rect class="codex" x="386" y="996" width="330" height="82" rx="0" stroke-width="1.6"/>
     <text class="main" x="551" y="1029">Codex · 독립 검증</text>
-    <text class="hint" x="551" y="1057">동시 저장 · 재시도 · 키보드 초점</text>
+    <text class="hint" x="551" y="1057">동시 저장 · 재시도 · 초점 · 재진입</text>
   </g>
   <path id="fault" class="route" d="M386 1037 H352"/>
   <g id="repair">

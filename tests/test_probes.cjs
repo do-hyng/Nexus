@@ -2,7 +2,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const {
-  checkWrites, checkRetry, failReadAfterWrite, blockReads, checkFocus, textIssues, withPreview,
+  checkWrites, checkRetry, checkKeys, checkRecords, failReadAfterWrite, blockReads, checkFocus, textIssues, widthIssues, withPreview,
 } = require('../skill/scripts/probes.cjs');
 
 function request(url, options = {}) {
@@ -417,4 +417,236 @@ test('measure multiline fragments, clipped ancestors and hidden labels without e
   assert.doesNotMatch(JSON.stringify(result), /private/);
   assert.throws(() => measure([]), /No visible text/);
   assert.throws(() => measure([nodes[5], nodes[6]]), /No visible text/);
+});
+
+test('a single missed confirmation differs from a persistent failure after a successful write', async () => {
+  for (const nth of [1, 'all']) {
+    const page = fakePage(), s = page.localStorage;
+    const original = s.getItem;
+    s.setItem('item', 'old');
+    await failReadAfterWrite(page, 'item', nth, async () => {
+      assert.equal(s.getItem('item'), 'old');
+      assert.throws(() => s.setItem('item', 'denied'));
+      assert.equal(s.getItem('item'), 'old');
+      s.setItem('item', 'new');
+      assert.throws(() => s.getItem('item'), { name: 'SecurityError' });
+      assert.equal(s.getItem('other'), null);
+      if (nth === 1) assert.equal(s.getItem('item'), 'new');
+      else assert.throws(() => s.getItem('item'), { name: 'SecurityError' });
+    });
+    assert.equal(s.getItem, original);
+    assert.equal(s.getItem('item'), 'new');
+  }
+});
+
+test('settled feedback must match the saved value before reload can clear it', async () => {
+  for (const message of ['saved', 'unknown', 'conflict']) {
+    const page = fakePage(), s = page.localStorage;
+    const read = () => s.getItem('row');
+    let feedback, writes = 0;
+    const submit = () => failReadAfterWrite(page, 'row', 1, () => {
+      writes++;
+      s.setItem('row', 'updated');
+      assert.throws(read, { name: 'SecurityError' });
+      feedback = 'unknown';
+      queueMicrotask(() => { feedback = message; });
+    });
+    const result = checkWrites(read, [submit], () => 'updated', () => {
+      feedback = '';
+      return read();
+    }, (saved, phase) => saved === 'updated' && (phase === 'reload' || feedback !== 'conflict'));
+    if (message === 'conflict') await assert.rejects(result, /settled view/);
+    else assert.equal(await result, 'updated');
+    assert.equal(writes, 1);
+    assert.equal(read(), 'updated');
+  }
+});
+
+test('an invalid view check fails before writing and an empty verdict never passes', async () => {
+  let writes = 0;
+  const run = view => checkWrites(() => 1, [() => writes++], () => 1, undefined, view);
+  await assert.rejects(run(3), TypeError);
+  assert.equal(writes, 0);
+  await assert.rejects(run(() => {}), /settled view/);
+  assert.equal(writes, 1);
+});
+
+test('hidden or duplicate items cannot reappear after a successful delete or a stale retry', async () => {
+  for (const defect of ['none', 'wrong id', 'duplicate id', 'invalid total', 'late']) {
+    let rows = [{ id: 4, count: 2, sum: 6 }, { id: 5, count: 1, sum: 3 }];
+    let view;
+    const read = () => rows;
+    const remove = () => { rows = rows.slice(1); view = structuredClone(rows); };
+    const reload = () => {
+      if (defect === 'wrong id') view[0].id = 4;
+      if (defect === 'duplicate id') view.push({ ...view[0] });
+      if (defect === 'invalid total') view[0].sum++;
+      return rows;
+    };
+    const matches = (saved, phase) => {
+      const ok = view.length === saved.length && view[0].id === saved[0].id && view[0].sum === saved[0].count * 3;
+      if (defect === 'late' && phase === 'reload') rows.push({ id: 4 });
+      return ok;
+    };
+    for (const mode of ['delete', 'retry']) {
+      rows = [{ id: 4, count: 2, sum: 6 }, { id: 5, count: 1, sum: 3 }];
+      const probe = mode === 'delete'
+        ? checkWrites(read, [remove], before => before.slice(1), reload, matches)
+        : checkRetry(read, remove, () => {}, reload, matches);
+      if (defect === 'none') assert.deepEqual(await probe, [{ id: 5, count: 1, sum: 3 }]);
+      else await assert.rejects(probe, defect === 'late' ? /changed during reload/ : /reload view/);
+    }
+  }
+});
+
+test('a view probe cannot change the expected state or hide a write while settling', async () => {
+  const rows = [1];
+  await assert.rejects(checkWrites(() => rows, [() => {}], () => [1], undefined, saved => {
+    saved.push(2);
+    rows.push(2);
+    return true;
+  }), /changed/);
+  let attempts = 0;
+  await assert.rejects(checkRetry(() => [1], () => attempts++, () => {}, () => [1], 7), TypeError);
+  assert.equal(attempts, 0);
+});
+
+test('a thin viewport or ancestor clip matters even when all nine focus samples hit', async () => {
+  const vm = require('node:vm');
+  let top = 90, crop = 0;
+  const document = { documentElement: { clientWidth: 200, clientHeight: 128 } };
+  const button = {
+    getRootNode: () => document, getAttribute: () => null, contains: el => el === button,
+    getBoundingClientRect: () => ({ left: 10, top, width: 80, height: 40 }),
+  };
+  document.activeElement = button;
+  document.elementFromPoint = () => button;
+  const probe = vm.runInNewContext('(' + checkFocus.toString() + ')', {
+    document, getComputedStyle: () => ({ visibility: 'visible' }), setTimeout, clearTimeout,
+    IntersectionObserver: class {
+      get trackVisibility() { return true; }
+      constructor(callback) { this.callback = callback; }
+      observe() { queueMicrotask(() => this.callback([{ isVisible: true,
+        boundingClientRect: { width: 80, height: 40 }, intersectionRect: { width: 80, height: 40 - crop } }])); }
+      disconnect() {}
+    },
+  });
+  const cut = await probe();
+  assert.equal(cut.hits, 9);
+  assert.equal(cut.needsReview, true);
+  assert.equal(cut.clipped, true);
+  top = 88;
+  assert.equal((await probe()).needsReview, false);
+  crop = 0.4;
+  assert.equal((await probe()).needsReview, false);
+  crop = 1.5;
+  assert.equal((await probe()).clipped, true);
+});
+
+test('width checks catch non-text art and either edge without reporting hidden elements', () => {
+  const vm = require('node:vm');
+  const measure = vm.runInNewContext('(' + widthIssues.toString() + ')', {
+    document: { documentElement: { clientWidth: 320 } },
+    getComputedStyle: el => ({ visibility: 'visible', ...el.css }),
+  });
+  const box = (left, right, css = {}) => ({
+    css, getBoundingClientRect: () => ({ left, right, width: right - left, height: 50 }),
+  });
+  const boxes = [box(32, 336), box(0, 320.2), box(-2, 110), box(0, 340, { visibility: 'hidden' }),
+    box(0, 340, { opacity: '0' }), box(22, 22)];
+  assert.deepEqual(Array.from(measure(boxes), v => [v.index, v.overflow]), [[0, 16], [2, 2]]);
+  assert.throws(() => measure(boxes.slice(3)), /No visible/);
+});
+
+test('keyboard steps measure before the next key and keep fast re-entry uninterrupted', async () => {
+  const trace = [], captures = [];
+  const page = {
+    keyboard: { async press(key) { trace.push(key); } },
+    async evaluate(fn) {
+      if (fn !== checkFocus) { trace.push('paint'); return; }
+      trace.push('inspect');
+      return { hits: 9, total: 9, visible: true, clipped: false, needsReview: false };
+    },
+  };
+  const notes = await checkKeys(page, ['Tab', 'ArrowDown', ['Enter', 'Escape', 'Enter']], (index, focus) => {
+    captures.push([index, focus.hits]); return true;
+  });
+  assert.deepEqual(trace, ['Tab', 'inspect', 'ArrowDown', 'inspect', 'Enter', 'Escape', 'Enter', 'paint', 'inspect']);
+  assert.deepEqual(captures, [[0, 9], [1, 9], [2, 9]]);
+  assert.deepEqual(notes, []);
+  trace.length = 0;
+  for (const bad of [[], ['Tab', []], ['Tab', undefined], [['Tab', 1]], [''], Array(2)]) {
+    await assert.rejects(checkKeys(page, bad, () => true), TypeError);
+  }
+  await assert.rejects(checkKeys(page, ['a']), TypeError);
+  assert.deepEqual(trace, []);
+});
+
+test('a covered control or wrong effect stops the sequence before the next action', async () => {
+  const keys = [];
+  const page = {
+    keyboard: { async press(key) { keys.push(key); } },
+    async evaluate() { return { hits: 0, total: 9, visible: false, needsReview: true }; },
+  };
+  await assert.rejects(checkKeys(page, ['ArrowRight', 'Space'], () => true), /covered.*1/i);
+  assert.deepEqual(keys, ['ArrowRight']);
+  for (const visible of [false, null, true]) {
+    page.evaluate = async () => ({ hits: 0, visible, pointerTransparent: true, clipped: false, needsReview: true });
+    if (visible === true) {
+      const notes = await checkKeys(page, ['Tab'], () => true);
+      assert.equal(notes.length, 1);
+      await assert.rejects(checkKeys(page, ['Tab'], () => false), /key effect/);
+    } else {
+      await assert.rejects(checkKeys(page, ['Tab'], () => true), /covered/);
+    }
+  }
+  page.evaluate = async () => ({ hits: 0, visible: true, pointerTransparent: true, clipped: true, needsReview: true });
+  await assert.rejects(checkKeys(page, ['Tab'], () => true), /covered/);
+  page.evaluate = async () => ({ hits: 6, total: 9, visible: null, needsReview: true });
+  const flags = await checkKeys(page, ['Tab'], async () => true);
+  assert.equal(flags.length, 1);
+  assert.equal(flags[0].index, 0);
+  assert.equal(flags[0].hits, 6);
+  for (const verdict of [undefined, false, {}, 1]) {
+    await assert.rejects(checkKeys(page, [['Enter', 'Escape', 'Enter']], () => verdict), /step 1/);
+  }
+});
+
+test('retry in one tab checks who acted as well as the saved outcome', async () => {
+  const read = () => ({ revision: 7, records: [] });
+  const phases = [];
+  let tries = 0;
+  const retry = () => { tries++; };
+  const check = (state, phase) => { phases.push(phase); return state.revision === 7; };
+  await assert.rejects(checkRetry(read, null, retry, read), TypeError);
+  await assert.rejects(checkRetry(read, undefined, retry, read, check), TypeError);
+  assert.equal(tries, 0);
+  await assert.rejects(checkRetry(read, null, retry, read, () => false), /settled/);
+  assert.deepEqual(await checkRetry(read, null, retry, read, check), read());
+  assert.deepEqual(phases, ['settled', 'reload']);
+  assert.equal(tries, 2);
+  let value = 0;
+  await assert.rejects(checkRetry(() => value, null, () => ++value, read, check), /Persisted state/);
+});
+
+test('record checks enforce independent history rules and uniqueness across related keys', () => {
+  const keys = row => ['id/' + row.id, ...row.tags.map(tag => 'tag/' + tag)];
+  const valid = row => row.history.every(point => point.amount === point.units * 2);
+  const first = { id: 'X', tags: [2, 3], history: [{ units: 1, amount: 2 }, { units: 4, amount: 8 }] };
+  const second = { ...first, id: 'Y', tags: [1] };
+  assert.equal(checkRecords([first, second], keys, valid), 2);
+  assert.equal(checkRecords([], keys, valid), 0);
+  assert.throws(() => checkRecords([first, { ...second, tags: [3] }], keys, valid), /Duplicate/);
+  assert.throws(() => checkRecords([first, { ...second, id: 'X' }], keys, valid), /Duplicate/);
+  assert.throws(() => checkRecords([{ ...first, tags: [1, 1] }], keys, valid), /Duplicate/);
+  const stale = structuredClone(first);
+  stale.history[0].amount++;
+  assert.throws(() => checkRecords([stale], keys, valid), /Invalid record/);
+  for (const bad of [null, true, {}, [], [''], [undefined], [NaN], Array(1), [' ']]) {
+    assert.throws(() => checkRecords([first], () => bad, valid), TypeError);
+  }
+  for (const verdict of [null, false, undefined, 1, Promise.resolve(true)]) {
+    assert.throws(() => checkRecords([first], keys, () => verdict), /Invalid record/);
+  }
+  assert.throws(() => checkRecords(null, keys, valid), TypeError);
 });

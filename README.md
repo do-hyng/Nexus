@@ -4,7 +4,7 @@
 
 **Codex orchestrates development in one terminal.** Claude Code implements and tests changes. Antigravity (Gemini Neon) researches questions and drafts documentation.
 
-[Quick start](#quick-start) · [Architecture](#architecture) · [Concurrency](#concurrency) · [Commands](#commands) · [Recovery](#recovery)
+[Quick start](#quick-start) · [Architecture](#architecture) · [Concurrency](#concurrency) · [Commands](#commands) · [Recovery](#recovery) · [Verification](#verification) · [Changelog](CHANGELOG.md)
 
 ## Quick start
 
@@ -62,11 +62,11 @@ The launcher supports spaces, Korean characters and `!`. If a detached process c
 
 ### Request flow
 
-Claude builds and tests while Neon can research independent questions in parallel. Codex gathers any findings the design needs **before** implementation. Dotted arrows show conditional routes.
+Claude implements and tests the change. Neon can research independent questions in parallel. When a design depends on those findings, Codex gets them first. Dotted arrows show optional routes.
 
 ![Codex routes the request. Claude implements and Neon researches in parallel. Codex checks both results, fixes defects and reviews any documentation.](docs/nexus-flow.svg)
 
-[Open the full diagram](docs/nexus-flow.svg) · [Function calls](docs/ARCHITECTURE.md#delegate-code)
+[Open the full diagram](docs/nexus-flow.svg) · [Function calls](docs/ARCHITECTURE.md#delegate-code) · [Handoff fields](docs/ARCHITECTURE.md#인계-결과-읽기)
 
 For docs alone, Codex goes straight to `delegate record`. Nexus selects a record snapshot only when a draft is needed. Codex publishes only on request.
 
@@ -78,7 +78,7 @@ For docs alone, Codex goes straight to `delegate record`. Nexus selects a record
 | 2 · Session | [thin.py](autodispatch/thin.py) · [preflight.py](autodispatch/preflight.py) | `delegate` checks the provider and opens or resumes a session. `submit` checks for conflicting writers. |
 | 3 · Dispatch | [controller.py](autodispatch/controller.py) · [store.py](autodispatch/store.py) · [gitops.py](autodispatch/gitops.py) | `cmd_turn` checks capacity. Nexus records the workspace baseline before a new code turn. |
 | 4 · Run | [worker.py](autodispatch/worker.py) · [procutil.py](autodispatch/procutil.py) · [usage.py](autodispatch/usage.py) · [Claude](autodispatch/adapters/claude.py) · [Neon](autodispatch/adapters/agy.py) | The worker sends input to the provider. Nexus checks the actual model, permissions and outcome. |
-| 5 · Review | [Instructions](autodispatch/prompts.py) · [Handoff](autodispatch/thin.py) | `result_view` returns evidence. Codex compares changes with the baseline, tests fixes and decides when to finish. |
+| 5 · Review | [Instructions](autodispatch/prompts.py) · [Handoff](autodispatch/thin.py) | `result_view` reports changes and any review hints. Codex checks the actual behavior, fixes defects and retests affected paths. |
 | 6 · Record | [record_context.py](autodispatch/record_context.py) · [record_apply.py](autodispatch/record_apply.py) | `build_git_diff_source` selects evidence. `apply_record` validates the reviewed proposal before writing. |
 
 <details>
@@ -86,16 +86,20 @@ For docs alone, Codex goes straight to `delegate record`. Nexus selects a record
 
 A busy provider queues work. A competing writer in the same workspace is blocked. Use `--session` for additions. Check each handle before handoff. [Resolve uncertain outcomes](skill/references/recovery.md) without resending automatically.
 
-Each role chooses its checks. Read relevant ranges and reuse valid evidence. For new features, pause conflicting edits, preserve fixes and resume the same Claude session.
+Claude edits one file at a time and runs short checks separately. If a command fails, it can inspect partial writes and reuse scripts. Codex reviews independently. Both choose checks suited to the project.
 
-[Range reading](skill/scripts/ranges.py) merges overlaps. Use `FILE:START-` through the last line or `--topic record` for a single command section. [Optional Node.js probes](skill/scripts/probes.cjs) run only in tests you choose.
+[Range lookup](skill/scripts/ranges.py) accepts `--locate "term|other" FILE` for matching line numbers without file contents. Use `FILE:START-` to read through the last line. In an installed copy, `--topic launcher,code,wait` locates the launcher and reads two topics. [Node.js probes](skill/scripts/probes.cjs) are optional.
+
+A compact handoff groups captures. Follow `changed_files_from` for a shared result. The [saved evidence](docs/ARCHITECTURE.md#인계-결과-읽기) lists up to 200 paths. Check Git for the current workspace and compare it with the starting state.
 
 | When relevant | Vary | Observe |
 | --- | --- | --- |
-| Layout | Narrow widths, larger text and longer content together | Clipping and overlap inside components, reachable controls |
-| Interaction | Reopen quickly or navigate by keyboard | For `checkFocus.needsReview`, inspect the screen before scrolling and verify the key effect. |
-| Concurrent writes | Submit prepared actions from two tabs together | Compare IDs, counts and values after reload. Require both changes or a clear conflict. |
-| Recovery | Lose a save confirmation, edit or delete elsewhere, then retry | Preserve newer changes. Compare exports with the original, including when reads fail. |
+| Layout | Combine narrow or short screens, enlarged text and long values | Check labels with `textIssues` and art or controls with `widthIssues`. Exclude intentional scroll regions. |
+| Interaction | Use `checkKeys` for Tab and arrows. Nest keys such as `[['Enter', 'Escape', 'Enter']]` for a rapid reopen. | Before scrolling, check focus and the effect of each step. After the burst check the new dialog’s actions and focus. Inspect returned flags. |
+| Concurrent writes | Submit from two tabs. Try edits or deletion with duplicate IDs. | Require both effects or explicit conflict. Compare identity, count and computed values after reload. |
+| Recovery | Use `failReadAfterWrite` with `1` for one missed read or `'all'` for sustained loss after saving. | Check settled feedback before reloading. Preserve intervening changes on retry and check exports when reads fail. |
+| View consistency | Pass `matchesView(state, phase)` last to `checkWrites` or `checkRetry` when checking feedback. | Return `true` only for matching `settled` and `reload` views. For a single-client retry pass `null` second and always supply the view check. |
+| History | Give `checkRecords` unique keys per row and an independent validator. | Detect duplicate IDs, conflicting claims and stale historical values. |
 | Static preview | Give `withPreview` selected file contents | It verifies the index on a loopback port and closes the listener when the test settles. |
 
 </details>
@@ -108,22 +112,23 @@ Each role chooses its checks. Read relevant ranges and reuse valid evidence. For
 For a verified code change, use `delegate record` with `--context-only --from-git-diff --diff-summary`. Attach a UTF-8 result log with `--context-file` after active turns settle. This filter controls the record snapshot. Claude and Codex can still inspect files needed for the task.
 
 - `--diff-path` narrows the set and `--diff-exclude` removes paths. With `--diff-summary`, a broad glob keeps automatic selection. An exact included file keeps its body. Without filters, selection is automatic.
-- A result log can show a failure. It controls selection, never approval. CSS-only changes keep their evidence. Automatic summaries skip untracked caches and limit Git line counts to retained paths. A note about who ran tests does not request test code. See [filters and overrides](skill/references/commands.md).
+- With an implementation change and a result log, a summary can omit secondary CSS and test bodies. Passing and failing logs both count. A reviewer’s name or a test command alone does not request source. CSS-only changes keep their evidence. [Selection rules](skill/references/commands.md#evidence-options)
+- Large snapshots suggest disjoint line ranges. Resume at the first unread line after a cutoff. Original evidence and hashes stay intact.
 
 **How a proposal becomes a document**
 
-Use `--structured` for file proposals. Each `--context-only` request needs evidence, including follow-ups. Never apply denied or empty output. Check `record_warning`, figures and commands against actual output. Preview without `--apply`. After a partial write, inspect `details.applied_files`.
+For file proposals, use `--structured`. Give each `--context-only` request fresh evidence. Check `record_warning`, examples and commands. Preview with `nexus apply-record --turn <TURN>`. Add `--apply` only after review. Inspect `details.applied_files` if a write stops partway. Never apply empty or denied output.
 
 </details>
 
 <details>
 <summary>Follow-ups, delivery timing and model checks</summary>
 
-Send the original file with `--message-file` to preserve line endings. Pipe chat as UTF-8 with `--message-file -`. Keep host instructions separate. Claude can accept input before the current tool finishes.
+Send the original file with `--message-file` to preserve line endings. For chat, pipe UTF-8 with `--message-file -` in PowerShell 7. Keep host instructions separate.
 
 For joined requests, `delivery_ms` separates `submit_to_send` from `send_to_start`. A missing start is `null`. An acknowledgement confirms receipt only. The same `accounting_turn_id` identifies shared work.
 
-When captured, `delegate` and `apply-record` return compact JSON with the same fields and exit codes. The terminal keeps indentation.
+When output is captured, `delegate` and `apply-record` use compact JSON. A terminal shows indented JSON. Use `--include-response` on `delegate` for a preview of up to 4,000 characters.
 
 Opus is required for code, final answers, `Agent` and `WebFetch`. Claude Code chooses the `WebSearch` helper. Nexus checks the call ID, completion and usage before accepting a different search model. A mismatch stops the turn with `FAIL_MODEL`. Automatic fallback is disabled.
 
@@ -212,8 +217,10 @@ The skill lives in `%USERPROFILE%\.agents\skills\nexus`. The quick start places 
 
 | Signal | Action |
 | --- | --- |
-| `PASS_WITH_DENIALS` | Exit code 1. Check `evidence_path` and any `denials_from` reference. Use `--include-response` for a bounded preview. |
-| `verification_warning` or `record_warning` | Check the original exit code, or remove local paths and session IDs before publishing a document. |
+| `PASS_WITH_DENIALS` | Exit code 1. Inspect the fields named by `next` in `evidence_path`, follow `denials_from` and verify affected work. |
+| `review_hint` | If a dialog opens and handles close events in the same source file, try rapid reopening. Check buttons and focus after events settle. Report gaps. [Scope and limits](docs/TROUBLESHOOTING.md#검토-신호) |
+| `verification_warning` | Check the full log and exit code for a possible early PowerShell cutoff. |
+| `record_warning` | Check the draft for local paths and session identifiers before applying it. |
 | `OUTCOME_UNKNOWN` or `FAIL_MODEL` | Preserve partial changes and inspect the evidence. [Resolve unknown outcomes manually](skill/references/recovery.md). Never resend automatically. |
 
 Workspace checks cannot lock external editors or provide an OS sandbox. Cache hits and subscription savings vary. [Installation and use are allowed](LICENSE.md). Redistribution requires prior permission.
@@ -232,13 +239,13 @@ python -B scripts\check_repository.py
 python -B scripts\run_tests.py
 ```
 
-Check the optional browser helpers separately with `node --test tests/test_probes.cjs` on Node.js 18 or later.
+Run `node --test tests/test_probes.cjs` on Node.js 18+ to check the optional helpers. [Development guide](docs/DEVELOPMENT.md#선택형-검증-도구) · [Test cases](tests/test_probes.cjs)
 
 The test suite runs offline. `preflight` checks metadata without model calls. Earlier Windows smoke tests covered search, page reading, follow-up code and parallel research. The full live Claude A/B/C benchmark remains unmeasured.
 
-**Separate web evaluator.** On a machine with at least 20 logical processors, ten apps took 155.39 s before the update and 155.37 s after it at three apps in parallel. Five at a time took 79.27 s and 79.31 s, about 49% less time. Nexus provider limits stayed the same.
+**Measurement scope.** A shorter handoff can reduce repeated reads. Compare complete runs on the same task before drawing conclusions about elapsed time or subscription usage.
 
-**Original design and comparison reports**
+**Historical comparisons** · The December 9 report covers the audited workflow in PR #4. Later reports describe the versions tested on those dates.
 
 [Design v2](inputs/design-v2.md) · [Audited workflow](docs/COMPARISON_2026-12-09.md) · [Earlier workflow](docs/COMPARISON_FINAL_FLOW_2026-12-10.md) · [Follow-up requests](docs/COMPARISON_CODEX_ADDITIONS_2026-12-10.md) · [15 experiments](docs/BENCHMARK_REVIEW_2026-12-10.md) · [Frozen benchmark](benchmarks/inventory-reservation/README.md)
 

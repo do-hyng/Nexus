@@ -20,7 +20,7 @@ import time
 from pathlib import Path
 
 from . import gitops, preflight
-from .policy import check_paths, normcase_collisions, protected_ignored
+from .policy import check_paths, is_test_source, normcase_collisions, protected_ignored
 from .procutil import process_identity, same_process_alive
 from .store import TERMINAL_TURN
 from .tasks import (CODE_WRITER_ROLES, KIND_STATES, ROLES, Ctx, activate, is_thin, project_id_for, queue_command,
@@ -81,11 +81,50 @@ def capture_baseline(root: str, deny: list[str]) -> dict:
     }
 
 
-def turn_delta(root: str, baseline: dict, deny: list[str]) -> dict:
+# A review cue, not a JavaScript parser or proof of a defect. Skip ordinary
+# comments and string literals. Pair only direct calls on the same receiver.
+_DIALOG_EVENTS = re.compile(
+    rb"""//[^\n]*|/\*.*?(?:\*/|\Z)|<!--.*?(?:-->|\Z)"""
+    rb"""|"[^"\\\n]*(?:\\.[^"\\\n]*)*"?|'[^'\\\n]*(?:\\.[^'\\\n]*)*'?"""
+    rb"""|`[^`\\]*(?:\\.[^`\\]*)*`?"""
+    rb"""|(?<![\w$.])(?P<target>[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*){0,5})\s*\??\.\s*"""
+    rb"""(?:(?P<open>showModal\s*\()|onclose\s*=(?!=|>)\s*(?!null\b|undefined\b|\s)"""
+    rb"""|addEventListener\s*\(\s*['"]close['"]\s*,)""", re.S,
+)
+
+
+def _dialog_reentry(rel: str, data: bytes) -> bool:
+    name = rel.casefold()
+    if (not name.endswith((".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".html", ".htm", ".vue", ".svelte"))
+            or name.endswith((".min.js", ".d.ts")) or len(data) > 1024 * 1024):
+        return False
+    path = Path(name)
+    if (is_test_source(path) or set(path.parts) & {"node_modules", "vendor", "dist", "coverage"}
+            or name.startswith(".nexus-captures-") or b"showModal" not in data
+            or b"close" not in data or b"\0" in data):
+        return False
+    opened, closed = set(), set()
+    for event in _DIALOG_EVENTS.finditer(data):
+        target = event["target"]
+        if target:
+            (opened if event["open"] else closed).add(target)
+            if target in opened and target in closed:
+                return True
+    return False
+
+
+def turn_delta(root: str, baseline: dict, deny: list[str], *, review: bool = False) -> dict:
     """Paths this turn changed relative to its baseline (pre-existing dirt is not attributed)."""
     base = baseline.get("dirty") or {}
     now_changed = set(gitops.changed_paths(root))
-    cur = gitops.blob_hashes(root, sorted(now_changed | set(base)))
+    dialog = False
+
+    def observe(path: str, digest: str, data: bytes) -> None:
+        nonlocal dialog
+        if not dialog and path in now_changed and digest != base.get(path):
+            dialog = _dialog_reentry(path, data)
+
+    cur = gitops.blob_hashes(root, sorted(now_changed | set(base)), observe=observe if review else None)
     changed = sorted(p for p, digest in cur.items()
                      if p not in base or p not in now_changed or digest != base[p])
     staged_changed: list[str] = []
@@ -101,13 +140,14 @@ def turn_delta(root: str, baseline: dict, deny: list[str]) -> dict:
     pcur = gitops.blob_hashes(root, sorted(prot_now | set(pbase)))
     protected = [{"path": p, "reason": "DENIED_IGNORED_PATH"} for p, digest in sorted(pcur.items())
                  if p not in pbase or digest != pbase[p]]
-    return {"changed": changed, "staged_changed": staged_changed, "protected": protected, "head": _head(root)}
+    return {"changed": changed, "staged_changed": staged_changed, "protected": protected,
+            "head": _head(root), "dialog_reentry": dialog}
 
 
-def check_turn_delta(ctx: Ctx, t: dict, baseline: dict | None, role: str) -> dict:
+def check_turn_delta(ctx: Ctx, t: dict, baseline: dict | None, role: str, *, review: bool = False) -> dict:
     root = t["worktree"]
     pol = writer_policy(ctx.cfg, role)
-    d = turn_delta(root, baseline or {}, pol["deny"])
+    d = turn_delta(root, baseline or {}, pol["deny"], review=review)
     all_changed = sorted(set(d["changed"]) | set(d["staged_changed"]))
     rep = check_paths(root, all_changed, pol["allow"], pol["deny"])
     violations = list(rep["violations"]) + d["protected"]
@@ -123,7 +163,7 @@ def check_turn_delta(ctx: Ctx, t: dict, baseline: dict | None, role: str) -> dic
     return {"ok": not violations and not shared and not collisions, "changed": all_changed,
             "staged_changed": d["staged_changed"],
             "violations": violations, "shared_dir_changes": shared, "review_checkout_changes": [],
-            "case_collisions": collisions}
+            "case_collisions": collisions, "dialog_reentry": d["dialog_reentry"]}
 
 
 # ------------------------------------------------------------ session + turns
@@ -395,14 +435,14 @@ def _elapsed_ms(start, end) -> int | None:
     return None
 
 
-def _shared_denial_owner(ctx: Ctx, turn: dict, result: dict, joined: str | None) -> str | None:
+def _shared_result_owner(ctx: Ctx, turn: dict, result: dict, joined: str | None) -> str | None:
     """Reference only the same completed result, never a planned or abandoned join."""
     if not joined or joined == turn["turn_id"] or joined != result.get("turn_id"):
         return None
     owner = ctx.store.q1(
         "SELECT result_path FROM turns WHERE turn_id=? AND task_id=? AND role='claude' "
-        "AND kind='code' AND status='COMPLETED' AND gate='PASS_WITH_DENIALS'",
-        (joined, turn["task_id"]))
+        "AND kind='code' AND status='COMPLETED' AND gate=?",
+        (joined, turn["task_id"], turn["gate"]))
     if owner and owner["result_path"] and owner["result_path"] == turn["result_path"]:
         return joined
     return None
@@ -473,15 +513,22 @@ def result_view(ctx: Ctx, turn_id: str, *, include_response: bool = False) -> di
     for source, value in (("tool", outcome.get("denials")),
                           ("permission", (outcome.get("result") or {}).get("permission_denials"))):
         items = value if isinstance(value, list) else [value] if value else []
-        denied.extend({"source": source, "detail": item} for item in items)
+        for item in items:
+            # Put the tool before a potentially long target in the clipped preview.
+            if isinstance(item, dict):
+                item = {k: item[k] for k in ("tool_name", "tool") if k in item} | item
+            denied.append(json.dumps({"source": source, "detail": item}, ensure_ascii=False,
+                                     separators=(",", ":")))
     error = turn["error"]
     context = turn_context(turn)
     denied_only = (code and turn["status"] == "COMPLETED" and turn["gate"] == "PASS_WITH_DENIALS"
                    and bool(denied) and not error and not errors and not post.get("violations")
                    and post.get("delta_checked") is True)
     owner = None
-    if denied_only and not include_response:
-        owner = _shared_denial_owner(ctx, turn, res, context.get("joined_to"))
+    compact = (code and (ok or denied_only) and not include_response
+               and not error and not post.get("violations"))
+    if compact:
+        owner = _shared_result_owner(ctx, turn, res, context.get("joined_to"))
     denials, denial_count, denials_truncated = bounded_items(denied, 0 if owner else 5, 240)
     out = {
         "ok": ok, "session": t["task_id"], "turn_id": turn_id, "role": turn["role"], "status": turn["status"],
@@ -499,7 +546,7 @@ def result_view(ctx: Ctx, turn_id: str, *, include_response: bool = False) -> di
                    response_chars=len(text) if text is not None else 0,
                    response_truncated=text is not None and len(text) > RESPONSE_CHARS)
     if code:
-        if owner:
+        if owner and denied_only:
             out["denials_from"] = owner
         pending = ctx.store.q("SELECT turn_id FROM turns WHERE task_id=? AND role='claude' "
                               "AND kind='code' AND status IN ('QUEUED','SENT') ORDER BY submitted_at",
@@ -513,15 +560,35 @@ def result_view(ctx: Ctx, turn_id: str, *, include_response: bool = False) -> di
                 "submit_to_send": _elapsed_ms(turn["submitted_at"], turn["sent_at"]),
                 "send_to_start": _elapsed_ms(turn["sent_at"], context.get("provider_started_at")),
             }
-        changed, changed_count, changed_truncated = bounded_items(post.get("changed") or [], 20, 240)
+        # Keep scratch paths in evidence and expanded receipts. Never group a failed check.
+        paths = post.get("changed") or []
+        captures = 0
+        if compact and isinstance(paths, list):
+            visible = [p for p in paths if not (isinstance(p, str) and
+                       re.match(r"^\.nexus-captures-[A-Za-z0-9_-]+[/\\]", p))]
+            captures = len(paths) - len(visible)
+            if captures:
+                out["capture_files_count"] = captures
+                paths = visible
+        limit = 20
+        if owner and isinstance(paths, list) and len(paths) > 3:
+            out["changed_files_from"] = owner
+            limit = 3
+        changed, changed_count, changed_truncated = bounded_items(paths, limit, 240)
         violations, violation_count, violations_truncated = bounded_items(post.get("violations") or [], 5, 240)
-        out.update(changed_files=changed, changed_files_count=changed_count,
-                   changed_files_truncated=changed_truncated, violations=violations,
+        out.update(changed_files=changed, changed_files_count=changed_count + captures,
+                   changed_files_truncated=changed_truncated or bool(captures), violations=violations,
                    violations_count=violation_count, violations_truncated=violations_truncated)
         meta = (outcome.get("result") or {}).get("meta") or {}
         web_search = meta.get("web_search")
         if web_search:
             out["web_search"] = web_search
+        if (post.get("dialog_reentry") is True and not owner and (ok or denied_only)
+                and not error and not post.get("violations")):
+            out["review_hint"] = (
+                "Rapidly open, dismiss and reopen the dialog (checkKeys burst). "
+                "Check actions and focus after close events. Reuse or add a regression."
+            )
         if meta.get("powershell_early_limit") is True:
             out["verification_warning"] = (
                 "Possible early PowerShell output cutoff. If this affected a native check, "
@@ -548,8 +615,14 @@ def result_view(ctx: Ctx, turn_id: str, *, include_response: bool = False) -> di
         out["next"] = (f"inspect the workspace, then `nexus reconcile --turn {turn_id} --as "
                        "completed|failed|abandoned --note <why>` (never replayed automatically)")
     elif denied_only:
+        fields = []
+        if outcome.get("denials"):
+            fields.append("outcome.denials")
+        if (outcome.get("result") or {}).get("permission_denials"):
+            fields.append("outcome.result.permission_denials")
         out["next"] = (f"Shared result with {owner}. Review denied tools once via evidence_path. Never retry automatically."
-                       if owner else "Inspect denied tools and verify affected work. Never retry automatically.")
+                       if owner else f"Inspect denied tools in evidence_path ({', '.join(fields)}). "
+                       "Verify affected work. Never retry automatically.")
     elif code and ok:
         joined = out.get("joined_to")
         if joined:

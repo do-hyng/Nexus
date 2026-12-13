@@ -95,7 +95,7 @@
   <g class="annotation"><rect x="508" y="805" width="86" height="28" fill="#F0F0F0"/><text class="edge" x="551" y="825">Handoff</text></g>
   <g id="result">
     <rect class="nexus" x="386" y="850" width="330" height="82" rx="0" stroke-width="1.6"/>
-    <text class="main" x="551" y="883">Check each result</text>
+    <text class="main" x="551" y="883">Check results and hints</text>
     <text class="code" x="551" y="911">thin.py · result_view</text>
   </g>
   <path id="uncertain" class="optional" d="M716 891 H750"/>
@@ -115,7 +115,7 @@
   <g id="verify">
     <rect class="codex" x="386" y="996" width="330" height="82" rx="0" stroke-width="1.6"/>
     <text class="main" x="551" y="1029">Codex · verify changes</text>
-    <text class="hint" x="551" y="1057">Concurrent writes, retries and focus</text>
+    <text class="hint" x="551" y="1057">Writes, retries, focus and re-entry</text>
   </g>
   <path id="fault" class="route" d="M386 1037 H352"/>
   <g id="repair">

@@ -1,4 +1,4 @@
-"""Read FILE:START-END or FILE:START- through EOF. Use --topic for a command section."""
+"""Read FILE:START-END or FILE:START- through EOF. Use --locate for literal line maps or --topic for sections."""
 from __future__ import annotations
 
 import json
@@ -10,23 +10,49 @@ from typing import NamedTuple
 _LIMIT = 24 * 1024  # UTF-8 bytes, including headers and continuation
 _MAX_SPEC = 1024
 _TOPICS = {"code": "delegate code", "research": "delegate research", "record": "delegate record",
-           "edits": "Targeted prose corrections", "wait": "Waiting and continuation"}
+           "edits": "Targeted prose corrections", "wait": "Waiting and continuation",
+           "providers": "Provider setup", "filters": "Evidence options", "receipts": "Receipt and response size"}
 
 
-def _topic(name: str) -> bytes:
-    if name not in _TOPICS:
-        raise ValueError("Choose --topic " + "|".join(_TOPICS))
+def _launcher(root: Path) -> str:
+    """Return just this installation's launcher. Never print or execute the manifest."""
+    manifest = root / "scripts" / ".nexus-manifest.json"
+    if manifest.resolve(strict=True) != manifest:
+        raise ValueError("Expected the installed manifest.")
+    info = json.loads(manifest.read_text(encoding="utf-8-sig"))
+    if (not isinstance(info, dict) or info.get("product") != "nexus"
+            or not all(isinstance(info.get(k), str) for k in ("skill_dir", "launcher_dir", "launcher_path"))):
+        raise ValueError("Invalid Nexus manifest.")
+    exe = Path(info["launcher_path"])
+    if (not exe.is_absolute() or Path(info["skill_dir"]) != root
+            or exe != Path(info["launcher_dir"]) / "nexus.cmd"
+            or any(ord(c) < 32 for c in str(exe)) or not exe.is_file() or exe.resolve(strict=True) != exe):
+        raise ValueError("Check the installed launcher path.")
+    return str(exe) + "\n"
+
+
+def _topic(names: str) -> bytes:
+    wanted = dict.fromkeys(names.split(","))
+    if len(names) > _MAX_SPEC or not wanted.keys() <= _TOPICS.keys() | {"launcher"}:
+        raise ValueError("Choose --topic launcher|" + "|".join(_TOPICS))
     root = Path(__file__).resolve().parents[1]
-    reference = root / "references" / "commands.md"
-    if reference.resolve(strict=True) != reference:
-        raise ValueError("Expected the packaged command reference.")
-    sections = re.split(r"(?m)(?=^## )", reference.read_text(encoding="utf-8-sig"))
-    selected = [s for s in sections if s.startswith("## ") and _TOPICS[name] in s.partition("\n")[0]]
-    if len(selected) != 1:
-        raise ValueError("Command section missing or ambiguous.")
-    data = (selected[0].rstrip() + "\n").encode("utf-8")
+    parts = []
+    if "launcher" in wanted:
+        parts.append(_launcher(root))
+        del wanted["launcher"]
+    if wanted:
+        reference = root / "references" / "commands.md"
+        if reference.resolve(strict=True) != reference:
+            raise ValueError("Expected the packaged command reference.")
+        sections = re.split(r"(?m)(?=^## )", reference.read_text(encoding="utf-8-sig"))
+        for name in wanted:
+            selected = [s for s in sections if s.startswith("## ") and _TOPICS[name] in s.partition("\n")[0]]
+            if len(selected) != 1:
+                raise ValueError("Command section missing or ambiguous.")
+            parts.append(selected[0].rstrip() + "\n")
+    data = "".join(parts).encode("utf-8")
     if len(data) > _LIMIT:
-        raise ValueError("Section exceeds the budget. Use a narrower native view.")
+        raise ValueError("Sections exceed the budget. Request fewer topics.")
     return data
 
 
@@ -80,7 +106,44 @@ def _plan(specs: list[str]) -> list[Span]:
     return plan
 
 
+def _locate(args: list[str]) -> bytes:
+    """Map literal terms to lines without returning source text or guessing EOF."""
+    if len(args) < 2 or len(args[0].encode("utf-8")) > _MAX_SPEC:
+        raise ValueError("Use --locate 'word|other' FILE ...")
+    terms = dict.fromkeys(args[0].split("|"))
+    if len(terms) > 16 or "" in terms or any(ord(c) < 32 for c in args[0]):
+        raise ValueError("Provide 1–16 nonempty literal terms.")
+    result = {}
+    runs = 0
+    for path, *_ in _plan([name + ":1-" for name in args[1:]]):
+        hits = {term: [] for term in terms}
+        number = 0
+        with path.open("rb") as stream:
+            for number, raw in enumerate(iter(lambda: stream.readline(_LIMIT + 1), b""), 1):
+                if len(raw) > _LIMIT or b"\0" in raw:
+                    raise ValueError("Binary data or long line. Use a narrower native view.")
+                line = raw.decode("utf-8-sig" if number == 1 else "utf-8")
+                for term, spans in hits.items():
+                    if term in line:
+                        if spans and spans[-1][1] == number - 1:
+                            spans[-1][1] = number
+                        else:
+                            runs += 1
+                            if runs > 1024:
+                                raise ValueError("Too many matches. Narrow the terms or files.")
+                            spans.append([number, number])
+        result[path.as_posix()] = {"lines": number, "hits": {
+            term: ",".join(str(a) if a == b else f"{a}-{b}" for a, b in spans)
+            for term, spans in hits.items()}}
+    data = (json.dumps(result, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+    if len(data) > _LIMIT:
+        raise ValueError("Too many terms or paths. Narrow the search.")
+    return data
+
+
 def render(specs: list[str]) -> bytes:
+    if specs and specs[0] == "--locate":
+        return _locate(specs[1:])
     if specs and specs[0] == "--topic":
         return _topic(specs[1] if len(specs) == 2 else "")
     plan = _plan(specs)

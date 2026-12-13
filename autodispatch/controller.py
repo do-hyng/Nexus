@@ -1405,7 +1405,8 @@ class Controller:
         """Attribute only this turn's delta against its pre-turn baseline; report, never repair."""
         if not Path(task["worktree"]).is_dir():
             return {"writer_role": turn["role"], "post_process_error": "project workspace is missing"}
-        chk = thin.check_turn_delta(self.ctx, task, thin.turn_context(turn).get("baseline"), turn["role"])
+        chk = thin.check_turn_delta(self.ctx, task, thin.turn_context(turn).get("baseline"), turn["role"],
+                                    review=True)
         if not chk["ok"]:
             with self.fenced():
                 self.store.insert("violations", {
@@ -1419,6 +1420,7 @@ class Controller:
                                   violations=chk["violations"][:50], shared_dir_changes=chk["shared_dir_changes"][:50],
                                   case_collisions=chk["case_collisions"][:20])
         return {"writer_role": turn["role"], "attributed": False, "delta_checked": True,
+                **({"dialog_reentry": True} if chk["ok"] and chk.get("dialog_reentry") else {}),
                 "changed_files": len(chk["changed"]),
                 "changed": chk["changed"][:200], "policy_violations": len(chk["violations"]),
                 "violations": chk["violations"][:20], "shared_dir_changes": chk["shared_dir_changes"][:20],

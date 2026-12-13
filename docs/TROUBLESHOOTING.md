@@ -1,23 +1,34 @@
 # Nexus 문제 해결 가이드
 
-사용자가 `$nexus`를 호출한 작업의 기본 경로는 `nexus delegate code|record`입니다. 기존 `task create`·스냅샷·리뷰 등록·`verify`·합격·통합 경로는 선택적 감사 모드입니다. 오류를 해결하려고 두 모드의 명령을 섞지 않습니다.
+사용자가 `$nexus`를 호출하면 Codex는 작업에 따라 `delegate code`, `delegate research`, `delegate record`를 선택합니다. `task create`로 시작하는 감사 모드는 별도 경로입니다. [복구 절차](../skill/references/recovery.md)를 따를 때 두 모드의 명령을 섞지 마세요.
 
 ## 기본 위임: 세션, 대기, 결과 확인
 
-- Claude 작업 중 불필요한 작업이 늘면 별도의 지시 복사·설계 재작성·검증 준비 단계를 추가했는지 확인합니다. 기존 명령의 완료를 기다리며 들어오는 추가·정정·취소 요청을 처리합니다. 작성 중인 부분 코드를 읽거나 수정하지 않고, 인계 뒤 실제 결과를 검토·검증합니다.
-- 처음 제작 요청은 원문 그대로 `<REQUEST_FILE>`에 담아 Claude에 바로 전달합니다. Codex의 사전 프로젝트 분석·설계 지시서는 없습니다. Claude가 프로젝트 확인·필요한 설계·초기 구현을 같은 작업에서 수행하며 별도 설계 호출·계획 보고서·승인·초기 Neon 호출을 두지 않습니다. 제공된 참조와 이미 알려진 제약은 원문과 구분해 전달하고 실행 전제는 확인합니다.
-- `nexus delegate code --project <GIT_REPO_PATH> --message-file <REQUEST_FILE>`로 원문을 바로 전달합니다. Claude가 필요한 설계·초기 UI/코드/테스트를 작성하고 추가 요구도 반환된 핸들의 `delegate code --session <HANDLE> --message-file <ADDITION_FILE>`로 이어받습니다. 시작 전 요청은 함께 전달하고 활성 구현·검증 중 요청은 같은 Claude 입력 대기열로 바로 전달합니다. 각 명령의 확정 결과를 모두 받은 뒤 인계합니다. 최신 정정·제외 조건과 현재 파일·Codex 오류 수정을 보존하며 새 세션이나 Neon 분석을 거치지 않습니다. 모든 구현을 인계받은 뒤 Codex가 검토·수정·검증을 마치고 필요할 때만 같은 핸들로 `delegate record --session <HANDLE> --context-only --from-git-diff`를 실행합니다. 최종 검증 후 영향 있는 사실만 정정합니다. 기존 권한·인증·고정 모델·단일 작성자 조건은 유지합니다.
-- `PROJECT_REQUIRED`, `SESSION_PROJECT_MISMATCH`, `NOT_THIN_SESSION`, `THIN_TASK`는 프로젝트·세션·모드 선택을 확인해야 하는 오류입니다. 기본 위임은 현재 Git 작업 폴더를 사용하며 별도 스냅샷이나 `decide accept`로 해결하지 않습니다.
-- `delegate` 자체가 완료까지 기다립니다. stderr 진행 메시지와 최종 stdout JSON을 구분하고, 호스트 도구가 실행 중 상태를 반환하면 기존 실행 핸들을 최대 60초 이내의 적절히 긴 간격으로 기다립니다. 중첩 호스트 대기의 바깥 제한이 안쪽 대기보다 짧으면 불필요한 중간 반환이 생길 수 있으므로 [기본 명령 참조](../skill/references/commands.md)를 확인합니다. 새 `delegate` 호출은 새 요청이므로 대기용으로 반복하지 않습니다.
-- 기본 `delegate code`의 추가 요청은 같은 활성 Claude 워커로 전달됩니다. `TURN_IN_FLIGHT` 또는 작성 충돌 오류가 실제 발생하면 모드·현재 작성자·종료 중인 프로세스를 확인하고 불확실한 입력을 재전송하거나 새 세션으로 우회하지 않습니다. Codex 검토 중 새 기능 요청은 검토를 중단하고 충돌 편집·검사를 안전하게 멈춘 직후 같은 Claude에 전달합니다. Codex는 추가 기능 대신 리뷰·테스트·기존 합의 동작의 오류 수정만 맡습니다. 취소·전면 변경은 활성 작업 종료·부분 결과 정산을 먼저 수행합니다.
-- 독립 조사는 `delegate research`로 병행합니다. 대규모 독립 문서만 Claude 인계 후 Codex 검토와 초안 작성을 병행할 수 있습니다. `delegate record --session <HANDLE> --context-only --message-file <INSTRUCTIONS_FILE> --context-file <EVIDENCE_COPY>`에는 원본 변경 전 공유 디렉터리 밖에 만든 불변 사본만 첨부하고 수집될 때까지 보존합니다. 실행 핸들은 수집 완료 확인이 아닙니다. 아직 검증하지 않은 사실은 대기로 표시하고 최종 검증 후 필요한 변경분만 같은 Neon 세션에 전달합니다. 매 Claude 턴 초안·활성 기록 턴 중 근거 첨부·변경 없는 재호출은 하지 않습니다.
-- `COMPLETED`/`PASS`는 공급자 응답 완료이며 검증 통과나 Codex의 최종 승인을 뜻하지 않습니다. Claude와 Codex는 [각자의 자체 기본 검증](../skill/SKILL.md#agent-native-verification)과 프로젝트 지침을 따르며 오류를 고친 담당자가 필요한 테스트도 보완합니다. Nexus 전용 검증 절차·체크리스트·고정 개수·필수 사용 경로·예제 실행은 없습니다. 실제 명령·결과·미확인 범위를 전달하고 Neon은 실제 작성자·검증자와 확인된 사실을 기록합니다. Codex가 최종 문서와 완료를 판단합니다. 검사를 병행할 때도 자원 충돌과 단일 작성자 조건을 지키며 변경 전 결과를 변경 후 결과로 취급하지 않습니다.
-- 기본 JSON에 `response`가 없는 것은 정상입니다. 전체 텍스트는 `result_text_path`, 공급자 결과 JSON은 `evidence_path`로 확인합니다. 필요한 경우에만 `--include-response`로 최대 4,000자 미리보기를 받으며, 잘린 미리보기를 전체 문서로 취급하지 않습니다. 결과 생성 전 실패라면 경로가 없을 수 있으므로 상태·오류를 먼저 확인합니다.
-- `record`는 작업 폴더에 파일을 쓰지 않으며 `--context-only`에서는 고정 근거만 읽습니다. 기록 중 새 코드 요청은 같은 Claude가 구현·자체 검증하고 Codex가 검토·수정한 뒤 필요한 문구만 같은 Neon 세션에서 갱신합니다. 활성 기록 턴과 근거 사본을 보호하고 오래된 제안을 최종본으로 적용하지 않습니다. Claude와 Codex가 실제 수행한 구현·수정·검증을 구분하고 문서는 Neon 작성으로 기록합니다. Codex가 최종 문서 확인·반영·Git·완료를 담당하며 이미 완결된 기록은 재호출하지 않습니다.
-- `CONTEXT_REQUIRED`이면 `--context-only`에 하나 이상의 `--context-file`을 첨부합니다. 첫 Neon 기록 턴 이후 같은 세션에서 읽기 모드를 바꾸면 `RECORD_CONTEXT_MODE`로 거부됩니다. 새 세션의 자동 재전송으로 우회하지 말고 기존 모드와 근거를 확인합니다.
-- 제안 작성 중 대상 문서가 바뀌었다면 기존 사용자 변경을 덮어쓰지 않습니다. 현재 문서와 필요한 사실을 보존해 Neon에 갱신 제안을 요청한 뒤 다시 확인합니다.
-- 근거 첨부가 거부되면 선택한 파일을 확인합니다. `--context-file`은 `record` 전용이며 UTF-8 또는 BOM이 있는 UTF-16 텍스트를 받습니다. 최대 16개·원본 파일별 1 MiB·UTF-8 변환 후 합계 4 MiB이고, 초과 파일을 자동으로 자르지 않습니다. 디렉터리·NUL 포함 텍스트·보호된 비밀/Git 경로는 첨부할 수 없습니다. 필요한 실제 로그를 선택해 다시 전달하되 검증 결과를 만들어내지 않습니다.
-- `CONTEXT_IN_FLIGHT`는 같은 세션의 턴·워커가 아직 활동 중이라 공유 근거를 바꿀 수 없다는 뜻입니다. 기존 작업이 끝난 뒤 첨부를 제출합니다. 이 오류를 피하려고 새 세션이나 작성자를 만들지 않습니다.
+- 처음 제작 요청은 `nexus delegate code --project <GIT_REPO_PATH> --message-file <REQUEST_FILE>`로 원문 그대로 전달합니다. Claude가 설계·구현·자체 검증을 진행합니다. 독립 조사는 `delegate research`로 병행할 수 있습니다.
+- 추가 요청은 같은 핸들의 `delegate code --session <HANDLE> --message-file <ADDITION_FILE>`로 바로 전달합니다. 취소나 전면 변경 시에는 실행 중인 작업과 남은 파일부터 확인합니다. 충돌하는 편집을 멈추고 기존 수정과 사용자의 변경을 보존합니다.
+- `delegate`는 완료까지 기다립니다. 진행 메시지는 stderr, 최종 JSON은 stdout에 나타납니다. 호스트가 중간에 반환하면 기존 실행 핸들을 기다립니다. 새 `delegate` 호출은 새 요청입니다. [대기와 재개](../skill/references/commands.md#waiting-and-continuation)를 참고하세요.
+- `PROJECT_REQUIRED`, `SESSION_PROJECT_MISMATCH`, `NOT_THIN_SESSION`, `THIN_TASK`에서는 프로젝트와 세션의 모드를 확인합니다. `TURN_IN_FLIGHT`나 작성 충돌이 발생하면 활성 작성자와 종료 중인 프로세스를 확인하세요.
+- `COMPLETED`와 `PASS`는 응답이 끝났다는 뜻입니다. [역할별 검증](../skill/SKILL.md#agent-native-verification) 후 Codex가 실제 결과와 미검증 범위를 확인합니다. `response`는 기본으로 생략됩니다. `--include-response`는 최대 4,000자만 보여 주므로 전체 문서는 `result_text_path`에서 확인합니다.
+- `record`는 초안을 반환합니다. 일반 문서는 마지막 검증 뒤 요청합니다. 큰 독립 초안은 인계 뒤 고정한 사본으로 병행할 수 있습니다. 최종 확인과 문서 반영, 요청받은 Git 작업은 Codex가 담당합니다.
+
+### 검토 신호
+
+| 신호 | 다음 확인 |
+| --- | --- |
+| `review_hint` | 열기 → 닫기 → 즉시 다시 열기를 시도합니다. 이전 창의 닫기 이벤트가 처리된 뒤에도 새 창의 버튼과 초점이 정상인지 확인합니다. 검증하지 못한 부분은 명시합니다. |
+| `verification_warning` | PowerShell이 출력을 일찍 잘랐는지 전체 로그와 실제 종료 코드로 확인합니다. 검사 중 `Select-Object -First` 사용은 피합니다. |
+| `record_warning` | 문서 초안에 로컬 경로나 세션 식별자가 있는지 확인하고 적용 전에 정리합니다. |
+| `PASS_WITH_DENIALS` | 종료 코드는 1입니다. `next`가 가리키는 거절 내역을 `evidence_path`에서 확인하고 `denials_from`이 있으면 원래 결과를 따라갑니다. 자동 재전송하지 않습니다. |
+
+`review_hint`는 검토 제안입니다. 같은 앱 파일에서 같은 대상의 `showModal()`과 닫기 이벤트 처리가 보이면 표시할 수 있습니다. 여러 파일로 나뉜 코드, 프레임워크 내부 처리, 1 MiB를 넘는 파일은 놓칠 수 있습니다. 안내 유무만으로 결함이나 통과를 판정하지 않습니다. [검사 예시](DEVELOPMENT.md#선택형-검증-도구)와 [인계 필드](ARCHITECTURE.md#인계-결과-읽기)를 참고하세요.
+
+### 기록 자료와 문서 복구
+
+- `CONTEXT_REQUIRED`가 나오면 `--context-only` 요청에 `--context-file` 또는 `--from-git-diff`를 붙입니다. `record`와 `research` 모두 고정 자료를 받을 수 있습니다. `--diff-summary`는 `record`에서 `--from-git-diff`와 함께 사용합니다.
+- `RECORD_CONTEXT_MODE`가 나오면 첫 기록 요청의 읽기 모드를 유지합니다. `CONTEXT_IN_FLIGHT`이면 진행 중인 요청을 먼저 마칩니다. 입력을 자동으로 다시 보내지 않습니다.
+- 자료는 UTF-8 또는 BOM이 있는 UTF-16 텍스트를 사용합니다. 변경 자료를 포함해 최대 16개, 파일별 원본 1 MiB, UTF-8 기준 합계 4 MiB입니다. 초과한 본문은 자르지 않고 거부합니다. [자료 선별과 보호 경로](../skill/references/commands.md#evidence-options)를 확인하세요.
+- CSS나 테스트 본문이 필요하면 원하는 파일을 정확히 지정합니다. `--diff-exclude`에 해당하는 경로는 제외됩니다. 실행 명령이나 담당자만 언급해도 테스트 본문 전체를 요청한 것으로 처리하지 않습니다.
+- 제안 작성 중 원본이 바뀌면 사용자 수정을 보존하고 필요한 문서만 다시 검토합니다. 적용이 중단되면 `details.applied_files`와 실제 저장 내용을 대조하세요. 오래된 제안이나 일부 반영된 제안을 그대로 재실행하지 않습니다.
 
 ## 1. `agy` 또는 `claude` 실행 파일을 찾지 못함 (`EXE_MISSING` / `preflight BLOCKED`)
 

@@ -12,6 +12,7 @@ import os
 import stat
 import subprocess
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
 
 from .util import AutoDispatchError, git_blob_sha1, sha256_text
@@ -201,6 +202,21 @@ def repo_root(path) -> str:
     return os.path.normpath(git(["rev-parse", "--show-toplevel"], path).strip())
 
 
+def repo_identity(path) -> tuple[str, str | None]:
+    """Resolve the root and optional HEAD together, including an unborn branch."""
+    raw = git(["rev-parse", "--show-toplevel", "--revs-only", "HEAD"], path)
+    lines = raw.rstrip("\r\n").split("\n")
+    if len(lines) == 1 and lines[0]:
+        return os.path.normpath(lines[0].strip()), None
+    if (len(lines) == 2 and len(lines[1]) in (40, 64)
+            and all(c in "0123456789abcdef" for c in lines[1])
+            and os.path.isdir(lines[0].strip())):
+        return os.path.normpath(lines[0].strip()), lines[1]
+    # Unusual paths (e.g. embedded newlines) or an unfamiliar object format.
+    root = repo_root(path)
+    return root, git(["rev-parse", "-q", "--verify", "HEAD"], root, check=False).strip() or None
+
+
 def head_sha(path) -> str:
     return git(["rev-parse", "HEAD"], path).strip()
 
@@ -358,14 +374,19 @@ def ff_merge(project, sha: str) -> None:
     git(["merge", "--ff-only", "-q", sha], project)
 
 
-def blob_hashes(root, rels: list[str]) -> dict:
+def blob_hashes(root, rels: list[str], *, observe: Callable[[str, str, bytes], None] | None = None) -> dict:
+    """Hash the worktree. An optional observer can reuse each file as it is read."""
     out = {}
     for rel in rels:
         full = Path(root) / rel
         try:
-            out[rel] = git_blob_sha1(full.read_bytes()) if full.is_file() else None
+            data = full.read_bytes() if full.is_file() else None
         except OSError:
-            out[rel] = None
+            data = None
+        out[rel] = git_blob_sha1(data) if data is not None else None
+        if observe is not None and data is not None:
+            observe(rel, out[rel], data)
+        del data
     return out
 
 

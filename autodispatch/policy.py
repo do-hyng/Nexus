@@ -58,6 +58,12 @@ def glob_match(pattern: str, path: str) -> bool:
     return bool(_glob_regex(pattern).match(path))
 
 
+def is_test_source(path: Path) -> bool:
+    """Shared test conventions for a case-folded source path."""
+    return (bool({"test", "tests", "__tests__", "e2e"} & set(path.parts[:-1]))
+            or path.name.startswith("test_") or path.stem.endswith((".test", ".spec", ".e2e", "_test")))
+
+
 def normalize_rel(path: str) -> str | None:
     """Return a clean posix relative path or None if it is absolute/escaping."""
     if not path or "\x00" in path:

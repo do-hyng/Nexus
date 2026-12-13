@@ -1,10 +1,11 @@
 // Optional Node 18+ helpers for isolated tests. Project preparation stays with the caller.
-// await checkWrites(readFresh, [submitA, submitB], (before, replies) => expectedState, reloadAndRead)
-// await failReadAfterWrite(page, key, nthRead, actAndAwaitFeedback)  // localStorage
-// await checkRetry(readFresh, changeInAnotherTab, retryOriginal, reloadAndRead)
+// await checkWrites(readFresh, [submitA, submitB], (before, replies) => expectedState, reloadAndRead, matchesView)
+// await failReadAfterWrite(page, key, 1 /* or 'all' */, actAndAwaitFeedback)  // localStorage
+// await checkRetry(read, interveneOrNull, retry, reload, matchesView)  // null for same client
 // await blockReads(page, key, exportAndCheckFeedback)
-// const { needsReview } = await page.evaluate(checkFocus)  // inspect before scrolling
-// await locator.evaluateAll(textIssues)  // one-line labels, returns [{index, split, overflow}]
+// await checkKeys(page, ['Tab', 'ArrowDown', ['Enter','Escape','Enter']], matchesStep)  // review returned flags
+// await page.evaluate(checkFocus) before scrolling. checkRecords(rows, row => [row.id], validHistory)
+// await locator.evaluateAll(textIssues) for one-line labels, or widthIssues for boxes and art
 // await withPreview({ 'index.html': html, 'js/main.js': js }, url => runTests(url))
 'use strict';
 const { isDeepStrictEqual } = require('node:util');
@@ -12,9 +13,12 @@ const { isDeepStrictEqual } = require('node:util');
 // read() returns a fresh projection of durable state, not a cached view. Prepare
 // each writer first. Resolve actions after acknowledgement, including expected
 // conflicts. expected(before, replies) computes the target without seeing after.
-async function checkWrites(read, actions, expected, reload) {
+// Optional matchesView(state, 'settled' | 'reload') waits for the actual view
+// and returns true only for consistent feedback, identity and computed values.
+async function checkWrites(read, actions, expected, reload, matchesView) {
   if (typeof read !== 'function' || typeof expected !== 'function' ||
       (reload !== undefined && typeof reload !== 'function') ||
+      (matchesView !== undefined && typeof matchesView !== 'function') ||
       !Array.isArray(actions) || !actions.length || !Array.from(actions).every(fn => typeof fn === 'function')) {
     throw new TypeError('Provide a reader, prepared writers and an expected state.');
   }
@@ -25,47 +29,62 @@ async function checkWrites(read, actions, expected, reload) {
   if (failed) throw failed.reason;
   const target = structuredClone(await expected(before, results.map(r => r.value)));
   if (target === undefined) throw new Error('Missing expected state.');
-  return verifyEffects(read, target, reload);
+  return verifyEffects(read, target, reload, matchesView);
 }
 
-async function verifyEffects(read, target, reload) {
+async function verifyEffects(read, target, reload, matchesView) {
+  async function checkView(phase) {
+    if (await matchesView(structuredClone(target), phase) !== true) {
+      throw new Error('Unexpected ' + phase + ' view for the durable state.');
+    }
+  }
   const after = await read();
   if (!isDeepStrictEqual(after, target)) throw new Error('Persisted state differs from expected effects.');
+  if (matchesView) {
+    await checkView('settled');
+    if (!isDeepStrictEqual(await read(), target)) throw new Error('Persisted state changed while settling.');
+  }
   if (reload) {
     if (!isDeepStrictEqual(await reload(), target)) {
       throw new Error('Reloaded state differs from expected effects.');
     }
+    if (matchesView) await checkView('reload');
     // Startup can render a good snapshot and then overwrite storage.
     if (!isDeepStrictEqual(await read(), target)) {
       throw new Error('Persisted state changed during reload.');
     }
   }
-  return reload ? target : after;
+  return reload || matchesView ? target : after;
 }
 
-// Only for an already committed request with a lost acknowledgement. Include
-// identity, revision and relevant values. The second writer must really change
-// the projection. An old submit must leave that newer state intact.
-async function checkRetry(read, intervene, retry, reload) {
-  if (![read, intervene, retry, reload].every(fn => typeof fn === 'function')) {
-    throw new TypeError('Provide a fresh reader, intervening action, retry and reload.');
+// After a committed request lost its acknowledgement, pass null for a
+// single-client retry (feedback required), or change the state in another client.
+async function checkRetry(read, intervene, retry, reload, matchesView) {
+  if (![read, retry, reload].every(fn => typeof fn === 'function') ||
+      (intervene !== null && typeof intervene !== 'function') ||
+      ((intervene === null || matchesView !== undefined) && typeof matchesView !== 'function')) {
+    throw new TypeError('Provide a reader, intervention or null, retry, reload and a view check for solo retries.');
   }
   const committed = structuredClone(await read());
   if (committed === undefined) throw new Error('Missing committed state.');
-  await intervene();
-  const latest = structuredClone(await read());
-  if (latest === undefined || isDeepStrictEqual(committed, latest)) {
-    throw new Error('No intervening change observed.');
+  let latest = committed;
+  if (intervene) {
+    await intervene();
+    latest = structuredClone(await read());
+    if (latest === undefined || isDeepStrictEqual(committed, latest)) {
+      throw new Error('No intervening change observed.');
+    }
   }
   await retry();
-  return verifyEffects(read, latest, reload);
+  return verifyEffects(read, latest, reload, matchesView);
 }
 
 // Playwright, disposable page only. Fail one localStorage read for this key,
-// counted from its first successful write. Await the visible outcome in act().
+// counted from its first successful write, or 'all' reads after that write.
+// Await the visible outcome in act(). Never submit a second time here.
 async function failReadAfterWrite(page, key, nth, act) {
-  if (!Number.isSafeInteger(nth) || nth < 1) {
-    throw new TypeError('Provide a storage key, positive read number and action.');
+  if (nth !== 'all' && (!Number.isSafeInteger(nth) || nth < 1)) {
+    throw new TypeError('Provide a storage key, positive read number or all, and action.');
   }
   return readFault(page, key, nth, act);
 }
@@ -103,9 +122,9 @@ async function readFault(page, key, nth, act) {
       };
     }
     function read(...args) {
-      if (active && armed && this === target && args[0] === name && (blocked || --count === 0)) {
+      if (active && armed && this === target && args[0] === name && (blocked || count === 'all' || --count === 0)) {
         fired = true;
-        if (!blocked) restore();
+        if (!blocked && count !== 'all') restore();
         throw new DOMException('Simulated confirmation read failure', 'SecurityError');
       }
       return getItem.apply(this, args);
@@ -143,6 +162,60 @@ async function readFault(page, key, nth, act) {
   return result;
 }
 
+// Caller selects the records to check and supplies independent invariants.
+// Namespace keys across identities and exclusive claims. No values appear in errors.
+function checkRecords(rows, keysOf, valid) {
+  if (!Array.isArray(rows) || typeof keysOf !== 'function' || typeof valid !== 'function') {
+    throw new TypeError('Provide records, a key projection and a validator.');
+  }
+  const seen = new Set();
+  for (const [index, row] of rows.entries()) {
+    if (valid(row, index) !== true) throw new Error('Invalid record at index ' + index + '.');
+    const keys = keysOf(row);
+    if (!Array.isArray(keys) || !keys.length) throw new TypeError('Expected nonempty record keys.');
+    for (const key of keys) {
+      if (!(typeof key === 'string' && key.trim()) && !Number.isSafeInteger(key)) {
+        throw new TypeError('Use nonempty strings or safe integers for keys.');
+      }
+      if (seen.has(key)) throw new Error('Duplicate record key at index ' + index + '.');
+      seen.add(key);
+    }
+  }
+  return rows.length;
+}
+
+// Press each step without moving the target. A nested array is a burst with
+// no intermediate observation. Inspect after queued close and paint handlers.
+async function checkKeys(page, steps, matches) {
+  if (!page || typeof page.keyboard?.press !== 'function' || typeof page.evaluate !== 'function' ||
+      !Array.isArray(steps) || !steps.length || typeof matches !== 'function') {
+    throw new TypeError('Provide a page, nonempty key steps and a view check.');
+  }
+  const sequence = Array.from(steps, step => {
+    const keys = Array.isArray(step) ? Array.from(step) : [step];
+    if (!keys.length || keys.some(key => !key || typeof key !== 'string')) throw new TypeError('Invalid key step.');
+    return keys;
+  });
+  const review = [];
+  for (const [index, keys] of sequence.entries()) {
+    for (const key of keys) await page.keyboard.press(key);
+    if (keys.length > 1) {
+      await page.evaluate(() => new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('No paint after key sequence.')), 2000);
+        requestAnimationFrame(() => requestAnimationFrame(() => { clearTimeout(timer); resolve(); }));
+      }));
+    }
+    const state = await page.evaluate(checkFocus);
+    // A keyboard control can intentionally ignore pointer events. Require independent
+    // visibility evidence and the caller's key-effect check, and still flag it.
+    const transparent = state.pointerTransparent && state.visible === true && !state.clipped;
+    if (!state.hits && !transparent) throw new Error('Focus covered at step ' + (index + 1) + '.');
+    if (state.needsReview) review.push({ index, ...state });
+    if (await matches(index, state) !== true) throw new Error('Unexpected key effect at step ' + (index + 1) + '.');
+  }
+  return review;
+}
+
 // Never move the target. Pointer hit testing and browser visibility are distinct
 // signals. For a review flag inspect the screen and actual key effect.
 async function checkFocus(expected) {
@@ -155,11 +228,14 @@ async function checkFocus(expected) {
   }
   const target = activeTarget();
   if (!target || (expected && expected !== target)) throw new Error('Unexpected focus target.');
-  let visible = null;
+  let visible = null, crop = 0;
   if (typeof IntersectionObserver !== 'undefined' && 'trackVisibility' in IntersectionObserver.prototype) {
     visible = await new Promise(resolve => {
-      const observer = new IntersectionObserver(([entry]) => finish(entry.isVisible ?? null),
-        { trackVisibility: true, delay: 100 });
+      const observer = new IntersectionObserver(([entry]) => {
+        const box = entry.boundingClientRect, seen = entry.intersectionRect;
+        if (box && seen) crop = Math.max(box.width - seen.width, box.height - seen.height);
+        finish(entry.isVisible ?? null);
+      }, { trackVisibility: true, delay: 100 });
       const timer = setTimeout(() => finish(null), 500);
       function finish(value) {
         clearTimeout(timer);
@@ -177,13 +253,43 @@ async function checkFocus(expected) {
   }
   const root = target.getRootNode();
   let hits = 0;
-  if (rect.width && rect.height && getComputedStyle(target).visibility === 'visible') {
+  const style = getComputedStyle(target);
+  if (rect.width && rect.height && style.visibility === 'visible') {
     for (const x of [0.2, 0.5, 0.8]) for (const y of [0.2, 0.5, 0.8]) {
       const px = rect.left + rect.width * x, py = rect.top + rect.height * y;
       if (target.contains(root.elementFromPoint(px, py))) hits++;
     }
   }
-  return { hits, total: 9, visible, needsReview: hits !== 9 || visible !== true };
+  // A narrow strip outside the viewport can miss all nine samples.
+  const viewport = globalThis.visualViewport;
+  const x = rect.left - (viewport?.offsetLeft ?? 0), y = rect.top - (viewport?.offsetTop ?? 0);
+  const width = viewport?.width ?? document.documentElement?.clientWidth;
+  const height = viewport?.height ?? document.documentElement?.clientHeight;
+  const clipped = crop > 0.5 || x < -0.5 || y < -0.5 ||
+    x + rect.width > width + 0.5 || y + rect.height > height + 0.5;
+  return { hits, total: 9, visible, clipped, pointerTransparent: style.pointerEvents === 'none',
+    needsReview: clipped || hits !== 9 || visible !== true };
+}
+
+// Select elements that must fit horizontally, including SVG and images.
+// Measure before scrolling. Exclude intentional scroll areas from the selector.
+function widthIssues(nodes) {
+  const width = document.documentElement.clientWidth;
+  const issues = [];
+  let checked = 0;
+  outer: for (const [index, el] of nodes.entries()) {
+    const rect = el.getBoundingClientRect();
+    if (!rect.width || !rect.height || getComputedStyle(el).visibility !== 'visible') continue;
+    for (let p = el; p; p = p.parentElement) {
+      const css = getComputedStyle(p);
+      if (css.opacity === '0' || css.contentVisibility === 'hidden') continue outer;
+    }
+    checked++;
+    const overflow = Math.max(-rect.left, rect.right - width);
+    if (overflow > 0.5) issues.push({ index, overflow });
+  }
+  if (!checked) throw new Error('No visible boxes were measured.');
+  return issues;
 }
 
 // Playwright locator.evaluateAll(textIssues). Select atomic labels expected on
@@ -304,4 +410,4 @@ async function withPreview(files, run) {
   }
 }
 
-module.exports = { checkWrites, checkRetry, failReadAfterWrite, blockReads, checkFocus, textIssues, withPreview };
+module.exports = { checkWrites, checkRetry, checkKeys, checkRecords, failReadAfterWrite, blockReads, checkFocus, textIssues, widthIssues, withPreview };

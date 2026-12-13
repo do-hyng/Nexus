@@ -32,6 +32,63 @@ def test_helpers_ship_from_the_allowlist_without_adding_a_runtime_dependency():
         assert name in text
 
 
+def test_hot_topics_retain_quality_and_recovery_rules_without_advanced_help():
+    from autodispatch import prompts
+    text = (SKILL / "SKILL.md").read_text(encoding="utf-8")
+    code = ranges.render(["--topic", "code,wait"]).decode()
+    docs = ranges.render(["--topic", "record"]).decode()
+    for term in ("PASS_WITH_DENIALS", "accounting_turn_id", "verification_warning", "$LASTEXITCODE",
+                 "Never poll", "duplicate waiters", "partial writes", "Skip dependent"):
+        assert term in code
+    for term in ("--diff-summary", "--context-only", "fresh snapshots", "record_warning",
+                 "Never apply denied or empty", "before `--apply`"):
+        assert term in docs
+    assert "--diff-path" not in docs and "CLAUDE_CODE_SUBAGENT_MODEL" not in code
+    for term in ("checkKeys", "checkRecords", "checkRetry", "checkFocus", "withPreview",
+                 "each exit before chaining", "transient and sustained", "same Claude session",
+                 "processes and ports close", "OUTCOME_UNKNOWN", "Never auto-replay",
+                 "details.applied_files", "Preserve proposals", "Skip unrelated CSS, tests, logs"):
+        assert term in text
+    for term in ("Tab, arrows and dialog return", "clicks", "before scrolling",
+                 "settled feedback before reload", "explicit conflict", "lost acknowledgements alone",
+                 "edits/deletion", "before retry or rollback", "identity and count after reload"):
+        assert term in text and term in prompts.THIN_CLAUDE_SYSTEM
+    for term in ("Write/Edit per file, separate from short shell checks", "No multi-file heredocs",
+                 "inspect partial writes", "patch in place", "Reuse scripts", "Keep full logs",
+                 "Preserve exit codes", "Respect denials", "without weakening tests"):
+        assert term in prompts.THIN_CLAUDE_SYSTEM
+    for term in ("Credit Claude and Codex", "Match examples", "Flag missing checks",
+                 "without overlap", "Never overwrite unknown bases"):
+        assert term in prompts.THIN_GEMINI_SYSTEM
+
+
+def test_locate_lists_bounds_and_literal_hits_without_bodies(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    sample = Path("한 글.js")
+    sample.write_bytes("담당\r\n.\r\n동작 A.\r\n동작 ABC\r\n동작\nZ".encode("utf-8-sig"))
+    Path("blank").touch()
+    result = ranges.render(["--locate", "동작|.|A|B|A|gone", "한 글.js", "blank", "./한 글.js"])
+    assert b"ABC" not in result
+    assert json.loads(result) == {
+        "한 글.js": {"lines": 6, "hits": {"동작": "3-5", ".": "2-3", "A": "3-4", "B": "4", "gone": ""}},
+        "blank": {"lines": 0, "hits": {"동작": "", ".": "", "A": "", "B": "", "gone": ""}}}
+    sample.write_bytes(b"short")
+    assert json.loads(ranges.render(["--locate", "short", "한 글.js"]))["한 글.js"]["lines"] == 1
+
+
+def test_locate_never_returns_private_partial_or_invalid_data(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    Path("f").write_bytes(b"ok\n")
+    for args in ([], ["a"], ["", "f"], ["a||b", "f"], ["a\nb", "f"], ["a", ".env"],
+                 ["a", "../outside"], ["a" * 1025, "f"], ["a", "f:1-"]):
+        with pytest.raises((ValueError, OSError)):
+            ranges.render(["--locate", *args])
+    for content in (b"\0\n", b"\xff", b"x" * (ranges._LIMIT + 1), b"yes\nno\n" * 16000):
+        Path("f").write_bytes(content)
+        with pytest.raises(ValueError):
+            ranges.render(["--locate", "yes", "f"])
+
+
 def test_range_union_order_encoding_and_reload(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     file = Path("한 글.txt")
@@ -88,6 +145,8 @@ def test_open_end_merge_continuation_and_explicit_bounds(tmp_path, monkeypatch):
 @pytest.mark.parametrize("name,term", [
     ("code", "delegate code"), ("record", "--diff-summary"), ("research", "delegate research"),
     ("edits", "old_text"), ("wait", "Waiting and continuation"),
+    ("providers", "CLAUDE_CODE_SUBAGENT_MODEL"), ("filters", '--diff-path "**"'),
+    ("receipts", "changed_files_from"),
 ])
 def test_bounded_command_reference_comes_from_skill_not_project(tmp_path, name, term):
     spoof = tmp_path / "references"
@@ -101,6 +160,37 @@ def test_bounded_command_reference_comes_from_skill_not_project(tmp_path, name, 
     assert sum(line.startswith("## ") for line in single.splitlines()) == 1
     assert single in (SKILL / "references/commands.md").read_text(encoding="utf-8")
     assert len(done.stdout) <= ranges._LIMIT
+
+
+def test_launcher_and_topics_reveal_only_the_requested_fields_once(tmp_path, monkeypatch):
+    root = tmp_path / "한 글"
+    scripts = root / "scripts"
+    scripts.mkdir(parents=True)
+    (root / "references").mkdir()
+    (root / "references/commands.md").write_bytes((SKILL / "references/commands.md").read_bytes())
+    monkeypatch.setattr(ranges, "__file__", str(scripts / "ranges.py"))
+    launcher = tmp_path / "실행 경로" / "nexus.cmd"
+    launcher.parent.mkdir()
+    launcher.write_bytes(b"")
+    manifest = scripts / ".nexus-manifest.json"
+    fields = dict(product="nexus", skill_dir=str(root), launcher_dir=str(launcher.parent),
+                  launcher_path=str(launcher), private_field="never-print")
+    manifest.write_text(json.dumps(fields), encoding="utf-8")
+    first = ranges.render(["--topic", "launcher,code,wait,code"]).decode()
+    assert first == str(launcher) + "\n" + ranges.render(["--topic", "code"]).decode() + \
+        ranges.render(["--topic", "wait"]).decode()
+    assert "never-print" not in first and "## Targeted" not in first
+    for overrides in ({"launcher_path": str(tmp_path / "nexus.cmd")}, {"product": "other"},
+                      {"skill_dir": str(tmp_path)}, {"launcher_path": "nexus.cmd"}, {"launcher_path": None}):
+        manifest.write_text(json.dumps({**fields, **overrides}), encoding="utf-8")
+        with pytest.raises(ValueError):
+            ranges.render(["--topic", "launcher"])
+    manifest.unlink()
+    assert "## Coding" in ranges.render(["--topic", "code"]).decode()
+    with pytest.raises((ValueError, OSError)):
+        ranges.render(["--topic", "launcher"])
+    with pytest.raises(ValueError, match="--topic"):
+        ranges.render(["--topic", "launcher,unknown"])
 
 
 @pytest.mark.parametrize("args", [[], ["all"], ["../a"], ["record", "wait"]])

@@ -333,16 +333,16 @@ _TEST_MATERIAL = (
     r"|process|changes?|plan|failure (?:conditions?|causes?)|in detail)\b"
 )
 _TEST_DETAIL = re.compile(
-    r"(?<![\w.-])(?:tests?|__tests__)/"
+    r"(?<![\w.-])(?:tests?|__tests__|e2e)/"
     r"|\b(?:fixtures?|assertions?|coverage details?|(?:edge|corner) cases?|per[- ]test|by test|test[- ]by[- ]test)\b"
     rf"|{_TEST_SUBJECT}[\s_-]+(?:(?:suite|results?|execution|reporting)\s+)?{_TEST_MATERIAL}"
     rf"|\b{_TEST_MATERIAL}\s+(?:of|for)\s+(?:the |actual )*(?:{_TEST_SUBJECT}|each check\b)"
     rf"|\b(?:explain|describe|document|show|list|include)\s+(?:the |all |actual )*{_TEST_SUBJECT}(?: suite)?(?=\s*(?:[.,;:!?]|$|and\b))"
-    rf"|\b(?:what|why|which|how)(?:\s+(?:did|does|do|the|you|performed|ran|to|run|actual)){{0,5}}\s+{_TEST_SUBJECT}"
+    rf"|\b(?:what|why|which|how)(?:\s+(?:did|does|do|the|you|performed|ran|to|run|actual|ui|browser|integration|unit|e2e)){{0,5}}\s+{_TEST_SUBJECT}"
     r"|\b(?:each|every|individual|detailed)\s+(?:of the \d+\s+)?"
     rf"(?:(?:unit|integration|browser|e2e|suite|executed)\s+)?{_TEST_SUBJECT}"
     rf"|{_TEST_SUBJECT}[^.,;\n]{{0,32}}\b(?:per (?:module|file|case|check)|and their inputs)\b"
-    r"|\b(?:tests? (?:covers?|verif(?:y|ies)|validates?|asserts?|checks?)|covered by (?:the )?tests?)\b"
+    r"|\b(?:tests? (?:covers?|verif(?:y|ies)|validates?|asserts?|checks?)|covered by (?:the )?(?:(?:ui|browser|integration|unit|e2e) )?tests?)\b"
     r"|\b(?:explain|describe|document|detail|show|include|list)\s+(?:the )?(?:coverage|test dependencies|source code)\b"
     r"|\btests?\b(?:[\s_-]+(?:results? per |execution )?|[^.;!?\n]{0,90}\b(?:list|describe) )scenarios?\b"
     r"|(?:테스트|검증)(?:\s*결과)?(?:와|과|의)?\s*(?:시나리오|케이스)|(?:예외|경계|에지|엣지)\s*케이스"
@@ -353,9 +353,14 @@ _TEST_DETAIL = re.compile(
     r"|절차|방법|준비|변경|내용|의존성|섹션|설명|분석|상세|세부|자세|항목|별|마다|하나씩|왜|어떻게|흐름|순서|동작|입력값"
     r"|실패(?:한|하는)?\s*(?:조건|원인|이유)|실패했는지|결과[를는]?\s*항목별)"
 )
-_STYLE_DETAIL = re.compile(
-    r"(?<![a-z])(?:css|scss|sass|styles?|styling|stylesheets?|layout|responsive)(?![a-z])"
-    r"|스타일|레이아웃|반응형"
+_STYLE = r"(?<![a-z])(?:s?css|sass|styles?|styling|stylesheets?|layout|responsive)(?![a-z])|스타일|레이아웃|반응형"
+_STYLE_DETAIL = re.compile(_STYLE)
+# The subject of an observed result is evidence metadata. Keep the result
+# phrase itself so a request for individual checks can still select tests.
+_RESULT_SUBJECT = re.compile(
+    rf"(?:{_STYLE})(?:\s*(?:{_STYLE})){{0,2}}\s*(?:ui\s+)?"
+    r"(?=(?:verification|tests?|checks?|reviews?)\s+(?:results?|outcomes?|totals?|counts?)\b"
+    r"|(?:검증|점검|검토|테스트)\s*결과)"
 )
 
 # Select the object of a request within its own clause. File references and
@@ -392,7 +397,8 @@ def _material_requests(scope: str) -> str:
             text = text[action.start():]
         if _FACT_TARGET.search(text) and not re.search(r"항목별|테스트별|각 (?:테스트|검증)", text):
             continue
-        if action or _ASK_AFTER.search(text) or re.search(r"(?<![\w.-])(?:tests?|__tests__)/", text):
+        text = _RESULT_SUBJECT.sub(" ", text)
+        if action or _ASK_AFTER.search(text) or re.search(r"(?<![\w.-])(?:tests?|__tests__|e2e)/", text):
             parts.append(text)
         elif _TOPIC_LIST.fullmatch(_STYLE_DETAIL.sub(" ", _TEST_DETAIL.sub(" ", text))):
             parts.append(text)
@@ -423,7 +429,7 @@ def _record_omissions(paths: list[str], request: str, has_product_body=None) -> 
     request, excluded = _material_scopes(request.casefold().replace("\\", "/"))
     full_diff = _FULL_DIFF.search(request)
     named_exclusions = set()
-    scope = request
+    scope, masked_exclusions = request, excluded
     product = []
     styles: set[str] = set()
     tests: set[str] = set()
@@ -433,8 +439,8 @@ def _record_omissions(paths: list[str], request: str, has_product_body=None) -> 
             group = styles
         elif path.suffix not in _CODE_SUFFIXES:
             continue
-        elif ({"test", "tests", "__tests__"} & set(path.parts[:-1])
-              or path.name.startswith("test_") or path.stem.endswith((".test", ".spec", "_test"))):
+        elif ({"test", "tests", "__tests__", "e2e"} & set(path.parts[:-1])
+              or path.name.startswith("test_") or path.stem.endswith((".test", ".spec", ".e2e", "_test"))):
             group = tests
         else:
             product.append(rel)
@@ -447,11 +453,13 @@ def _record_omissions(paths: list[str], request: str, has_product_body=None) -> 
             ref = re.compile(rf"(?<![\w./-])(?:\./)?(?:{full}|{name})(?![a-z0-9_-]|\.[a-z0-9])")
             if ref.search(excluded):
                 named_exclusions.add(rel)
-                excluded = ref.sub(" ", excluded)
+                masked_exclusions = ref.sub(" ", masked_exclusions)
             if ref.search(request):
                 scope = ref.sub(" ", scope)
                 continue
         group.add(rel)
+    # Every path sees the same original exclusions, including repeated basenames.
+    excluded = masked_exclusions
     requested = _material_requests(scope)
     if styles and not re.search(r"(?<![a-z])(?:scss|css|sass|styles?|stylesheets?)(?![a-z])|스타일", excluded) and (
         full_diff or _STYLE_DETAIL.search(requested)

@@ -77,6 +77,49 @@ def test_file_exception_does_not_flip_the_entire_material_group():
     }
 
 
+def test_named_exclusions_are_independent_of_duplicate_basename_order():
+    secondary = ["a/theme.css", "b/theme.css", "tests/ui.test.js", "other/tests/ui.test.js"]
+    for order in (secondary, list(reversed(secondary)), secondary[1:] + secondary[:1]):
+        paths = ["app.js", *order]
+        assert rc._record_omissions(paths, "Show all styles except theme.css.") == set(secondary)
+        assert rc._record_omissions(paths, "Include all tests except ui.test.js.") == set(secondary)
+        assert rc._record_omissions(paths, "Show CSS except b/theme.css.") == set(secondary[1:])
+        assert rc._record_omissions(paths, "Include all tests except other/tests/ui.test.js.") == {
+            "a/theme.css", "b/theme.css", "other/tests/ui.test.js",
+        }
+        assert rc._record_omissions(paths, "Include tests/ui.test.js.") == set(secondary) - {"tests/ui.test.js"}
+        assert rc._record_omissions(paths, "Show theme.css.") == set(secondary[2:])
+
+
+@pytest.mark.parametrize("request_text,keep", [
+    ("Summarize responsive layout verification results and limitations.", set()),
+    ("Report responsive UI test results.", set()),
+    ("Summarize CSS verification results.", set()),
+    ("Write down the layout review outcomes.", set()),
+    ("CSS 점검 결과 및 한계를 요약해줘.", set()),
+    ("반응형 레이아웃 검증 결과 요약해줘.", set()),
+    ("Summarize CSS changes and test results.", {"theme.css"}),
+    ("Report test results and explain the responsive layout.", {"theme.css"}),
+    ("Document layout changes and CSS verification results.", {"theme.css"}),
+    ("Show the CSS verification results per check.", {"tests/ui.test.js"}),
+    ("레이아웃 설명과 테스트 코드를 보여줘.", {"theme.css", "tests/ui.test.js"}),
+    ("Show the cases covered by UI tests.", {"tests/ui.test.js"}),
+    ("Explain why the UI tests failed.", {"tests/ui.test.js"}),
+])
+def test_summary_subjects_do_not_expand_bodies(request_text, keep):
+    paths = ["app.ts", "theme.css", "tests/ui.test.js"]
+    assert rc._record_omissions(paths, request_text) == set(paths[1:]) - keep
+
+
+def test_e2e_material_uses_the_same_verified_summary_rule():
+    tests = ["e2e/user-flow.ts", "projects/feature.e2e.js", "app.e2e.mts"]
+    paths = ["app.ts", *tests]
+    assert rc._record_omissions(paths, "Report pass counts.") == set(tests)
+    assert rc._record_omissions(paths, "Show test cases.") == set()
+    assert rc._record_omissions(paths, "Include e2e/user-flow.ts.") == set(tests[1:])
+    assert rc._record_omissions(tests, "Report pass counts.") == set()
+
+
 def test_equal_attachments_keep_provenance_and_use_one_copy_per_turn(tmp_path):
     from autodispatch.record_apply import _turn_manifest_hashes
     import os

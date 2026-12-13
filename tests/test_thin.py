@@ -54,6 +54,40 @@ def delegate(h: Harness, kind: str, text: str, session: str | None = None, *,
     return h.run_cli("delegate", kind, *target, "--message-file", message_file(h, text), *extra)
 
 
+@pytest.mark.parametrize("terminal,encoding", [(False, "utf-8"), (False, "ascii"), (True, "utf-8")])
+def test_delegate_json_is_lossless_and_interactive_output_stays_readable(monkeypatch, terminal, encoding):
+    from autodispatch import cli
+    payload = {"ok": False, "gate": "PASS_WITH_DENIALS", "checks": {"reason": "줄 1 \n  줄 2!"},
+               "denials": ["read refused 🔒"], "details": {"applied_files": ["경로/a.md"]}}
+    class Sink(io.StringIO):
+        def isatty(self):
+            return terminal
+
+        def write(self, text):
+            text.encode(encoding)
+            return super().write(text)
+
+    sink = Sink()
+    monkeypatch.setattr(sys, "stdout", sink)
+    monkeypatch.setattr(cli, "cmd_delegate", lambda args: payload)
+    code = cli.main(["delegate", "code", "--project", ".", "--message-file", "unused"])
+    assert code == 1
+    output = sink.getvalue()
+    assert json.loads(output) == payload
+    if terminal:
+        assert '\n  "gate": ' in output
+    else:
+        assert output == json.dumps(payload, ensure_ascii=encoding == "ascii", separators=(",", ":")) + "\n"
+
+
+def test_compact_output_does_not_change_other_commands(monkeypatch):
+    from autodispatch import cli
+    sink = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", sink)
+    cli.emit({"ok": True, "items": [1, 2]})
+    assert '\n  "items": [' in sink.getvalue()
+
+
 def test_piped_utf8_addition_stays_in_session_and_is_sent_once(h, monkeypatch):
     h.start_controller()
     code, first = delegate(h, "code", "CMD:WRITE|app.py|VALUE = 2\\n")
@@ -78,6 +112,55 @@ def test_pipe_fails_before_provider_startup(monkeypatch, input_bytes, code):
     with pytest.raises(AutoDispatchError) as exc:
         cli._delegate_message(SimpleNamespace(message_file="-"))
     assert exc.value.code == code
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig", "utf-16"])
+def test_file_addition_preserves_newlines_once_in_current_session(h, encoding):
+    h.start_controller()
+    code, first = delegate(h, "code", "CMD:WRITE|app.py|VALUE = 2\\n")
+    assert code == 0 and first["ok"]
+    body = "  추가 요청 🔎\r\n\t$HOME, !, % and 'quotes'   \n\n"
+    request = h.root / "요청 내용 !.txt"
+    original = body.encode(encoding)
+    request.write_bytes(original)
+    code, second = h.run_cli("delegate", "code", "--session", first["session"], "--message-file", str(request))
+    assert code == 0 and second["session"] == first["session"]
+    turn = h.store.q1("SELECT message_path FROM turns WHERE turn_id=?", (second["turn_id"],))
+    sent = Path(turn["message_path"]).with_suffix(".sent.txt").read_bytes().decode("utf-8")
+    assert sent.endswith("\n\n" + body) and sent.count(body) == 1
+    assert "CMD:WRITE" not in sent and request.read_bytes() == original
+
+
+@pytest.mark.parametrize("raw,code", [
+    (None, "MESSAGE_FILE_UNREADABLE"), (b"\xff", "MESSAGE_ENCODING"),
+    (b"\x00x", "MESSAGE_REQUIRED"), (b"  ", "MESSAGE_REQUIRED"),
+    (b"oversize", "INPUT_TOO_LARGE"),
+], ids=["missing", "encoding", "nul", "blank", "oversize"])
+def test_file_rejected_before_creating_session(tmp_path, monkeypatch, raw, code):
+    from autodispatch import cli
+    request = tmp_path / "request.txt"
+    if raw == b"oversize":
+        with request.open("wb") as output:
+            output.truncate(4 * 1024 * 1024 + 1)
+    elif raw is not None:
+        request.write_bytes(raw)
+    monkeypatch.setattr(cli, "_ctx", lambda *a, **kw: pytest.fail("opened a session"))
+    with pytest.raises(AutoDispatchError) as exc:
+        cli.cmd_delegate(SimpleNamespace(message_file=str(request)))
+    assert exc.value.code == code
+
+
+def test_text_file_limit_stops_reading_after_one_excess_byte(monkeypatch, tmp_path):
+    from autodispatch.util import read_text_file
+    class RecordingReader(io.BytesIO):
+        def read(self, size=-1):
+            assert size == 5
+            return super().read(size)
+
+    monkeypatch.setattr(Path, "open", lambda *a, **kw: RecordingReader(b"123456789"))
+    with pytest.raises(AutoDispatchError) as exc:
+        read_text_file(tmp_path / "large.txt", max_bytes=4)
+    assert exc.value.code == "INPUT_TOO_LARGE"
 
 
 def count(h: Harness, table: str) -> int:
@@ -323,6 +406,27 @@ def test_cli_code_continuation_and_final_record_preserve_dirty_workspace(h: Harn
     for table in ("snapshots", "reviews", "verifications", "decisions"):
         assert count(h, table) == 0
     assert h.store.q1("SELECT 1 FROM commands WHERE kind!='turn'") is None
+
+
+def test_record_format_refreshes_only_when_mode_changes(h: Harness):
+    h.start_controller()
+    project = ["--project", str(h.repo)]
+    proof = []
+    for structured in (False, False, True, True, False):
+        mode = ["--structured"] if structured else []
+        code, receipt = h.run_cli("delegate", "record", *project, *mode,
+                                  "--message-file", message_file(h, "CMD:DOCS|README.md|Verified update\\n"))
+        assert code == 0 and receipt["ok"] and receipt["structured"] == structured
+        if proof:
+            assert receipt["session"] == project[1]
+        project = ["--session", receipt["session"]]
+        row = h.store.q1("SELECT message_path FROM turns WHERE turn_id=?", (receipt["turn_id"],))
+        text = Path(row["message_path"]).with_suffix(".sent.txt").read_text(encoding="utf-8")
+        proof.append((text.count(prompts.THIN_GEMINI_SYSTEM), "schema-validated JSON" in text,
+                      "emit ONE ```json block" in text))
+    assert proof == [
+        (1, False, True), (0, False, False), (0, True, False), (0, False, False), (0, False, True),
+    ]
 
 
 def test_cli_record_only_returns_text_without_launching_claude(h: Harness):
@@ -1521,7 +1625,8 @@ def test_thin_claude_system_guides_workspace_local_artifacts_and_failure_consist
     assert "tools you judge right for this project" in prompts.THIN_CLAUDE_SYSTEM
     assert "failed and affected checks first" in prompts.THIN_CLAUDE_SYSTEM
     assert "cover the integrated change" in prompts.THIN_CLAUDE_SYSTEM
-    assert "visible controls remain reachable" in prompts.THIN_CLAUDE_SYSTEM
+    for phrase in ("new or changed UI", "active view", "competing writes", "visible controls remain reachable"):
+        assert phrase in prompts.THIN_CLAUDE_SYSTEM
     assert "intentionally hidden boxes" in prompts.THIN_CLAUDE_SYSTEM
     assert "Codex owns its host controls" in prompts.THIN_CLAUDE_SYSTEM
     assert "Stop temporary services you started" in prompts.THIN_CLAUDE_SYSTEM
@@ -1545,6 +1650,8 @@ def test_skill_default_flow_keeps_additions_verbatim_and_evidence_compact():
     assert "test filenames and caveats in the log" in flow
     assert "use your own review and verification abilities" in flow
     assert "prescribes no fixed checklist" in skill
+    assert "new or changed UI" in skill and "known baseline" in skill
+    assert skill.count("## Agent-native verification") == 1
 
 
 def test_first_parallel_process_lookups_share_one_api(monkeypatch):

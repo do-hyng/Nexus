@@ -20,17 +20,19 @@ from .controller import Controller, controller_status, ensure_controller, start_
 from .policy import LIMITS_NOTE
 from .procutil import process_identity
 from .store import open_store
-from .util import AutoDispatchError, dumps, read_text_file, sha256_text
+from .util import AutoDispatchError, read_text_file, sha256_text
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
-def emit(obj) -> None:
-    text = dumps(obj, indent=2)
+def emit(obj, *, compact=False) -> None:
+    # Drop only JSON formatting whitespace when a host captures the receipt.
+    short = compact and not sys.stdout.isatty()
+    style = {"separators": (",", ":")} if short else {"indent": 2}
     try:
-        sys.stdout.write(text + "\n")
+        sys.stdout.write(json.dumps(obj, ensure_ascii=False, default=str, **style) + "\n")
     except UnicodeEncodeError:
-        sys.stdout.write(json.dumps(obj, ensure_ascii=True, indent=2, default=str) + "\n")
+        sys.stdout.write(json.dumps(obj, ensure_ascii=True, default=str, **style) + "\n")
     sys.stdout.flush()
 
 
@@ -67,20 +69,23 @@ def _autostart(ctx: tasks.Ctx, args) -> dict | None:
 
 
 def _delegate_message(args) -> str:
-    """Read one bounded pipe to EOF. Never treat a missing input as an interactive prompt."""
-    if args.message_file != "-":
-        return _read_message(args)
-    stream = getattr(sys.stdin, "buffer", None)
-    if stream is None or stream.isatty():
-        raise AutoDispatchError("MESSAGE_REQUIRED", "pipe UTF-8 text or provide a message file")
-    limit = 4 * 1024 * 1024
-    raw = stream.read(limit + 1)
-    if len(raw) > limit:
-        raise AutoDispatchError("INPUT_TOO_LARGE", f"piped message exceeds {limit} bytes")
+    """Reject broken input before starting a session. Preserve line endings and whitespace."""
     try:
-        message = raw.decode("utf-8-sig")
+        if args.message_file == "-":
+            stream = getattr(sys.stdin, "buffer", None)
+            if stream is None or stream.isatty():
+                raise AutoDispatchError("MESSAGE_REQUIRED", "pipe UTF-8 text or provide a message file")
+            limit = 4 * 1024 * 1024
+            raw = stream.read(limit + 1)
+            if len(raw) > limit:
+                raise AutoDispatchError("INPUT_TOO_LARGE", f"piped message exceeds {limit} bytes")
+            message = raw.decode("utf-8-sig")
+        else:
+            message = _read_message(args)
     except UnicodeDecodeError as exc:
-        raise AutoDispatchError("MESSAGE_ENCODING", "pipe UTF-8 text or provide a message file") from exc
+        raise AutoDispatchError("MESSAGE_ENCODING", "use UTF-8 text or a file with a supported BOM") from exc
+    except OSError as exc:
+        raise AutoDispatchError("MESSAGE_FILE_UNREADABLE", "check the message path and read permissions") from exc
     if not message.strip() or "\x00" in message:
         raise AutoDispatchError("MESSAGE_REQUIRED", "expected a nonempty text message")
     return message
@@ -781,15 +786,16 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv=None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    compact = args.fn in (cmd_delegate, cmd_apply_record)
     try:
         out = args.fn(args)
     except AutoDispatchError as exc:
-        emit(exc.to_dict())
+        emit(exc.to_dict(), compact=compact)
         return 1
     except KeyboardInterrupt:
         return 130
     if out is not None:
-        emit(out)
+        emit(out, compact=compact)
         if isinstance(out, dict) and out.get("ok") is False:
             return 1
     return 0

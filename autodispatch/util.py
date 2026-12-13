@@ -156,7 +156,8 @@ def decode_text(raw: bytes) -> str:
 
 
 def read_text_file(path, max_bytes: int = 4 * 1024 * 1024) -> str:
-    raw = Path(path).read_bytes()
+    with Path(path).open("rb") as stream:
+        raw = stream.read(max_bytes + 1)
     if len(raw) > max_bytes:
         raise AutoDispatchError("INPUT_TOO_LARGE", f"{path} exceeds {max_bytes} bytes")
     return decode_text(raw)

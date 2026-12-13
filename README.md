@@ -65,23 +65,25 @@ The launcher supports spaces, Korean characters and `!`. If a detached process c
 ```mermaid
 flowchart TD
     U["User request"] --> C["Codex · route the request"]
-    C -->|Original brief| A["Claude · design and code"]
-    M["Follow-up request"] -.->|Same session| A
+    M["Follow-up request"] -.->|Same session| C
+    C -->|Unchanged input| A["Claude · design and code"]
     C -.->|Independent question| N["Neon · read-only research"]
     A --> V["Claude · test and repair"]
-    N -.-> S["Neon · check sources in parallel"]
+    N -.-> S["Parallel source checks"]
     V --> H["Codex · collect all results"]
-    H --> R["Codex · verify and repair"]
+    H --> R["Codex · independent review"]
     S -.->|Findings| R
-    R --> E["Codex · confirm evidence"]
-    E -.->|Docs needed| D["Neon · draft once"]
+    R -->|Defect| X["Codex · fix and test"]
+    X -->|Recheck affected work| R
+    R -->|Verified| E["Codex · confirm evidence"]
+    E -.->|Docs needed| D["Neon · draft from evidence"]
     D -.-> P["Codex · verify and apply"]
     E -->|No docs| F(["Finish · Git on request"])
     P -.-> F
     classDef codex fill:#1E9B7B,stroke:#105D4B,color:#081413
     classDef claude fill:#D97757,stroke:#93432C,color:#081413
     classDef neon fill:#8AB4F8,stroke:#416CAB,color:#081413
-    class C,H,R,E,P codex
+    class C,H,R,X,E,P codex
     class A,V claude
     class N,S,D neon
 ```
@@ -89,8 +91,8 @@ flowchart TD
 Dotted paths are optional. Codex handles questions and review-only requests directly. Documentation-only requests go straight to Neon. Independent research can overlap coding or review. If a design choice depends on research, Codex waits for the findings first.
 
 - **One writer.** Claude and Neon can use their native subagents within their permissions. New requirements go to the same conversation verbatim. Codex pauses conflicting review work and preserves existing fixes before handing back a change.
-- **Independent checks.** Each role chooses tests for the project. Whoever fixes a defect adds regression coverage. Keep captures inside the project so Claude can read them. Codex copies selected evidence out.
-- **One documentation pass.** Codex sends the final diff and verification log. Summaries omit unrequested CSS and test bodies only with implementation evidence and a result log. Explicit file filters take priority. Codex reviews the proposal before applying it.
+- **Independent checks.** Each role tests its own fixes. For UI changes, combine narrow screens, larger text and varied content. Wait for visible state, establish a baseline before competing writes and verify persisted results. Keep captures local to the project.
+- **Documentation.** With code changes and a verified result log, summaries can omit CSS and test bodies, including end-to-end tests. Ask for details or select a path to include the source. Codex checks the proposal before writing.
 
 ### Runtime map
 
@@ -104,16 +106,18 @@ Dotted paths are optional. Codex handles questions and review-only requests dire
 <details>
 <summary>Follow-ups, delivery timing and model checks</summary>
 
-Codex submits the original file via `--message-file`. For chat, use a UTF-8 file or pipe UTF-8 into `--message-file -`. Keep measurement instructions separate. An active worker can accept input before the current tool finishes.
+Send the original file with `--message-file` to preserve line endings. Pipe chat as UTF-8 with `--message-file -`. Keep host instructions separate. Claude can accept input before the current tool finishes.
 
 ```mermaid
 flowchart TD
-    C["Codex · submit original addition"] --> Q["Nexus · same session queue"]
+    C["Codex · file or UTF-8 input"] --> B{"Valid text within 4 MiB?"}
+    B -->|No| X["Stop before delegation"]
+    B -->|Yes| Q["Nexus · same session queue"]
     Q --> S["Input sent"]
     S --> K["Receipt acknowledged"]
     S --> T["Claude · observed start"]
     T --> J{"Shared response?"}
-    J -->|Yes| H["Review common evidence once"]
+    J -->|Yes| H["Review shared evidence once"]
     J -->|No| I["Review the separate result"]
     H --> V["Codex · check every handle"]
     I --> V
@@ -125,6 +129,8 @@ flowchart TD
 ```
 
 For joined requests, `delivery_ms` separates `submit_to_send` from `send_to_start`. A missing start is `null`. An acknowledgement confirms receipt only. The same `accounting_turn_id` identifies shared work.
+
+When captured, `delegate` and `apply-record` return compact JSON with the same fields and exit codes. The terminal keeps indentation.
 
 Opus is required for code, final answers, `Agent` and `WebFetch`. Claude Code chooses the `WebSearch` helper. Nexus checks the call ID, completion and usage before accepting a different search model. A mismatch stops the turn with `FAIL_MODEL`. Automatic fallback is disabled.
 
@@ -150,7 +156,7 @@ flowchart TD
     class X,R stop
 ```
 
-For a large, independent document, an optional draft can overlap review. Codex reconciles it against the final checks.
+A large independent draft can overlap review. Codex reconciles it with the final checks. When a session switches between Markdown prose and `--structured` proposals, Nexus refreshes the output format and preserves the read scope.
 
 </details>
 

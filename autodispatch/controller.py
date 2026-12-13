@@ -673,7 +673,11 @@ class Controller:
                 raise
             except Exception as exc:
                 return self._reject(turn, "FAIL_START", clip(f"{type(exc).__name__}: {exc}", 500))
-        sess = self.store.q1("SELECT * FROM sessions WHERE task_id=? AND role=?", (task["task_id"], role))
+        # The read scope is pinned, but a resumed records session may switch output formats.
+        sess = self.store.q1(
+            "SELECT s.session_pk, s.last_turn_id, prev.context_json FROM sessions s "
+            "LEFT JOIN turns prev ON s.role='gemini' AND prev.turn_id=s.last_turn_id "
+            "WHERE s.task_id=? AND s.role=?", (task["task_id"], role))
         first = sess is None or sess["last_turn_id"] is None
         message_path = Path(turn["message_path"])
         # Preserve LF/CRLF and indentation in both normal and streaming code requests.
@@ -695,6 +699,7 @@ class Controller:
                     context_only=thin.turn_context(turn).get("record_context_only") is True,
                     cwd=cwd,
                     structured=structured,
+                    refresh_format=not first and (thin.turn_context(sess).get("record_structured") is True) != structured,
                 )
         elif role == "claude":
             text = prompts.claude_turn(kind, task, message, first, task["rounds_used"], attachments,

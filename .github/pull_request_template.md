@@ -5,8 +5,8 @@
 
 ### README 확인
 
-- [ ] 기능, 사용자 흐름, 설정, 설치 또는 검증 명령 변화에 맞춰 `README.md`를 확인·갱신함 (해당 없으면 사유 기재)
-- [ ] CLI 변경 시 `python scripts/sync_readme.py`로 관리 명령 표를 갱신함
+- [ ] 기능, 사용자 흐름, 설정, 설치 또는 검증 명령 변화에 맞춰 `README.md`와 `README.ko.md`의 설명·그림·링크를 확인·갱신함 (해당 없으면 사유 기재)
+- [ ] CLI 변경 시 `python scripts/sync_readme.py`로 두 언어의 명령 표를 갱신함
 
 ## 확인 방법과 결과
 

@@ -438,17 +438,17 @@ except (AutoDispatchError, ValueError, OSError) as exc:
 if (-not $SkipReadmeSync) {
     $syncScript = Join-Path $repoRoot "scripts\sync_readme.py"
     if ($doApply) {
-        Write-Host "[nexus-setup] Syncing managed CLI command table in README.md..."
+        Write-Host "[nexus-setup] Syncing CLI tables in both READMEs..."
         $syncCode = Invoke-Python -PyInfo $pyInfo -Arguments @($syncScript)
         if ($syncCode -ne 0) {
             Write-Error "scripts/sync_readme.py failed (exit $syncCode)."
             exit $syncCode
         }
     } else {
-        Write-Host "[nexus-setup] Checking managed CLI command table in README.md (dry-run)..."
+        Write-Host "[nexus-setup] Checking CLI tables in both READMEs (dry-run)..."
         $syncCode = Invoke-Python -PyInfo $pyInfo -Arguments @($syncScript, "--check")
         if ($syncCode -ne 0) {
-            Write-Warning "README.md managed block needs sync; re-run with -Apply or run 'python scripts/sync_readme.py'."
+            Write-Warning "README command tables need sync; re-run with -Apply or run 'python scripts/sync_readme.py'."
         }
     }
 }

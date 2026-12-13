@@ -1,10 +1,10 @@
 # README 작성 및 유지 규칙
 
-이 문서는 `README.md`의 필수 구조, 사실성 기준, 관리 명령 표 동기화 방식, PR별 수정 기준을 정의합니다. 재사용 가능한 초안 골격은 [README_TEMPLATE.md](README_TEMPLATE.md)를 참고합니다.
+이 문서는 [영어판](../README.md)과 [한국어판](../README.ko.md)의 구성과 검증 기준을 정의합니다. 새 프로젝트에는 [README 템플릿](README_TEMPLATE.md)을 활용하세요.
 
 ## 1. 필수 포함 항목
 
-`README.md`는 한국어로 작성하며 아래 항목을 명확히 다뤄야 합니다.
+`README.md`는 기본 영어판, `README.ko.md`는 한국어판입니다. 양쪽 상단에 서로 연결되는 링크를 두고, 설치와 사용법은 짧게, 역할·병렬 처리·실행 구조는 그림과 소스 경로로 설명합니다. 동작이 바뀌면 양쪽 설명과 그림을 함께 갱신합니다.
 
 1. **목적과 실제 현재 상태:** 프로젝트 목적, 현재 동작하는 범위, 아직 미완료·미측정인 범위.
 2. **단일 터미널 및 역할·모델 분담:** 하나의 가시 Codex 터미널 구조와 Codex / Claude / Gemini의 역할·모델·금지 경계.
@@ -29,9 +29,9 @@
 
 ## 3. 관리 명령 표 동기화 (`scripts/sync_readme.py`)
 
-- `README.md`의 CLI 명령 표는 `<!-- nexus:cli:start -->`와 `<!-- nexus:cli:end -->` 사이에 위치합니다.
+- 두 언어 모두 `<!-- nexus:cli:start -->`와 `<!-- nexus:cli:end -->` 사이에 명령 표를 둡니다. 새 명령은 `KO_HELP`에 한국어 설명도 추가합니다. 영어 도움말이 바뀌면 한국어 설명을 함께 검토합니다.
 - `scripts/sync_readme.py`는 `autodispatch.cli.build_parser()`를 메모리에서 읽어 표를 생성합니다. 상태 디렉터리를 생성하거나 공급자 CLI를 호출하지 않으며, 마커 바깥의 사람이 작성한 설명은 한 글자도 건드리지 않습니다.
-- 갱신 및 검증 명령:
+- 기본 실행은 두 파일을 처리합니다. 한 파일만 검사할 때는 `--readme README.ko.md --check`처럼 경로를 지정합니다. `--stdout`은 기본으로 영어 표를 출력합니다.
 
 ```cmd
 python scripts/sync_readme.py

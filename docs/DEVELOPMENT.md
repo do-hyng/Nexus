@@ -49,10 +49,10 @@ python -B -m pytest tests
 ### 기본 위임과 감사 모드의 구분
 
 - 처음 제작 요청은 원문 그대로 Claude에 전달합니다. Claude가 프로젝트 확인·설계·구현과 자신의 기본 검증을 같은 코드 작업에서 수행하고 발견한 오류를 수정한 뒤 인계합니다. Codex의 사전 설계 지시서나 별도 지시 보관·검증 준비 단계는 없습니다. Claude 작업 중에는 완료를 기다리며 추가·정정·취소 요청을 처리하고 작업 중인 부분 코드를 읽거나 수정하지 않습니다.
-- Claude의 최초·추가 구현과 자체 검증을 인계받으면 고정 근거 사본을 준비하고 Neon 초안을 한 번 시작해 Codex 리뷰·검증·오류 수정과 병렬로 진행합니다. 공유 디렉터리 밖의 사본을 먼저 완성하고 수집될 때까지 보존합니다. 실행 핸들은 사본 수집 완료 신호가 아니며 활성 기록 턴에 새 근거를 첨부하지 않습니다. 미완료 검증은 대기로 표시하고 최종 결과가 초안에 영향을 줄 때만 같은 Neon 세션에서 정정합니다. 매 Claude 턴 초안이나 변경 없는 재호출은 하지 않습니다.
+- Neon 기록은 Codex 검증이 끝난 후 필요한 경우 한 번 요청합니다. 대규모 독립 문서만 Claude 인계 뒤 Codex 검토와 병행할 수 있습니다. 공유 디렉터리 밖의 사본을 먼저 완성하고 수집될 때까지 보존합니다. 실행 핸들은 사본 수집 완료 신호가 아니며 활성 기록 턴에 새 근거를 첨부하지 않습니다. 미완료 검증은 대기로 표시하고 최종 결과가 초안에 영향을 줄 때만 같은 Neon 세션에서 정정합니다. 매 Claude 턴 초안이나 변경 없는 재호출은 하지 않습니다.
 - 기본 `nexus delegate code|record|research`와 `nexus apply-record`는 [thin.py](../autodispatch/thin.py), [record_context.py](../autodispatch/record_context.py), [record_apply.py](../autodispatch/record_apply.py)에서 기존 컨트롤러·어댑터·`PersistentWorker`를 재사용합니다. `delegate research`는 읽기 전용 `gemini-research` 세션(`max_busy_per_provider.agy = 2`)으로 코드·기록과 병렬 실행되며, `delegate record --structured`는 `agy --json-schema`로 `record_proposal.schema.json` 출력을 강제합니다. 현재 Git 작업 폴더의 미커밋 변경과 역할별 세션을 보존합니다.
 - 기본 코드 위임에는 `claude.delegate_tools`(기본 `Read`, `Write`, `Edit`, `Glob`, `Grep`, `Bash`, `PowerShell`, `Skill`, `Agent`, `WebSearch`, `WebFetch`)와 선택적 `claude.delegate_mcp_servers`(기본 `{}`)를 사용하고, Claude 서브에이전트는 `CLAUDE_CODE_SUBAGENT_MODEL`로 동일 승인 모델에 고정합니다. 기존 감사 모드는 `claude.tools`와 셸 없는 정책을 유지합니다. 일반 명령 실행 도구이므로 테스트 전용 OS 샌드박스로 설명하지 않습니다. `restricted`·`acceptEdits`·엄격한 MCP 구성과 역할·작성 범위 규칙은 유지합니다.
-- 원문을 담은 `<REQUEST_FILE>`로 첫 `code --project <PATH> --message-file <REQUEST_FILE>`를 실행합니다. 제공된 참조와 이미 알려진 제약은 따로 전달하고, 일반 권한·모델·인증·작업 폴더·단일 작성자 조건을 유지합니다. 초기 분석·설계용 Codex 단계나 Neon 호출을 두지 않습니다. Claude의 모든 대기 중 구현이 끝나면 코드 호출의 핸들로 `record --session <HANDLE> --context-only`를 실행해 Codex 검토와 병렬인 Neon 초안 세션을 시작하며 필요한 교정도 같은 세션·읽기 모드를 이어 씁니다. Neon은 명령 실행·실제 프로젝트 접근·파일 작성 없이 제공된 고정 근거로 초안을 작성하고 최종 검증 뒤 필요한 사실만 정정합니다.
+- 원문을 담은 `<REQUEST_FILE>`로 첫 `code --project <PATH> --message-file <REQUEST_FILE>`를 실행합니다. 제공된 참조와 이미 알려진 제약은 따로 전달하고, 일반 권한·모델·인증·작업 폴더·단일 작성자 조건을 유지합니다. 초기 분석·설계용 Codex 단계나 Neon 호출을 두지 않습니다. 독립적인 자료 조사는 별도 `delegate research`로 구현과 병행할 수 있습니다. 문서는 검증 결과가 확정된 뒤 코드 세션 핸들로 요청합니다.
 - Claude는 설계·초기 UI/코드/테스트와 이후 새 기능을 같은 대화에서 구현합니다. 활성 작업 중 추가 요청은 `delegate code --session <HANDLE> --message-file <ADDITION_FILE>`로 같은 워커 입력 대기열에 바로 전달합니다. 도구 호출 뒤 같은 공급자 턴에서 읽거나 현재 응답이 먼저 끝나면 다음 턴에서 이어 처리하며, 각 명령은 해당 입력의 결과까지 기다립니다. 큐 접수·입력 ACK와 처리 완료를 구분하고 모든 접수 요청의 결과 확인 전 Codex 리뷰를 시작하지 않습니다. Codex 리뷰·테스트 중 새 동작 요청이 오면 검토를 중단하고 충돌하는 자체 편집·검사를 안전하게 멈춘 뒤 같은 Claude에 즉시 전달합니다. 이미 고친 코드와 사용자 변경을 보존하고 반환 뒤 변경·영향 범위를 검토합니다. Codex는 기존 합의 동작의 오류만 수정하며 새 기능을 구현하지 않습니다. 상태 질문은 작업을 중단하지 않습니다. 취소·전면 변경과 불확실 결과 정산을 유지하고 자동 재전송하지 않습니다.
 - Claude와 Codex는 각자의 기본 검증 방식과 해당 프로젝트 지침을 사용합니다. Claude든 Codex든 오류를 고친 담당자가 필요한 테스트도 함께 보완합니다. Nexus 전용 검증 절차·체크리스트·고정 개수·필수 사용 경로·예제 실행을 두지 않습니다. 안정된 코드에서 검사를 병행할 수 있으나 자원 충돌과 단일 작성자 조건을 지키며 변경 전 결과를 변경 후 결과로 쓰지 않습니다.
 - 대기·진행 확인은 명령 안에서 처리하고, 중간 진행은 stderr와 로그에, 미리보기 없는 간결한 최종 JSON과 `result_text_path`·`evidence_path`는 stdout에 반환합니다. `--include-response`만 최대 4,000자 미리보기와 길이·잘림 정보를 포함합니다. 작업마다 반복 `wait/status/result` 호출이나 호스트의 중간 반환이 전혀 없다는 전제를 두지 않습니다.
@@ -89,7 +89,7 @@ python -B -m pytest tests
 
 1. `autodispatch/cli.py`에 핸들러 함수(`cmd_<name>`)와 `build_parser()` 하위 파서 정의를 추가합니다. 최종 stdout에는 단일 JSON 문서를 출력하고 종료 코드 `0`(성공), `1`(거부/실패), `2`(사용법 오류)를 유지합니다. 대기 중 진행 메시지는 stderr로 분리합니다.
 2. 기본 위임 명령은 `skill/references/commands.md`, 감사 모드 명령은 `skill/references/audited.md`를 함께 갱신합니다. 복구 동작은 각각 `recovery.md`와 `audited-recovery.md`에 반영합니다.
-3. 아래 명령으로 `README.md`의 관리 명령 표를 동기화하고 검증합니다:
+3. `scripts/sync_readme.py`의 `KO_HELP`에 한국어 설명을 추가하고 아래 명령으로 영문·한국어 명령 표를 함께 갱신합니다.
 
 ```cmd
 python scripts\sync_readme.py

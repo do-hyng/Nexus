@@ -81,6 +81,51 @@ def test_sync_readme_preserves_human_prose_and_detects_drift(tmp_path):
     assert sync_mod.START_MARKER in msg_broken
 
 
+def test_readme_languages_stay_linked_and_share_command_signatures():
+    sync = _load_script("sync_readme")
+    en, ko = [(REPO_ROOT / name).read_text(encoding="utf-8") for name in ("README.md", "README.ko.md")]
+    assert "[한국어](README.ko.md)" in en and "[English](README.md)" in ko
+    assert "| Command | Description |" in en and "| 명령 | 설명 |" in ko
+
+    def commands(text):
+        table = text.split(sync.START_MARKER)[1].split(sync.END_MARKER)[0]
+        return [line.split("`")[1] for line in table.splitlines() if line.startswith("| `")]
+
+    usage, spec = sync.collect_cli_spec()
+    assert usage in en and usage in ko
+    assert commands(en) == commands(ko) == [name for name, _ in spec]
+    assert set(sync.KO_HELP) == {name.split()[1] for name, _ in spec}
+
+
+def test_both_readmes_checked_and_explicit_path_is_scoped(tmp_path, monkeypatch, capsys):
+    sync = _load_script("sync_readme")
+    check = _load_script("check_repository")
+    monkeypatch.setattr(sync, "REPO_ROOT", tmp_path)
+    en, ko = tmp_path / "README.md", tmp_path / "README.ko.md"
+    en.write_text(sync.render_managed_block(), encoding="utf-8")
+    keep = en.read_bytes()
+    assert sync.main(["--check"]) == 1
+    assert "README.ko.md" in capsys.readouterr().err
+    assert "README.ko.md" in {e["path"] for e in check.check_required_files(tmp_path)}
+    ko.write_bytes(("도입\r\n" + sync.START_MARKER + "\r\nstale\r\n" + sync.END_MARKER +
+                    "\r\n[링크](missing-file.md)\r\n").encode())
+    stale = ko.read_bytes()
+    assert sync.main(["--check"]) == 1
+    assert sync.main(["--readme", str(en)]) == 0
+    assert ko.read_bytes() == stale
+    assert [e["path"] for e in check.check_readme_freshness(tmp_path)] == ["README.ko.md"]
+    assert any(e["path"] == "README.ko.md" for e in check.check_docs_links(tmp_path))
+    assert sync.main([]) == sync.main(["--check"]) == 0
+    assert not check.check_readme_freshness(tmp_path)
+    assert en.read_bytes() == keep
+    assert ko.read_bytes().startswith("도입\r\n".encode())
+    assert ko.read_bytes().endswith("[링크](missing-file.md)\r\n".encode())
+    assert b"\n" not in ko.read_bytes().replace(b"\r\n", b"")
+    capsys.readouterr()
+    assert sync.main(["--readme", str(ko), "--stdout"]) == 0
+    assert capsys.readouterr().out.strip() == sync.render_managed_block(korean=True)
+
+
 def test_repository_readme_managed_block_is_fresh():
     sync_mod = _load_script("sync_readme")
     ok, msg = sync_mod.sync_readme(REPO_ROOT / "README.md", check=True)

@@ -1,4 +1,4 @@
-"""Synchronize or verify the managed CLI command block in README.md.
+"""Synchronize or verify the English and Korean README command tables.
 
 Reads the live argparse definition from autodispatch.cli.build_parser() in
 memory without creating state directories or invoking any provider CLI.
@@ -15,6 +15,47 @@ START_MARKER = "<!-- nexus:cli:start -->"
 END_MARKER = "<!-- nexus:cli:end -->"
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+README_NAMES = ("README.md", "README.ko.md")
+
+# Both languages share live command signatures and ordering.
+KO_HELP = {
+    "delegate": "Claude에 구현, Neon에 기록·조사를 맡기고 결과 대기",
+    "apply-record": "검토한 문서 제안 확인 및 `--apply`로 반영",
+    "bootstrap": "상태 폴더 초기화",
+    "config": "설정 조회 및 변경",
+    "profile": "모델 프로필 목록 조회",
+    "preflight": "모델 호출 없이 공급자 준비 상태 확인",
+    "doctor": "로컬 상태 진단",
+    "controller": "백그라운드 컨트롤러 관리",
+    "activate": "프로젝트에 Nexus 활성화",
+    "deactivate": "프로젝트 비활성화 및 워커 종료",
+    "task": "작업 생성·조회·목록 확인",
+    "claude": "감사 모드에서 첫 스냅샷 전 구현, 수정 결정 후 지정 SHA 수정",
+    "gemini": "Gemini에 정리·문서·조사·이미지 작업 요청",
+    "wait": "작업 이벤트를 최대 30초 대기",
+    "result": "완료된 요청 결과 조회",
+    "status": "전체 또는 개별 작업 상태 조회",
+    "snapshot": "작업 트리 변경을 커밋해 스냅샷 생성",
+    "verify": "지정한 스냅샷 검증",
+    "review": "지정한 스냅샷의 Codex 로컬 리뷰 준비·기록",
+    "decide": "Codex의 명시적 판단 기록",
+    "integrate": "승인된 스냅샷 확인 및 `--apply`로 빠른 병합",
+    "pause": "새 요청 전송 일시 정지",
+    "resume": "작업 재개",
+    "cancel": "파일을 보존하며 작업과 소유 프로세스 중단",
+    "manual": "수동 작업으로 전환",
+    "support": "지원 요청 대기열 관리",
+    "capability": "사용 가능한 기능 조회·설정",
+    "usage": "사용량과 한도 관측 기록 조회",
+    "recover": "결과가 불명확한 요청 확인",
+    "reconcile": "`OUTCOME_UNKNOWN` 요청의 처리 결과 확정",
+    "cache": "로컬 분석 캐시 관리",
+    "logs": "워커 실행 없이 상태 로그 조회",
+    "benchmark": "A/B/C 벤치마크 실행·조회. 실제 호출에는 `--live` 필요",
+    "skill": "스킬 패키지 검증",
+    "install": "설치 계획 확인 및 `--execute`로 설치",
+    "uninstall": "제거 계획 확인 및 `--execute`로 제거",
+}
 
 
 def ensure_python_version() -> None:
@@ -95,17 +136,19 @@ def collect_cli_spec() -> tuple[str, list[tuple[str, str]]]:
     return global_usage, commands
 
 
-def render_managed_block() -> str:
+def render_managed_block(*, korean: bool = False) -> str:
     global_usage, commands = collect_cli_spec()
     lines = [
         START_MARKER,
         "",
-        f"전역 옵션: `{global_usage}`",
+        ("전역 옵션" if korean else "Global options") + f" `{global_usage}`",
         "",
-        "| 명령 | 설명 |",
+        "| 명령 | 설명 |" if korean else "| Command | Description |",
         "| --- | --- |",
     ]
     for cmd, desc in commands:
+        if korean:
+            desc = _escape_cell(KO_HELP.get(cmd.split()[1], desc))
         lines.append(f"| `{cmd}` | {desc} |")
     lines.extend(["", END_MARKER])
     return "\n".join(lines)
@@ -139,7 +182,7 @@ def sync_readme(readme_path: Path, *, check: bool = False) -> tuple[bool, str]:
 
     newline = "\r\n" if "\r\n" in original else "\n"
     norm_original = original.replace("\r\n", "\n")
-    block = render_managed_block()
+    block = render_managed_block(korean=readme_path.name == "README.ko.md")
     try:
         norm_updated = replace_managed_block(norm_original, block)
     except ValueError as exc:
@@ -164,34 +207,37 @@ def main(argv: list[str] | None = None) -> int:
     ensure_python_version()
     parser = argparse.ArgumentParser(
         prog="sync_readme.py",
-        description="Generate or verify the delimited CLI command table in README.md.",
+        description="Generate or check the English and Korean README command tables.",
     )
     parser.add_argument(
         "--readme",
         type=Path,
-        default=REPO_ROOT / "README.md",
-        help="Path to README.md (default: repository root README.md).",
+        help="Target only this file (default: both repository READMEs).",
     )
     parser.add_argument(
         "--check",
         action="store_true",
-        help="Verify the managed block is fresh without modifying README.md.",
+        help="Verify command tables without writing changes.",
     )
     parser.add_argument(
         "--stdout",
         action="store_true",
-        help="Print the rendered managed block to stdout without modifying README.md.",
+        help="Print one table. Use --readme README.ko.md for Korean.",
     )
     args = parser.parse_args(argv)
 
     if args.stdout:
-        sys.stdout.write(render_managed_block() + "\n")
+        korean = args.readme is not None and args.readme.name == "README.ko.md"
+        sys.stdout.write(render_managed_block(korean=korean) + "\n")
         return 0
 
-    ok, message = sync_readme(args.readme, check=args.check)
-    stream = sys.stdout if ok else sys.stderr
-    stream.write(message + "\n")
-    return 0 if ok else 1
+    paths = [args.readme] if args.readme else [REPO_ROOT / name for name in README_NAMES]
+    failed = False
+    for path in paths:
+        ok, message = sync_readme(path, check=args.check)
+        print(message, file=sys.stdout if ok else sys.stderr)
+        failed |= not ok
+    return int(failed)
 
 
 if __name__ == "__main__":

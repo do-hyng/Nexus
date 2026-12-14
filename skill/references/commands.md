@@ -19,9 +19,9 @@ Use the [core commands](../SKILL.md#core-commands) from the visible Codex termin
 
 ## Records delegation (`delegate record`) & verified application (`apply-record`)
 
-- After verification send one `delegate record --session <SESSION> --context-only --from-git-diff --diff-summary --structured`. For prose alone use `delegate record --project <REPO>`. Omit `--structured` for PR or commit prose.
-- Attach each target and observed result via `--context-file` (UTF-8 or BOM-marked UTF-16). Include actual exits and pass/failure counts in a fresh `.nexus-captures-<id>/` log. Keep automatic selection. Request test or style detail only when needed. See `--topic filters` for scope and limits.
-- Wait for an idle session. Keep the mode. Follow-ups need fresh snapshots. Verify examples, commands and `record_warning`. Preview `apply-record --turn <ID>` before `--apply`. Never apply denied or empty output or replay automatically. Use `--topic edits` for corrections.
+- After verification use `delegate record --session <SESSION> --context-only --from-git-diff --diff-summary --structured` once. Prose alone uses `delegate record --project <REPO>`. Drop `--structured` for PR/commit prose.
+- Attach targets and one fresh `.nexus-captures-<id>/` summary via `--context-file` (UTF-8 or BOM-marked UTF-16). Give commands, exits, pass/failure counts, examples and gaps once. Add missing evidence only. Keep automatic selection (`--topic filters`).
+- Wait for idle. Keep the mode. Follow-ups need fresh snapshots. Verify examples, commands and `record_warning`. Preview `apply-record --turn <ID>` before `--apply`. Never apply denied or empty output or auto-replay. See `--topic edits`.
 
 ## Provider setup
 
@@ -35,7 +35,7 @@ Use the [core commands](../SKILL.md#core-commands) from the visible Codex termin
 ## Receipt and response size
 
 - Joined additions share evidence. `delivery_ms` gives `submit_to_send` and `send_to_start` (locally observed CLI start or `null`). Busy batches can delay start.
-- `review_hint` flags a dialog lifecycle to test, never a verdict. Reuse evidence or try rapid reopening and verify actions and focus after queued events. Report gaps.
+- `review_hint` suggests rapid reopening or checking notices and focus after peer changes. Report gaps.
 - Compact code receipts include `capture_files_count` in `changed_files_count`. Verified joins can point to `changed_files_from` or `denials_from`. In `evidence_path`, `post.changed_files` is the total and `post.changed` lists up to 200 paths. Compare Git with the baseline.
 - Working tree and index changes are checked (`INDEX_CHANGED`). No stash, reset, commit or extra worktree.
 - JSON receipts default to `response_included: false`. Read `result_text_path` once for docs. Optional previews cap text at 4,000 characters.
@@ -54,10 +54,13 @@ Use the [core commands](../SKILL.md#core-commands) from the visible Codex termin
 - Repeat `--context-file` for logs and targets. Including the diff, attach up to 16 files, 1 MiB each, 4 MiB total UTF-8. Oversized, binary or protected inputs fail closed.
 - `--context-only` restricts reads to staged snapshots. Follow up in the same mode and session with fresh input. Never replay automatically.
 - For large independent docs, one optional frozen draft after Claude finishes may mark Codex checks pending. Reconcile once if final facts change. No attachments with active turns or workers (`CONTEXT_IN_FLIGHT`).
-- Identical inputs share one snapshot per turn with separate source hashes. Automatic diffs reference attached new documents and retain existing edits.
-- Large snapshots suggest inclusive ranges. Read each needed span once, resuming at the first unread line. The local manifest keeps both hashes. Frozen records omit duplicate hashes and synthetic diff origins from the reader prompt.
+- `covered_by` includes the whole log (1-based). `mentions` only cites it.
+- Identical inputs share a snapshot per turn with distinct source hashes. Diffs reference attached new documents and retain existing edits.
+- Read needed inclusive ranges once. Resume at the first unread line. Local manifests keep both hashes. Frozen prompts omit duplicate hashes, synthetic diff origins and labeled capture paths.
 
 ## Targeted prose corrections
+
+- In the final folder or ZIP, `python <SKILL>/scripts/delivery.py ROOT_OR_ZIP README.md docs/CHECKS.md` checks inline links and literal script paths without execution. Issues use 1-based document and line numbers. Verify dynamic commands separately.
 
 Neon emits ONE `` ```json `` block (`protocol: "nexus/1"`, `kind: "record_proposal"`) listing changed documentation files only:
 

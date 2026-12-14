@@ -1420,7 +1420,7 @@ class Controller:
                                   violations=chk["violations"][:50], shared_dir_changes=chk["shared_dir_changes"][:50],
                                   case_collisions=chk["case_collisions"][:20])
         return {"writer_role": turn["role"], "attributed": False, "delta_checked": True,
-                **({"dialog_reentry": True} if chk["ok"] and chk.get("dialog_reentry") else {}),
+                **{k: True for k in ("dialog_reentry", "client_sync") if chk["ok"] and chk.get(k) is True},
                 "changed_files": len(chk["changed"]),
                 "changed": chk["changed"][:200], "policy_violations": len(chk["violations"]),
                 "violations": chk["violations"][:20], "shared_dir_changes": chk["shared_dir_changes"][:20],

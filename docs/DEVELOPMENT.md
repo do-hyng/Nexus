@@ -55,9 +55,20 @@ python skill/scripts/ranges.py --topic code,wait,receipts
 ```
 
 - `checkKeys`에 `[['Enter', 'Escape', 'Enter']]`를 넘기면 중간 확인 없이 누른 뒤 화면 갱신을 기다립니다. 호출자가 제공한 함수에서 새 창의 버튼과 실제 동작을 대조합니다. 초점이 가려졌는지는 스크롤하기 전에 확인합니다.
+- `checkReturn(page, dismiss, expected)`은 닫기와 화면 갱신 후 초점을 확인합니다. `expected`에는 원래 항목의 ID로 찾는 로케이터를 넘기고, 항목을 지웠다면 제목 등 대체 대상을 지정합니다. 비동기 닫기는 `dismiss`에서 기다립니다. `needsReview`가 있으면 실제 화면을 확인합니다.
+- `checkBreakpoints(page, widths, expand)`는 각 너비와 앞뒤 1px를 중복 없이 검사한 뒤 원래 크기로 복원합니다. `expand(width)`에서 키보드나 마우스로 내용을 펼치고 배치가 안정되면 텍스트 로케이터를 반환합니다. 여러 줄은 허용하되 잘린 글자를 보고합니다. 숫자와 단위처럼 한 줄이어야 하는 부분은 `textIssues`로 따로 확인합니다.
+- `checkUpdates(read, [[act, target], ...], view, reload)`로 다른 탭에서 정상 변경을 연이어 수행합니다. `read`는 저장값을 새로 읽고 `target`은 작업 전 독립적으로 정합니다. 매 변경 직후와 마지막 새로고침 뒤 `view(target, index, phase)`에서 안내·화면이 일치할 때만 `true`를 반환합니다.
 - `checkRetry`의 두 번째 인수가 `null`이면 한 탭에서 재시도합니다. 이때 마지막 인수 `matchesView(state, phase)`는 필수입니다. `settled`와 `reload`에서 저장 결과와 화면을 대조합니다. 다른 탭이 개입하는 경우는 별도로 검사합니다.
 - `checkRecords`에는 각 행이 차지하는 키 목록과 독립적인 검증 함수를 넘깁니다. 중복 키, 한 자원을 동시에 점유한 행, 잘못된 과거 계산값을 정상 사례와 비교합니다.
 - `--locate`는 대소문자를 구분하는 문자열과 행 번호를 찾고 본문은 출력하지 않습니다. 전체 길이가 확실하지 않으면 `파일:시작행-` 형식을 사용합니다. 파일 끝을 넘는 명시적 범위는 실패합니다.
+
+최종 산출물에서는 [경로 검사](../skill/scripts/delivery.py)를 사용할 수 있습니다.
+
+```text
+python skill/scripts/delivery.py release.zip README.md docs/CHECKS.md
+```
+
+ZIP 대신 폴더도 됩니다. 인라인 링크와 이미지는 해당 문서 기준, 코드에 적힌 단순한 Node·Python·셸 스크립트 경로는 최상위 폴더 기준으로 확인합니다. 외부 URL, 문서 안 제목, 변수, 복잡한 셸 문법과 실행 성공 여부는 따로 검증합니다. 파일을 추출하거나 명령을 실행하지 않습니다. `doc`은 입력 순서로 1부터 시작합니다. 종료 코드 0은 확인한 대상에서 누락 없음, 1은 경로 문제, 2는 입력 오류입니다. `checked`가 0이면 확인한 대상이 없습니다. 문제는 20개까지 표시하고 나머지 개수는 `omitted`에 남깁니다.
 
 자체 검사의 세부 방법은 프로젝트에 맞춰 고릅니다. [인계 결과](ARCHITECTURE.md#인계-결과-읽기)와 실제 명령 종료 코드를 함께 확인합니다.
 

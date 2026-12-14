@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="1528" viewBox="0 0 1120 1528" lang="en" role="img" aria-labelledby="name overview">
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="1556" viewBox="0 0 1120 1556" lang="en" role="img" aria-labelledby="name overview">
   <title id="name">Nexus request flow</title>
-  <desc id="overview">Codex routes the request, Claude implements it and Neon researches independently. Codex verifies the changes, handles recovery and approves documents.</desc>
+  <desc id="overview">Codex routes the request, Claude implements it and Neon researches independently. Codex verifies tab updates and dialog reopening, compares logs and approves documents. Before reporting results, Codex can check links and script paths in a folder or ZIP.</desc>
   <defs>
     <style>
       text {font-family:Arial,"Malgun Gothic","Apple SD Gothic Neo","Noto Sans CJK KR",sans-serif;fill:#081413;text-anchor:middle}
@@ -95,7 +95,7 @@
   <g class="annotation"><rect x="508" y="805" width="86" height="28" fill="#F0F0F0"/><text class="edge" x="551" y="825">Handoff</text></g>
   <g id="result">
     <rect class="nexus" x="386" y="850" width="330" height="82" rx="0" stroke-width="1.6"/>
-    <text class="main" x="551" y="883">Check results and hints</text>
+    <text class="main" x="551" y="883">Review results and risks</text>
     <text class="code" x="551" y="911">thin.py · result_view</text>
   </g>
   <path id="uncertain" class="optional" d="M716 891 H750"/>
@@ -115,7 +115,7 @@
   <g id="verify">
     <rect class="codex" x="386" y="996" width="330" height="82" rx="0" stroke-width="1.6"/>
     <text class="main" x="551" y="1029">Codex · verify changes</text>
-    <text class="hint" x="551" y="1057">Writes, retries, focus and re-entry</text>
+    <text class="hint" x="551" y="1057">Tab updates, focus and layout</text>
   </g>
   <path id="fault" class="route" d="M386 1037 H352"/>
   <g id="repair">
@@ -134,7 +134,7 @@
   <g class="annotation"><rect x="509" y="1110" width="85" height="28" fill="#F0F0F0"/><text class="edge" x="551" y="1130">Verified</text></g>
   <g id="select">
     <rect class="codex" x="386" y="1172" width="330" height="82" rx="0" stroke-width="1.6"/>
-    <text class="main" x="551" y="1205">Codex · select evidence</text>
+    <text class="main" x="551" y="1205">Codex · compare logs</text>
     <text class="code" x="551" y="1233">record_context.py</text>
   </g>
   <path id="record" class="optional" d="M716 1213 H750"/>
@@ -152,9 +152,10 @@
   </g>
   <path id="skip" class="route" d="M551 1254 V1444"/>
   <g class="annotation"><rect x="502" y="1345" width="98" height="28" fill="#F0F0F0"/><text class="edge" x="551" y="1365">No docs</text></g>
-  <path id="finish" class="route" d="M917 1402 V1473 H727"/>
+  <path id="finish" class="route" d="M917 1402 V1487 H727"/>
   <g id="report">
-    <rect class="codex" x="377" y="1446" width="348" height="54" rx="27" stroke-width="1.6"/>
+    <rect class="codex" x="377" y="1446" width="348" height="82" rx="41" stroke-width="1.6"/>
     <text class="main" x="551" y="1480">Codex · report results</text>
+    <text class="hint" x="551" y="1507">Optional path check · delivery.py</text>
   </g>
 </svg>

@@ -1,11 +1,13 @@
 // Optional Node 18+ helpers for isolated tests. Project preparation stays with the caller.
 // await checkWrites(readFresh, [submitA, submitB], (before, replies) => expectedState, reloadAndRead, matchesView)
 // await failReadAfterWrite(page, key, 1 /* or 'all' */, actAndAwaitFeedback)  // localStorage
-// await checkRetry(read, interveneOrNull, retry, reload, matchesView)  // null for same client
+// await checkRetry(read, interveneOrNull, retry, reload, matchesView); checkUpdates(read, [[act, target]], view, reload)
 // await blockReads(page, key, exportAndCheckFeedback)
 // await checkKeys(page, ['Tab', 'ArrowDown', ['Enter','Escape','Enter']], matchesStep)  // review returned flags
+// await checkReturn(page, dismiss, expectedLocator) after peer redraw. Inspect needsReview before scrolling.
 // await page.evaluate(checkFocus) before scrolling. checkRecords(rows, row => [row.id], validHistory)
 // await locator.evaluateAll(textIssues) for one-line labels, or widthIssues for boxes and art
+// await checkBreakpoints(page, [640], async width => { /* expand and settle */ return locator; })
 // await withPreview({ 'index.html': html, 'js/main.js': js }, url => runTests(url))
 'use strict';
 const { isDeepStrictEqual } = require('node:util');
@@ -55,6 +57,29 @@ async function verifyEffects(read, target, reload, matchesView) {
     }
   }
   return reload || matchesView ? target : after;
+}
+
+// After ordinary remote edits/deletion check each settled view (including old
+// success notices) before the next edit or reload can hide a mismatch. Use
+// independent expected values. view(expected, index, phase) waits for the UI.
+async function checkUpdates(read, steps, view, reload) {
+  if (![read, view, reload].every(fn => typeof fn === 'function') ||
+      !Array.isArray(steps) || !steps.length) {
+    throw new TypeError('Provide a reader, updates, view assertion and reload.');
+  }
+  const plan = Array.from(steps, step => {
+    if (!Array.isArray(step) || step.length !== 2 || typeof step[0] !== 'function' || step[1] === undefined) {
+      throw new TypeError('Expected [action, target] for each update.');
+    }
+    return [step[0], structuredClone(step[1])];
+  });
+  if (await read() === undefined) throw new Error('Missing baseline.');
+  for (const [i, [act, target]] of plan.entries()) {
+    await act();
+    await verifyEffects(read, target, i === plan.length - 1 ? reload : undefined,
+      (state, phase) => view(state, i, phase));
+  }
+  return plan.at(-1)[1];
 }
 
 // After a committed request lost its acknowledgement, pass null for a
@@ -199,21 +224,41 @@ async function checkKeys(page, steps, matches) {
   const review = [];
   for (const [index, keys] of sequence.entries()) {
     for (const key of keys) await page.keyboard.press(key);
-    if (keys.length > 1) {
-      await page.evaluate(() => new Promise((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error('No paint after key sequence.')), 2000);
-        requestAnimationFrame(() => requestAnimationFrame(() => { clearTimeout(timer); resolve(); }));
-      }));
-    }
+    if (keys.length > 1) await afterPaint(page);
     const state = await page.evaluate(checkFocus);
-    // A keyboard control can intentionally ignore pointer events. Require independent
-    // visibility evidence and the caller's key-effect check, and still flag it.
-    const transparent = state.pointerTransparent && state.visible === true && !state.clipped;
-    if (!state.hits && !transparent) throw new Error('Focus covered at step ' + (index + 1) + '.');
+    requireFocus(state, 'at step ' + (index + 1));
     if (state.needsReview) review.push({ index, ...state });
     if (await matches(index, state) !== true) throw new Error('Unexpected key effect at step ' + (index + 1) + '.');
   }
   return review;
+}
+
+function afterPaint(page) {
+  return page.evaluate(() => new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('No paint after action.')), 2000);
+    requestAnimationFrame(() => requestAnimationFrame(() => { clearTimeout(timer); resolve(); }));
+  }));
+}
+
+function requireFocus(state, where) {
+  // A keyboard control may ignore pointer events. Still flag it for visual review.
+  const transparent = state.pointerTransparent && state.visible === true && !state.clipped;
+  if (!state.hits && !transparent) throw new Error('Focus covered ' + where + '.');
+}
+
+// Use a lazy locator keyed to the original item, or an explicit fallback
+// such as a heading when it was removed. Wait for async dismissal in dismiss.
+async function checkReturn(page, dismiss, expected) {
+  if (typeof page?.evaluate !== 'function' || typeof dismiss !== 'function' ||
+      expected === page || typeof expected?.evaluate !== 'function' ||
+      (typeof expected.page === 'function' && expected.page() !== page)) {
+    throw new TypeError('Provide a page, dismissal action and expected focus locator.');
+  }
+  await dismiss();
+  await afterPaint(page);
+  const state = await expected.evaluate(checkFocus);
+  requireFocus(state, 'after dismissal');
+  return state;
 }
 
 // Never move the target. Pointer hit testing and browser visibility are distinct
@@ -292,9 +337,37 @@ function widthIssues(nodes) {
   return issues;
 }
 
-// Playwright locator.evaluateAll(textIssues). Select atomic labels expected on
-// one line. Report positions, not user text. Deliberately wrapped prose is out.
-function textIssues(nodes) {
+// On a disposable page, expand by keyboard or pointer and return the affected
+// locator after layout settles. Measure actual text, including clipped lines.
+// Check single-line values separately with textIssues (wrapping off).
+async function checkBreakpoints(page, widths, expand) {
+  const original = page?.viewportSize?.();
+  if (!original || typeof page.setViewportSize !== 'function' || typeof expand !== 'function' ||
+      !Array.isArray(widths) || !widths.length ||
+      Array.from(widths).some(w => !Number.isInteger(w) || w < 2 || w >= 2147483647)) {
+    throw new TypeError('Provide a resizable page, integer widths with valid neighbors and an expansion callback.');
+  }
+  const issues = [];
+  try {
+    for (const width of new Set(widths.flatMap(w => [w - 1, w, w + 1]))) {
+      await page.setViewportSize({ ...original, width });
+      const locator = await expand(width);
+      if (typeof locator?.evaluateAll !== 'function' ||
+          (typeof locator.page === 'function' && locator.page() !== page)) {
+        throw new TypeError('Return an expanded text locator on the resized page.');
+      }
+      for (const issue of await locator.evaluateAll(textIssues, { allowWrap: true })) {
+        issues.push({ width, ...issue });
+      }
+    }
+    return issues;
+  } finally {
+    await page.setViewportSize(original);
+  }
+}
+
+// Playwright locator.evaluateAll(textIssues). Report positions, not user text.
+function textIssues(nodes, { allowWrap = false } = {}) {
   const issues = [];
   const tolerance = 0.5;
   let checked = 0;
@@ -337,7 +410,7 @@ function textIssues(nodes) {
     }
     if (!first) continue;
     checked++;
-    if (split || overflow > tolerance) issues.push({ index, split, overflow });
+    if ((split && !allowWrap) || overflow > tolerance) issues.push({ index, split, overflow });
   }
   if (!checked) throw new Error('No visible text was measured.');
   return issues;
@@ -410,4 +483,4 @@ async function withPreview(files, run) {
   }
 }
 
-module.exports = { checkWrites, checkRetry, checkKeys, checkRecords, failReadAfterWrite, blockReads, checkFocus, textIssues, widthIssues, withPreview };
+module.exports = { checkWrites, checkRetry, checkUpdates, checkKeys, checkReturn, checkRecords, failReadAfterWrite, blockReads, checkFocus, textIssues, widthIssues, checkBreakpoints, withPreview };

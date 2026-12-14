@@ -1533,3 +1533,86 @@ def test_summary_does_not_use_generated_files_as_implementation(tmp_path):
     manual = rc.build_git_diff_source(tmp_path, record_request="Report results.", attachments=evidence,
                                      diff_paths=["**"])["data"]
     assert b"generated module" in manual
+
+
+def test_nested_capture_logs_share_a_read_without_changing_any_saved_evidence(tmp_path):
+    from autodispatch import prompts
+    from autodispatch.record_apply import _turn_manifest_hashes
+
+    folder = tmp_path / ".nexus-captures-proof"
+    folder.mkdir()
+    report = "pytest -q\n2 passed\n1 failed\n"
+    paths = {folder / "unit.log": report, folder / "all.log": "Checks\n" + report + "exit 1\n",
+             folder / "other.log": "pytest -q\n2 passed\n2 failed\n", tmp_path / "notes.md": report,
+             folder / "partial.log": "pytest -q\n2 passed\n1 fail",
+             folder / "tiny.log": "1 failed\n", folder / "memo.txt": "keep separate"}
+    for path, text in paths.items():
+        path.write_bytes(text.encode())
+    ctx, task = context(tmp_path)
+    sources = rc.load_sources(list(map(str, paths)))
+    body = "Write docs." + rc.stage_sources(ctx, task, sources, record=True)
+    full = json.loads(body.splitlines()[-1])
+    sent = prompts.thin_gemini_turn(task, body, True, context_only=True, cwd="reader")
+    compact = json.loads(sent.splitlines()[-1])["files"]
+    assert compact[0]["covered_by"] == 2 and compact[0]["label"] == "unit.log"
+    assert all("covered_by" not in item for item in compact[1:])
+    assert all("source_path" not in item for item in compact[:3])
+    assert compact[3]["source_path"] == str(tmp_path / "notes.md")
+    assert compact[-1]["source_path"] == str(folder / "memo.txt")
+    assert "1 failed" not in sent and len(sent.splitlines()[-1]) < len(body.splitlines()[-1])
+    msg = tmp_path / "message"
+    msg.write_text(body, encoding="utf-8")
+    assert len(_turn_manifest_hashes({"message_path": str(msg)})) == len(paths)
+    for source, entry in zip(sources, full["files"]):
+        assert Path(entry["path"]).read_bytes() == source["data"]
+        assert entry["source_path"] == source["source_path"]
+        assert entry["source_sha256"] == source["source_sha256"]
+    assert "covered_by" not in rc.stage_sources(ctx, task, sources)
+
+
+def test_nested_capture_index_gives_the_largest_direct_source_not_a_chain(tmp_path):
+    folder = tmp_path / ".nexus-captures-sample"
+    folder.mkdir()
+    rows = ["pytest\n2 passed\n", "pytest\n2 passed\nexit 0\n", "OK\npytest\n2 passed\nexit 0\nmore\n"]
+    files = [folder / (str(i) + ".log") for i in range(len(rows))]
+    for p, text in zip(files, rows):
+        p.write_bytes(text.encode())
+    ctx, task = context(tmp_path)
+    for ordered in (files, files[::-1]):
+        msg = rc.stage_sources(ctx, task, rc.load_sources(list(map(str, ordered))), record=True)
+        entries = json.loads(msg.splitlines()[-1])["files"]
+        owner = ordered.index(files[-1]) + 1
+        assert [x.get("covered_by") for x in entries] == [
+            None if i == owner else owner for i in range(1, 4)]
+
+
+def test_summary_references_distinct_evidence_without_claiming_it_is_duplicated(tmp_path):
+    from autodispatch import prompts
+
+    primary = tmp_path / ".nexus-captures-current"
+    other = tmp_path / ".nexus-captures-other"
+    primary.mkdir()
+    other.mkdir()
+    paths = {
+        primary / "overview.log": "2 passed. unit.log.\n0 failed. See browser.log and other.log.\n",
+        primary / "unit.log": "first result\n2 passed\n",
+        primary / "browser.log": "later failure\n1 failed\n",
+        primary / "row.log": "unrelated\n1 passed\n",
+        other / "other.log": "different run\n2 passed\n",
+        primary / "log.log": "short name\n3 passed\n",
+    }
+    for p, text in paths.items():
+        p.write_bytes(text.encode())
+    ctx, task = context(tmp_path)
+    for names in (list(paths), list(reversed(paths))):
+        sources = rc.load_sources(list(map(str, names)))
+        result = rc.stage_sources(ctx, task, sources, record=True)
+        message = prompts.thin_gemini_turn(task, "Document." + result, True, context_only=True, cwd="reader")
+        sent = json.loads(message.splitlines()[-1])["files"]
+        assert "mentions" in message and "failures" in message
+        only, = (f for f in sent if f.get("mentions"))
+        assert only["label"] == "overview.log"
+        assert {sent[i - 1]["label"] for i in only["mentions"]} == {"unit.log", "browser.log"}
+        assert all("covered_by" not in f for f in sent)
+        assert [Path(f["path"]).read_bytes() for f in sent] == [paths[p].encode() for p in names]
+        assert "mentions" not in rc.stage_sources(ctx, task, sources)

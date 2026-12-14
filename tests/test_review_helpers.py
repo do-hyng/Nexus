@@ -22,7 +22,7 @@ spec.loader.exec_module(ranges)
 def test_helpers_ship_from_the_allowlist_without_adding_a_runtime_dependency():
     layout = installer.detect_source_layout()
     payload = installer.collect_payload(layout)
-    for name in ("ranges.py", "probes.cjs"):
+    for name in ("ranges.py", "probes.cjs", "delivery.py"):
         key = "scripts/" + name
         assert payload[key] == (SKILL / key).read_bytes()
     assert "scripts/runtime/autodispatch/probes.cjs" not in payload
@@ -45,11 +45,13 @@ def test_hot_topics_retain_quality_and_recovery_rules_without_advanced_help():
         assert term in docs
     assert "--diff-path" not in docs and "CLAUDE_CODE_SUBAGENT_MODEL" not in code
     for term in ("checkKeys", "checkRecords", "checkRetry", "checkFocus", "withPreview",
+                 "checkUpdates", "checkReturn", "checkBreakpoints", "scripts/delivery.py",
                  "each exit before chaining", "transient and sustained", "same Claude session",
                  "processes and ports close", "OUTCOME_UNKNOWN", "Never auto-replay",
                  "details.applied_files", "Preserve proposals", "Skip unrelated CSS, tests, logs"):
         assert term in text
     for term in ("Tab, arrows and dialog return", "clicks", "before scrolling",
+                 "breakpoints", "redraw", "peer edit",
                  "settled feedback before reload", "explicit conflict", "lost acknowledgements alone",
                  "edits/deletion", "before retry or rollback", "identity and count after reload"):
         assert term in text and term in prompts.THIN_CLAUDE_SYSTEM
@@ -254,3 +256,109 @@ def test_cli_reports_out_of_range_and_preserves_utf8(tmp_path):
     assert ok.returncode == 0 and ok.stdout.decode("utf-8").endswith("\n둘\n")
     bad = subprocess.run([sys.executable, "-B", str(SCRIPT), "테스트.txt:1-8"], **params)
     assert bad.returncode and not bad.stdout and b"ranges:" in bad.stderr
+
+
+def delivery(source, *docs, code=0):
+    cmd = [sys.executable, "-B", SKILL / "scripts" / "delivery.py", source, *docs]
+    result = subprocess.run(cmd, capture_output=True, timeout=10)
+    assert result.returncode == code, result
+    assert b"private" not in result.stdout + result.stderr and not result.stderr
+    return json.loads(result.stdout)
+
+
+def test_delivery_checks_final_link_and_script_members_without_running_or_extracting(tmp_path):
+    from zipfile import ZipFile
+
+    base = tmp_path / "release"
+    (base / "docs").mkdir(parents=True)
+    (base / "scripts").mkdir()
+    (base / "docs/안내 파일.md").write_text("hello", encoding="utf-8")
+    scratch = base / ".nexus-captures-private"
+    scratch.mkdir()
+    (scratch / "proof.log").write_bytes(b"")
+    (scratch / "test.cjs").write_text("throw Error('do not execute')", encoding="utf-8")
+    (base / "scripts/t.py").write_text("raise RuntimeError('do not execute')", encoding="utf-8")
+    docs = ["README.md", "docs/CHECKS.md"]
+    (base / docs[0]).write_text('[a](docs/안내%20파일.md?lang=ko#ok)\n![b](<docs/안내 파일.md> "demo")', encoding="utf-8-sig")
+    checks = base / docs[1]
+    checks.write_text(
+        '[back](../README.md)\n[proof](../.nexus-captures-private/proof.log)\n'
+        'Run `node .nexus-captures-private/test.cjs`\n'
+        '```sh\n$ python -B "scripts/t.py"\n```\n', encoding="utf-8")
+    assert delivery(base, *docs) == {"docs": 2, "checked": 6, "issues": []}
+
+    archive = tmp_path / "package.zip"
+    def export():
+        with ZipFile(archive, "w") as z:
+            for name in (*docs, "scripts/t.py", "docs/안내 파일.md"):
+                z.write(base / name, name)
+
+    export()
+    prior = archive.read_bytes()
+    assert delivery(archive, *docs, code=1) == {"docs": 2, "checked": 6, "issues": [
+        {"doc": 2, "line": 2, "kind": "link"}, {"doc": 2, "line": 3, "kind": "script"}]}
+    assert prior == archive.read_bytes()
+    checks.write_text("`python scripts/t.py` and [start](../README.md)\n", encoding="utf-8")
+    export()
+    assert delivery(archive, *docs) == {"docs": 2, "checked": 4, "issues": []}
+
+
+def test_delivery_skips_examples_and_external_links_and_reports_only_literal_runnable_paths(tmp_path):
+    text = (
+        "[web](https://example.org/) [up](#help) [site](/guide/) [url](//example.org) [me](mailto:name)\n"
+        "`[example](secret.js)` and `python -m unittest` and `node $file`\n"
+        "~~~md\n[example](private)\nnode missing.js\n~~~\n"
+        "`node --check ok.js; node --test --test-name-pattern 'a | b' tests/missing.js`\n"
+        "```powershell\nnode .\\ok.js\nnode -e 'process.exit(1)'\n```\n"
+        "`node <project>/run.js` `node scripts/*.js`\n"
+        "`python 'private script.py'` [outside](%2e%2e/private.txt)\n"
+    )
+    (tmp_path / "ok.js").write_text("", encoding="utf-8")
+    (tmp_path / "README.md").write_text(text, encoding="utf-8")
+    result = delivery(tmp_path, "README.md", code=1)
+    assert result["checked"] == 5
+    assert sorted((x["line"], x["kind"]) for x in result["issues"]) == [(7, "script"), (13, "link"), (13, "script")]
+
+
+@pytest.mark.parametrize("name", ["missing.md", "../private.md", "Q:/private.md", "/etc/hosts", "file.txt", ""])
+def test_delivery_requires_an_explicit_readable_local_document(tmp_path, name):
+    assert delivery(tmp_path, name, code=2).get("error")
+
+
+def test_delivery_refuses_unsafe_documents_and_linked_files(tmp_path):
+    from zipfile import ZipFile, ZipInfo
+    archive = tmp_path / "bad.zip"
+    with ZipFile(archive, "w") as z:
+        z.writestr("README.md", "[bad](file.txt)")
+        link = ZipInfo("file.txt")
+        link.external_attr = 0o120777 << 16
+        z.writestr(link, "../private")
+    assert delivery(archive, "README.md", code=1)["issues"][0]["kind"] == "link"
+    for raw in (b"\xff", b"x" * (2 * 1024 * 1024 + 1)):
+        (tmp_path / "README.md").write_bytes(raw)
+        assert delivery(tmp_path, "README.md", code=2).get("error")
+
+def test_delivery_limits_output_and_isolates_code_spans_and_false_file_references(tmp_path):
+    doc = tmp_path / "README.md"
+    doc.write_text("[name](https://site.invalid/private.js)\n" +
+                   "[asset](private.png)\n" * 25, encoding="utf-8")
+    result = delivery(tmp_path, "README.md", code=1)
+    assert len(result["issues"]) == 20 and result["checked"] == 25 and result["omitted"] == 5
+
+
+def test_delivery_never_follows_a_linked_directory(tmp_path):
+    private, base = tmp_path / "private", tmp_path / "base"
+    private.mkdir()
+    base.mkdir()
+    (private / "outside.md").write_text("sensitive", encoding="utf-8")
+    # A directory junction is available on Windows without developer mode.
+    import os
+    linked = base / "nested"
+    if os.name == "nt":
+        import _winapi
+        _winapi.CreateJunction(str(private), str(linked))
+    else:
+        linked.symlink_to(private, target_is_directory=True)
+    (base / "README.md").write_text("[file](nested/outside.md)", encoding="utf-8")
+    assert delivery(base, "README.md", code=1)["checked"] == 1
+    assert delivery(base, "nested/outside.md", code=2).get("error")

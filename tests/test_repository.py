@@ -8,10 +8,12 @@ import base64
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 from pathlib import Path
+from urllib.parse import unquote
 
 import pytest
 
@@ -171,6 +173,28 @@ def test_check_docs_links_handles_valid_external_anchors_template_and_broken(tmp
     assert len(errs) == 1
     assert errs[0]["check"] == "docs_links"
     assert "docs/missing.md" in errs[0]["message"]
+
+
+def test_local_markdown_section_links_match_current_headings():
+    """Catch renamed sections in the guides and the installed skill, including cross-file links."""
+    check = _load_script("check_repository")
+    paths = list(REPO_ROOT.glob("*.md"))
+    for folder in ("docs", "skill"):
+        paths.extend((REPO_ROOT / folder).rglob("*.md"))
+    docs = {p.resolve(): check._strip_code_blocks(p.read_text(encoding="utf-8")) for p in paths}
+    headings = {
+        path: {re.sub(r"[^\w -]", "", title.strip().lower()).replace(" ", "-")
+               for title in re.findall(r"^#{1,6}[ \t]+(.+)$", text, re.MULTILINE)}
+        for path, text in docs.items()
+    }
+    for path, text in docs.items():
+        for link in check._MD_LINK_RE.findall(text):
+            target, _, section = check._clean_link_target(link).partition("#")
+            if not section or check._SCHEME_RE.match(target):
+                continue
+            dest = (path.parent / unquote(target)).resolve() if target else path
+            if dest.suffix == ".md":
+                assert unquote(section) in headings.get(dest, set()), (path.relative_to(REPO_ROOT), link)
 
 
 def test_check_pr_body_rejects_unfilled_template_and_accepts_filled_pr():

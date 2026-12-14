@@ -51,6 +51,7 @@ REQUIRED_FILES = (
     "skill/SKILL.md",
     "skill/agents/openai.yaml",
     "skill/scripts/probes.cjs",
+    "skill/scripts/delivery.py",
     "skill/scripts/ranges.py",
 )
 

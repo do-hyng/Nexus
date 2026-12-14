@@ -547,6 +547,10 @@ def test_portable_record_advice_ignores_removed_text_and_targets_added_identifie
     assert thin._needs_portable_record("Run /tmp/verify.py", task_id)
     assert thin._needs_portable_record(r'{"files":[{"content":"Q\u003a\/task\/check.cjs"}]}', task_id)
     assert not changes("Old", "Use https://example.org/users/sample")
+    assert changes("Old", "[proof](../.nexus-captures-local/check.txt)")
+    assert not changes(".nexus-captures-old/once.txt", "Run tests/check.js")
+    assert not changes("Old", "See https://example.org/path/.nexus-captures-test/log")
+    assert not changes("Old", "Use only repository-relative links in .nexus-captures-<id>")
     assert "repository-relative" in prompts.THIN_GEMINI_SYSTEM
 
 
@@ -747,6 +751,7 @@ def test_unverified_join_never_suppresses_details_or_changes_failure_recovery(h,
 @pytest.mark.parametrize("sample", [
     "Q:/job/output/check.cjs", r"Q:\job\output\check.cjs", "/home/runner/build/check.py",
     "/Users/runner/project/run.py", "/tmp/check.py", "normal",
+    "node .nexus-captures-temporary/check.cjs", r"..\.nexus-captures-sample\notes.log",
 ])
 def test_record_review_warns_about_machine_paths_without_echoing_them(h, sample):
     portable = sample == "normal"
@@ -1997,3 +2002,42 @@ def test_unborn_index_and_mode_only_changes(h):
     before = thin.capture_baseline(str(repo), [])
     gitops.git(["update-index", "--chmod=+x", "app.py"], repo)
     assert thin.turn_delta(str(repo), before, [])["staged_changed"] == ["app.py"]
+
+
+@pytest.mark.parametrize("source, enabled", [
+    ("window.addEventListener('storage', refresh);", True),
+    ('addEventListener("storage", onRemote);', True),
+    ('const bus = new BroadcastChannel("events");', True),
+    ('window.onstorage = event => redraw(event);', True),
+    ('window.onstorage = null;', False),
+    ('window?.addEventListener("storage", refresh);', True),
+    ('window.addEventListener("storage", null);', False),
+    ('window.addEventListener("storage", undefined, false);', False),
+    ('// window.addEventListener("storage", refresh)', False),
+    ('const sample = "window.onstorage = refresh";', False),
+    ('localStorage.getItem("storage");', False),
+    ('bus.addEventListener("storage", handle);', False),
+    ('window.addEventListener("load", refresh);', False),
+])
+def test_sync_review_is_conditional_and_separate_from_dialog_review(source, enabled):
+    assert thin._review_signals("screen.js", source.encode()) == (False, enabled)
+    assert thin._review_signals("tests/screen.js", source.encode()) == (False, False)
+    assert thin._review_signals("screen.min.js", source.encode()) == (False, False)
+
+
+def test_sync_hint_shares_baseline_reads_and_combines_with_dialog_without_changing_gate(h):
+    task = thin.create_session(h.ctx, str(h.repo), "review delivery")
+    source = h.repo / "view.js"
+    source.write_bytes(b"window.onstorage = repaint;")
+    before = thin.capture_baseline(str(h.repo), tasks.writer_policy(h.cfg, "claude")["deny"])
+    turn = {"role": "claude", "context_json": json.dumps({"baseline": before})}
+    ctl = SimpleNamespace(ctx=h.ctx)
+    assert "client_sync" not in Controller._thin_writer_report(ctl, turn, task)
+    source.write_bytes(b"window.onstorage = redraw; dialog.onclose = done; dialog.showModal();")
+    post = Controller._thin_writer_report(ctl, turn, task)
+    assert post["client_sync"] is post["dialog_reentry"] is True
+    turn_id, _, _ = receipt_fixture(h, post=post)
+    receipt = thin.result_view(h.ctx, turn_id)
+    assert receipt["ok"] and receipt["gate"] == "PASS" and "verification_warning" not in receipt
+    assert "reopen" in receipt["review_hint"] and "checkUpdates" in receipt["review_hint"]
+    assert "redraw" not in receipt["review_hint"] and h.launches() == []

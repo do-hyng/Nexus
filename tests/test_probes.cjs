@@ -2,7 +2,8 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const {
-  checkWrites, checkRetry, checkKeys, checkRecords, failReadAfterWrite, blockReads, checkFocus, textIssues, widthIssues, withPreview,
+  checkWrites, checkRetry, checkUpdates, checkKeys, checkRecords, failReadAfterWrite, blockReads,
+  checkFocus, checkReturn, checkBreakpoints, textIssues, widthIssues, withPreview,
 } = require('../skill/scripts/probes.cjs');
 
 function request(url, options = {}) {
@@ -411,6 +412,8 @@ test('measure multiline fragments, clipped ancestors and hidden labels without e
     label([rect(0, 0, 18, 18)], {}, border),
   ];
   const result = measure(nodes);
+  const wrapped = measure(nodes, { allowWrap: true });
+  assert.deepEqual(Array.from(wrapped, r => r.index), [3, 4, 7, 9, 10]);
   assert.deepEqual(Array.from(result, r => [r.index, r.split, r.overflow]),
     [[1, true, 0], [3, false, 1], [4, false, 2], [7, false, 4],
       [9, false, 3], [10, false, 2]]);
@@ -649,4 +652,94 @@ test('record checks enforce independent history rules and uniqueness across rela
     assert.throws(() => checkRecords([first], keys, () => verdict), /Invalid record/);
   }
   assert.throws(() => checkRecords(null, keys, valid), TypeError);
+});
+
+test('ordinary changes check stale feedback after each update, before another change or reload', async () => {
+  let durable = { rev: 0 }, visible = 0, writes = 0, resets = 0;
+  const steps = [1, 2, 3].map(rev => [() => { durable.rev = rev; writes++; if (rev !== 2) visible = rev; }, { rev }]);
+  const read = () => durable;
+  const reload = () => { resets++; visible = durable.rev; return read(); };
+  await assert.rejects(checkUpdates(read, steps, state => state.rev === visible, reload), /settled/);
+  assert.deepEqual([writes, resets, visible], [2, 0, 1]);
+  const phases = [];
+  const expected = { rev: 4 };
+  const target = await checkUpdates(read, [[() => { durable.rev = 4; expected.rev = 5; }, expected],
+    [() => { durable = null; }, null]], (state, index, phase) => {
+      phases.push([state, index, phase]); return true;
+    }, () => null);
+  assert.equal(target, null);
+  assert.deepEqual(phases, [[{ rev: 4 }, 0, 'settled'], [null, 1, 'settled'], [null, 1, 'reload']]);
+});
+
+test('update probes validate the full plan before side effects and reject disappearing writes', async () => {
+  let n = 0;
+  const read = () => n, write = () => ++n;
+  for (const bad of [[], Array(2), [[write, 1], []], [[write, 1], [write]], [[42, 1]]]) {
+    await assert.rejects(checkUpdates(read, bad, () => true, read), TypeError);
+  }
+  await assert.rejects(checkUpdates(read, [[write, 1]], null, read), TypeError);
+  assert.equal(n, 0);
+  await assert.rejects(checkUpdates(read, [[write, 2]], () => true, read), /Persisted/);
+  await assert.rejects(checkUpdates(read, [[write, 2]], () => true, () => 1), /Reloaded/);
+  await assert.rejects(checkUpdates(read, [[write, 3]], () => { ++n; return true; }, read), /settling/);
+});
+
+test('breakpoints measure expanded text at each distinct neighbor and restore the viewport', async () => {
+  const seen = [], opened = [];
+  const original = { width: 900, height: 477 };
+  let current = original;
+  const page = { viewportSize: () => current, setViewportSize(size) {
+    assert.equal(size.height, original.height);
+    seen.push(size.width);
+    current = size;
+  } };
+  const issues = await checkBreakpoints(page, [600, 601, 600], width => {
+    assert.equal(width, current.width);
+    opened.push(width);
+    return { evaluateAll(measure, options) {
+      assert.equal(measure, textIssues);
+      assert.equal(options.allowWrap, true);
+      return width === 601 ? [{ index: 4, split: true, overflow: 2 }] : [];
+    } };
+  });
+  assert.deepEqual(issues, [{ width: 601, index: 4, split: true, overflow: 2 }]);
+  assert.deepEqual(opened, [599, 600, 601, 602]);
+  assert.deepEqual(seen, [...opened, original.width]);
+  assert.deepEqual(current, original);
+  for (const invalid of [[], [0], [500, 3.5], [,], [Number.MAX_SAFE_INTEGER], [true]]) {
+    await assert.rejects(checkBreakpoints(page, invalid, () => {}), /width/);
+  }
+  assert.equal(seen.length, 5);
+  await assert.rejects(checkBreakpoints(page, [640], () => {
+    throw new Error('failed expansion');
+  }), /failed expansion/);
+  assert.deepEqual(current, original);
+  await assert.rejects(checkBreakpoints(page, [640], () => null), /locator/);
+  await assert.rejects(checkBreakpoints(page, [640], () => ({ page: () => ({}), evaluateAll() { return []; } })),
+    /locator/);
+  assert.deepEqual(current, original);
+});
+
+test('focus return resolves the replacement by identity after dismissal and paint', async () => {
+  const seq = [];
+  const page = { evaluate() { seq.push('paint'); } };
+  const expected = { hits: 9, needsReview: false };
+  const locator = { evaluate(fn) {
+    assert.equal(fn, checkFocus);
+    seq.push('locate');
+    return expected;
+  } };
+  const close = () => { seq.push('close'); };
+  for (const bad of [null, {}, 0, page, { ...locator, page: () => ({}) }]) {
+    await assert.rejects(checkReturn(page, close, bad), TypeError);
+  }
+  assert.deepEqual(seq, []);
+  assert.equal(await checkReturn(page, close, locator), expected);
+  assert.deepEqual(seq, ['close', 'paint', 'locate']);
+  await assert.rejects(checkReturn(page, close, { evaluate() { throw Error('Unexpected focus target.'); } }),
+    /Unexpected focus target/);
+  expected.hits = 0;
+  await assert.rejects(checkReturn(page, close, locator), /covered/);
+  Object.assign(expected, { pointerTransparent: true, visible: true, clipped: false, needsReview: true });
+  assert.ok((await checkReturn(page, close, locator)).needsReview);
 });

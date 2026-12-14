@@ -83,46 +83,63 @@ def capture_baseline(root: str, deny: list[str]) -> dict:
 
 # A review cue, not a JavaScript parser or proof of a defect. Skip ordinary
 # comments and string literals. Pair only direct calls on the same receiver.
-_DIALOG_EVENTS = re.compile(
+_REVIEW_EVENTS = re.compile(
     rb"""//[^\n]*|/\*.*?(?:\*/|\Z)|<!--.*?(?:-->|\Z)"""
     rb"""|"[^"\\\n]*(?:\\.[^"\\\n]*)*"?|'[^'\\\n]*(?:\\.[^'\\\n]*)*'?"""
     rb"""|`[^`\\]*(?:\\.[^`\\]*)*`?"""
+    rb"""|(?<![\w$.])(?P<sync>(?:(?:window|globalThis|self)\s*\??\.\s*)?"""
+    rb"""(?:addEventListener\s*\(\s*['"]storage['"]\s*,|onstorage\s*=(?!=|>))\s*(?!null\b|undefined\b|\s|[,;)])"""
+    rb"""|new\s+BroadcastChannel\s*\()"""
     rb"""|(?<![\w$.])(?P<target>[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*){0,5})\s*\??\.\s*"""
     rb"""(?:(?P<open>showModal\s*\()|onclose\s*=(?!=|>)\s*(?!null\b|undefined\b|\s)"""
     rb"""|addEventListener\s*\(\s*['"]close['"]\s*,)""", re.S,
 )
 
 
-def _dialog_reentry(rel: str, data: bytes) -> bool:
+def _review_signals(rel: str, data: bytes) -> tuple[bool, bool]:
     name = rel.casefold()
     if (not name.endswith((".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".html", ".htm", ".vue", ".svelte"))
             or name.endswith((".min.js", ".d.ts")) or len(data) > 1024 * 1024):
-        return False
+        return False, False
     path = Path(name)
     if (is_test_source(path) or set(path.parts) & {"node_modules", "vendor", "dist", "coverage"}
-            or name.startswith(".nexus-captures-") or b"showModal" not in data
-            or b"close" not in data or b"\0" in data):
-        return False
+            or name.startswith(".nexus-captures-") or b"\0" in data):
+        return False, False
+    dialog = b"showModal" in data and b"close" in data
+    sync = b"onstorage" in data or b"BroadcastChannel" in data or (b"storage" in data and b"addEventListener" in data)
+    if not (dialog or sync):
+        return False, False
     opened, closed = set(), set()
-    for event in _DIALOG_EVENTS.finditer(data):
-        target = event["target"]
-        if target:
+    paired = observed = False
+    for event in _REVIEW_EVENTS.finditer(data):
+        if event["sync"]:
+            observed = True
+        elif target := event["target"]:
             (opened if event["open"] else closed).add(target)
-            if target in opened and target in closed:
-                return True
-    return False
+            paired |= target in opened and target in closed
+        else:
+            continue
+        if (paired or not dialog) and (observed or not sync):
+            break
+    return paired, observed
+
+
+def _dialog_reentry(rel: str, data: bytes) -> bool:
+    return _review_signals(rel, data)[0]
 
 
 def turn_delta(root: str, baseline: dict, deny: list[str], *, review: bool = False) -> dict:
     """Paths this turn changed relative to its baseline (pre-existing dirt is not attributed)."""
     base = baseline.get("dirty") or {}
     now_changed = set(gitops.changed_paths(root))
-    dialog = False
+    dialog = sync = False
 
     def observe(path: str, digest: str, data: bytes) -> None:
-        nonlocal dialog
-        if not dialog and path in now_changed and digest != base.get(path):
-            dialog = _dialog_reentry(path, data)
+        nonlocal dialog, sync
+        if not (dialog and sync) and path in now_changed and digest != base.get(path):
+            paired, observed = _review_signals(path, data)
+            dialog |= paired
+            sync |= observed
 
     cur = gitops.blob_hashes(root, sorted(now_changed | set(base)), observe=observe if review else None)
     changed = sorted(p for p, digest in cur.items()
@@ -141,7 +158,7 @@ def turn_delta(root: str, baseline: dict, deny: list[str], *, review: bool = Fal
     protected = [{"path": p, "reason": "DENIED_IGNORED_PATH"} for p, digest in sorted(pcur.items())
                  if p not in pbase or digest != pbase[p]]
     return {"changed": changed, "staged_changed": staged_changed, "protected": protected,
-            "head": _head(root), "dialog_reentry": dialog}
+            "head": _head(root), "dialog_reentry": dialog, "client_sync": sync}
 
 
 def check_turn_delta(ctx: Ctx, t: dict, baseline: dict | None, role: str, *, review: bool = False) -> dict:
@@ -163,7 +180,8 @@ def check_turn_delta(ctx: Ctx, t: dict, baseline: dict | None, role: str, *, rev
     return {"ok": not violations and not shared and not collisions, "changed": all_changed,
             "staged_changed": d["staged_changed"],
             "violations": violations, "shared_dir_changes": shared, "review_checkout_changes": [],
-            "case_collisions": collisions, "dialog_reentry": d["dialog_reentry"]}
+            "case_collisions": collisions, "dialog_reentry": d["dialog_reentry"],
+            "client_sync": d["client_sync"]}
 
 
 # ------------------------------------------------------------ session + turns
@@ -304,7 +322,7 @@ def submit(ctx: Ctx, task_id: str, kind: str, message: str, *, waiter_pid: int |
                 raise AutoDispatchError("CONTEXT_IN_FLIGHT", "wait for this session's active turns and workers "
                                         "to settle before attaching record evidence", task_id=task_id)
             from .record_context import stage_sources
-            message += stage_sources(ctx, t, context_sources)
+            message += stage_sources(ctx, t, context_sources, record=kind == "record" and context_only)
         turn_id = new_id("u")
         msg_path = ctx.task_dir(task_id) / "turns" / f"{turn_id}.message.txt"
         atomic_write_text(msg_path, message)
@@ -449,7 +467,8 @@ def _shared_result_owner(ctx: Ctx, turn: dict, result: dict, joined: str | None)
 
 
 _LOCAL_DOC_PATH = re.compile(
-    r"(?i)(?<![\w:/])(?:[a-z]:[\\/]|/(?:users|home|private/tmp|tmp|var/folders|mnt/[a-z])/)")
+    r"(?i)(?<![\w:/])(?:[a-z]:[\\/]|/(?:users|home|private/tmp|tmp|var/folders|mnt/[a-z])/)"
+    r"|(?<![\w:/\\.-])(?:\.{1,2}[\\/])*\.nexus-captures-[\w-]+[\\/]")
 
 
 def _needs_portable_record(text: str, task_id: str) -> bool:
@@ -583,12 +602,14 @@ def result_view(ctx: Ctx, turn_id: str, *, include_response: bool = False) -> di
         web_search = meta.get("web_search")
         if web_search:
             out["web_search"] = web_search
-        if (post.get("dialog_reentry") is True and not owner and (ok or denied_only)
-                and not error and not post.get("violations")):
-            out["review_hint"] = (
-                "Rapidly open, dismiss and reopen the dialog (checkKeys burst). "
-                "Check actions and focus after close events. Reuse or add a regression."
-            )
+        if not owner and (ok or denied_only) and not error and not post.get("violations"):
+            cues = []
+            if post.get("dialog_reentry") is True:
+                cues.append("Rapidly open, dismiss and reopen (checkKeys burst). Check action and focus after close.")
+            if post.get("client_sync") is True:
+                cues.append("Before reload check notices and focus after peer edits/deletion (checkUpdates, checkReturn).")
+            if cues:
+                out["review_hint"] = " ".join(cues)
         if meta.get("powershell_early_limit") is True:
             out["verification_warning"] = (
                 "Possible early PowerShell output cutoff. If this affected a native check, "

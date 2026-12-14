@@ -94,9 +94,9 @@ A compact handoff groups captures. Follow `changed_files_from` for a shared resu
 
 | When relevant | Vary | Observe |
 | --- | --- | --- |
-| Layout | Combine narrow or short screens, enlarged text and long values | Check labels with `textIssues` and art or controls with `widthIssues`. Exclude intentional scroll regions. |
-| Interaction | Use `checkKeys` for Tab and arrows. Nest keys such as `[['Enter', 'Escape', 'Enter']]` for a rapid reopen. | Before scrolling, check focus and the effect of each step. After the burst check the new dialog’s actions and focus. Inspect returned flags. |
-| Concurrent writes | Submit from two tabs. Try edits or deletion with duplicate IDs. | Require both effects or explicit conflict. Compare identity, count and computed values after reload. |
+| Layout | Expand content at each breakpoint and one pixel on either side with `checkBreakpoints`. Vary height, text size and long values. | Check labels with `textIssues` and boxes with `widthIssues`. Exclude intentional scroll regions. |
+| Interaction | Use `checkKeys` for Tab and arrows or a rapid `[['Enter', 'Escape', 'Enter']]`. | Before scrolling, check focus, actions and review flags. Use `checkReturn` after a redraw to verify the original item or a deliberate fallback. |
+| Concurrent writes | Race two tabs. Also try edits and deletion after success, including duplicate IDs. | Require both effects or explicit conflict. Use `checkUpdates` to compare feedback at each change and verify identity, count and values after reload. |
 | Recovery | Use `failReadAfterWrite` with `1` for one missed read or `'all'` for sustained loss after saving. | Check settled feedback before reloading. Preserve intervening changes on retry and check exports when reads fail. |
 | View consistency | Pass `matchesView(state, phase)` last to `checkWrites` or `checkRetry` when checking feedback. | Return `true` only for matching `settled` and `reload` views. For a single-client retry pass `null` second and always supply the view check. |
 | History | Give `checkRecords` unique keys per row and an independent validator. | Detect duplicate IDs, conflicting claims and stale historical values. |
@@ -113,11 +113,13 @@ For a verified code change, use `delegate record` with `--context-only --from-gi
 
 - `--diff-path` narrows the set and `--diff-exclude` removes paths. With `--diff-summary`, a broad glob keeps automatic selection. An exact included file keeps its body. Without filters, selection is automatic.
 - With an implementation change and a result log, a summary can omit secondary CSS and test bodies. Passing and failing logs both count. A reviewer’s name or a test command alone does not request source. CSS-only changes keep their evidence. [Selection rules](skill/references/commands.md#evidence-options)
-- Large snapshots suggest disjoint line ranges. Resume at the first unread line after a cutoff. Original evidence and hashes stay intact.
+- Send one verified summary and only missing evidence. `covered_by` identifies a larger attachment containing the complete log. `mentions` lists references only. Keep all snapshots and hashes. Resume interrupted reads at the first unread line.
 
 **How a proposal becomes a document**
 
 For file proposals, use `--structured`. Give each `--context-only` request fresh evidence. Check `record_warning`, examples and commands. Preview with `nexus apply-record --turn <TURN>`. Add `--apply` only after review. Inspect `details.applied_files` if a write stops partway. Never apply empty or denied output.
+
+Use [delivery.py](skill/scripts/delivery.py) on a final folder or ZIP to check local Markdown links and literal script paths. It never runs the commands. See the [example and limits](docs/DEVELOPMENT.md#선택형-검증-도구).
 
 </details>
 
@@ -218,9 +220,9 @@ The skill lives in `%USERPROFILE%\.agents\skills\nexus`. The quick start places 
 | Signal | Action |
 | --- | --- |
 | `PASS_WITH_DENIALS` | Exit code 1. Inspect the fields named by `next` in `evidence_path`, follow `denials_from` and verify affected work. |
-| `review_hint` | If a dialog opens and handles close events in the same source file, try rapid reopening. Check buttons and focus after events settle. Report gaps. [Scope and limits](docs/TROUBLESHOOTING.md#검토-신호) |
+| `review_hint` | Check rapid dialog reopening or feedback and focus after changes in another tab. Report gaps. [Scope and limits](docs/TROUBLESHOOTING.md#검토-신호) |
 | `verification_warning` | Check the full log and exit code for a possible early PowerShell cutoff. |
-| `record_warning` | Check the draft for local paths and session identifiers before applying it. |
+| `record_warning` | Review local paths, temporary captures and session identifiers in the proposed text. |
 | `OUTCOME_UNKNOWN` or `FAIL_MODEL` | Preserve partial changes and inspect the evidence. [Resolve unknown outcomes manually](skill/references/recovery.md). Never resend automatically. |
 
 Workspace checks cannot lock external editors or provide an OS sandbox. Cache hits and subscription savings vary. [Installation and use are allowed](LICENSE.md). Redistribution requires prior permission.

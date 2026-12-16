@@ -2,9 +2,173 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const {
-  checkWrites, checkRetry, checkUpdates, checkKeys, checkRecords, failReadAfterWrite, blockReads,
-  checkFocus, checkReturn, checkBreakpoints, textIssues, widthIssues, withPreview,
+  checked, checkCommit, checkIsolation, withTestPage, checkWrites, queueWrites, checkRetry, checkUpdates, checkKeys, checkRecords, failReadAfterWrite, blockReads,
+  checkFocus, checkReturn, checkBreakpoints, checkStale, checkHistory, textIssues, widthIssues, withPreview,
 } = require('../skill/scripts/probes.cjs');
+
+test('pending changes cannot redefine expectations or write during feedback and reload', async () => {
+  for (const phase of ['peer', 'settled', 'reload', 'confirm-error', 'reload-view', 'no-read']) {
+    const target = { seq: 2, items: ['other'] };
+    let state = phase === 'no-read' ? undefined : { seq: 1, items: ['first'] };
+    let submissions = 0;
+    const verify = checkStale(() => state, {
+      begin() {},
+      peer() {
+        if (phase === 'peer') target.items.length = 0;
+        state = target;
+      },
+      async confirm() {
+        ++submissions;
+        if (phase === 'confirm-error') throw Error('unavailable');
+      },
+      target,
+    }, () => structuredClone(state), (expected, when) => {
+      expected.items.length = 0;
+      if (when === phase) state.items.length = 0;
+      return !(when === 'reload' && phase === 'reload-view');
+    });
+    await assert.rejects(verify, /baseline|did not settle|unavailable|Persisted state changed|Unexpected reload/);
+    assert.equal(submissions, ['peer', 'no-read'].includes(phase) ? 0 : 1);
+  }
+});
+
+test('a pending confirmation sees each revision, including a return to the original value', async () => {
+  for (const outcome of ['safe', 'noop', 'overwrite', 'restore', 'misreport']) {
+    let doc = { name: 'a', rev: 1 }, attempts = 0;
+    const change = () => { if (outcome !== 'noop') doc = { name: 'b', rev: 2 }; };
+    const revert = () => { doc = { name: 'a', rev: 3 }; };
+    const run = () => checkStale(() => doc, {
+      begin() {},
+      peer: [[change, { name: 'b', rev: 2 }], [revert, { name: 'a', rev: 3 }]],
+      confirm() {
+        attempts++;
+        if (outcome === 'overwrite') doc = null;
+        if (outcome === 'restore') doc.rev = 1;
+      },
+    }, () => doc, () => outcome !== 'misreport');
+    if (outcome === 'safe') assert.deepEqual(await run(), { name: 'a', rev: 3 });
+    else await assert.rejects(run, /Peer change|Persisted|settled/);
+    assert.equal(attempts, outcome === 'noop' ? 0 : 1);
+  }
+});
+
+test('an old reset cannot erase a document repaired and repopulated elsewhere', async () => {
+  const read = () => state;
+  let state = 'broken';
+  const peer = [[() => { state = []; }, []], [() => { state = ['new']; }, ['new']]];
+  const run = confirm => checkStale(read, { begin() {}, peer, confirm }, read, () => true);
+  assert.deepEqual(await run(() => {}), ['new']);
+  state = 'broken';
+  await assert.rejects(run(() => { state = []; }), /Persisted/);
+});
+
+test('stale plans reject ambiguous or unobserved steps before any gesture', async () => {
+  let starts = 0;
+  const act = () => { starts++; };
+  for (const peer of [[], [[act, 2], [act]], [[act, 2], [act, 2]], [[act, 1]], [[null, 2]],
+                      [[act, 2, 3]], new Array(1)]) {
+    await assert.rejects(checkStale(() => 1, { begin: act, peer, confirm: act }, act, act));
+  }
+  await assert.rejects(checkStale(() => 1, {
+    begin: act, peer: [[act, 2]], target: 3, confirm: act,
+  }, act, act));
+  assert.equal(starts, 0);
+});
+
+test('a blocked action may keep a deleted record absent', async () => {
+  let state = { seq: 1 };
+  const steps = [];
+  const result = await checkStale(() => state, {
+    begin: () => steps.push('begin'),
+    peer() { state = null; },
+    confirm: () => steps.push('blocked'),
+    target: null,
+  }, () => state, (target, phase) => {
+    steps.push(phase);
+    return target === null;
+  });
+  assert.equal(result, null);
+  assert.deepEqual(steps, ['begin', 'blocked', 'settled', 'reload']);
+});
+
+
+test('a stale confirmation cannot silently shrink or replace the reviewed operation', async () => {
+  for (const result of ['reject', 'partial', 'stale', 'erase', 'reloaded', 'fake-success']) {
+    let saved = { rev: 1, rows: ['a', 'b'] }, notice = 'open';
+    const target = { rev: 2, rows: ['a'] }, seen = [];
+    const run = () => checkStale(() => saved, {
+      begin() { seen.push('begin'); },
+      peer() { seen.push('peer'); saved = structuredClone(target); },
+      confirm() {
+        seen.push('confirm');
+        notice = result === 'fake-success' ? 'success' : 'conflict';
+        if (result === 'partial') saved.rows.push('b');
+        if (result === 'stale') saved.rev++;
+        if (result === 'erase') saved.rows.length = 0;
+      },
+      target,
+    }, () => result === 'reloaded' ? {} : saved, (_, stage) => {
+      seen.push(stage);
+      return notice === 'conflict';
+    });
+    if (result === 'reject') {
+      assert.deepEqual(await run(), target);
+      assert.deepEqual(seen, ['begin', 'peer', 'confirm', 'settled', 'reload']);
+    } else {
+      await assert.rejects(run, /Persisted|settled|Reloaded/);
+    }
+  }
+});
+
+test('pending checks preflight all callbacks and stop on unsafe or ineffective setup', async () => {
+  let n = 0, calls = 0;
+  const read = () => n;
+  const plan = { begin: () => ++calls, peer: () => { n = 2; }, confirm: () => assert.fail('must not submit'), target: 2 };
+  for (const key of Object.keys(plan)) {
+    await assert.rejects(checkStale(read, { ...plan, [key]: undefined }, read, () => true), TypeError);
+  }
+  await assert.rejects(checkStale(read, plan, read), TypeError);
+  await assert.rejects(checkStale(read, plan, null, () => true), TypeError);
+  assert.equal(calls, 0);
+  await assert.rejects(checkStale(read, { ...plan, peer() {} }, read, () => true), /peer/i);
+  await assert.rejects(checkStale(read, { ...plan, target: 0 }, read, () => true), /peer/i);
+  await assert.rejects(checkStale(read, { ...plan, begin() { n++; } }, read, () => true), /pending/i);
+  await assert.rejects(checkStale(read, { ...plan, peer() { throw new Error('setup failed'); } }, read, () => true), /setup failed/);
+});
+
+test('a successful first layout cannot clear a completion-only overflow or hide a failed action', async () => {
+  let size = { width: 800, height: 600 }, calls = 0;
+  const p = { viewportSize: () => size, setViewportSize: s => { size = s; } };
+  const clean = { evaluateAll: () => [], page: () => p };
+  const after = w => {
+    ++calls;
+    return { ...clean, evaluateAll: () => w === 390 ? [{ index: 1, overflow: 43 }] : [] };
+  };
+  assert.deepEqual(await checkBreakpoints(p, [390], () => clean, { after }),
+    [{ width: 390, phase: 'after', index: 1, overflow: 43 }]);
+  assert.equal(calls, 3);
+  assert.equal(size.width, 800);
+  await assert.rejects(checkBreakpoints(p, [390], () => clean, { after: false }), TypeError);
+  await assert.rejects(checkBreakpoints(p, [390], () => clean, { after: () => null }), /locator/);
+  await assert.rejects(checkBreakpoints(p, [390], () => clean, { after: () => { throw Error('action failed'); } }), /action failed/);
+  assert.equal(size.width, 800);
+});
+
+test('short action waits are local to the disposable page and opt in only', async () => {
+  const { EventEmitter } = require('node:events');
+  const events = [];
+  const ctx = { newPage: () => Object.assign(new EventEmitter(), {
+    setDefaultTimeout: ms => events.push(ms), close: () => events.push('close'),
+  }) };
+  const run = () => events.push('body');
+  for (const actionTimeout of [undefined, 1200]) await withTestPage(ctx, run, { actionTimeout });
+  assert.deepEqual(events, ['body', 'close', 1200, 'body', 'close']);
+  for (const actionTimeout of [-1, 0, '1', 1.2, Infinity, 2 ** 31]) {
+    await assert.rejects(withTestPage(ctx, run, { actionTimeout }), TypeError);
+  }
+  assert.equal(events.length, 5);
+});
+
 
 function request(url, options = {}) {
   return new Promise((resolve, reject) => {
@@ -265,6 +429,83 @@ test('keyboard coverage measures the active target in place, including an active
 });
 
 // Exercise the injected function in an isolated realm without a browser dependency.
+test('Web Lock probe orders prepared writers, checks the queue and drains after a failed action', async () => {
+  const pending = [], trace = [], name = 'shared';
+  let held = false, disposed = 0, now = 0;
+  const locks = {
+    async request(key, options, run) {
+      assert.equal(key, name);
+      if (options.ifAvailable) {
+        if (held) return run(null);
+        held = true;
+        try { return await run({ name }); } finally { held = false; }
+      }
+      assert.equal(held, false);
+      trace.push(...pending.splice(0).map(x => x.op));
+      return run();
+    },
+    async query() { return { pending: [{ name: 'other' }, ...pending] }; },
+  };
+  const page = { async evaluateHandle(fn, arg) {
+    const guard = await require('node:vm').runInNewContext('(' + fn.toString() + ')', {
+      navigator: { locks }, performance: { now: () => now += 3000 }, setTimeout, clearTimeout, AbortSignal,
+    })(arg);
+    return { evaluate: (call, arg) => call(guard, arg), dispose() { disposed++; } };
+  } };
+  const add = op => () => {
+    assert.ok(held);
+    pending.push({ name, op, mode: 'exclusive' });
+  };
+  const edit = add('edit'), remove = add('remove');
+  for (const actions of [[], [edit], [edit, null], Array(3)]) {
+    await assert.rejects(queueWrites(page, name, actions), TypeError);
+  }
+  held = true;
+  await assert.rejects(queueWrites(page, name, [edit, remove]), /idle/);
+  held = false;
+  await queueWrites(page, name, [edit, remove]);
+  await queueWrites(page, name, [remove, edit]);
+  const error = Error('incomplete action');
+  await assert.rejects(queueWrites(page, name, [edit, () => { throw error; }]), e => e === error);
+  await assert.rejects(queueWrites(page, name, [() => {}, edit]), /did not queue/);
+  await assert.rejects(queueWrites(page, name, [() => { edit(); edit(); }, remove]), /Unexpected/);
+  assert.deepEqual(trace, ['edit', 'remove', 'remove', 'edit', 'edit', 'edit', 'edit']);
+  assert.deepEqual([disposed, held, pending.length], [5, false, 0]);
+
+  // A user may dismiss a dialog or leave the view before a single write settles.
+  trace.length = 0;
+  for (const bad of [null, {}, 1]) await assert.rejects(queueWrites(page, name, [edit], bad), TypeError);
+  await assert.rejects(queueWrites(page, name, [], () => {}), TypeError);
+  await assert.rejects(queueWrites(page, name, [() => {}], () => assert.fail()), /did not queue/);
+  await queueWrites(page, name, [edit], async () => {
+    assert.equal(held, true);
+    assert.equal(pending.length, 1);
+    await Promise.resolve();
+    trace.push('leave');
+  });
+  await assert.rejects(queueWrites(page, name, [remove], () => { throw error; }), e => e === error);
+  assert.deepEqual(trace, ['leave', 'edit', 'remove']);
+  assert.deepEqual([disposed, held, pending.length], [8, false, 0]);
+
+  // Retrying an acknowledged-late edit must not report fresh success when
+  // another tab queued removal first. The stored data alone looks correct.
+  for (const stale of [true, false]) {
+    trace.length = 0;
+    const phases = [];
+    const read = () => trace.includes('remove') ? [] : [2];
+    const probe = checkRetry(read, remove, edit, read, (state, phase) => {
+      phases.push(phase);
+      assert.deepEqual(state, read());
+      return !(stale && phase === 'settled');
+    }, { queue: [page, name], expected: [] });
+    if (stale) await assert.rejects(probe, /settled view/);
+    else assert.deepEqual(await probe, []);
+    assert.deepEqual(phases, stale ? ['pending', 'settled'] : ['pending', 'settled', 'reload']);
+    assert.deepEqual(trace, ['remove', 'edit']);
+    assert.equal(held, false);
+  }
+});
+
 function fakePage() {
   const vm = require('node:vm');
   const context = vm.createContext({ DOMException });
@@ -332,6 +573,31 @@ test('the requested late read fails once, for one key in one storage only', asyn
   assert.equal(s.getItem, original);
 });
 
+test('a confirmation burst fails consecutive reads only and rejects incomplete coverage', async () => {
+  const page = fakePage(), s = page.localStorage;
+  const original = s.getItem;
+  const run = count => failReadAfterWrite(page, 'k', { first: 2 }, () => {
+    assert.equal(s.getItem('k'), null);
+    s.setItem('k', 'new');
+    for (let i = 0; i < count; i++) {
+      assert.equal(s.getItem('other'), null);
+      assert.equal(page.sessionStorage.getItem('k'), null);
+      assert.throws(() => s.getItem('k'), { name: 'SecurityError' });
+    }
+    if (count === 2) assert.equal(s.getItem('k'), 'new');
+  });
+  let attempts = 0;
+  for (const bad of [{}, { first: -1 }, { first: 0 }, { first: 'all' }, { first: 1.5 }, { first: 1, extra: 2 }]) {
+    await assert.rejects(failReadAfterWrite(page, 'k', bad, () => ++attempts), TypeError);
+  }
+  assert.equal(attempts, 0);
+  await assert.rejects(run(1), /never reached/);
+  assert.equal(s.getItem, original);
+  s.removeItem('k');
+  await run(2);
+  assert.equal(s.getItem, original);
+});
+
 test('skip, early failures, nested probes and deletes restore storage methods', async () => {
   const page = fakePage(), s = page.localStorage;
   const methods = () => [s.getItem, s.setItem, s.removeItem];
@@ -383,14 +649,14 @@ test('measure multiline fragments, clipped ancestors and hidden labels without e
   const rect = (left, top, width = 10, height = 20) => ({
     left, top, width, height, right: left + width, bottom: top + height,
   });
-  const label = (rects, css, parentElement) => ({
+  const label = (rects, css, parentElement, text = 'private value') => ({
     css, parentElement,
     getClientRects: () => [rect(0, 0, 22)],
     getBoundingClientRect: () => rect(0, 0, 22),
     ownerDocument: {
       createRange: () => ({ selectNodeContents() {}, getClientRects: () => rects }),
       createTreeWalker(el) {
-        let node = { data: 'private value', parentElement: el };
+        let node = { data: text, parentElement: el };
         return { nextNode() { const t = node; node = null; return t; } };
       },
     },
@@ -413,6 +679,24 @@ test('measure multiline fragments, clipped ancestors and hidden labels without e
   ];
   const result = measure(nodes);
   const wrapped = measure(nodes, { allowWrap: true });
+  const split = [rect(2, 0), rect(2, 18)];
+  const mixed = ['10', '1,200', '１２', 'a sentence', 'row 1', '1 2'].map(t => label(split, {}, null, t));
+  assert.deepEqual(Array.from(measure(mixed, { allowWrap: true, keepNumbers: true }), r => r.index), [0, 1, 2]);
+  assert.equal(measure(mixed, { allowWrap: true }).length, 0);
+  const small = [label(split, {}, null, '１１'), label([rect(0, -2)]), label([rect(0, 0, 10, 24)]),
+    label([rect(0, 0, 10, 20.5)]), label([rect(0, 0, 10, 22)], { overflowY: 'hidden' })];
+  const fit = measure(small, { allowWrap: true, fit: true });
+  assert.deepEqual(Array.from(fit, i => [i.index, i.split, i.overflow, i.review, i.count]), [
+    [0, true, 0, undefined, undefined], [4, false, 2, undefined, undefined], [2, undefined, 4, 'vertical', 2],
+  ]);
+  assert.deepEqual(Array.from(measure(small, { allowWrap: true }), i => i.index), [4]);
+  const amounts = ['₩1,000', '10%', '−$5.00', '1\u202f000 €', 'row 3', '4 8'].map(t => label(split, {}, null, t));
+  const flags = measure(amounts, { fit: true, allowWrap: true });
+  assert.deepEqual(Array.from(flags.filter(i => !i.review), i => i.index), [0, 1, 2, 3]);
+  assert.equal(flags.find(i => i.review).count, 2);
+  assert.equal(measure(amounts, { allowWrap: true, keepNumbers: true }).length, 0);
+  const compact = ['A1', '1차', 'B-123', '10:00', 'a word', 'word 2', '1 2', 'a-b'].map(t => label(split, {}, null, t));
+  assert.deepEqual(Array.from(measure(compact, { allowWrap: true, keepNumbers: true }), r => r.index), [0, 1, 2, 3]);
   assert.deepEqual(Array.from(wrapped, r => r.index), [3, 4, 7, 9, 10]);
   assert.deepEqual(Array.from(result, r => [r.index, r.split, r.overflow]),
     [[1, true, 0], [3, false, 1], [4, false, 2], [7, false, 4],
@@ -632,6 +916,23 @@ test('retry in one tab checks who acted as well as the saved outcome', async () 
   await assert.rejects(checkRetry(() => value, null, () => ++value, read, check), /Persisted state/);
 });
 
+test('unconfirmed feedback is compared before retry, even if later views would be correct', async () => {
+  const durable = { status: 'removed' };
+  let attempts = 0;
+  const read = () => durable, retry = () => ++attempts;
+  const options = { pending: true };
+  await assert.rejects(checkRetry(read, null, retry, read,
+    (saved, phase) => phase !== 'pending' || saved.status === 'active', options), /pending view/);
+  await assert.rejects(checkRetry(read, null, retry, read, snapshot => {
+    durable.status = snapshot.status = 'restored'; return true;
+  }, options), /changed before retry/);
+  for (const bad of [{ pending: 1 }, { queue: [] }, { queue: [{}, 'k'] }, { expected: 1 }]) {
+    await assert.rejects(checkRetry(read, retry, retry, read, () => true, bad), TypeError);
+  }
+  await assert.rejects(checkRetry(read, retry, retry, read, undefined, options), TypeError);
+  assert.equal(attempts, 0);
+});
+
 test('record checks enforce independent history rules and uniqueness across related keys', () => {
   const keys = row => ['id/' + row.id, ...row.tags.map(tag => 'tag/' + tag)];
   const valid = row => row.history.every(point => point.amount === point.units * 2);
@@ -699,6 +1000,8 @@ test('breakpoints measure expanded text at each distinct neighbor and restore th
     return { evaluateAll(measure, options) {
       assert.equal(measure, textIssues);
       assert.equal(options.allowWrap, true);
+      assert.equal(options.keepNumbers, true);
+      assert.equal(options.fit, false);
       return width === 601 ? [{ index: 4, split: true, overflow: 2 }] : [];
     } };
   });
@@ -718,6 +1021,24 @@ test('breakpoints measure expanded text at each distinct neighbor and restore th
   await assert.rejects(checkBreakpoints(page, [640], () => ({ page: () => ({}), evaluateAll() { return []; } })),
     /locator/);
   assert.deepEqual(current, original);
+});
+
+test('compact controls use one measurement per width and keep review samples distinct from defects', async () => {
+  let size = { width: 640, height: 480 }, calls = 0;
+  const page = { viewportSize: () => size, setViewportSize: next => { size = next; } };
+  const expand = () => ({ evaluateAll(measure, opts) {
+    assert.equal(measure, textIssues);
+    assert.deepEqual(opts, { fit: true, viewport: true, allowWrap: true, keepNumbers: true, checkTargets: true });
+    calls++;
+    return [{ index: 0, target: 'blocked' }, { review: 'vertical', index: 1, count: 2, overflow: 3 }];
+  } });
+  await assert.rejects(checkBreakpoints(page, [320], expand, { fit: 'yes' }), TypeError);
+  await assert.rejects(checkBreakpoints(page, [320], expand, { viewport: 0 }), TypeError);
+  const issues = await checkBreakpoints(page, [320, 320], expand, { fit: true });
+  assert.equal(calls, 3);
+  assert.deepEqual(issues.filter(i => !i.review).map(i => i.width), [319, 320, 321]);
+  assert.deepEqual(issues.filter(i => i.review).map(i => i.count), [2, 2, 2]);
+  assert.equal(size.width, 640);
 });
 
 test('focus return resolves the replacement by identity after dismissal and paint', async () => {
@@ -742,4 +1063,527 @@ test('focus return resolves the replacement by identity after dismissal and pain
   await assert.rejects(checkReturn(page, close, locator), /covered/);
   Object.assign(expected, { pointerTransparent: true, visible: true, clipped: false, needsReview: true });
   assert.ok((await checkReturn(page, close, locator)).needsReview);
+});
+
+test('review lines reflect completed assertions only, never private values or ignored findings', async () => {
+  const lines = [], print = s => lines.push(s);
+  await checked('sync', async () => true, print);
+  for (const value of [false, null, undefined, [], { ok: true }, 'secret']) {
+    await assert.rejects(checked('focus', () => value, print), /explicit true/);
+  }
+  const actual = Error('private');
+  await assert.rejects(checked('scale', () => { throw actual; }, print), err => err === actual);
+  for (const k of ['unknown', 'scale\ninjected', 'constructor']) {
+    await assert.rejects(checked(k, () => true, print), TypeError);
+  }
+  assert.deepEqual(lines, ['nexus-check sync 1 passed', ...Array(6).fill('nexus-check focus 1 failed'),
+    'nexus-check scale 1 failed']);
+});
+
+test('an invalid later entry cannot erase intact peers or mutate the independent expectation', async () => {
+  const sibling = { key: 3, amount: 6 }, damaged = { key: 5, items: [{ amount: 2 }, null] };
+  const sample = [damaged, sibling];
+  const valid = rows => rows.filter(r => !r.items?.includes(null));
+  await checkIsolation(sample, [sibling], valid);
+  await assert.rejects(checkIsolation(sample, [sibling], () => []), /unaffected/);
+  await assert.rejects(checkIsolation(sample, [sibling], rows => rows), /unaffected/);
+  await assert.rejects(checkIsolation(sample, [sibling], rows => {
+    rows[1].amount = 0;
+    return [rows[1]];
+  }), /unaffected/);
+  assert.equal(sibling.amount, 6);
+  for (const [bad, good] of [[[], []], [[damaged], []], [sample, sample], [sample, [null]]]) {
+    await assert.rejects(checkIsolation(bad, good, valid), TypeError);
+  }
+});
+
+test('damaged history beside a valid peer checks rendered, durable and reloaded projections independently', async () => {
+  const peers = [{ id: 'good' }];
+  const mixed = [{ id: 'bad', history: [{ to: [{ toString: 'invalid' }] }] }, ...peers];
+  const clean = { visible: peers, stored: peers, reloaded: peers };
+  assert.equal(await checkIsolation(mixed, peers, () => clean), true);
+  for (const phase of Object.keys(clean)) {
+    for (const broken of [[], mixed, undefined, [{ id: 'other' }]]) {
+      await assert.rejects(checkIsolation(mixed, peers, () => ({ ...clean, [phase]: broken })),
+        e => e.message.includes(phase) && !e.message.includes('invalid'));
+    }
+  }
+});
+test('first page error interrupts a stalled selector and closes only its disposable page', async () => {
+  const { EventEmitter } = require('node:events');
+  let closes = 0, rejectWait;
+  class Page extends EventEmitter {
+    async close() { closes++; rejectWait?.(new Error('closed')); }
+  }
+  const made = [];
+  const context = { newPage: async () => { const p = new Page(); made.push(p); return p; } };
+  const error = Error('first error');
+  await assert.rejects(withTestPage(context, async p => {
+    p.emit('pageerror', error);
+    return new Promise((_, reject) => { rejectWait = reject; });
+  }), e => e === error);
+  assert.equal(closes, 1);
+  assert.equal(made[0].listenerCount('pageerror'), 0);
+  await assert.rejects(withTestPage(context, p => { p.emit('pageerror', error); return 3; }), e => e === error);
+  await assert.rejects(withTestPage(context, () => { throw error; }), e => e === error);
+  assert.equal(await withTestPage(context, () => 123), 123);
+  assert.equal(closes, 4);
+  assert.ok(made.every(p => p.listenerCount('pageerror') === 0));
+  await assert.rejects(withTestPage(context, null), TypeError);
+  assert.equal(made.length, 4);
+});
+
+test('breakpoint labels distinguish real intercepts from off-screen risks without clicking', () => {
+  const measure = require('node:vm').runInNewContext('(' + textIssues.toString() + ')', {
+    NodeFilter: { SHOW_TEXT: 4 },
+    getComputedStyle: el => ({ visibility: 'visible', overflowX: 'visible', overflowY: 'visible', ...el.css }),
+  });
+  const box = (left, top) => ({ left, top, width: 20, height: 20, right: left + 20, bottom: top + 20 });
+  const doc = {
+    defaultView: { innerWidth: 500, innerHeight: 300 },
+    createRange() {
+      let r;
+      return { selectNodeContents(n) { r = n.parentElement.getBoundingClientRect(); }, getClientRects() { return [r]; } };
+    },
+    createTreeWalker(el) {
+      let node = { data: el.label ?? 'do not disclose', parentElement: el };
+      return { nextNode() { const result = node; node = null; return result; } };
+    },
+    elementFromPoint(x, y) {
+      assert.ok(y < 300 && x < 500);
+      return x < 60 ? b : x < 100 ? child : null;
+    },
+  };
+  const control = (x, y, disabled = false) => ({
+    ownerDocument: doc, getBoundingClientRect: () => box(x, y), getClientRects: () => [box(x, y)],
+    matches: () => disabled, closest(selector) { return selector.includes('button') ? this : disabled ? this : null; },
+    contains(node) { return node === this || node?.parentElement === this; }, getRootNode() { return doc; },
+  });
+  const a = control(30, 0), b = control(31, 0), c = control(80, 0);
+  const child = { ...c, parentElement: c, closest: selector => c.closest(selector) };
+  const d = control(40, 900), e = control(45, 900), disabled = control(40, 900, true);
+  const hidden = control(95, 900);
+  hidden.css = { opacity: '0' };
+  const many = [a, b, c, child, d, e, disabled, hidden, control(95, 900), control(115, 900)];
+  const issues = measure(many);
+  assert.deepEqual(Array.from(issues, i => [i.index, i.target]).sort(),
+    [[0, 'intercepted'], [4, 'overlap'], [5, 'overlap']]);
+  assert.doesNotMatch(JSON.stringify(issues), /disclose/);
+  assert.equal(measure(many, { checkTargets: false }).length, 0);
+  assert.equal(measure([c, child, child]).length, 0);
+  // An overflowing page on mobile can expand innerWidth past the layout
+  // viewport. The number and its click target may still fit each other.
+  doc.documentElement = { clientWidth: 390 };
+  const digit = control(390, 0);
+  digit.label = '10';
+  const oldHit = doc.elementFromPoint;
+  doc.elementFromPoint = () => digit;
+  const edge = measure([digit], { fit: true });
+  assert.deepEqual(Array.from(edge, i => [i.index, i.viewport, i.overflow]), [[0, 20, 20]]);
+  assert.equal(measure([digit], { fit: true, viewport: false }).length, 0);
+  assert.equal(measure([digit]).length, 0);
+  assert.equal(measure([control(370.5, 0)], { fit: true, checkTargets: false }).length, 0);
+  assert.equal(measure([control(-2, 0)], { fit: true, checkTargets: false })[0].viewport, 2);
+  // The measured button can fit even when an unselected sibling widens the page.
+  doc.documentElement.scrollWidth = 551;
+  const local = control(56, 0);
+  const fit = { fit: true, checkTargets: false };
+  const pageOnly = measure([local], fit);
+  assert.deepEqual(Array.from(pageOnly, i => [i.page, i.index, i.viewport]), [[true, null, 161]]);
+  assert.equal(measure([digit], fit).length, 1);
+  assert.equal(measure([local], { ...fit, viewport: false }).length, 0);
+  doc.documentElement.scrollWidth = 390;
+  assert.equal(measure([local], fit).length, 0);
+  doc.elementFromPoint = oldHit;
+  const masked = control(110, 0);
+  const overlay = { closest: () => null };
+  doc.elementFromPoint = () => overlay;
+  assert.equal(measure([masked]).length, 0);
+  assert.equal(measure([masked], { fit: true })[0].target, 'blocked');
+  assert.equal(measure([masked], { fit: true, checkTargets: false }).length, 0);
+  doc.createTreeWalker = () => ({ nextNode: () => null });
+  masked.checkVisibility = () => true;
+  assert.equal(measure([masked], { fit: true })[0].target, 'blocked');
+  masked.checkVisibility = () => false;
+  assert.throws(() => measure([masked], { fit: true }), /No visible/);
+});
+
+test('peer projections check notices, dialogs and unrelated state separately before and after reload', async () => {
+  const view = { list: [1], notice: null, dialog: false, peer: 'keep' };
+  let stored = 0, reloaded = false;
+  const run = (observe, after = view, act = () => { stored = 1; }) =>
+    checkUpdates(() => stored, [[act, 1, view, after]], observe, () => { reloaded = true; return 1; });
+  for (const change of [{ notice: 'private stale value' }, { dialog: true }, { peer: null }, { list: [] }]) {
+    await assert.rejects(run(() => ({ ...view, ...change })), error =>
+      /settled/.test(error.message) && !/private/.test(error.message));
+    assert.equal(reloaded, false);
+  }
+  await assert.rejects(run((s, i, phase) => phase === 'settled' ? view : { ...view, dialog: true }), /reload/);
+  const reset = { ...view, peer: 'reloaded' };
+  assert.equal(await run((s, i, phase) => phase === 'settled' ? view : reset, reset), 1);
+  await assert.rejects(run(() => true), /settled/);
+  const frozen = structuredClone(view);
+  const plan = [[() => { stored = 2; frozen.list.push(2); }, 2, frozen],
+    [() => { stored = 3; }, 3, { ...view, list: [3] }]];
+  assert.equal(await checkUpdates(() => stored, plan, (s, i) => i ? { ...view, list: [3] } : view, () => 3), 3);
+  assert.equal(await checkUpdates(() => stored, [[() => {}, 3, view]], () => view, () => 3), 3);
+});
+
+test('peer projection plans never accept invalid expectations or postpone validation until after a write', async () => {
+  let writes = 0;
+  const change = () => ++writes;
+  for (const bad of [null, [], {}, true, undefined, { notice: undefined }, { dialog: () => false }]) {
+    for (const plan of [[[change, 1], [change, 2, bad]], [[change, 1, { list: [] }, bad]]]) {
+      await assert.rejects(checkUpdates(() => 0, plan, () => true, () => 0));
+    }
+  }
+  await assert.rejects(checkUpdates(() => 0, [[change, 1, { ok: 1 }, { ok: 2 }], [change, 2]],
+    () => true, () => 0), TypeError);
+  assert.equal(writes, 0);
+});
+
+test('a retry with a changed payload must not report success for the old result', async () => {
+  const original = { id: 'a', data: 2 };
+  const read = () => [original];
+  for (const [data, reply, pass] of [[2, 'replayed', true], [3, 'conflict', true], [3, 'replayed', false]]) {
+    const run = checkWrites(read, [() => reply], (before, [status]) => {
+      assert.equal(status, before[0].data === data ? 'replayed' : 'conflict');
+      return before;
+    }, read);
+    if (pass) assert.deepEqual(await run, read());
+    else await assert.rejects(run, assert.AssertionError);
+  }
+});
+
+test('a missing key after confirmation requires conflict feedback and no implicit restore', async () => {
+  for (const response of ['conflict', 'success', 'restore', 'exception']) {
+    let stored = { value: 7 }, notice;
+    const read = () => stored;
+    const run = checkStale(read, {
+      begin() {}, peer() { stored = null; }, target: null,
+      confirm() {
+        if (response === 'exception') throw new Error('empty store');
+        if (response === 'restore') stored = { value: 7 };
+        notice = response;
+      },
+    }, read, () => notice === 'conflict');
+    if (response === 'conflict') assert.equal(await run, null);
+    else await assert.rejects(run, /empty store|Persisted state|settled/);
+  }
+});
+
+test('history compares a known first revision and never mutates evidence during validation', () => {
+  const initial = { units: 2 }, current = { units: 4 };
+  const steps = [{ at: 10, from: { ...initial }, to: { ...current } }];
+  const check = (events, first, valid = () => true) =>
+    checkHistory(events, current, valid, { initial: first });
+  assert.equal(check(steps, initial), true);
+  assert.equal(check([], current), true);
+  assert.throws(() => check([], initial));
+  assert.throws(() => check(steps, current));
+  assert.throws(() => check([,], initial));
+  const normalize = row => { row.units = 4; return true; };
+  assert.equal(check(steps, initial, normalize), true);
+  assert.deepEqual(steps[0].from, initial);
+  assert.throws(() => check([{ at: 10, from: initial, to: initial }], initial, normalize));
+  assert.deepEqual(initial, { units: 2 });
+});
+
+test('history validates both sides of every link, boundaries and recomputed values', () => {
+  const price = { a: 10, b: 15, c: 15 };
+  const a = { keys: ['a'], amount: 10 }, b = { keys: ['b'], amount: 15 }, c = { keys: ['c'], amount: 15 };
+  const valid = s => new Set(s.keys).size === s.keys.length &&
+    s.amount === s.keys.reduce((sum, key) => sum + price[key], 0);
+  const good = [{ from: a, to: b, at: 2 }, { from: b, to: c, at: 3 }];
+  const check = (history, current = c, start = 1, end = 4) =>
+    checkHistory(history, current, valid, { start, end });
+  assert.equal(check(good), true);
+  assert.equal(check([], c, 1, 1), true);
+  assert.equal(check([{ ...good[0], at: 3 }, good[1]], c, 3, 3), true);
+  for (const broken of [
+    [{ ...good[0], from: { keys: ['a'], amount: 12 } }, good[1]],
+    [{ ...good[0], from: { keys: ['a', 'a'], amount: 20 } }, good[1]],
+    [good[0], { ...good[1], from: c }],
+    [{ ...good[0], at: 4 }, good[1]],
+    [{ ...good[0], at: NaN }, good[1]],
+    [good[0], { ...good[1], at: '3' }],
+  ]) assert.throws(() => check(broken));
+  assert.throws(() => check(good, b));
+  assert.throws(() => check(good, c, 3));
+  assert.throws(() => check(good, c, 0, 2));
+  assert.throws(() => check([], c, 4, 3));
+  assert.throws(() => check([], { keys: ['a'], amount: 0 }));
+  assert.throws(() => checkHistory(good, c, async () => true));
+  assert.throws(() => checkHistory([{}], c, () => true));
+});
+
+test('history rules see each predecessor and catch invalid prior claims, order, no-ops and disconnected links', () => {
+  const log = [{ id: 1, at: 3, from: 'u', to: 'v' }, { id: 2, at: 4, from: 'v', to: 'w' }];
+  const check = rows => checkRecords(rows, r => [r.id], (r, i, previous) =>
+    r.from !== 'blocked' && r.from !== r.to && (i === 0 ? previous === undefined
+      : previous?.to === r.from && previous.at <= r.at));
+  assert.equal(check(log), 2);
+  for (const change of [{ from: 'blocked' }, { at: 5 }, { to: 'u' }, { to: 'z' }]) {
+    assert.throws(() => check([{ ...log[0], ...change }, log[1]]), /Invalid record/);
+  }
+});
+
+
+test('commit faults distinguish rejection from lost confirmation for each change and deletion', async () => {
+  for (const fail of ['write', 1, { first: 2 }, 'all']) {
+    for (const target of ['new', null]) {
+      for (const wrong of [false, true]) {
+        const page = fakePage(), s = page.localStorage, phases = [];
+        const old = [s.getItem, s.setItem, s.removeItem];
+        s.setItem('doc', 'old');
+        let calls = 0, failures = 0;
+        const read = () => s.getItem('doc');
+        const run = () => checkCommit(page, 'doc', {
+          fail, read, reload: read, ...(fail === 'write' ? {} : { target }),
+          act() {
+            calls++;
+            assert.equal(read(), 'old');
+            s.setItem('other', 'ok');
+            page.sessionStorage.setItem('doc', 'ok');
+            try {
+              if (target === null) s.removeItem('doc');
+              else s.setItem('doc', target);
+              assert.notEqual(fail, 'write');
+            } catch (error) {
+              assert.equal(fail, 'write');
+              assert.equal(error.name, 'QuotaExceededError');
+              assert.equal(read(), 'old');
+              return;
+            }
+            for (let i = 0; i < 3; i++) {
+              try { assert.equal(read(), target); }
+              catch (err) { assert.equal(err.name, 'SecurityError'); failures++; }
+            }
+          },
+          view(value, phase) {
+            phases.push(phase);
+            assert.equal(value, fail === 'write' ? 'old' : target);
+            return !wrong || phase !== 'settled';
+          },
+        });
+        if (wrong) await assert.rejects(run(), /settled view/);
+        else assert.equal(await run(), fail === 'write' ? 'old' : target);
+        assert.deepEqual(phases, wrong ? ['settled'] : ['settled', 'reload']);
+        assert.deepEqual([s.getItem, s.setItem, s.removeItem], old);
+        assert.equal(calls, 1);
+        assert.equal(failures, fail === 'write' ? 0 : fail === 'all' ? 3 : fail === 1 ? 1 : 2);
+        assert.equal(s.getItem('other'), 'ok');
+        assert.equal(page.sessionStorage.getItem('doc'), 'ok');
+      }
+    }
+  }
+});
+
+test('commit comparisons freeze expectations and reject missing coverage without a second action', async () => {
+  const page = fakePage(), s = page.localStorage, read = () => s.getItem('key');
+  let calls = 0;
+  const plan = { read, act: () => { calls++; }, view: () => true, reload: read, target: 'new' };
+  for (const bad of [{ view: null }, { act: undefined }, { reload: null }, { target: undefined },
+                     { fail: 'write' }, { fail: 0 }, { fail: 'other' }, { read: () => undefined }]) {
+    await assert.rejects(checkCommit(page, 'key', { ...plan, ...bad }));
+  }
+  assert.equal(calls, 0);
+  await assert.rejects(checkCommit(page, 'key', plan), /read was never reached/);
+  await assert.rejects(checkCommit(page, 'key', { ...plan, fail: 'write', target: undefined }), /write was never reached/);
+  assert.equal(calls, 2);
+  const original = s.setItem;
+  await assert.rejects(checkCommit(page, 'key', { ...plan, fail: 'write', target: undefined, act() {
+    assert.throws(() => s.setItem('key', 'x'));
+    throw new Error('early error');
+  } }), /early error/);
+  assert.equal(s.setItem, original);
+  const target = { key: 'new' };
+  await assert.rejects(checkCommit(page, 'key', { ...plan, target, read: () => ({ key: read() }), act() {
+    target.key = 'wrong';
+    s.setItem('key', 'wrong');
+    assert.throws(read);
+  } }), /Persisted state/);
+});
+
+test('isolated assertions all run once, keep independent errors and never log test data', async () => {
+  const logs = [], trace = [], put = s => logs.push(s);
+  const action = x => () => { trace.push(x); return x; };
+  for (const invalid of [[], [action(1), null], new Array(1)]) {
+    await assert.rejects(checked('sync', invalid, put), TypeError);
+  }
+  assert.deepEqual(trace, []);
+  const error = new Error('private reply');
+  await assert.rejects(checked('sync', [action(false), action(true), () => { throw error; }, action(true)], put),
+    e => e instanceof AggregateError && e.errors.length === 2 && e.errors[1] === error);
+  assert.deepEqual(trace, [false, true, true]);
+  assert.deepEqual(logs, ['nexus-check sync 2 passed', 'nexus-check sync 2 failed']);
+  await checked('history', [() => true, async () => true], put);
+  assert.equal(logs.at(-1), 'nexus-check history 2 passed');
+});
+
+test('history can disallow no-op revisions and isolate same-length corruption with an identical prefix', async () => {
+  const state = { ids: ['a'], cost: 7 };
+  const change = [{ at: 1, from: state, to: structuredClone(state) }];
+  assert.equal(checkHistory(change, state, () => true), true);
+  assert.throws(() => checkHistory(change, state, () => true, { distinct: true }), /history/);
+  assert.throws(() => checkHistory([], state, () => true, { distinct: 1 }), TypeError);
+  const next = { ...state, ids: ['b'] };
+  assert.equal(checkHistory([{ ...change[0], to: next }], next, () => true, { distinct: true }), true);
+  const peers = [state], mixed = [{ history: [null] }, state];
+  const original = 'same'.repeat(40) + 'a', replaced = original.slice(0, -1) + 'b';
+  const result = { visible: peers, stored: peers, reloaded: peers, retained: original };
+  assert.equal(await checkIsolation(mixed, peers, () => result, { retained: original }), true);
+  for (const wrong of [peers, { ...result, retained: replaced }, { ...result, retained: undefined }]) {
+    await assert.rejects(checkIsolation(mixed, peers, () => wrong, { retained: original }),
+      e => /retained/.test(e.message) && !e.message.includes('same'));
+  }
+  const expected = { text: original };
+  await assert.rejects(checkIsolation(mixed, peers, () => {
+    expected.text = replaced;
+    return { ...result, retained: expected };
+  }, { retained: expected }), /retained/);
+});
+
+
+test('auto breakpoints use screen widths from loaded styles and measure both states at each neighbor', async () => {
+  const media = mediaText => ({ type: 4, media: { mediaText }, cssRules: [] });
+  const shared = { cssRules: [media('(width >= 600px)'), media('(max-width: 40em)')] };
+  const sheets = [{ cssRules: [
+    media('print and (max-width: 730px)'), media('(max-height: 333px)'),
+    media('(min-device-width: 1200px)'), media('(prefers-reduced-motion: reduce)'),
+    { cssRules: [media('screen and (601px < width <= 641px) and (height < 800px)')] },
+    { type: 3, styleSheet: shared }, { type: 3, styleSheet: shared },
+  ] }, { disabled: true, cssRules: [media('(width > 300px)')] }];
+  const adopted = [{ cssRules: [media('(max-width: 20rem)'), media('(min-width: 321.5px)')] }];
+  const trace = [], original = { width: 900, height: 680 };
+  let current = original, scans = 0;
+  const page = {
+    viewportSize: () => current, setViewportSize(size) { current = size; },
+    evaluate(fn) {
+      scans++;
+      return require('node:vm').runInNewContext('(' + fn.toString() + ')()', {
+        document: { styleSheets: sheets, adoptedStyleSheets: adopted },
+        innerWidth: original.width,
+        matchMedia(q) { return { matches: parseFloat(q.split(':')[1]) * 18 <= original.width }; },
+      });
+    },
+  };
+  const get = phase => width => {
+    assert.equal(width, current.width);
+    trace.push([width, phase]);
+    return { evaluateAll: () => width === 601 && phase === 'after' ? [{ index: 1, split: true }] : [] };
+  };
+  const issues = await checkBreakpoints(page, 'auto', get('before'), { fit: true, after: get('after') });
+  assert.deepEqual(issues, [{ width: 601, phase: 'after', index: 1, split: true }]);
+  // Browser's initial 18px font controls media queries, not the enlarged document text.
+  const widths = [320,321,322,323,359,360,361,599,600,601,602,640,641,642,719,720,721];
+  assert.deepEqual(trace, widths.flatMap(w => [[w, 'before'], [w, 'after']]));
+  assert.equal(scans, 1);
+  assert.equal(current.width, original.width);
+  sheets.length = adopted.length = trace.length = 0;
+  await assert.rejects(checkBreakpoints(page, 'auto', get('before')), /width/i);
+  sheets.push({ cssRules: Array.from({ length: 20 }, (_, i) => media('(max-width: ' + (300 + 15*i) + 'px)')) });
+  await assert.rejects(checkBreakpoints(page, 'auto', get('before')), /width/i);
+  sheets.splice(0, 1, { cssRules: [media('(min-width: 90000px)')] });
+  await assert.rejects(checkBreakpoints(page, 'auto', get('before')), /width/i);
+  sheets.splice(0, 1, { get cssRules() { throw Error('unreadable'); } });
+  await assert.rejects(checkBreakpoints(page, 'auto', get('before')), /readable|width/i);
+  assert.deepEqual(trace, []);
+  await checkBreakpoints(page, [600], get('before'));
+  assert.equal(trace.length, 3);
+});
+
+test('fit flags generated labels over text for inspection without exposing text or treating decorations as defects', () => {
+  const vm = require('node:vm');
+  const measure = vm.runInNewContext('(' + textIssues.toString() + ')', {
+    NodeFilter: { SHOW_TEXT: 4 },
+    getComputedStyle(node, which) {
+      return { visibility: 'visible', opacity: '1', display: 'block', transform: 'none', overflowX: 'visible',
+        overflowY: 'visible', position: 'static', ...(!which ? node.css : which === '::after' ? node.after : {}) };
+    },
+  });
+  const box = (left, top, width, height) => ({ left, top, width, height, right:left+width, bottom:top+height });
+  const doc = {
+    createRange: () => ({ selectNodeContents() {}, getClientRects: () => [box(6, 7, 15, 17)] }),
+    createTreeWalker(el) {
+      let node = { data: '10', parentElement: el };
+      return { nextNode() { const next = node; node = null; return next; } };
+    },
+  };
+  const make = (extra = {}) => {
+    const node = { ownerDocument: doc, matches: () => true, closest: () => null, children: [],
+      getBoundingClientRect: () => box(0, 0, 30, 30), getClientRects: () => [box(0, 0, 30, 30)],
+      css: { position: 'relative', borderLeftWidth: '2px', borderTopWidth: '2px' } };
+    node.children.push({ offsetParent: node, parentElement: node,
+      after: { position: 'absolute', left: '5px', top: '1px', width: '17px', height: '17px', content: '"private"', ...extra } });
+    return node;
+  };
+  const sample = [make(), make({ content: 'none' }), make({ content: '""' }), make({ left: '21px' }),
+    make({ top: '26px' }), make({ opacity: '0' }), make({ display: 'none' }), make({ visibility: 'hidden' }),
+    make({ position: 'static' }), make({ content: 'url("icon")' }), make({ width: '0px' })];
+  const issues = measure(sample, { fit: true, checkTargets: false });
+  assert.deepEqual(Array.from(issues, i => [i.index, i.review]), [[0,'overlay']]);
+  assert.doesNotMatch(JSON.stringify(issues), /private/);
+  assert.equal(measure(sample, { checkTargets: false }).length, 0);
+});
+
+test('fit notices click-through status over any line of a control without claiming a blocked click', () => {
+  const measure = require('node:vm').runInNewContext('(' + textIssues.toString() + ')', {
+    NodeFilter: { SHOW_TEXT: 4 },
+    getComputedStyle: (n, pseudo) => ({ visibility: 'visible', opacity: '1', display: 'block',
+      transform: 'none', overflowX: 'visible', overflowY: 'visible', position: 'static', ...(!pseudo && n.css) }),
+  });
+  const box = top => ({ top, left: 5, bottom: top + 10, right: 45, width: 40, height: 10 });
+  let queries = 0, current;
+  const doc = {
+    createRange: () => ({ selectNodeContents() {}, getClientRects: () => [box(0), box(12)] }),
+    createTreeWalker(el) {
+      let node = { data: 'private label', parentElement: el };
+      return { nextNode() { const n = node; node = null; return n; } };
+    },
+    querySelectorAll(q) { queries++; assert.match(q, /status/); return current; },
+    defaultView: { innerWidth: 120, innerHeight: 200 },
+  };
+  const link = { children: [], ownerDocument: doc, getRootNode: () => doc,
+    getClientRects: () => [box(0)], getBoundingClientRect: () => ({ ...box(0), height: 22, bottom: 22 }),
+    matches: () => true, closest: q => q.includes('a[href]') ? link : null, contains: el => el === link };
+  doc.elementFromPoint = () => link;
+  const notice = { textContent: 'private alert', css: { position: 'fixed', pointerEvents: 'none' },
+    getBoundingClientRect: () => box(12), checkVisibility: () => true, contains: () => false, closest: () => null };
+  current = [notice, notice];
+  const probe = (fit = true) => JSON.parse(JSON.stringify(measure([link], { fit, allowWrap: true })));
+  assert.deepEqual(probe(false), []);
+  assert.equal(queries, 0);
+  assert.deepEqual(probe(), [{ index: 0, review: 'overlay' }]);
+  assert.equal(queries, 1);
+  for (const extra of [{ checkVisibility: () => false }, { textContent: ' ' }, { contains: () => true },
+    { getBoundingClientRect: () => box(23) }, ...[{ visibility: 'hidden' }, { opacity: '0' }, { display: 'none' },
+      { position: 'static' }, { zIndex: '-1' }, { pointerEvents: 'auto' }].map(css => ({ css: { ...notice.css, ...css } }))]) {
+    current = [{ ...notice, ...extra }];
+    assert.deepEqual(probe(), []);
+  }
+  current = [notice];
+  const closest = link.closest;
+  link.closest = q => q.includes(':modal') ? {} : closest(q);
+  assert.deepEqual(probe(), []);
+});
+
+test('history keys catch reused revisions with different effects without confusing entity IDs', () => {
+  const rows = [
+    { id: 'entity', operation: 'v1', at: 1, from: { value: 2 }, to: { value: 3 } },
+    { id: 'entity', operation: 'v2', at: 1, from: { value: 3 }, to: { value: 4 } },
+  ];
+  const keyOf = step => step.operation;
+  const check = (events, opts) => checkHistory(events, { value: 4 }, row => row.value > 0, opts);
+  assert.equal(check(rows, { keyOf }), true);
+  const same = [rows[0], { ...rows[1], operation: 'v1' }];
+  assert.equal(check(same, {}), true);
+  assert.throws(() => check(same, { keyOf }), e => /index 1/.test(e.message) && !e.message.includes('v1'));
+  for (const invalid of [null, undefined, ' ', {}, 1.2]) {
+    assert.throws(() => check([{ ...rows[0], operation: invalid }, rows[1]], { keyOf }));
+  }
+  assert.throws(() => check(rows, { keyOf: 'operation' }), TypeError);
+  const saved = structuredClone(rows);
+  assert.equal(check(rows, { keyOf(step) { step.from.value = -1; return step.operation; } }), true);
+  assert.deepEqual(rows, saved);
 });

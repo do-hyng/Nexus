@@ -163,6 +163,29 @@ def test_apply_record_dry_run_and_atomic_write_and_targeted_replacements(h: Harn
     assert (h.repo / "docs" / "WORKLOG.md").read_text(encoding="utf-8") == "# Worklog\n\n- Verified change.\n"
 
 
+def test_shorter_rewrite_keeps_identical_bytes_and_still_checks_the_reviewed_base(h: Harness):
+    path = h.repo / "README.md"
+    original = "# Header\n" + "Old paragraph. " * 80 + "\nKeep this footer.\n"
+    updated = "# Header\nVerified.\nKeep this footer.\n"
+    base = original.replace("\n", "\r\n").encode()
+    path.write_bytes(base)
+    entry = {"path": "README.md", "base_sha256": sha256_bytes(base)}
+    edits = dict(entry, replacements=[{"old_text": "Old paragraph. " * 80, "new_text": "Verified."}])
+    rewrite = dict(entry, content=updated)
+    assert len(json.dumps(rewrite)) < len(json.dumps(edits))
+    expected = updated.replace("\n", "\r\n").encode()
+    for file in (edits, rewrite):
+        proposal = json.dumps({"protocol": "nexus/1", "kind": "record_proposal", "files": [file]})
+        _, turn = _seed_record_turn(h, proposal, context_files=[str(path)])
+        code, plan = h.run_cli("apply-record", "--turn", turn)
+        assert code == 0 and plan["files"][0]["sha256"] == sha256_bytes(expected)
+        assert path.read_bytes() == base
+    path.write_bytes(base + b"Added during review.\r\n")
+    code, denied = h.run_cli("apply-record", "--turn", turn, "--apply")
+    assert code != 0 and denied["error"] == "TARGET_MODIFIED"
+    assert path.read_bytes() == base + b"Added during review.\r\n"
+
+
 def test_apply_record_rejects_modified_target_ambiguity_overlap_and_policy_atomically(h: Harness):
     readme = h.repo / "README.md"
     readme.write_text("# Demo\nrepeat\nrepeat\n", encoding="utf-8")
@@ -280,6 +303,37 @@ def test_delegate_research_runs_read_only_in_parallel_with_active_claude_writer(
     assert completed["status"] == "COMPLETED" and completed["gate"] == "PASS", completed
     assert (h.repo / "app.py").read_text(encoding="utf-8") == "VALUE = 77\n"
     assert sorted(row["provider"] for row in h.launches()) == ["agy", "claude"]
+
+
+def test_frozen_record_can_overlap_a_local_reader_without_replaying_the_draft(h: Harness):
+    from autodispatch.record_context import load_sources
+
+    h.start_controller()
+    session = thin.create_session(h.ctx, str(h.repo), "final evidence")["task_id"]
+    readme, log = h.repo / "README.md", h.root / "final.log"
+    readme.write_text("Old result: 5 tests.\n", encoding="utf-8")
+    log.write_text("7 passed in 0.1s\n", encoding="utf-8")
+    before = gitops.worktree_fingerprint(h.repo)
+    ready, release = h.root / "drafting", h.root / "release"
+    turn = thin.submit(h.ctx, session, "record",
+                       f"CMD:WAIT_FILE|{ready}|{release}\nCMD:DOCS|README.md|7 passed\\n",
+                       context_sources=load_sources([str(log), str(readme)]), context_only=True, structured=True)
+    try:
+        h.wait_until(ready.exists)
+        # A read-only delivery check can finish while the record worker is waiting.
+        # It must not need a second provider, consult a partial response or edit the inputs.
+        assert gitops.worktree_fingerprint(h.repo) == before
+        assert h.store.q1("SELECT status FROM turns WHERE turn_id=?", (turn,))["status"] == "SENT"
+        shared = Path(h.store.task(session)["shared_dir"]) / "record-context"
+        frozen = [p.read_bytes() for p in shared.rglob("*.txt")]
+        assert sorted(frozen) == sorted([readme.read_bytes(), log.read_bytes()])
+    finally:
+        release.touch()
+    assert h.wait_turn(turn)["gate"] == "PASS"
+    result = thin.brief_receipt(thin.result_view(h.ctx, turn))
+    assert result["ok"] and result["structured"] and result["context_only"]
+    assert [row["provider"] for row in h.launches()] == ["agy"]
+    assert gitops.worktree_fingerprint(h.repo) == before
 
 
 def test_delegate_record_structured_passes_json_schema_and_rejects_non_record(h: Harness):
@@ -520,6 +574,127 @@ def test_record_invalid_parent_rejected_before_any_write(h, already_exists):
         assert res["error"] == ("TARGET_PARENT_NOT_DIRECTORY" if already_exists else "DOCS_PATH_CONFLICT")
         assert readme.read_bytes() == original
         assert parent.is_file() == already_exists
+
+
+@pytest.mark.parametrize("change", [
+    {"content": ""}, {"content": " \r\n\t"}, {"content": "\ufeff  "},
+    {"replacements": [{"old_text": "# Demo", "new_text": ""}]},
+])
+def test_record_blank_batch_keeps_both_targets(h, change):
+    readme = h.repo / "README.md"
+    original = readme.read_bytes()
+    proposal = {"protocol": "nexus/1", "kind": "record_proposal", "files": [
+        {"path": "docs/new.md", "content": "First\n"}, {"path": "README.md", **change}]}
+    _, turn = _seed_record_turn(h, json.dumps(proposal), context_files=[str(readme)])
+    for flags in ([], ["--apply"]):
+        code, result = h.run_cli("apply-record", "--turn", turn, *flags)
+        assert code and result["error"] == "EMPTY_RECORD_DOCUMENT"
+        assert readme.read_bytes() == original and not (h.repo / "docs/new.md").exists()
+
+
+def test_record_snapshot_collects_matching_stats_and_patch_once(h, monkeypatch):
+    from autodispatch import record_context
+
+    (h.repo / "app.py").write_bytes(b"VALUE = 3\n# diff --git fake\n")
+    git = gitops.git
+    expected_stat = gitops.diff_for_paths(h.repo, ["app.py"], revision=h.base_sha, stats=True)
+    expected_patch = gitops.diff_for_paths(h.repo, ["app.py"], revision=h.base_sha)
+    reads = []
+
+    def count(args, *rest, **kw):
+        if "diff" in args:
+            reads.append(args)
+        return git(args, *rest, **kw)
+
+    monkeypatch.setattr(gitops, "git", count)
+    data = record_context.build_git_diff_source(h.repo, diff_summary=True)["data"].decode()
+    assert data.endswith(f"## Diff Stat\n{expected_stat.rstrip()}\n\n## Unified Diff\n{expected_patch.rstrip()}\n")
+    assert len(reads) == 1
+
+
+def test_record_preview_pins_proposal_across_cli_calls(h):
+    readme = h.repo / "README.md"
+    original = readme.read_bytes()
+    proposal = {"protocol": "nexus/1", "kind": "record_proposal", "files": [
+        {"path": "README.md", "content": "Reviewed\n"}]}
+    session, turn = _seed_record_turn(h, json.dumps(proposal), context_files=[str(readme)])
+    path = h.ctx.task_dir(session) / "turns" / f"{turn}.result.txt"
+    code, preview = h.run_cli("apply-record", "--turn", turn)
+    assert code == 0
+    digest = sha256_bytes(path.read_bytes())
+    proposal["files"][0]["content"] = "Updated\n"
+    path.write_text(json.dumps(proposal), encoding="utf-8")
+    code, result = h.run_cli("apply-record", "--turn", turn, "--apply")
+    assert code and result["error"] == "PROPOSAL_MODIFIED"
+    assert readme.read_bytes() == original and preview["proposal_sha256"] == digest
+    code, second = h.run_cli("apply-record", "--turn", turn)
+    assert code == 0 and second["proposal_sha256"] != digest
+    code, applied = h.run_cli("apply-record", "--turn", turn, "--apply")
+    assert code == 0 and applied["proposal_sha256"] == second["proposal_sha256"]
+    assert readme.read_text(encoding="utf-8") == "Updated\n"
+
+
+@pytest.mark.parametrize("state", ["QUEUED", "SENT", "OUTCOME_UNKNOWN"])
+@pytest.mark.parametrize("same_session", [True, False])
+def test_record_snapshot_checks_workspace_before_reading(h, monkeypatch, state, same_session):
+    from autodispatch import record_context
+
+    first = thin.create_session(h.ctx, str(h.repo), "first")
+    session = first if same_session else thin.create_session(h.ctx, str(h.repo), "second")
+    h.inject_turn(first["task_id"], "claude", "code", state)
+    monkeypatch.setattr(record_context, "load_sources", lambda *_: pytest.fail("read log while writing"))
+    monkeypatch.setattr(record_context, "build_git_diff_source", lambda *_a, **_k: pytest.fail("read partial diff"))
+    code, result = _delegate_with_diff(h, "record", "Document", session["task_id"],
+                                       context_files=[str(h.repo / "README.md")], from_git_diff=True)
+    expected = "OUTCOME_UNKNOWN_PENDING" if state == "OUTCOME_UNKNOWN" else "CONTEXT_IN_FLIGHT"
+    assert code and result["error"] == expected
+    assert not (Path(session["shared_dir"]) / "record-context").exists()
+
+
+@pytest.mark.parametrize("excerpt", [False, True])
+def test_record_snapshot_rejects_writer_that_finished_during_preflight(h, monkeypatch, excerpt):
+    from autodispatch import controller
+
+    task = thin.create_session(h.ctx, str(h.repo), "document")
+    other = thin.create_session(h.ctx, str(h.repo), "writer")
+    sid = task["task_id"]
+
+    def finish_writer(*args):
+        turn = thin.submit(h.ctx, other["task_id"], "code", "finished while checking provider")
+        (h.repo / "app.py").write_text("VALUE = 3\n", encoding="utf-8")
+        h.store.update("turns", {"turn_id": turn}, {"status": "COMPLETED", "gate": "PASS"})
+        h.store.notice(other["task_id"], "turn_finished", turn, role="claude", turn_kind="code")
+
+    monkeypatch.setattr(thin, "ensure_preflight", finish_writer)
+    monkeypatch.setattr(controller, "ensure_controller", lambda *_: None)
+    monkeypatch.setattr(thin, "wait_turn", lambda *_a, **_k: pytest.fail("stale evidence dispatched"))
+    if excerpt:
+        code, result = h.run_cli("delegate", "record", "--session", sid, "--context-only",
+                                 "--context-range", "app.py:1-1", "--message-file", str(h.repo / "README.md"))
+    else:
+        code, result = _delegate_with_diff(h, "record", "Document", sid, from_git_diff=True)
+    assert code and result["error"] == "CONTEXT_STALE"
+    assert not (Path(task["shared_dir"]) / "record-context").exists()
+
+
+def test_writer_lookup_skips_inactive_session_paths(h, monkeypatch):
+    from autodispatch import tasks
+
+    task = thin.create_session(h.ctx, str(h.repo), "active")
+    old = thin.create_session(h.ctx, str(h.repo), "inactive")
+    dormant = str(h.root / "retired")
+    h.store.update("tasks", {"task_id": old["task_id"]}, {"worktree": dormant})
+    h.inject_turn(old["task_id"], "claude", "code", "COMPLETED")
+    real_key = tasks.workspace_key
+
+    def checked_key(path):
+        assert path != dormant, "idle paths should not incur filesystem access"
+        return real_key(path)
+
+    monkeypatch.setattr(tasks, "workspace_key", checked_key)
+    assert tasks.workspace_writer_conflict(h.store, task) is None
+    h.inject_turn(task["task_id"], "claude", "code", "SENT")
+    assert tasks.workspace_writer_conflict(h.store, task)["conflict"] == "WRITER_IN_FLIGHT"
 
 
 def test_new_record_publishes_only_after_sync_and_never_clobbers(tmp_path, monkeypatch):

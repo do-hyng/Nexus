@@ -19,8 +19,8 @@ import re
 import time
 from pathlib import Path
 
-from . import gitops, preflight
-from .policy import check_paths, is_test_source, normcase_collisions, protected_ignored
+from . import gitops, preflight, review
+from .policy import check_paths, normcase_collisions, protected_ignored
 from .procutil import process_identity, same_process_alive
 from .store import TERMINAL_TURN
 from .tasks import (CODE_WRITER_ROLES, KIND_STATES, ROLES, Ctx, activate, is_thin, project_id_for, queue_command,
@@ -81,47 +81,8 @@ def capture_baseline(root: str, deny: list[str]) -> dict:
     }
 
 
-# A review cue, not a JavaScript parser or proof of a defect. Skip ordinary
-# comments and string literals. Pair only direct calls on the same receiver.
-_REVIEW_EVENTS = re.compile(
-    rb"""//[^\n]*|/\*.*?(?:\*/|\Z)|<!--.*?(?:-->|\Z)"""
-    rb"""|"[^"\\\n]*(?:\\.[^"\\\n]*)*"?|'[^'\\\n]*(?:\\.[^'\\\n]*)*'?"""
-    rb"""|`[^`\\]*(?:\\.[^`\\]*)*`?"""
-    rb"""|(?<![\w$.])(?P<sync>(?:(?:window|globalThis|self)\s*\??\.\s*)?"""
-    rb"""(?:addEventListener\s*\(\s*['"]storage['"]\s*,|onstorage\s*=(?!=|>))\s*(?!null\b|undefined\b|\s|[,;)])"""
-    rb"""|new\s+BroadcastChannel\s*\()"""
-    rb"""|(?<![\w$.])(?P<target>[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*){0,5})\s*\??\.\s*"""
-    rb"""(?:(?P<open>showModal\s*\()|onclose\s*=(?!=|>)\s*(?!null\b|undefined\b|\s)"""
-    rb"""|addEventListener\s*\(\s*['"]close['"]\s*,)""", re.S,
-)
-
-
 def _review_signals(rel: str, data: bytes) -> tuple[bool, bool]:
-    name = rel.casefold()
-    if (not name.endswith((".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".html", ".htm", ".vue", ".svelte"))
-            or name.endswith((".min.js", ".d.ts")) or len(data) > 1024 * 1024):
-        return False, False
-    path = Path(name)
-    if (is_test_source(path) or set(path.parts) & {"node_modules", "vendor", "dist", "coverage"}
-            or name.startswith(".nexus-captures-") or b"\0" in data):
-        return False, False
-    dialog = b"showModal" in data and b"close" in data
-    sync = b"onstorage" in data or b"BroadcastChannel" in data or (b"storage" in data and b"addEventListener" in data)
-    if not (dialog or sync):
-        return False, False
-    opened, closed = set(), set()
-    paired = observed = False
-    for event in _REVIEW_EVENTS.finditer(data):
-        if event["sync"]:
-            observed = True
-        elif target := event["target"]:
-            (opened if event["open"] else closed).add(target)
-            paired |= target in opened and target in closed
-        else:
-            continue
-        if (paired or not dialog) and (observed or not sync):
-            break
-    return paired, observed
+    return review.signals(rel, data)[:2]
 
 
 def _dialog_reentry(rel: str, data: bytes) -> bool:
@@ -132,14 +93,22 @@ def turn_delta(root: str, baseline: dict, deny: list[str], *, review: bool = Fal
     """Paths this turn changed relative to its baseline (pre-existing dirt is not attributed)."""
     base = baseline.get("dirty") or {}
     now_changed = set(gitops.changed_paths(root))
-    dialog = sync = False
+    from .review import ReviewRanges, signals
+
+    dialog = sync = layout = persisted = False
+    anchors = ReviewRanges()
 
     def observe(path: str, digest: str, data: bytes) -> None:
-        nonlocal dialog, sync
-        if not (dialog and sync) and path in now_changed and digest != base.get(path):
-            paired, observed = _review_signals(path, data)
+        nonlocal dialog, sync, layout, persisted
+        if path not in now_changed or digest == base.get(path):
+            return
+        complete = dialog and sync and layout and persisted
+        if not complete or anchors.needs_write(data):
+            paired, observed, scaled, stored = signals(path, data, anchors=anchors)
             dialog |= paired
             sync |= observed
+            layout |= scaled
+            persisted |= stored
 
     cur = gitops.blob_hashes(root, sorted(now_changed | set(base)), observe=observe if review else None)
     changed = sorted(p for p, digest in cur.items()
@@ -158,7 +127,8 @@ def turn_delta(root: str, baseline: dict, deny: list[str], *, review: bool = Fal
     protected = [{"path": p, "reason": "DENIED_IGNORED_PATH"} for p, digest in sorted(pcur.items())
                  if p not in pbase or digest != pbase[p]]
     return {"changed": changed, "staged_changed": staged_changed, "protected": protected,
-            "head": _head(root), "dialog_reentry": dialog, "client_sync": sync}
+            "head": _head(root), "dialog_reentry": dialog, "client_sync": sync,
+            "text_layout": layout, "stored_records": persisted, **({"review_ranges": list(anchors)} if anchors else {})}
 
 
 def check_turn_delta(ctx: Ctx, t: dict, baseline: dict | None, role: str, *, review: bool = False) -> dict:
@@ -180,8 +150,9 @@ def check_turn_delta(ctx: Ctx, t: dict, baseline: dict | None, role: str, *, rev
     return {"ok": not violations and not shared and not collisions, "changed": all_changed,
             "staged_changed": d["staged_changed"],
             "violations": violations, "shared_dir_changes": shared, "review_checkout_changes": [],
+            "review_ranges": d.get("review_ranges"),
             "case_collisions": collisions, "dialog_reentry": d["dialog_reentry"],
-            "client_sync": d["client_sync"]}
+            "client_sync": d["client_sync"], "text_layout": d["text_layout"], "stored_records": d["stored_records"]}
 
 
 # ------------------------------------------------------------ session + turns
@@ -235,9 +206,32 @@ def validate_record_mode(ctx: Ctx, task: dict, context_only: bool, *, role: str 
                                     "do not change scope within this Gemini conversation")
 
 
+def _record_ready(ctx: Ctx, root: str, since: int | None = None) -> None:
+    """Check before reading and again under the submission lock, without locking Git I/O."""
+    conflict = workspace_writer_conflict(ctx.store, {"worktree": root})
+    if conflict:
+        if conflict["conflict"] == "OUTCOME_UNKNOWN_PENDING":
+            raise AutoDispatchError("OUTCOME_UNKNOWN_PENDING", "reconcile the workspace writer before recording",
+                                    turn_id=conflict["turn_id"])
+        raise AutoDispatchError("CONTEXT_IN_FLIGHT", "wait for the workspace writer before collecting evidence",
+                                task_id=conflict["task_id"])
+    if since is None:
+        return
+    # A writer may already have finished during capture or provider preflight.
+    changed = ctx.store.q(
+        "SELECT DISTINCT t.worktree FROM notices n JOIN tasks t ON t.task_id=n.task_id "
+        "LEFT JOIN turns u ON u.turn_id=n.turn_id WHERE n.notice_id>? AND "
+        "(n.kind='record_applied' OR (n.kind IN ('turn_sent','turn_finished','turn_outcome_unknown') "
+        "AND u.role IN ('claude','gemini-fix')))", (since,))
+    if changed:
+        key = workspace_key(root)
+        if any(workspace_key(row["worktree"]) == key for row in changed):
+            raise AutoDispatchError("CONTEXT_STALE", "workspace changed during capture; verify and collect fresh evidence")
+
+
 def submit(ctx: Ctx, task_id: str, kind: str, message: str, *, waiter_pid: int | None = None,
            parent: tuple[int, str] | None = None, context_sources: list[dict] | None = None,
-           context_only: bool = False, structured: bool = False) -> str:
+           context_only: bool = False, structured: bool = False, evidence_since: int | None = None) -> str:
     """Queue one thin turn with its waiting process recorded; returns the turn id."""
     if kind not in ROLE_FOR:
         raise AutoDispatchError("BAD_KIND", f"delegate kind must be one of {sorted(ROLE_FOR)}")
@@ -252,7 +246,7 @@ def submit(ctx: Ctx, task_id: str, kind: str, message: str, *, waiter_pid: int |
         raise AutoDispatchError("BAD_CONTEXT_KIND", "--structured is only supported for delegate record")
     if context_only and not context_sources:
         raise AutoDispatchError("CONTEXT_REQUIRED",
-                                "--context-only requires at least one --context-file or --from-git-diff")
+                                "--context-only requires a file, a Git diff or a record excerpt")
     pid = waiter_pid or os.getpid()
     waiter = {"pid": pid, "identity": process_identity(pid)}
     context = {"waiter": waiter}
@@ -309,11 +303,14 @@ def submit(ctx: Ctx, task_id: str, kind: str, message: str, *, waiter_pid: int |
             # Snapshot writes affect the task's shared baseline. Fence them with
             # submission so no running author sees caller-added evidence as its
             # own shared-directory mutation, including worker shutdown windows.
-            for writer_role in CODE_WRITER_ROLES:
-                unknown = unreconciled_unknown(ctx.store, task_id, writer_role)
-                if unknown:
-                    raise AutoDispatchError("OUTCOME_UNKNOWN_PENDING", "reconcile this session's unknown writer "
-                                            "outcome before attaching record evidence", turn_id=unknown["turn_id"])
+            if kind == "record":
+                _record_ready(ctx, t["worktree"], evidence_since)
+            else:
+                for writer_role in CODE_WRITER_ROLES:
+                    unknown = unreconciled_unknown(ctx.store, task_id, writer_role)
+                    if unknown:
+                        raise AutoDispatchError("OUTCOME_UNKNOWN_PENDING", "reconcile this session's unknown writer "
+                                                "outcome before attaching evidence", turn_id=unknown["turn_id"])
             pending = ctx.store.q1("SELECT turn_id FROM turns WHERE task_id=? AND status IN ('QUEUED','SENT')",
                                    (task_id,))
             worker = ctx.store.q1("SELECT worker_id FROM workers WHERE task_id=? AND state IN ('BUSY','STOPPING')",
@@ -323,6 +320,10 @@ def submit(ctx: Ctx, task_id: str, kind: str, message: str, *, waiter_pid: int |
                                         "to settle before attaching record evidence", task_id=task_id)
             from .record_context import stage_sources
             message += stage_sources(ctx, t, context_sources, record=kind == "record" and context_only)
+        if kind == "record":
+            gaps = review.evidence(review.pending(ctx.store, task_id), context_sources or [])
+            if gaps:
+                context["review_gaps"] = gaps
         turn_id = new_id("u")
         msg_path = ctx.task_dir(task_id) / "turns" / f"{turn_id}.message.txt"
         atomic_write_text(msg_path, message)
@@ -496,6 +497,26 @@ def _needs_portable_record(text: str, task_id: str) -> bool:
     return False
 
 
+def brief_receipt(result: dict) -> dict:
+    """Thin CLI display only. Preserve the full record, diagnostics and any unknown fields."""
+    if (result.get("ok") is not True or result.get("gate") != "PASS" or result.get("status") != "COMPLETED"
+            or not result.get("evidence_path") or result.get("response_included")
+            or any(result.get(k) for k in ("error", "denials", "denials_count", "violations", "violations_count"))):
+        return result
+    out = result.copy()
+    out.pop("workspace", None)
+    if out.get("result_text_path") and out["result_text_path"] == out.get("result_path"):
+        del out["result_path"]
+    if out.get("changed_files_from") and out["changed_files_from"] == out.get("accounting_turn_id"):
+        out.pop("changed_files", None)
+    for key in ("error", "error_truncated", "response_included", "checks", "checks_truncated",
+                "denials", "denials_count", "denials_truncated", "violations", "violations_count",
+                "violations_truncated", "joined_to", "pending_code_turns", "changed_files_truncated"):
+        if not out.get(key):
+            out.pop(key, None)
+    return out
+
+
 def result_view(ctx: Ctx, turn_id: str, *, include_response: bool = False) -> dict:
     """A compact receipt; full provider output and evidence remain in their files."""
     turn = ctx.store.q1("SELECT * FROM turns WHERE turn_id=?", (turn_id,))
@@ -603,20 +624,22 @@ def result_view(ctx: Ctx, turn_id: str, *, include_response: bool = False) -> di
         if web_search:
             out["web_search"] = web_search
         if not owner and (ok or denied_only) and not error and not post.get("violations"):
-            cues = []
-            if post.get("dialog_reentry") is True:
-                cues.append("Rapidly open, dismiss and reopen (checkKeys burst). Check action and focus after close.")
-            if post.get("client_sync") is True:
-                cues.append("Before reload check notices and focus after peer edits/deletion (checkUpdates, checkReturn).")
-            if cues:
-                out["review_hint"] = " ".join(cues)
+            targets = review.scope(post)
+            if targets:
+                out["review_hint"] = review.hint(targets)
+                if post.get("review_ranges"):
+                    out["review_ranges"] = post["review_ranges"]
         if meta.get("powershell_early_limit") is True:
             out["verification_warning"] = (
                 "Possible early PowerShell output cutoff. If this affected a native check, "
                 "verify its full result and exit code before relying on it."
             )
-        out["note"] = ("provider work completed: consult actual check evidence; "
-                       "not reviewed, accepted or committed by Codex")
+        if not owner and meta.get("masked_check_exit") is True:
+            warning = "Shell reported a nonzero exit before success. Confirm the affected check's final result."
+            out["verification_warning"] = (out.get("verification_warning", "") + " " + warning).strip()
+        out["note"] = ("Codex has not reviewed, accepted or committed. Match hints to assertions before drafting."
+                       if out.get("review_hint") else
+                       "Provider finished. Codex has not reviewed, accepted or committed this work.")
     elif turn["kind"] == "research":
         out["note"] = "read-only research brief: nothing was written; verify cited facts before acting"
         out["context_only"] = context.get("record_context_only") is True
@@ -626,11 +649,13 @@ def result_view(ctx: Ctx, turn_id: str, *, include_response: bool = False) -> di
         if not ok:
             out["note"] = "No verified proposal. Do not apply this turn."
         elif structured_flag:
-            out["note"] = "structured proposal only: nothing written; verify facts then apply-record --apply"
+            out["note"] = "structured proposal only, nothing written"
         else:
-            out["note"] = "text proposal only: nothing was written; apply reviewed prose with normal edits"
+            out["note"] = "text proposal only, nothing written"
         out["context_only"] = context.get("record_context_only") is True
         out["structured"] = structured_flag
+        if context.get("review_gaps"):
+            out["review_gaps"] = context["review_gaps"]
         out["record_reader_path"] = res.get("cwd") if out["context_only"] else None
     if turn["status"] == "OUTCOME_UNKNOWN":
         out["next"] = (f"inspect the workspace, then `nexus reconcile --turn {turn_id} --as "
@@ -649,9 +674,11 @@ def result_view(ctx: Ctx, turn_id: str, *, include_response: bool = False) -> di
         if joined:
             out["next"] = f"Joined into {joined}; collect all handles and review this shared result once."
         else:
+            start = "review_ranges first" if out.get("review_ranges") else "--locate then FILE:START-END"
             out["next"] = (
-                f"Review bounded ranges, verify and repair independently. Additions via `delegate code --session {turn['task_id']}`. "
-                f"For docs use one `delegate record --session {turn['task_id']} --context-only --from-git-diff --diff-summary --structured`."
+                f"ranges.py {start}. Resume [remaining]. Verify, fix, retest. "
+                "One in-session record --context-only --structured with targets and actual logs. "
+                "Fill gaps via --context-range or --from-git-diff --diff-summary."
             )
     elif code:
         out["next"] = (
@@ -674,10 +701,14 @@ def result_view(ctx: Ctx, turn_id: str, *, include_response: bool = False) -> di
         out["record_warning"] = "Check local paths or session references before publishing."
         out["next"] = ("Review proposed text. Use repository-relative commands and describe external checks. "
                        "Apply reviewed edits locally if the proposal needs changes.")
+    elif ok and out.get("review_gaps", {}).get("failed"):
+        out["next"] = "Resolve failed checks and verify the proposal against current results."
+    elif ok and out.get("review_gaps", {}).get("missing"):
+        out["next"] = "Coverage unconfirmed. Match saved assertions first. Retest or disclose only gaps."
+    elif ok and not out["structured"]:
+        out["next"] = "Verify prose against actual results. Use normal edits."
     elif ok:
-        out["next"] = (
-            f"Verify proposal against actual results, then `nexus apply-record --turn {turn_id} --apply`."
-        )
+        out["next"] = f"Verify facts and preview `nexus apply-record --turn {turn_id}` before --apply."
     else:
         out["next"] = "Inspect failure, preserve any usable proposal, and resolve the blocker before retrying."
     return out
@@ -697,6 +728,7 @@ def release_waiter(ctx: Ctx, turn_id: str) -> None:
 def delegate(ctx: Ctx, kind: str, message: str, *, project: str | None = None, session: str | None = None,
              title: str | None = None, progress=None, parent: tuple[int, str] | None = None,
              include_response: bool = False, context_files: list[str] | None = None,
+             context_ranges: list[str] | None = None,
              context_only: bool = False, from_git_diff: bool = False, structured: bool = False,
              diff_paths: list[str] | None = None, diff_excludes: list[str] | None = None,
              diff_stat_only: bool = False, diff_summary: bool = False) -> dict:
@@ -707,6 +739,8 @@ def delegate(ctx: Ctx, kind: str, message: str, *, project: str | None = None, s
         raise AutoDispatchError("EMPTY_MESSAGE", "the message is empty")
     if context_files and kind not in EVIDENCE_KINDS:
         raise AutoDispatchError("BAD_CONTEXT_KIND", "--context-file is only supported for delegate record/research")
+    if context_ranges and (kind != "record" or not context_only):
+        raise AutoDispatchError("BAD_CONTEXT_ARGS", "--context-range requires delegate record --context-only")
     if from_git_diff and kind not in EVIDENCE_KINDS:
         raise AutoDispatchError("BAD_CONTEXT_KIND", "--from-git-diff is only supported for delegate record/research")
     if diff_summary and kind != "record":
@@ -724,13 +758,9 @@ def delegate(ctx: Ctx, kind: str, message: str, *, project: str | None = None, s
         raise AutoDispatchError("BAD_CONTEXT_KIND", "--context-only is only supported for delegate record/research")
     if structured and kind != "record":
         raise AutoDispatchError("BAD_CONTEXT_KIND", "--structured is only supported for delegate record")
-    if context_only and not (context_files or from_git_diff):
+    if context_only and not (context_files or context_ranges or from_git_diff):
         raise AutoDispatchError("CONTEXT_REQUIRED",
-                                "--context-only requires at least one --context-file or --from-git-diff")
-    sources = []
-    if context_files:
-        from .record_context import load_sources
-        sources = load_sources(context_files)
+                                "--context-only requires a file, a Git diff or a record excerpt")
     role = ROLE_FOR[kind]
     provider = ROLES[role]
     if session:
@@ -752,6 +782,18 @@ def delegate(ctx: Ctx, kind: str, message: str, *, project: str | None = None, s
                            (project_id_for(diff_root),))
         profile = ctx.cfg.profile(row["profile"] if row else None)["name"]
         t = None
+    evidence_since = None
+    if kind == "record" and (context_files or context_ranges or from_git_diff):
+        evidence_since = ctx.store.max_notice()
+        _record_ready(ctx, diff_root)
+    sources = []
+    if context_files:
+        from .record_context import load_sources
+        sources = load_sources(context_files)
+    if context_ranges:
+        from .record_context import build_excerpt, validate_combined_sources
+        sources.append(build_excerpt(diff_root, context_ranges))
+        validate_combined_sources(sources)
     if from_git_diff:
         from .record_context import build_git_diff_source, validate_combined_sources
         sources = [
@@ -774,7 +816,7 @@ def delegate(ctx: Ctx, kind: str, message: str, *, project: str | None = None, s
         t = create_session(ctx, project, message, title)
         _say(progress, f"session {t['task_id']} in {t['worktree']}")
     turn_id = submit(ctx, t["task_id"], kind, message, parent=parent, context_sources=sources,
-                     context_only=context_only, structured=structured)
+                     context_only=context_only, structured=structured, evidence_since=evidence_since)
     submitted = ctx.store.q1("SELECT context_json FROM turns WHERE turn_id=?", (turn_id,))
     if turn_context(submitted).get("append_to"):
         _say(progress, f"addition {turn_id} queued for active Claude session {t['task_id']}; "

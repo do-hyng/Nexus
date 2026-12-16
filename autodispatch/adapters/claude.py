@@ -162,6 +162,52 @@ def _limits_producer(command: str) -> bool:
     return False
 
 
+# Correlate only explicitly printed shell statuses with their own live
+# tool result. Never treat model prose, exit examples or a file read as one.
+_STATUS_PRINT = re.compile(
+    r"""(?:^|[;&\n])[ \t]*(?:echo|write-(?:host|output))[ \t]+"?(?:(?P<label>[\w.-]+)[ \t]+)?"""
+    r"""exit(?:[ _-]?code)?[ =:]+(?P<status>\$\?|\$LASTEXITCODE|\$\{PIPESTATUS\[0\]\})"?[ \t]*(?=[;&\r\n]|$)""", re.I,
+)
+_NONZERO = re.compile(r"^[ \t]*(?:([\w.-]+)[ \t]+)?exit(?:[ _-]?code)?[ =:]+-?[1-9][0-9]*[ \t]*\r?$", re.I | re.M)
+
+
+def masked_check_exit(event: ParsedEvent, pending: dict[str, set[str]]) -> bool:
+    """Advisory on a successful shell tool with an earlier nonzero status."""
+    msg = (event.raw or {}).get("message")
+    blocks = msg.get("content") if isinstance(msg, dict) else None
+    if not isinstance(blocks, list):
+        return False
+    for block in blocks:
+        if not isinstance(block, dict):
+            continue
+        if event.kind == "assistant" and block.get("type") == "tool_use":
+            name, uid = block.get("name"), block.get("id")
+            if name not in ("Bash", "PowerShell") or not isinstance(uid, str) or not uid:
+                continue
+            args = block.get("input")
+            command = args.get("command") if isinstance(args, dict) else None
+            if isinstance(command, str) and "$" in command:
+                labels = {m["label"] or "" for m in _STATUS_PRINT.finditer(command)
+                          if (m["status"] in ("$?", "${PIPESTATUS[0]}") if name == "Bash"
+                              else m["status"].lower() == "$lastexitcode")}
+                if labels:
+                    pending[uid] = labels
+        elif event.kind == "user" and block.get("type") == "tool_result":
+            uid = block.get("tool_use_id")
+            if not isinstance(uid, str) or uid not in pending:
+                continue
+            labels = pending.pop(uid)
+            if block.get("is_error", False) is not False:
+                continue
+            body = block.get("content")
+            parts = (p.get("text") for p in body if isinstance(p, dict) and p.get("type") == "text") \
+                if isinstance(body, list) else (body,)
+            if any((m[1] or "") in labels for part in parts if isinstance(part, str)
+                   for m in _NONZERO.finditer(part)):
+                return True
+    return False
+
+
 def powershell_early_limit(event: ParsedEvent) -> bool:
     """Advisory only. A direct head limit can stop a native producer early.
 

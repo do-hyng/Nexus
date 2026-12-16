@@ -104,13 +104,15 @@ def cmd_delegate(args):
             if ident is None:
                 raise AutoDispatchError("INVALID_OWNER_PID", f"owner pid {args.owner_pid} is not running")
             parent = (args.owner_pid, ident)
-        return thin.delegate(ctx, args.kind, message, project=args.project,
+        result = thin.delegate(ctx, args.kind, message, project=args.project,
                              session=args.session, progress=sys.stderr, parent=parent,
                              include_response=args.include_response, context_files=args.context_files,
+                             context_ranges=args.context_ranges,
                              context_only=args.context_only, from_git_diff=args.from_git_diff,
                              structured=args.structured, diff_paths=args.diff_paths,
                              diff_excludes=args.diff_excludes, diff_stat_only=args.diff_stat_only,
                              diff_summary=args.diff_summary)
+        return thin.brief_receipt(result) if args.brief else result
     finally:
         ctx.store.close()
 
@@ -580,9 +582,13 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--project", help="existing Git workspace for a new session")
     sp.add_argument("--session", help="continue the same delegation conversation")
     sp.add_argument("--message-file", required=True, help="request file, or - for piped UTF-8 text")
-    sp.add_argument("--include-response", action="store_true", help="include a bounded model-response preview in the completion receipt")
+    size = sp.add_mutually_exclusive_group()
+    size.add_argument("--brief", action="store_true", help="omit repeated paths and empty fields on clean success")
+    size.add_argument("--include-response", action="store_true", help="include a bounded model-response preview in the completion receipt")
     sp.add_argument("--context-file", action="append", dest="context_files", default=[],
                     help="attach an explicit UTF-8 evidence file to delegate record/research (repeatable)")
+    sp.add_argument("--context-range", action="append", dest="context_ranges", default=[], metavar="FILE:START-END",
+                    help="attach selected project lines for record --context-only (1-based, inclusive, repeatable)")
     sp.add_argument("--from-git-diff", action="store_true",
                     help="attach a frozen git diff and untracked text-file snapshot to delegate record/research")
     sp.add_argument("--diff-path", action="append", dest="diff_paths", default=[],
@@ -594,7 +600,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--diff-stat-only", action="store_true",
                     help="with --from-git-diff, attach status, diff --stat and file sizes without full diff hunks or file bodies")
     sp.add_argument("--context-only", action="store_true",
-                    help="read only attached evidence and the isolated workspace; requires --context-file or --from-git-diff")
+                    help="read only the isolated workspace and frozen evidence from files, ranges or Git")
     sp.add_argument("--structured", action="store_true",
                     help="enforce record_proposal JSON schema via agy --json-schema (delegate record only)")
 

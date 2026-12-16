@@ -56,7 +56,7 @@ def _turn_manifest_hashes(turn: dict) -> dict[str, dict]:
     for item in manifest["files"]:
         if not isinstance(item, dict):
             continue
-        if item.get("kind") == "git_diff":
+        if item.get("kind") in ("git_diff", "source_excerpt"):
             continue
         src = item.get("source_path")
         if isinstance(src, str) and src:
@@ -267,7 +267,12 @@ def apply_record(ctx: Ctx, turn_id: str, *, apply: bool = False) -> dict:
     text_path = evidence.get("result_text_path")
     if not text_path or not Path(text_path).is_file():
         raise AutoDispatchError("NO_PROPOSAL", "record turn has no saved response text", turn_id=turn_id)
-    proposal = extract_json_object(Path(text_path).read_text(encoding="utf-8"))
+    try:
+        raw = Path(text_path).read_bytes()
+        proposal = extract_json_object(raw.decode("utf-8-sig"))
+    except (OSError, UnicodeError) as exc:
+        raise AutoDispatchError("INVALID_RECORD_PROPOSAL", "cannot read saved proposal as UTF-8") from exc
+    proposal_sha256 = sha256_bytes(raw)
     files = _validate_proposal_object(proposal)
 
     wt = task["worktree"]
@@ -367,6 +372,9 @@ def apply_record(ctx: Ctx, turn_id: str, *, apply: bool = False) -> dict:
             mode = "write"
             repl_count = 0
 
+        if not final_text.replace("\ufeff", "").strip():
+            raise AutoDispatchError("EMPTY_RECORD_DOCUMENT",
+                                    f"{rel}: proposal would leave an empty document", path=rel)
         planned.append({
             "rel": rel,
             "dest": dest,
@@ -386,9 +394,13 @@ def apply_record(ctx: Ctx, turn_id: str, *, apply: bool = False) -> dict:
     ]
 
     if not apply:
+        # Keep the latest reviewed response fingerprint outside the workspace.
+        with ctx.store.tx():
+            ctx.store.notice(task["task_id"], "record_previewed", turn_id, proposal_sha256=proposal_sha256)
         return {
             "ok": True,
             "applied": False,
+            "proposal_sha256": proposal_sha256,
             "turn_id": turn_id,
             "session": task["task_id"],
             "workspace": wt,
@@ -398,6 +410,12 @@ def apply_record(ctx: Ctx, turn_id: str, *, apply: bool = False) -> dict:
 
     with ctx.store.tx():
         _check_writer_clear(ctx, task)
+        preview = ctx.store.q1(
+            "SELECT payload_json FROM notices WHERE task_id=? AND turn_id=? "
+            "AND kind='record_previewed' ORDER BY notice_id DESC LIMIT 1", (task["task_id"], turn_id))
+        if preview and json.loads(preview["payload_json"]).get("proposal_sha256") != proposal_sha256:
+            raise AutoDispatchError("PROPOSAL_MODIFIED", "proposal changed after preview; review and preview again",
+                                    turn_id=turn_id)
         applied_paths: list[str] = []
         try:
             # Validate the whole batch again after waiting for the writer lock.
@@ -424,6 +442,7 @@ def apply_record(ctx: Ctx, turn_id: str, *, apply: bool = False) -> dict:
     return {
         "ok": True,
         "applied": True,
+        "proposal_sha256": proposal_sha256,
         "turn_id": turn_id,
         "session": task["task_id"],
         "workspace": wt,

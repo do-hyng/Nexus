@@ -18,7 +18,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from autodispatch import benchmark, cli, installer  # noqa: E402
+from autodispatch import benchmark, cli, gitops, installer  # noqa: E402
 from autodispatch.config import CLAUDE_EFFORT, CLAUDE_MODEL, Config  # noqa: E402
 from autodispatch.procutil import same_process_alive  # noqa: E402
 from autodispatch.store import open_store  # noqa: E402
@@ -26,12 +26,16 @@ from autodispatch.store import open_store  # noqa: E402
 
 class BenchmarkTests(unittest.TestCase):
     def setUp(self) -> None:
+        # The CLI selects a per-state empty hooks directory. Restore the caller's
+        # selection before removing this fixture, even when a test fails.
+        self._previous_hooks = gitops._HOOKS_DIR
         self._tmp = tempfile.TemporaryDirectory(prefix="nexus-bench-test-")
         self.tmp_path = Path(self._tmp.name).resolve()
         self.state_root = self.tmp_path / "state"
         self.state_root.mkdir(parents=True, exist_ok=True)
 
     def tearDown(self) -> None:
+        gitops._HOOKS_DIR = self._previous_hooks
         gc.collect()
         self._tmp.cleanup()
 

@@ -12,6 +12,61 @@ from autodispatch import record_context as rc
 from autodispatch.util import AutoDispatchError, sha256_bytes
 
 
+def test_source_excerpt_is_not_test_evidence_and_preserves_disjoint_spans(tmp_path):
+    from autodispatch import review
+    (tmp_path / "example.log").write_bytes("nexus-check sync 2 passed\nprivate\n끝".encode("utf-16"))
+    (tmp_path / "app.js").write_bytes(b"let v = 2;\nnext line")
+    row = rc.build_excerpt(tmp_path, ["example.log:3-3", "app.js:1-1", "example.log:1-1"])
+    assert row["data"].decode().splitlines() == [
+        "[example.log:1-1]", "nexus-check sync 2 passed", "[example.log:3-3]", "끝", "[app.js:1-1]", "let v = 2;"]
+    assert not rc.has_verification_log([row])
+    assert review.evidence(["sync"], [row]) == {"missing": ["sync"]}
+
+
+@pytest.mark.parametrize("name", [".env.local", "KEY.PFX", "creds/.netrc", ".ssh/config", ".aws/credentials",
+                                  "credentials.json", "nested/.git/config", "id_rsa.exe", "secrets.json"])
+def test_source_excerpt_keeps_review_path_exclusions(tmp_path, name):
+    path = tmp_path / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"do not include")
+    with pytest.raises(AutoDispatchError) as exc:
+        rc.build_excerpt(tmp_path, [name + ":1-1"])
+    assert exc.value.code == "CONTEXT_DENIED"
+
+
+def test_source_excerpt_never_crosses_a_directory_link(tmp_path):
+    import os
+    repo = tmp_path / "workspace"
+    repo.mkdir()
+    private = tmp_path / "elsewhere"
+    private.mkdir()
+    (private / "outer.py").write_bytes(b"outside")
+    link = repo / "src"
+    if os.name == "nt":
+        import _winapi
+        _winapi.CreateJunction(str(private), str(link))
+    else:
+        link.symlink_to(private, target_is_directory=True)
+    with pytest.raises(AutoDispatchError) as exc:
+        rc.build_excerpt(repo, ["src/outer.py:1-1"])
+    assert exc.value.code == "CONTEXT_PATH_ESCAPE"
+
+
+def test_source_excerpt_rejects_ambiguous_line_endings_and_keeps_size_bounded(tmp_path):
+    file = tmp_path / "data.js"
+    file.write_bytes(b"only this line\rprivate next line")
+    with pytest.raises(AutoDispatchError) as exc:
+        rc.build_excerpt(tmp_path, ["data.js:1-1"])
+    assert exc.value.code == "CONTEXT_NOT_TEXT"
+    file.write_bytes(b"x" * 18000 + b"\nprivate\n" + b"y" * 18000)
+    with pytest.raises(AutoDispatchError) as exc:
+        rc.build_excerpt(tmp_path, ["data.js:1-1", "data.js:3-3"])
+    assert exc.value.code == "CONTEXT_TOO_LARGE"
+    with pytest.raises(AutoDispatchError) as exc:
+        rc.build_excerpt(tmp_path, ["data.js:1-1"] * 17)
+    assert exc.value.code == "BAD_CONTEXT_ARGS"
+
+
 @pytest.mark.parametrize("ending", [b"\n", b"\r\n"])
 @pytest.mark.parametrize("tail", [b"", b"end"])
 def test_snapshot_read_ranges_are_contiguous_and_lossless(ending, tail):
@@ -31,6 +86,62 @@ def test_snapshot_read_ranges_are_contiguous_and_lossless(ending, tail):
     assert rc._read_ranges(b"a\r" * 30000) == []
     assert rc._read_ranges(b"a" * 88000) == []
     assert len(rc._read_ranges(b"\n" * rc.MAX_FILE_BYTES)) <= 32
+
+
+@pytest.mark.parametrize("ending", [b"\n", b"\r\n"])
+def test_record_keeps_only_large_section_breaks_and_preserves_frozen_write_bases(tmp_path, ending):
+    from autodispatch import prompts
+    rows = [b"top"] * 11 + [("row " + "값" * 36).encode()] * 852 + [b"tail"] * 5
+    raw = ending.join(rows)
+    sections = {"first.js": [1, 11], "large.js": [12, 863], "end.js": [864, 868]}
+    ctx, task = context(tmp_path)
+    source = dict(data=raw, source_path="git-diff:fixture", kind="git_diff", sections=sections,
+                  source_sha256=sha256_bytes(raw), sha256=sha256_bytes(raw))
+    message = "Document the change." + rc.stage_sources(ctx, task, [source], record=True)
+    sent = prompts.thin_gemini_turn(task, message, True, context_only=True, cwd="reader")
+    item = json.loads(sent.splitlines()[-1])["files"][0]
+    assert item["sections"] == sections and "ranges" not in item
+    assert Path(item["path"]).read_bytes() == raw and item["sha256"] == sha256_bytes(raw)
+    assert "split_before marks continuation lines" in sent
+    indices = [12, *item["split_before"], 864]
+    assert len(indices) == 4 and sorted(set(indices)) == indices
+    slices = [ending.join(rows[start-1:end-1]) + ending for start, end in zip(indices, indices[1:])]
+    assert all(0 < len(part) <= 32 * 1024 for part in slices)
+    assert b"".join(slices) == ending.join(rows[11:863]) + ending
+    plain = rc.stage_sources(ctx, task, [source], record=False)
+    assert "split_before" not in plain and '"sections"' not in plain
+    for small in [b"a\nb\n", b"a\rb\r" * 10000]:
+        tiny = dict(source, data=small, sections={"item.js": (1, 2)})
+        assert "split_before" not in rc.stage_sources(ctx, task, [tiny], record=True)
+
+
+def test_frozen_draft_shows_relative_project_sources_without_changing_bases(tmp_path):
+    from autodispatch import prompts
+    from autodispatch.record_apply import _turn_manifest_hashes
+
+    ctx, task = context(tmp_path)
+    project = tmp_path / "parent with spaces" / "project"
+    task["worktree"] = str(project)
+    paths = [project / "README.md", project / "설명" / "README.md",
+             project.with_name("project-old") / "README.md"]
+    for i, path in enumerate(paths):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(f"Document {i}\n".encode("utf-16" if i == 1 else "utf-8"))
+    sources = rc.load_sources(list(map(str, paths)))
+    body = "Review the changes." + rc.stage_sources(ctx, task, sources, record=True)
+    saved = json.loads(body.splitlines()[-1])["files"]
+    msg = tmp_path / "msg"
+    msg.write_text(body, encoding="utf-8")
+    sent = prompts.thin_gemini_turn(task, body, True, context_only=True, structured=True, cwd="reader")
+    worker = json.loads(sent.splitlines()[-1])["files"]
+    assert [f["source_path"] for f in worker] == ["README.md", "설명/README.md", str(paths[2])]
+    assert [f["source_path"] for f in saved] == list(map(str, paths))
+    assert len(_turn_manifest_hashes({"message_path": str(msg)})) == 3
+    for frozen, shown in zip(saved, worker):
+        assert (shown["path"], shown["sha256"]) == (frozen["path"], frozen["sha256"])
+        assert shown.get("source_sha256", shown["sha256"]) == frozen["source_sha256"]
+    assert len(sent.splitlines()[-1].encode()) < len(prompts._record_index(body).splitlines()[-1].encode())
+    assert body in prompts.thin_gemini_turn(task, body, True)
 
 
 def test_condensed_record_keeps_write_bases_and_the_original_manifest(tmp_path):
@@ -200,7 +311,95 @@ def test_commands_are_not_body_requests_and_preserve_separate_instructions(line,
     assert rc._record_omissions(paths, line) == (set(paths[1:]) - keep if keep is not None else set())
 
 
-def test_command_paths_do_not_open_secondary_bodies_or_override_evidence_guards(tmp_path, monkeypatch):
+@pytest.mark.parametrize("line,keep", [
+    ("Inspect tests/regression.mjs and tests/e2e.mjs if needed from frozen context for commands.", set()),
+    ("Inspect tests/e2e.mjs for the exact run command.", set()),
+    ("Inspect tests/e2e.mjs for command details.", set()),
+    ("List commands to execute tests/e2e.mjs.", set()),
+    ("Record the command for tests/e2e.mjs and exit code.", set()),
+    ("List the actual commands for tests/e2e.mjs and css/main.css.", set()),
+    ("Keep only the paths of tests/regression.mjs, theme.css and tests/e2e.mjs.", set()),
+    ("Include filenames only (tests/e2e.mjs, css/main.css), plus test results.", set()),
+    ("Use tests/ and css/ for command names only.", set()),
+    ("List test file names and CSS file paths.", set()),
+    ("테스트 파일명과 CSS 경로만 안내해 줘.", set()),
+    ("필요하면 tests/regression.mjs와 tests/e2e.mjs에서 실행 명령어만 확인해 줘.", set()),
+    (r"검증 명령을 위해 tests\e2e.mjs와 css\main.css를 참고해 줘.", set()),
+    ("tests/e2e.mjs와 theme.css의 경로만 기록해 줘.", set()),
+    ("List commands for theme.css and analyze css/main.css.", {"css/main.css"}),
+    ("Inspect tests/e2e.mjs for commands, then explain tests/regression.mjs.", {"tests/regression.mjs"}),
+    ("Show commands for tests/e2e.mjs, review tests/regression.mjs.", {"tests/regression.mjs"}),
+    ("List paths for tests/e2e.mjs and include the same tests/e2e.mjs.", {"tests/e2e.mjs"}),
+    ("tests/e2e.mjs는 명령만 확인하고 tests/regression.mjs만 첨부해 줘.", {"tests/regression.mjs"}),
+    ("theme.css의 경로만 기록하고 css/main.css 내용은 설명해 줘.", {"css/main.css"}),
+    ("List commands for tests/e2e.mjs and describe CSS rules.", {"theme.css", "css/main.css"}),
+    ("테스트 파일명만 기록해 줘. CSS 구현을 설명해 줘.", {"theme.css", "css/main.css"}),
+    ("Record the command for css/main.css and explain test cases.", {"tests/regression.mjs", "tests/e2e.mjs"}),
+    ("Inspect tests/e2e.mjs for assertions and commands.", {"tests/e2e.mjs"}),
+    ("Show the commands and contents of theme.css.", {"theme.css"}),
+    ("tests/e2e.mjs의 실행 명령과 소스도 설명해 줘.", {"tests/e2e.mjs"}),
+    ("theme.css의 경로와 내용도 보여 줘.", {"theme.css"}),
+    ("Inspect tests/e2e.mjs if needed.", {"tests/e2e.mjs"}),
+    ("Review tests/e2e.mjs for path validation.", {"tests/e2e.mjs"}),
+    ("Show theme.css and test commands.", {"theme.css"}),
+    ("List the commands used to run tests/e2e.mjs.", set()),
+    ("Record the command and results for tests/e2e.mjs.", set()),
+    ("Record the tests/e2e.mjs run command.", set()),
+    ("List commands used to execute tests/e2e.mjs, then review css/main.css.", {"css/main.css"}),
+    ("List the commands used to run tests/e2e.mjs and explain its assertions.", {"tests/e2e.mjs"}),
+    ("Inspect tests/e2e.mjs for command parsing.", {"tests/e2e.mjs"}),
+    ("Document tests/regression.mjs, tests/e2e.mjs and theme.css.", set()),
+    ("List `tests/regression.mjs` and `tests/e2e.mjs`.", set()),
+    ("Mention tests/e2e.mjs. Review css/main.css.", {"css/main.css"}),
+    ("tests/e2e.mjs와 theme.css를 문서에 기록해 줘.", set()),
+    ("테스트 파일 tests/regression.mjs 및 tests/e2e.mjs를 나열해줘.", set()),
+    ("Document tests/e2e.mjs assertions and theme.css rules.", {"tests/e2e.mjs", "theme.css"}),
+    ("Document tests/e2e.mjs. Describe its logic.", {"tests/e2e.mjs"}),
+    ("List tests/e2e.mjs, then include tests/regression.mjs.", {"tests/regression.mjs"}),
+    ("Document tests/e2e.mjs.", {"tests/e2e.mjs"}),
+    ("Document tests/e2e.mjs, theme.css. Include tests/regression.mjs.", {"tests/regression.mjs"}),
+    ("Document tests/e2e.mjs and theme.css. Explain their assertions.", {"tests/e2e.mjs", "theme.css"}),
+    ("List tests/e2e.mjs and theme.css. Summarize their contents.", {"tests/e2e.mjs", "theme.css"}),
+    ("Document tests/e2e.mjs, theme.css. Include their implementation.", {"tests/e2e.mjs", "theme.css"}),
+    ("List tests/e2e.mjs. Show source.", {"tests/e2e.mjs"}),
+    ("List tests/e2e.mjs. Report counts.", set()),
+    ("Document tests/e2e.mjs assertions.", {"tests/e2e.mjs"}),
+    ("Explain tests/e2e.mjs assertions.", {"tests/e2e.mjs"}),
+    ("Mention tests/e2e.mjs and theme.css in README.md.", set()),
+    ("Include tests/e2e.mjs assertions and all test cases.", {"tests/e2e.mjs", "tests/regression.mjs"}),
+    ("List tests/e2e.mjs and theme.css. Do not include their contents.", set()),
+    ("Document tests/e2e.mjs. Show the full diff.", None),
+    ("Document tests/.", {"tests/regression.mjs", "tests/e2e.mjs"}),
+    ("Document tests/*.mjs.", {"tests/regression.mjs", "tests/e2e.mjs"}),
+    ("tests/e2e.mjs의 내용을 문서에 기록해 줘.", {"tests/e2e.mjs"}),
+    ("Review css/main.css.", {"css/main.css"}),
+    ("tests/e2e.mjs", {"tests/e2e.mjs"}),
+])
+def test_file_reference_depends_on_its_purpose(line, keep):
+    secondary = {"tests/regression.mjs", "tests/e2e.mjs", "css/main.css", "theme.css"}
+    for files in (sorted(secondary), sorted(secondary, reverse=True)):
+        assert rc._record_omissions(["app.js", *files], line) == (secondary - keep if keep is not None else set())
+
+
+def test_ambiguous_single_basename_does_not_count_as_a_list():
+    paths = ["app.js", "tests/a/run.js", "tests/b/run.js", "theme.css"]
+    assert rc._record_omissions(paths, "Document run.js.") == {"theme.css"}
+    assert rc._record_omissions(paths, "List run.js.") == set(paths[1:])
+
+
+def test_command_related_basenames_do_not_hide_material_requests():
+    paths = ["app.js", "tests/commands.py", "tests/경로.mjs", "css/paths.css"]
+    assert rc._record_omissions(paths, "Inspect tests/commands.py, tests/경로.mjs and css/paths.css.") == set()
+    assert rc._record_omissions(paths, "List commands for tests/commands.py, tests/경로.mjs and css/paths.css.") == set(paths[1:])
+
+
+@pytest.mark.parametrize("message", [
+    "Document tests/a.test.js and theme.css.",
+    "Document the command: node --test tests/a.test.js. CSS check: npx stylelint theme.css.",
+    "Inspect tests/a.test.js and theme.css if needed from frozen context for commands.",
+    "tests/a.test.js 및 theme.css 경로와 검사 명령만 적어 줘.",
+])
+def test_command_paths_do_not_open_secondary_bodies_or_override_evidence_guards(tmp_path, monkeypatch, message):
     rc.gitops.git(["init"], tmp_path)
     for rel, body in {"app.js": "IMPLEMENTATION", "tests/a.test.js": "TEST_ONE", "theme.css": "STYLE_ONE"}.items():
         file = tmp_path / rel
@@ -209,7 +408,6 @@ def test_command_paths_do_not_open_secondary_bodies_or_override_evidence_guards(
     log = tmp_path / "results.log"
     log.write_text("node --test tests/a.test.js\n3 passed\n", encoding="utf-8")
     sources = rc.load_sources([str(log)])
-    message = "Document the command: node --test tests/a.test.js. CSS check: npx stylelint theme.css."
     opened = []
     orig = rc._read_untracked_text
 
@@ -335,6 +533,34 @@ def test_new_attached_doc_is_referenced_once_but_real_hunks_are_retained(tmp_pat
         assert b"NEW_BODY" not in data and sources[0]["source_sha256"].encode() in data
     explicit = rc.build_git_diff_source(tmp_path, attachments=sources, diff_paths=["**"])["data"]
     assert b"NEW_BODY" in explicit
+
+
+def test_automatic_new_source_can_use_its_own_attachment_only_when_identical(tmp_path, monkeypatch):
+    root = tmp_path / "project"
+    root.mkdir()
+    app = root / "main.js"
+    app.write_bytes(b"const body = 'NEW_APP';\n" + b"// test\n" * 100)
+    log = tmp_path / "check.log"
+    log.write_bytes(b"3 passed\n")
+    sources = rc.load_sources([str(log), str(app)])
+    monkeypatch.setattr(rc.gitops, "repo_identity", lambda repo: (str(root), None))
+    monkeypatch.setattr(rc.gitops, "status_entries", lambda repo: [("??", app.name)])
+
+    def snapshot(request="Write usage", attachments=sources, **opts):
+        return rc.build_git_diff_source(root, record_request=request, attachments=attachments,
+                                        diff_summary=True, **opts)["data"]
+
+    auto = snapshot()
+    assert b"NEW_APP" not in auto and b"## Untracked Text Files" not in auto
+    assert b"main.js" in auto and sources[1]["source_sha256"].encode() in auto
+    assert sources[1]["data"] == app.read_bytes()
+    for explicit in (snapshot("Explain main.js"), snapshot("Include full diff"),
+                     snapshot(diff_paths=["main.js"]), snapshot(diff_paths=["**"]),
+                     snapshot(attachments=sources[1:])):
+        assert b"NEW_APP" in explicit
+    app.write_bytes(app.read_bytes() + b"// later\n")
+    assert b"// later" in snapshot()
+    assert b"// later" not in sources[1]["data"]
 
 
 @pytest.mark.parametrize("state", ["untracked", "intent", "staged", "mixed", "changed", "unborn"])
@@ -1616,3 +1842,486 @@ def test_summary_references_distinct_evidence_without_claiming_it_is_duplicated(
         assert all("covered_by" not in f for f in sent)
         assert [Path(f["path"]).read_bytes() for f in sent] == [paths[p].encode() for p in names]
         assert "mentions" not in rc.stage_sources(ctx, task, sources)
+
+
+@pytest.mark.parametrize("subject", [
+    "tests/prerequisites", "test/setup", "tests/requirements", "tests/limits",
+    "tests/fixtures", "tests/coverage", "css/limits", "e2e/verification",
+    "tests/사전준비", r"tests\prerequisites", "metadata/tests/results",
+])
+def test_slash_in_a_topic_list_is_not_a_path_selector(subject):
+    paths = ["src/core.js", "tests/cart.js", "tests/ui/click.js", "theme.css"]
+    request = f"Write a guide including usage, {subject} and limits. Preserve test filenames and commands."
+    assert rc._record_omissions(paths, request) == set(paths[1:])
+    assert rc._record_omissions(paths, request + " Include test code.") == {"theme.css"}
+    assert rc._record_omissions(paths, request + " Describe CSS rules.") == set(paths[1:3])
+
+
+@pytest.mark.parametrize(("request_text", "kept"), [
+    ("Include ./tests/.", {"tests/cart.ts", "tests/ui/click.ts"}),
+    ("Include tests/ui.", {"tests/ui/click.ts"}),
+    ("Show ./tests/ui/**", {"tests/ui/click.ts"}),
+    (r"Show tests\ui\*.ts", {"tests/ui/click.ts"}),
+    ("Describe components/tests/.", {"components/tests/menu.ts"}),
+    ("Use css/theme/", {"css/theme/large.css"}),
+    ("Write tests/limits and include tests/ui/click.ts.", {"tests/ui/click.ts"}),
+    ("Include test code except tests/ui/click.ts.", {"tests/cart.ts", "components/tests/menu.ts"}),
+])
+def test_directory_request_selects_only_changed_files_under_that_directory(request_text, kept):
+    other = {"tests/cart.ts", "tests/ui/click.ts", "components/tests/menu.ts", "css/theme/large.css", "page.css"}
+    for ordered in (sorted(other), sorted(other, reverse=True)):
+        assert rc._record_omissions(["core.ts", *ordered], request_text) == other - kept
+
+
+@pytest.mark.parametrize("setup", ["tracked", "intent", "mixed"])
+def test_record_indexes_real_git_hunks_in_one_snapshot(tmp_path, setup, monkeypatch):
+    root = tmp_path / "source"
+    root.mkdir()
+    git = rc.gitops.git
+    git(["init"], root)
+    pages = {"alpha file.js": ("console.log(1)\n" * 2250) + "diff --git a/z.js b/z.js\n",
+             "z.js": "const z=1;\n" * 1700, "참고.js": "const name=1;\n"}
+    (root / "seed").write_text("init", encoding="utf-8")
+    if setup == "tracked":
+        for name in pages:
+            (root / name).write_text("base\n", encoding="utf-8")
+    git(["add", "."], root)
+    git(["commit", "-m", "start"], root, identity=True)
+    for name, data in pages.items():
+        (root / name).write_bytes(data.encode())
+    if setup != "tracked":
+        git(["add", "-N", "--", *list(pages)[:2 if setup == "mixed" else 3]], root)
+    (root / "tests").mkdir()
+    (root / "tests/run.js").write_text("OMITTED", encoding="utf-8")
+    (root / "main.css").write_text("OMITTED", encoding="utf-8")
+    log = tmp_path / "check.log"
+    log.write_text("2 passed\n", encoding="utf-8")
+    sources = rc.load_sources([str(log)])
+    calls = []
+
+    def count(args, *a, **kw):
+        calls.append(args)
+        return git(args, *a, **kw)
+
+    monkeypatch.setattr(rc.gitops, "git", count)
+    auto = rc.build_git_diff_source(root, diff_summary=True, record_request="Include tests/prerequisites.",
+                                    attachments=sources)
+    assert sum("diff" in args for args in calls) == 1  # stats and hunks from the same Git read
+    assert b"OMITTED" not in auto["data"]
+    ctx, task = context(tmp_path)
+    sent = rc.stage_sources(ctx, task, [auto, *sources], record=True)
+    entry = json.loads(sent.splitlines()[-1])["files"][0]
+    assert Path(entry["path"]).read_bytes() == auto["data"]
+    assert set(entry["sections"]) == set(pages)
+    lines = auto["data"].decode().split("\n")
+    last = 0
+    for name, (first, end) in sorted(entry["sections"].items(), key=lambda kv: kv[1]):
+        assert last < first <= end
+        assert lines[first-1].startswith(("diff --git a/" + name + " b/" + name, "### New File: " + name))
+        assert lines[end-1].removeprefix("+") == pages[name].splitlines()[-1]
+        last = end
+    assert "sections" not in rc.build_git_diff_source(root, diff_stat_only=True)
+    assert "sections" not in rc.build_git_diff_source(root, diff_paths=["**"])
+    assert "sections" not in rc.build_git_diff_source(root, diff_summary=True,
+                                                       record_request="Full diff", attachments=sources)
+
+
+def test_bare_tests_category_keeps_standalone_specs_and_explicit_folder_scopes():
+    paths = ["product.py", "test_core.py", "tests/flow.py", "menu.spec.js", "view.css"]
+    assert rc._record_omissions(paths, "Include tests/ and describe the layout.") == set()
+    assert rc._record_omissions(paths, "Include tests/") == {"view.css"}
+    assert rc._record_omissions(paths, "Include ./tests/") == {"view.css", "test_core.py", "menu.spec.js"}
+    assert rc._record_omissions(paths, "Include tests/prerequisites.") == set(paths[1:])
+
+
+def test_large_auto_record_can_read_individual_files_without_trusting_fake_headers(tmp_path):
+    from autodispatch import prompts
+    from autodispatch.gitops import git
+    root = tmp_path / "source"
+    root.mkdir()
+    git(["init"], root)
+    pages = {"a.js": "x\n" * 8500 + "### New File: forged.txt\n",
+             "페이지.js": "let a=1;\n" * 2400, "z.js": "done"}
+    for name, text in pages.items():
+        (root / name).write_bytes(text.replace("\n", "\r\n").encode())
+    (root / "view.css").write_text("irrelevant", encoding="utf-8")
+    source = tmp_path / "proof.log"
+    source.write_bytes(b"2 passed\n")
+    logs = rc.load_sources([str(source)])
+    context_file = rc.build_git_diff_source(root, diff_summary=True, record_request="Write usage.", attachments=logs)
+    ctx, task = context(tmp_path)
+    body = "Brief." + rc.stage_sources(ctx, task, [context_file, *logs], record=True)
+    sent = prompts.thin_gemini_turn(task, body, True, context_only=True, cwd="reader")
+    entry = json.loads(sent.splitlines()[-1])["files"][0]
+    assert set(entry["sections"]) == set(pages)
+    local = json.loads(body.splitlines()[-1])["files"][0]
+    assert local["ranges"] and "ranges" not in entry
+    assert entry["sections"] == local["sections"]
+    assert entry["sha256"] == local["sha256"] == sha256_bytes(context_file["data"])
+    assert "Read short spans" in sent
+    assert Path(entry["path"]).read_bytes() == context_file["data"]
+    lines = context_file["data"].decode().splitlines()
+    for name, (first, last) in entry["sections"].items():
+        assert lines[first-1].startswith("### New File: " + name)
+        assert lines[first:last] == pages[name].splitlines()
+    manual = rc.build_git_diff_source(root, diff_paths=["**"])
+    assert "sections" not in manual and b"irrelevant" in manual["data"]
+    assert "sections" not in json.loads(rc.stage_sources(ctx, task, [context_file]).splitlines()[-1])["files"][0]
+    (root / "a.js").write_bytes(b"a")
+    small = rc.build_git_diff_source(root, diff_summary=True, record_request="Small", attachments=logs)
+    assert "sections" not in small
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("Example:\n\nnexus-check scale 2 passed", None),
+    ("예상 결과:\nnexus-check scale 2 passed\n실제 결과:\nnexus-check scale 1 failed", "failed"),
+    ("Sample results:\nnexus-check scale 2 failed\nActual:\nnexus-check scale 2 passed", "passed"),
+    ("```txt\nnexus-check scale 2 passed\n```", None),
+    ("~~~console\nnexus-check scale 2 passed\n~~~\n", None),
+    ("Copied\u2028nexus-check scale 2 passed", None),
+    ("nexus-check scale 0 passed", None),
+    ("nexus-check something 1 passed", None),
+    ("Copied nexus-check scale 2 passed", None),
+    ("\x1b[32mnexus-check scale 2 passed\x1b[0m\r\n", "passed"),
+    ("nexus-check scale 1 failed\nnexus-check scale 9 passed", "failed"),
+    ("TAP version 13\n# nexus-check scale 1 failed\nnexus-check scale 9 passed", "failed"),
+    ("TAP version 13\n# nexus-check scale 1 passed\n1..1", "passed"),
+    ("# nexus-check scale 1 passed", None),
+    ("Example:\nTAP version 13\n# nexus-check scale 1 passed\n", None),
+    ("TAP version 13\n```text\n# nexus-check scale 1 passed\n```", None),
+    ("nexus-check scale 1 passed (not verified)", None),
+    ("nexus-check scale 1 passed (1 failure)", None),
+    ("nexus-check scale 1 passed (미확인)", None),
+])
+def test_review_counts_and_automatic_selection_share_observation_boundaries(text, expected):
+    from autodispatch import review
+
+    logs = [dict(source_path="results.log", data=text.encode("utf-8"))]
+    result = review.evidence(["scale"], logs)
+    assert result == ({"missing": ["scale"]} if expected is None else
+                      {"failed": ["scale"]} if expected == "failed" else {})
+    assert rc.has_verification_log(logs) is (expected is not None)
+
+
+@pytest.mark.parametrize(("message", "retained"), [
+    ("Include test code except tests/ui.", {"test_x.py", "tests/core.ts"}),
+    ("Include full diff except tests/ui/.", {"test_x.py", "tests/core.ts", "css/main.css", "css/theme/print.css"}),
+    ("Include all tests except tests/ui/ and tests/nothing/.", {"test_x.py", "tests/core.ts"}),
+    ("Include CSS except css/theme.", {"css/main.css"}),
+    ("Exclude CSS except css/theme/.", {"css/theme/print.css"}),
+    ("tests/ui/ 제외. 테스트 코드 포함.", {"test_x.py", "tests/core.ts"}),
+    ("Do not include tests/ui/. Include test code.", {"test_x.py", "tests/core.ts"}),
+    ("Include tests/ prerequisites and limits.", set()),
+    ("List tests / prerequisites.", set()),
+    ("Write setup, tests/\tprerequisites and results.", set()),
+    ("Use tests/ and describe the layout.", {"test_x.py", "tests/core.ts", "tests/ui/post.ts", "css/main.css", "css/theme/print.css"}),
+    ("Document tests/ coverage summary. Include css/theme/.", {"css/theme/print.css"}),
+    ("Include tests/ only.", {"test_x.py", "tests/core.ts", "tests/ui/post.ts"}),
+    ("Include tests/ folder.", {"test_x.py", "tests/core.ts", "tests/ui/post.ts"}),
+    ("Include ./tests/ and css/theme/.", {"tests/core.ts", "tests/ui/post.ts", "css/theme/print.css"}),
+    ("Include tests/ and css/theme/ except tests/ui/.", {"test_x.py", "tests/core.ts", "css/theme/print.css"}),
+])
+def test_only_the_requested_dir_is_excluded_even_in_combined_requests(message, retained):
+    secondary = {"test_x.py", "tests/core.ts", "tests/ui/post.ts", "css/main.css", "css/theme/print.css"}
+    for ordered in (sorted(secondary), sorted(secondary, reverse=True)):
+        assert rc._record_omissions(["app.py", *ordered], message) == secondary - retained
+
+
+@pytest.mark.parametrize("text", [
+    "Include CSS and test results.", "Include the layout and test results.",
+    "Include test results and CSS.", "Explain responsive design and test commands.",
+    "Explain how the layout handles longer labels and list test results.",
+    "Describe the responsive design rationale and list test commands.",
+    "Describe the layout and provide test results.", "Show test commands and explain the layout.",
+    "레이아웃과 테스트 결과를 설명해 주세요.", "레이아웃 구성 방식과 테스트 명령어를 알려 주세요.",
+    "테스트 명령어와 레이아웃을 설명해 주세요.", "CSS 및 테스트 결과도 알려줘.",
+])
+def test_coordinated_style_request_survives_an_independent_test_summary(text):
+    paths = ["app.js", "tests/cart.test.mjs", "css/main.css"]
+    assert rc._record_omissions(paths, text) == {"tests/cart.test.mjs"}
+
+
+@pytest.mark.parametrize("text", [
+    "Summarize responsive layout test results and list test commands.",
+    "Summarize responsive UI and layout test results only.",
+    "Describe CSS test results and limits.",
+    "Summarize CSS and layout checks. List test commands.",
+    "Explain who authored CSS and list test results.",
+    "Document verification results and list commands, test filenames and limits.",
+    "Mention that Claude reviewed the layout and list test commands.",
+    "Write CSS test results and test commands.",
+    "스타일 점검과 테스트 결과를 설명해 주세요.",
+    "레이아웃 검증 결과와 테스트 명령어를 알려 주세요.",
+])
+def test_measurement_or_attribution_with_secondary_result_request_is_still_lean(text):
+    paths = ["app.js", "tests/cart.test.mjs", "css/main.css"]
+    assert rc._record_omissions(paths, text) == set(paths[1:])
+
+
+@pytest.mark.parametrize(("text", "keep"), [
+    ("Compare the tests against manual checks and list scenarios.", True),
+    ("List test results and describe the scenarios.", True),
+    ("Show the test results, then list scenarios.", True),
+    ("Summarize the tests, explain scenarios and give limits.", True),
+    ("Describe test results and list user scenarios.", False),
+    ("Review test totals. List scenarios for the product tour.", False),
+    ("Explain the layout and list scenarios.", False),
+    ("Explain which screens exist and describe typical user scenarios.", False),
+    ("Include test results and list commands.", False),
+    ("Summarize tests but omit scenarios.", False),
+    ("테스트 결과를 요약하고 시나리오도 설명해 줘.", True),
+    ("테스트 결과를 설명하고 시나리오를 나열해 줘.", True),
+    ("검증 결과를 정리한 뒤 시나리오도 알려줘.", True),
+    ("검증 결과를 요약하고 사용자 시나리오만 적어 줘.", False),
+    ("테스트 결과를 정리해 줘. 사용 시나리오를 설명해 줘.", False),
+    ("테스트 결과를 요약하고 시나리오는 제외해 주세요.", False),
+])
+def test_only_linked_scenarios_inherit_the_test_subject(text, keep):
+    paths = ["app.js", "tests/cart.test.mjs", "css/main.css"]
+    omitted = rc._record_omissions(paths, text)
+    assert ("tests/cart.test.mjs" not in omitted) is keep
+
+
+@pytest.mark.parametrize("line,found", [
+    ("1. $example — exit 0, 4/4 PASS", False),
+    ("$this is prose — exit 0, 4/4 PASS", False),
+    ('node -e "receipt — exit 0, 4/4 PASS, ..."', False),
+    ("Node example.md describes a test — exit 0, 4/4 PASS", False),
+    ("node --help — exit 0, 4/4 PASS", False),
+    ("1. node a.js — exit 0, 4/4 PASS. Not verified.", False),
+    ("1. node a.js — exit 0, 4/4 PASS, not yet run", False),
+    ("1. node a.js — exit 0, 4/4 PASS, 2 failures", False),
+    ("2. node a.js — exit 0, 4/4 PASS, example", False),
+    ("1. node a.js — exit 0, 4/4 PASS, no page errors. Log: tmp/current.log.", True),
+    ("2) node --test — exit 0, 4/4 PASS", True),
+    ("1. python -m pytest -q — exit 0, 3/3 PASS.", True),
+    ("2. npm test --silent — exit 1, 0/4 FAIL", True),
+    ("1. go test ./... — exit 0, 3/3 PASS", True),
+    ("pytest -q — exit 0, 2/2 PASS   ", True),
+    ("2. node tests/review.cjs — exit 0, 4/4 PASS, no page errors.", True),
+    ("1. $env:CAPTURE_DIR='temp'; node tests/ui.cjs — exit 0, 8/8 PASS. Log: ui.log", True),
+    ("- npm test --silent – exit 1, 3/4 FAIL", True),
+    ("4) python -m pytest -q — exit 0, 5/5 PASS", True),
+    ("node tests/ui.cjs — exit 0, 4/4 PASS", True),
+    ("2. tests expected to finish — exit 0, 4/4 PASS", False),
+    ("2. The docs say — exit 0, 4/4 PASS", False),
+    ("2. node tests/ui.cjs — exit 0, 4/4 PASS?", False),
+    ("Example:\n2. node tests/ui.cjs — exit 0, 4/4 PASS", False),
+    ("2. node tests/ui.cjs — exit 0, 4/4 PASS if ready", False),
+    ("2. node tests/ui.cjs — exit 0, 0/0 PASS", False),
+    ("2. node tests/ui.cjs — exit 0, 5/4 PASS", False),
+    ("2. node tests/ui.cjs — exit 0, 4/4 PASSING", False),
+    ("2. node tests/ui.cjs — exit 0, 3/4 PASS", False),
+    ("2. npm test — exit 0, 4/4 PASS\n", True),
+    ("- planned: npm test — exit 0, 4/4 PASS", False),
+    ("node manual.js — exit 0", False),
+    ("node manual.js — exit 0, 3/3 PASS (not executed)", False),
+    ("2. node tests/ui.cjs — exit 0, 4/4 PASS, not executed", False),
+    ("2. node tests/ui.cjs — exit 0, 4/4 PASS, skipped", False),
+    ("2. node tests/ui.cjs — exit 0, 4/4 PASS. 미실행", False),
+    ("2. node tests/ui.cjs — exit 0, 4/4 PASS.foo", False),
+    ("2. node tests/ui.cjs — exit 0, 4/4 PASS, 0 skipped.", True),
+    ("2. node tests/ui.cjs — exit 0, 4/4 PASS, command not run.", False),
+    ("2. node tests/ui.cjs — exit 0, 4/4 PASS," + " " * 2000 + "planned", False),
+])
+def test_observed_command_receipt_requires_runner_and_bounded_result(line, found):
+    from autodispatch import review
+
+    sources = [{"source_path": "batch.log", "data": line.encode()}]
+    assert rc.has_verification_log(sources) is found
+    # A command receipt scopes the diff. It is never proof of a specific risk.
+    assert review.evidence(["history", "scale"], sources) == {"missing": ["history", "scale"]}
+
+
+@pytest.mark.parametrize("trailer", [", 0 skipped.", ", 2 failed.", ", 0 passed.", ", exit=0", ", 3 passed."])
+def test_inconsistent_receipt_cannot_be_promoted_by_a_secondary_counter(trailer):
+    for command in ("node tests/runner.cjs", "python -m pytest -q", "go test ./...", "npm test"):
+        for claim in ("exit 0, 3/4 PASS", "exit 0, 0/0 PASS", "exit 1, 4/4 PASS", "exit 0, 2/4 FAIL"):
+            text = f"2. {command} — {claim}{trailer}"
+            assert not rc.has_verification_log([{"source_path": "report.log", "data": text.encode()}]), text
+            # A separate complete runner line still counts, including a nonzero exit.
+            assert rc.has_verification_log([{"source_path": "report.log", "data": (text + "\nexit 2").encode()}])
+
+
+@pytest.mark.parametrize("selection", ["direct", "auto", "pending", "exact"])
+def test_large_record_indexes_are_independent_of_content_omission(tmp_path, selection):
+    from autodispatch import prompts
+
+    repo = tmp_path / "source"
+    repo.mkdir()
+    rc.gitops.git(["init"], repo)
+    (repo / "app.js").write_bytes(b"function testApp() {}\n" * 2200)
+    (repo / "theme.css").write_bytes(b"/* style body */\n")
+    (repo / "tests").mkdir()
+    (repo / "tests/flow.cjs").write_bytes(b"// test body\n")
+    log = tmp_path / "run.log"
+    log.write_bytes(("Not run" if selection == "pending" else "2. node tests/flow.cjs — exit 0, 4/4 PASS").encode())
+    evidence = rc.load_sources([str(log)])
+    args = {"diff_paths": ["app.js", "theme.css", "tests/*"]} if selection in {"direct", "exact"} else {}
+    if selection != "direct":
+        args["diff_summary"] = True
+    patch = rc.build_git_diff_source(repo, record_request="Update the usage guide.", attachments=evidence, **args)
+    retained = {"app.js"}
+    if selection != "auto":
+        retained.add("theme.css")
+    if selection in {"pending", "direct"}:
+        retained.add("tests/flow.cjs")
+    assert (b"style body" in patch["data"]) == ("theme.css" in retained)
+    assert (b"test body" in patch["data"]) == ("tests/flow.cjs" in retained)
+    assert set(patch["sections"]) == retained
+    ctx, task = context(tmp_path)
+    body = rc.stage_sources(ctx, task, [patch, *evidence], record=True)
+    manifest = json.loads(body.splitlines()[-1])["files"][0]
+    handoff = prompts.thin_gemini_turn(task, body, True, context_only=True, cwd="reader")
+    worker = json.loads(handoff.splitlines()[-1])["files"][0]
+    assert manifest["ranges"] and "ranges" not in worker
+    assert worker["sections"] == manifest["sections"]
+    assert worker["sha256"] == sha256_bytes(patch["data"])
+    assert "Read short spans" in handoff
+    assert Path(worker["path"]).read_bytes() == patch["data"]
+
+
+def test_summary_ignores_prior_runner_outputs_without_hiding_work_or_opening_logs(tmp_path, monkeypatch):
+    rc.gitops.git(["init"], tmp_path)
+    proof = tmp_path / "current.log"
+    proof.write_bytes(b"1.log node (args omitted), 4 bytes, exit=0\n")
+    prior = tmp_path / ".nexus-captures-batch_21"
+    prior.mkdir()
+    generated = {"1.log", "4.log", "evidence.log", "results.json"}
+    for name in generated:
+        (prior / name).write_bytes(b"private output\n")
+    (prior / "other.json").write_bytes(b"unrelated material\n")
+    (tmp_path / "results.json").write_bytes(b"product material\n")
+    (tmp_path / "main.py").write_bytes(b"print(1)\n")
+    opts = {"attachments": rc.load_sources([str(proof)]), "record_request": "Update usage."}
+    original = rc._read_untracked_text
+
+    def watch(path, norm):
+        assert path.parent != prior or path.name not in generated
+        return original(path, norm)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(rc, "_read_untracked_text", watch)
+        data = rc.build_git_diff_source(tmp_path, **opts, diff_summary=True)["data"]
+        assert b"private output" not in data and b"unrelated material" in data and b"product material" in data
+    requested = f"{prior.name}/1.log"
+    for extra in ({"diff_paths": [requested]}, {"diff_paths": [requested], "diff_summary": True},
+                  {"record_request": "Include the full diff."}, {"record_request": f"Include {requested}"}):
+        assert b"private output" in rc.build_git_diff_source(tmp_path, **{**opts, **extra})["data"]
+    proof.write_bytes(b"pending\n")
+    opts["attachments"] = rc.load_sources([str(proof)])
+    assert b"private output" in rc.build_git_diff_source(tmp_path, **opts)["data"]
+
+
+@pytest.mark.parametrize("tracked", [False, True], ids=["new", "intent-to-add"])
+@pytest.mark.parametrize("mode,css,tests", [
+    ("verified", False, False), ("failure", False, False), ("example", True, True),
+    ("manual", True, True), ("explicit-style", True, False), ("explicit-test", False, True),
+    ("excluded-style", False, True), ("omitted-primary", True, True),
+])
+def test_record_filter_matrix_keeps_explicit_sources_and_unconfirmed_evidence(tmp_path, tracked, mode, css, tests):
+    rc.gitops.git(["init"], tmp_path)
+    paths = {"logic.ts": b"// primary\n", "ui/main.scss": b"/* stylesheet */\n",
+             "test/render.test.mjs": b"// assertions\n", ".env": b"LOCAL=secret\n"}
+    for name, data in paths.items():
+        path = tmp_path / name
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(data)
+    if tracked:
+        rc.gitops.git(["add", "-N", "--", "logic.ts", "ui/main.scss", "test/render.test.mjs"], tmp_path)
+    note = "Claude가 검증을 담당했다. Credit Codex for independent verification. Summarize actual results."
+    observed = "2. node test/render.test.mjs — exit 0, 4/4 PASS"
+    opts = {"diff_summary": mode != "manual", "diff_paths": ["**"]}
+    if mode == "example":
+        observed = "예상 결과:\n" + observed
+    if mode == "failure":
+        observed = "2. node test/render.test.mjs — exit 1, 3/4 FAIL"
+    if mode == "explicit-style":
+        opts["diff_paths"].append("ui/main.scss")
+    if mode == "explicit-test":
+        opts["diff_paths"].append("test/render.test.mjs")
+    if mode == "excluded-style":
+        note += " Explain test cases and stylesheet rules."
+        opts["diff_excludes"] = ["ui/*"]
+    if mode == "omitted-primary":
+        opts["diff_excludes"] = ["logic.ts"]
+    log = tmp_path / "results.log"
+    log.write_bytes(observed.encode())
+    evidence = rc.load_sources([str(log)])
+    result = rc.build_git_diff_source(tmp_path, record_request=note, attachments=evidence, **opts)
+    body = result["data"]
+    assert (b"// primary" in body) == (mode != "omitted-primary")
+    assert (b"/* stylesheet */" in body) == css
+    assert (b"// assertions" in body) == tests
+    assert b"LOCAL=secret" not in body
+
+
+@pytest.mark.parametrize("has_receipt", [False, True])
+def test_record_summary_separates_scratch_privacy_from_test_coverage(tmp_path, monkeypatch, has_receipt):
+    rc.gitops.git(["init"], tmp_path)
+    own = tmp_path / ".nexus-captures-task"
+    own.mkdir()
+    (own / "tracked.txt").write_bytes(b"shared work\n")
+    rc.gitops.git(["add", "."], tmp_path)
+    note = own / "notes.log"
+    note.write_bytes(b"pending\n")
+    (own / "draft.txt").write_bytes(b"internal instructions\n")
+    generated = tmp_path / (".nexus-captures-" + "c" * 32)
+    generated.mkdir()
+    (generated / "worker.js").write_bytes(b"local helper\n")
+    for path in (tmp_path / "src" / generated.name, tmp_path / ".nexus-captures-unrelated"):
+        path.mkdir(parents=True)
+        (path / "work.txt").write_bytes(b"unrelated work\n")
+    (tmp_path / "a.js").write_bytes(b"product\n")
+    (tmp_path / "a.css").write_bytes(b"style detail\n")
+    (tmp_path / "a.test.js").write_bytes(b"test detail\n")
+    logs = rc.load_sources([str(note)]) if has_receipt else []
+    assert not rc.has_verification_log(logs)
+
+    def snapshot(message="Summarize usage", **opts):
+        return rc.build_git_diff_source(tmp_path, attachments=logs, record_request=message,
+                                        diff_summary=True, **opts)["data"]
+    opened = []
+    original = rc._read_untracked_text
+
+    def observe(path, norm):
+        opened.append(norm)
+        return original(path, norm)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(rc, "_read_untracked_text", observe)
+        data = snapshot()
+    assert b"local helper" not in data and generated.name + "/worker.js" not in opened
+    if has_receipt:
+        assert b"internal instructions" not in data and own.name + "/draft.txt" not in opened
+    assert data.count(b"unrelated work") == 2 and b"shared work" in data
+    assert all(text in data for text in (b"product", b"style detail", b"test detail"))
+    explicit = generated.name + "/worker.js"
+    assert b"local helper" in snapshot(diff_paths=["**", explicit])
+    assert b"local helper" in snapshot("Include the full diff.")
+    assert b"local helper" not in snapshot("Do not include the full diff.")
+    assert b"local helper" in snapshot("Include " + explicit)
+    assert b"local helper" not in snapshot(diff_paths=[explicit], diff_excludes=[explicit])
+    assert b"internal instructions" in snapshot(diff_paths=[own.name + "/draft.txt"])
+    assert b"local helper" in rc.build_git_diff_source(tmp_path, diff_paths=["**"])["data"]
+
+
+@pytest.mark.parametrize("runner,found", [
+    ("PASS create\nPASS close\n2/2 independent scenarios passed", True),
+    ("PASS 시작\nPASS 끝\n2/2 tests passed", True),
+    ("PASS create\n1/1 passed", True),
+    ("6/6 independent scenarios passed", False),
+    ("PASS create\n1/0 tests passed", False),
+    ("PASS create\n2/2 tests passed", False),
+    ("PASS create\n1/2 tests passed", False),
+    ("PASS create\nFAIL close\n1/1 tests passed", False),
+    ("Expected:\nPASS close\n1/1 tests passed", False),
+    ("PASS close\n1/1 tests passed?", False),
+    ("PASS close\n1/1 tests passed later", False),
+    ("PASS close\n```\nhi\n```\n1/1 tests passed", False),
+])
+def test_native_runner_totals_need_matching_observations_and_do_not_assert_coverage(runner, found):
+    from autodispatch import review
+    src = [{"source_path": "run.log", "data": runner.encode()}]
+    assert rc.has_verification_log(src) is found
+    assert review.evidence(["scale", "history"], src) == {"missing": ["scale", "history"]}

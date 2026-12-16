@@ -106,32 +106,37 @@ def workspace_writer_conflict(store: Store, t: dict, *, exclude_turn_id: str | N
     key = workspace_key(t["worktree"])
     # An audited worktree can itself be registered as another project's thin workspace.
     # Project ids therefore cannot partition ownership of physical directories.
-    ids = [r["task_id"] for r in store.q("SELECT task_id, worktree FROM tasks")
-           if workspace_key(r["worktree"]) == key]
-    if not ids:
-        return None
-    marks = ",".join("?" for _ in ids)
-    unk = store.q1(f"SELECT turn_id, task_id, role FROM turns WHERE task_id IN ({marks}) "
-                   "AND role IN ('claude','gemini-fix') AND status='OUTCOME_UNKNOWN' AND reconciled_as IS NULL "
-                   "AND turn_id!=? LIMIT 1", (*ids, exclude_turn_id or ""))
-    if unk:
-        return dict(unk, conflict="OUTCOME_UNKNOWN_PENDING")
+    # Filter in SQLite before resolving paths. Historical worktrees can be slow
+    # or disconnected. Resolve aliases only for candidates in this lookup.
+    keys = {t["worktree"]: key}
+
+    def matches(row):
+        path = row.pop("worktree")
+        if path not in keys:
+            keys[path] = workspace_key(path)
+        return keys[path] == key
+
     smarks = ",".join("?" for _ in statuses)
-    sql = (f"SELECT turn_id, task_id, role, status FROM turns WHERE task_id IN ({marks}) "
-           f"AND role IN ('claude','gemini-fix') AND status IN ({smarks})")
-    args: list = [*ids, *statuses]
-    if exclude_turn_id:
-        sql += " AND turn_id!=?"
-        args.append(exclude_turn_id)
-    act = store.q1(sql + " LIMIT 1", tuple(args))
-    if act:
-        return dict(act, conflict="WRITER_IN_FLIGHT")
+    candidates = store.q(
+        "SELECT u.turn_id, u.task_id, u.role, u.status, t.worktree FROM turns u "
+        "JOIN tasks t ON t.task_id=u.task_id WHERE u.role IN ('claude','gemini-fix') "
+        "AND u.turn_id!=? AND ((u.status='OUTCOME_UNKNOWN' AND u.reconciled_as IS NULL) "
+        f"OR u.status IN ({smarks})) ORDER BY (u.status='OUTCOME_UNKNOWN') DESC",
+        (exclude_turn_id or "", *statuses))
+    for row in candidates:
+        if matches(row):
+            if row["status"] == "OUTCOME_UNKNOWN":
+                del row["status"]
+                return dict(row, conflict="OUTCOME_UNKNOWN_PENDING")
+            return dict(row, conflict="WRITER_IN_FLIGHT")
     if include_workers:
-        wk = store.q1(f"SELECT worker_id, task_id, role, state FROM workers WHERE task_id IN ({marks}) "
-                      "AND role IN ('claude','gemini-fix') AND state IN ('BUSY','STOPPING') AND worker_id!=? "
-                      "LIMIT 1", (*ids, exclude_worker_id or ""))
-        if wk:
-            return dict(wk, conflict="WRITER_IN_FLIGHT")
+        workers = store.q(
+            "SELECT w.worker_id, w.task_id, w.role, w.state, t.worktree FROM workers w "
+            "JOIN tasks t ON t.task_id=w.task_id WHERE w.role IN ('claude','gemini-fix') "
+            "AND w.state IN ('BUSY','STOPPING') AND w.worker_id!=?", (exclude_worker_id or "",))
+        for row in workers:
+            if matches(row):
+                return dict(row, conflict="WRITER_IN_FLIGHT")
     return None
 
 

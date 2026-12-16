@@ -261,7 +261,7 @@ def collect_payload(layout: dict[str, Path | str]) -> dict[str, bytes]:
     helpers = skill_src / "scripts"
     if is_reparse_link(helpers):
         raise AutoDispatchError("UNSAFE_SOURCE_LINK", f"scripts dir is unsafe: {helpers}")
-    for name in ("probes.cjs", "ranges.py", "delivery.py"):
+    for name in ("probes.cjs", "ranges.py", "delivery.py", "checks.py"):
         add_file(f"scripts/{name}", helpers / name, skill_src)
 
     # 2. Installer scripts (so installed skill is self-contained for updates/uninstall)

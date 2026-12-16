@@ -175,7 +175,7 @@ def test_command_tools_are_enabled_only_for_default_delegation(h: Harness, mode)
         assert code == 0 and result["ok"], result
         turn = h.store.q1("SELECT message_path FROM turns WHERE turn_id=?", (result["turn_id"],))
         sent = Path(turn["message_path"]).with_suffix(".sent.txt").read_text(encoding="utf-8")
-        assert "Bash: f=./.nexus-check-" in sent and "PowerShell: $f = Get-Item" in sent
+        assert ".nexus-check-" not in sent and prompts.POWERSHELL_TEST_TAIL in sent
         assert "Write/Edit" in prompts.THIN_CLAUDE_SYSTEM and "skip dependent" in prompts.THIN_CLAUDE_SYSTEM
         assert not list(h.repo.glob(".nexus-check-*"))
     else:
@@ -194,29 +194,67 @@ def test_command_tools_are_enabled_only_for_default_delegation(h: Harness, mode)
         assert json.loads(mcp.read_text(encoding="utf-8")) == {"mcpServers": {}}
 
 
-def test_claude_checks_require_write_and_respect_shell_selection_and_collisions(tmp_path, monkeypatch):
+def test_code_prompt_never_invites_running_a_nonexistent_scratch_file(tmp_path):
     task = {"worktree": str(tmp_path)}
-    monkeypatch.setattr(prompts, "new_id", lambda prefix: prefix + "-fixed")
+    literal = "  첫 요청\r\nKeep .nexus-check-user.ps1 unchanged.\n"
+    tools = ["Write", "Read", "PowerShell", "Bash"]
+    first = prompts.thin_claude_turn(task, literal, True, tools=tools)
+    prefix, sep, request = first.partition("\n\n")
+    assert sep and request == literal
+    assert not re.search(r"\.(?:ps1|sh)\b", prefix)
+    assert len(prefix.encode()) < len(str(tmp_path).encode()) + 420
+    assert prompts.thin_claude_turn(task, literal, False, tools=tools).partition("\n\n")[2] == literal
+    assert not list(tmp_path.iterdir())
+
+
+def test_claude_checks_require_write_and_respect_shell_selection_and_collisions(tmp_path):
+    task = {"worktree": str(tmp_path)}
 
     def render(*tools):
         return prompts.thin_claude_turn(task, "Implement", True, tools=list(tools))
 
-    assert "nexus-check" not in render("Bash", "PowerShell")
-    assert "nexus-check" not in render("Write")
-    assert "PowerShell:" not in render("Write", "Bash")
-    assert "Bash:" not in render("Write", "PowerShell")
+    assert "successful Write" not in render("Bash", "PowerShell")
+    assert "successful Write" not in render("Write")
+    assert prompts.POWERSHELL_TEST_TAIL not in render("Write", "Bash")
+    assert "successful Write" in render("Write", "PowerShell")
     other = tmp_path / ".nexus-check-fixed.sh"
     other.write_text("# user file\n", encoding="utf-8")
-    assert "Bash:" not in render("Write", "Bash", "PowerShell")
+    assert ".nexus-check-" not in render("Write", "Bash", "PowerShell")
     assert other.read_text(encoding="utf-8") == "# user file\n"
     assert list(tmp_path.iterdir()) == [other]
+
+
+def test_bash_check_template_keeps_the_real_pipeline_status_and_full_log(tmp_path):
+    exe = shutil.which("bash")
+    if os.name == "nt":
+        exe = Path(shutil.which("git")).parents[1] / "bin" / "bash.exe"
+    task = {"worktree": str(tmp_path)}
+    body = "Check locally"
+    first = prompts.thin_claude_turn(task, body, True, tools=["Bash"])
+    match = re.search(r"Bash: `([^`]+)`", first)
+    assert match and "<command>" in match[1]
+    assert "pipefail" in match[1] and "exit" in match[1]
+    assert match[1] not in prompts.thin_claude_turn(task, body, False, tools=["Bash"])
+    assert match[1] not in prompts.thin_claude_turn(task, body, True, tools=["PowerShell"])
+    if not exe or not Path(exe).is_file():
+        return
+    for code in (7, 0):
+        script = match[1].replace("<command>", f"(printf '%s\\n' {{1..100}}; exit {code}) | tee full.log | tail -4")
+        proc = subprocess.run([exe, "--noprofile", "--norc", "-c", script], capture_output=True,
+                              cwd=tmp_path, timeout=30)
+        assert proc.returncode == code, proc
+        assert proc.stdout.splitlines() == [b"97", b"98", b"99", b"100"]
+        assert len((tmp_path / "full.log").read_bytes().splitlines()) == 100
 
 
 def test_guarded_scratch_commands_run_only_nonempty_files(tmp_path):
     workspace = tmp_path / "한글 project"
     workspace.mkdir()
-    commands = prompts._verification_commands(str(workspace), ["Write", "Bash", "PowerShell"])
-    bash, powershell = (s.split(": ", 1)[1] for s in commands)
+    # Guards are reference examples, never unsolicited jobs in the author's prompt.
+    root = Path(installer.detect_source_layout()["skill_src"])
+    docs = (root / "references/commands.md").read_text(encoding="utf-8")
+    examples = docs.split("## Guarded scratch scripts", 1)[1].split("\n## ", 1)[0]
+    bash, powershell = re.findall(r"```(?:bash|powershell)\n(.*?)\n```", examples.replace("<id>", "a0123456789b"), re.S)
     shells = []
     if os.name == "nt":
         git_bash = Path(shutil.which("git")).parents[1] / "bin" / "bash.exe"
@@ -251,6 +289,29 @@ def test_guarded_scratch_commands_run_only_nonempty_files(tmp_path):
         result = run()
         assert result.returncode == 0 and result.stdout.strip() == b"verified", result
         script.unlink()
+
+
+@pytest.mark.parametrize("shell", ["powershell.exe", "pwsh"])
+@pytest.mark.parametrize("command,initial,ok", [
+    ("Get-FileHash -LiteralPath 'one.js','two.js'", 7, True),
+    ("Get-FileHash -LiteralPath 'missing.js'", 0, False),
+    ("Get-FileHash -LiteralPath 'one.js','missing.js'", 0, False),
+    ("Get-FileHash -Algorithm SHA256 one.js two.js", 0, False),
+    ("Write-Error 'incomplete check'", 0, False),
+])
+def test_powershell_tail_never_inherits_an_unrelated_native_status(tmp_path, shell, command, initial, ok):
+    if not shutil.which(shell):
+        pytest.skip(f"pwsh or Windows PowerShell unavailable for this edition ({shell})")
+    for name in ("one.js", "two.js"):
+        (tmp_path / name).write_bytes(b"// example")
+    # Discover this child's standard modules, even when launched by another edition.
+    env = {k: v for k, v in os.environ.items() if k.upper() != "PSMODULEPATH"}
+    script = f"$LASTEXITCODE={initial}; " + prompts.POWERSHELL_TEST_TAIL.replace("<command>", command)
+    proc = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-Command", script],
+                          cwd=tmp_path, env=env, capture_output=True, timeout=30)
+    assert (proc.returncode == 0) is ok, proc
+    if ok:
+        assert proc.stdout.count(b"SHA256") == 2
 
 
 def test_native_powershell_check_tail_keeps_the_real_exit(tmp_path):
@@ -556,6 +617,8 @@ def test_portable_record_advice_ignores_removed_text_and_targets_added_identifie
 
 @pytest.mark.parametrize("source", [
     "panel.onclose = clean; panel.showModal();",
+    "function dismiss() { if (panel.open) panel.close(); } panel.showModal();",
+    "refs.popup?.showModal(); refs.popup?.close('ok');",
     "node.showModal(); node.addEventListener('close', clear);",
     'ui.ref.current?.showModal(); ui.ref.current.addEventListener(\n"close", clear);',
     "let tmpl = '<form>...</form>'; $modal.onclose = () => clear(); $modal.showModal();",
@@ -567,6 +630,9 @@ def test_dialog_reentry_pairs_the_same_receiver_in_either_order(source):
 
 @pytest.mark.parametrize("source", [
     "a.showModal(); b.onclose = reset;",
+    "a.showModal(); b.close();",
+    "a.showModal(); a.closed = true;",
+    "a.showModal(); // a.close()",
     "a.panel.showModal(); b.panel.onclose = reset;",
     "a.showModal(); a.onclose === handler;",
     "a.showModal(); a.onclose = null;",
@@ -765,6 +831,29 @@ def test_record_review_warns_about_machine_paths_without_echoing_them(h, sample)
         assert sample not in json.dumps(receipt) and sample not in receipt["record_warning"]
         assert "review" in receipt["next"].lower()
     assert src.read_text(encoding="utf-8") == text
+
+
+@pytest.mark.parametrize("structured,gaps,advice", [
+    (True, {"missing": ["scale"]}, "unconfirmed"),
+    (True, {"failed": ["sync"], "missing": ["scale"]}, "failed"),
+    (False, {"failed": ["history"]}, "failed"),
+    (False, {}, "prose"),
+    (True, {}, "preview"),
+])
+def test_record_next_distinguishes_unconfirmed_failed_and_plain_prose(h, structured, gaps, advice):
+    turn, _, _ = receipt_fixture(h, role="gemini")
+    context = {"record_structured": structured, "review_gaps": gaps}
+    h.store.update("turns", {"turn_id": turn}, {"context_json": json.dumps(context)})
+    full = thin.result_view(h.ctx, turn)
+    for result in (full, thin.brief_receipt(full)):
+        assert result["ok"] and result["gate"] == "PASS"
+        assert result.get("review_gaps", {}) == gaps
+        assert advice in result["next"].lower()
+        if gaps or not structured:
+            assert "--apply" not in result["next"] + result["note"]
+        if "failed" not in gaps:
+            assert "failed" not in result["next"].lower()
+    assert not h.launches()
 
 
 def test_receipt_omits_long_prose_and_preserves_full_evidence(h: Harness):
@@ -1728,6 +1817,57 @@ def test_claude_preflight_requires_exact_high_not_xhigh(h: Harness, monkeypatch)
     assert h.launches() == []  # only --version/--help/auth metadata commands ran
 
 
+def test_record_context_range_freezes_selected_lines_instead_of_a_project_dump(h: Harness):
+    from autodispatch import record_apply, record_context
+
+    f = h.repo / "할인 조건.js"
+    f.write_bytes("private before\r\ncode.trim()\r\n  할인 20%\r\ncap\r\nprivate after".encode("utf-8-sig"))
+    log = h.repo / "result.log"
+    log.write_bytes(b"test => exit 0, 2 passed\n")
+    readme = h.repo / "README.md"
+    readme.write_text("existing\nmore private lines", encoding="utf-8")
+    h.start_controller()
+    code, rec = h.run_cli(
+        "delegate", "record", "--project", str(h.repo), "--context-only", "--structured",
+        "--message-file", message_file(h, "CMD:DOCS|NOTES.md|# Usage\\n"), "--context-file", str(log),
+        "--context-range", "할인 조건.js:3-4", "--context-range", "./할인 조건.js:2-3",
+        "--context-range", "README.md:1-1")
+    assert code == 0 and rec["ok"] and rec["context_only"] and rec["structured"], rec
+    turn = h.store.q1("SELECT * FROM turns WHERE turn_id=?", (rec["turn_id"],))
+    sent = Path(turn["message_path"]).with_suffix(".sent.txt").read_text(encoding="utf-8")
+    assert "할인 20%" not in sent and "more private" not in sent
+    full, excerpt = json.loads(sent.splitlines()[-1])["files"]
+    assert Path(full["path"]).read_bytes() == log.read_bytes()
+    f.write_bytes(b"changed later")
+    payload = Path(excerpt["path"]).read_bytes()
+    assert payload.decode().splitlines() == ["[할인 조건.js:2-4]", "code.trim()", "  할인 20%", "cap",
+                                           "[README.md:1-1]", "existing"]
+    assert excerpt["sha256"] == record_context.sha256_bytes(payload)
+    # A partial README must never supply the base for replacing the complete file.
+    assert set(record_apply._turn_manifest_hashes(turn)) == {os.path.normcase(str(log.resolve()))}
+    assert not list(h.repo.glob(".nexus-captures-*"))
+
+
+def test_record_context_range_rejects_unsafe_or_partial_reads_before_launch(h):
+    (h.repo / "private.key").write_bytes(b"do not read")
+    (h.repo / "mixed.py").write_bytes(b"ok\n\0")
+    (h.repo / "large.py").write_bytes(b"x" * 40000)
+    (h.repo / "one.py").write_bytes(b"ok\n")
+    for path in ("private.key:1-1", "mixed.py:1-1", "large.py:1-1", "one.py:1-2",
+                 "../one.py:1-1", str(h.repo / "one.py") + ":1-1", "one.py:2-1", "one.py:1-",
+                 "one.py:0-1", "one.py:alt:1-1", ".git/config:1-1"):
+        code, problem = h.run_cli("delegate", "record", "--project", str(h.repo), "--context-only",
+                                  "--message-file", message_file(h, "write notes"),
+                                  "--context-range", "one.py:1-1", "--context-range", path)
+        assert code and problem["error"].startswith(("CONTEXT_", "BAD_CONTEXT_")), (path, problem)
+    for args in [("code",), ("research", "--context-only"), ("record",)]:
+        code, problem = h.run_cli("delegate", *args, "--project", str(h.repo),
+                                  "--message-file", message_file(h, "bad scope"),
+                                  "--context-range", "one.py:1-1")
+        assert code and problem["error"].startswith("BAD_CONTEXT_"), problem
+    assert not h.launches()
+
+
 def test_cli_delegate_record_diff_filter_flags_and_validation(h: Harness):
     (h.repo / "styles.css").write_text("body { margin: 0; }\n", encoding="utf-8")
     (h.repo / "app.py").write_text("VALUE = 99\n", encoding="utf-8")
@@ -1859,7 +1999,7 @@ def test_skill_default_flow_keeps_additions_verbatim_and_evidence_compact():
     assert "Read only needed evidence once" in prompts.THIN_GEMINI_SYSTEM
     assert "use your own review and verification abilities" in flow
     assert "prescribes no fixed checklist" in skill
-    assert "new or changed UI" in skill and "known baseline" in skill
+    assert "new or changed UI" in skill and "known baseline" in (root / "references/browser.md").read_text(encoding="utf-8")
     assert skill.count("## Agent-native verification") == 1
 
 
@@ -1868,7 +2008,9 @@ def test_ui_review_covers_rapid_transitions_and_persisted_identity():
 
     skill = Path(installer.detect_source_layout()["skill_src"]) / "SKILL.md"
     verification = skill.read_text(encoding="utf-8").split("## Agent-native verification", 1)[1].split("\n## ", 1)[0]
-    for guidance in (verification, prompts.THIN_CLAUDE_SYSTEM):
+    browser = (skill.parent / "references/browser.md").read_text(encoding="utf-8")
+    assert "(references/browser.md)" in verification
+    for guidance in (browser, prompts.THIN_CLAUDE_SYSTEM):
         assert "rapid re-entry" in guidance
         assert "identity and count after reload" in guidance
         assert "clipping and overlap inside components" in guidance
@@ -1877,7 +2019,7 @@ def test_ui_review_covers_rapid_transitions_and_persisted_identity():
                      "corrupt records", "duplicate IDs", "invalid derived values"):
             assert term in guidance
     assert "revisions and confirmed targets before commit" in prompts.THIN_CLAUDE_SYSTEM
-    assert "review_hint" in verification and "report gaps" in verification
+    assert "review_hint" in browser and "report gaps" in verification
 
 
 def test_first_parallel_process_lookups_share_one_api(monkeypatch):
@@ -2008,6 +2150,11 @@ def test_unborn_index_and_mode_only_changes(h):
     ("window.addEventListener('storage', refresh);", True),
     ('addEventListener("storage", onRemote);', True),
     ('const bus = new BroadcastChannel("events");', True),
+    ('const bus = new window.BroadcastChannel("events");', True),
+    ('navigator.locks.request(lock, save);', True),
+    ('navigator?.locks?.request(lock, save);', True),
+    ('// navigator.locks.request(lock, save);', False),
+    ('"new window.BroadcastChannel()";', False),
     ('window.onstorage = event => redraw(event);', True),
     ('window.onstorage = null;', False),
     ('window?.addEventListener("storage", refresh);', True),
@@ -2041,3 +2188,447 @@ def test_sync_hint_shares_baseline_reads_and_combines_with_dialog_without_changi
     assert receipt["ok"] and receipt["gate"] == "PASS" and "verification_warning" not in receipt
     assert "reopen" in receipt["review_hint"] and "checkUpdates" in receipt["review_hint"]
     assert "redraw" not in receipt["review_hint"] and h.launches() == []
+
+
+def test_review_scope_reuses_product_bytes_and_only_marks_relevant_changes(h):
+    task = thin.create_session(h.ctx, str(h.repo), "ordinary UI change")
+    before = thin.capture_baseline(str(h.repo), [])
+    for name, data in {
+        "ui.css": "button {font-size:1rem}",
+        "storage.js": "const load = () => JSON.parse(localStorage.getItem('data'));",
+        "modal.js": "window.onstorage=load; dlg.showModal(); dlg.onclose=reset;",
+        "tests/foo.js": "JSON.parse(localStorage.getItem('input'))",
+    }.items():
+        path = h.repo / name
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(data, encoding="utf-8")
+    turn = {"role": "claude", "context_json": json.dumps({"baseline": before})}
+    post = Controller._thin_writer_report(SimpleNamespace(ctx=h.ctx), turn, task)
+    k = thin.review.scope(post)
+    assert set(k) == {"reopen", "sync", "focus", "scale", "history"}
+    primary, _, _ = receipt_fixture(h, post=post)
+    receipt = thin.result_view(h.ctx, primary)
+    assert all(label in receipt["review_hint"] for label in k)
+    assert receipt["ok"] and "verification_warning" not in receipt
+    # This is the last writer receipt before a one-shot, frozen record.
+    # Reconcile existing checks here, not via another model or after a draft.
+    brief = thin.brief_receipt(receipt)
+    assert "before drafting" in brief["note"] and "assertions" in brief["note"]
+    assert "not reviewed" in brief["note"] and "review_gaps" not in brief
+    assert not h.launches()
+    before = thin.capture_baseline(str(h.repo), [])
+    (h.repo / "unrelated.py").write_text("print('hello')", encoding="utf-8")
+    assert not thin.review.scope(thin.turn_delta(str(h.repo), before, [], review=True))
+    plain, _, _ = receipt_fixture(h, post={})
+    assert "before drafting" not in thin.result_view(h.ctx, plain)["note"]
+
+
+@pytest.mark.parametrize("path", ["a.test.css", "demo.min.css", "tests/ui.css", "vendor/panel.js",
+                                  ".nexus-captures-demo/a.html", "dist/main.js", "src/main.md"])
+def test_review_skips_generated_and_unrelated_sources(path):
+    data = b"@media(min-width:42em){}; JSON.parse(localStorage.getItem(key))"
+    assert thin.review.signals(path, data)[2:] == (False, False)
+
+
+def test_local_review_matches_only_positive_counts_in_evidence_with_failure_precedence():
+    check = thin.review.evidence
+    wanted = ["reopen", "sync", "focus", "scale", "history"]
+    def file(name, content, **kw):
+        return dict(source_path=name, data=content.encode(), **kw)
+    examples = "Expected:\nnexus-check history 3 passed\n\n"
+    sources = [file("notes.md", "nexus-check history 2 passed"),
+               file("patch.log", "nexus-check history 2 passed", kind="git_diff"),
+               file("fake.log", examples),
+               file("verdict.log", "\n".join(["nexus-check reopen 2 passed", "nexus-check focus 0 passed",
+                                             "nexus-check sync 1 failed", "nexus-check sync 2 passed",
+                                             "textIssues checkReturn 1 passed", "a nexus-check history 1 passed",
+                                             "nexus-check history 1 passed ?", "nexus-check scale 1 passed",
+                                             "nexus-check unknown 1 failed"]))]
+    result = check(wanted, sources)
+    assert result == {"missing": ["focus", "history"], "failed": ["sync"]}
+    assert check(wanted, sources[::-1]) == result
+    assert check(["scale"], sources) == {}
+    assert check(["scale"], []) == {"missing": ["scale"]}
+    assert check([], sources) == {}
+
+
+def test_review_gaps_are_session_local_nonblocking_and_do_not_reach_record_provider(h):
+    task = thin.create_session(h.ctx, str(h.repo), "test")
+    session = task["task_id"]
+    h.store.notice(session, "turn_finished", "example", status="COMPLETED", gate="PASS",
+                   role="claude", turn_kind="code", review_targets=["sync", "focus", "history"])
+    h.store.notice(session, "turn_finished", "joined", joined_to="example", turn_kind="code")
+    h.store.notice("another-session", "turn_finished", "elsewhere", status="COMPLETED", gate="PASS",
+                   role="claude", turn_kind="code", review_targets=["scale"])
+    from autodispatch.record_context import load_sources
+    path = h.repo / "result.log"
+    path.write_text("nexus-check sync 2 passed\nnexus-check focus 1 failed\n", encoding="utf-8")
+    tid = thin.submit(h.ctx, session, "record", "Brief", context_sources=load_sources([str(path)]))
+    row = h.store.q1("SELECT * FROM turns WHERE turn_id=?", (tid,))
+    assert thin.turn_context(row)["review_gaps"] == {"missing": ["history"], "failed": ["focus"]}
+    message = Path(row["message_path"]).read_text(encoding="utf-8")
+    assert '"review_gaps"' not in message and "history" not in message
+    assert thin.result_view(h.ctx, tid)["review_gaps"] == {"missing": ["history"], "failed": ["focus"]}
+    assert not h.launches()
+
+
+def test_review_combines_adjacent_deltas_but_not_failed_or_stale_ones(h):
+    task = thin.create_session(h.ctx, str(h.repo), "revision")
+    session = task["task_id"]
+    def note(label, status="COMPLETED"):
+        h.store.notice(session, "turn_finished", "event", status=status, gate="PASS",
+                       turn_kind="code", review_targets=[label])
+    note("history")
+    record = h.inject_turn(session, "gemini", "record", "COMPLETED")
+    h.store.update("turns", {"turn_id": record}, {"gate": "PASS"})
+    h.store.notice(session, "turn_finished", record, turn_kind="record")
+    note("sync")
+    note("reopen")
+    note("scale", "FAILED")
+    assert set(thin.review.pending(h.store, session)) == {"reopen", "sync", "focus"}
+    assert not thin.review.pending(h.store, "unknown-session")
+
+
+def test_followups_reuse_the_verified_shell_recipe_without_repeating_it(tmp_path):
+    tools = ["Bash", "PowerShell", "Write"]
+    task = {"worktree": str(tmp_path)}
+    body = "  Keep this verbatim\r\n\n[Follow-up] embedded text\n"
+    first = prompts.thin_claude_turn(task, body, True, tools=tools)
+    later = prompts.thin_claude_turn(task, body, False, tools=tools)
+    assert "Bash:" in first and "PowerShell:" in first
+    assert later.startswith("[Follow-up]") and later.endswith("\n\n" + body)
+    assert "nexus-check-" not in later and len(later) - len(body) < 90
+    assert not list(tmp_path.iterdir())
+    assert "unchanged captures" in prompts.THIN_CLAUDE_SYSTEM
+    assert "Prefer Edit for unique matches" in prompts.THIN_CLAUDE_SYSTEM
+    assert "Reuse helpers" in later.split("\n\n", 1)[0]
+    assert "Edit changed sections" in later and "check counts/failures" in prompts.THIN_CLAUDE_SYSTEM
+
+
+def test_python_cli_roundtrip_has_no_browser_review_tax(h):
+    """Native checks and record handoff work without a browser, Node or tagged counts."""
+    h.start_controller()
+    session = None
+    for code in ("import sys\\nprint(sum(map(int, sys.argv[1:])))",
+                 "import argparse\\np = argparse.ArgumentParser()\\n"
+                 "p.add_argument('values', nargs='+', type=int)\\nprint(sum(p.parse_args().values))"):
+        target = ["--project", str(h.repo)] if session is None else ["--session", session]
+        rc, result = h.run_cli("delegate", "code", *target, "--brief", "--message-file",
+                               message_file(h, "CMD:WRITE|sum_cli.py|" + code))
+        assert rc == 0 and result["ok"] and session in (None, result["session"])
+        assert not {"review_hint", "review_ranges", "review_gaps"} & result.keys()
+        session = result["session"]
+    helper = Path(installer.detect_source_layout()["skill_src"]) / "scripts/checks.py"
+    cmd = [sys.executable, str(helper), sys.executable, "sum_cli.py", "-3", "10", ":::",
+           sys.executable, "sum_cli.py", "7", "2"]
+    checked = subprocess.run(cmd, cwd=h.repo, capture_output=True, timeout=15, check=True)
+    assert [(r["exit"], r["tail"]) for r in json.loads(checked.stdout)["results"]] == [(0, "7"), (0, "9")]
+    invalid = subprocess.run([sys.executable, "sum_cli.py", "not-a-number"], cwd=h.repo,
+                             capture_output=True, timeout=10)
+    assert invalid.returncode == 2 and not invalid.stdout
+    log = h.repo / "test.log"
+    log.write_bytes(b"3 passed\n")
+    rc, docs = delegate(h, "record", "CMD:DOCS|docs/cli.md|Three checks passed.\\n", session,
+                        context_only=True, context_files=[str(log)])
+    assert rc == 0 and docs["ok"] and "review_gaps" not in docs
+    assert "Three checks passed." in Path(docs["result_text_path"]).read_text(encoding="utf-8")
+    assert not (h.repo / "docs/cli.md").exists()
+
+
+def test_real_controller_relays_scopes_once_and_keeps_evidence_local(h):
+    h.start_controller()
+    script = "window.onstorage=update; dialog.showModal(); dialog.onclose=reset;"
+    rc, code = delegate(h, "code", "CMD:WRITE|modal.js|" + script)
+    assert rc == 0 and code["ok"] and "checkReturn" in code["review_hint"]
+    assert set(thin.review.pending(h.store, code["session"])) == {"sync", "reopen", "focus"}
+    log = h.repo / "checks.log"
+    log.write_bytes(b"nexus-check reopen 2 passed\nnexus-check sync 1 failed\n")
+    rc, docs = delegate(h, "record", "CMD:DOCS|docs/story.md|Report\\n", code["session"],
+                        context_only=True, context_files=[str(log)])
+    assert rc == 0 and docs["ok"] and docs["review_gaps"] == {"failed": ["sync"], "missing": ["focus"]}
+    assert thin.review.pending(h.store, code["session"]) == []
+    assert len(h.launches()) == 2
+
+
+@pytest.mark.parametrize("name,data", [
+    ("ui.css", b"/* @media (width < 900px) {p{ font-size:2em }} */"),
+    ("ui.scss", b"// font-size: 1em\np { color: red }"),
+    ("view.js", b"// JSON.parse(localStorage.getItem('x'))"),
+    ("view.js", b"const demo = 'JSON.parse(sessionStorage.getItem(name))'"),
+    ("view.js", b"return JSON.parse(body); /* cache.getItem(key) */"),
+    ("page.css", b".message:after { content: 'font-size:1px' }"),
+    ("view.js", b"JSON.parse(payload); cache.getItems()"),
+])
+def test_advisory_ignores_comment_string_and_inexact_api_names(name, data):
+    assert thin.review.signals(name, data)[2:] == (False, False)
+
+
+def test_storage_and_css_hints_survive_spacing_and_real_declarations():
+    assert thin.review.signals("page.css", b"/* note */ @container card (max-width: 20em) {}")[2:] == (True, False)
+    assert thin.review.signals("store.ts", b"const s=storage?.getItem(k); JSON . parse (s)")[2:] == (False, True)
+    assert thin.review.signals("store.ts", b"const s=JSON.parse(sessionStorage[k]);")[2:] == (False, True)
+
+
+def test_review_ranges_include_separate_store_after_all_categories_are_seen(h):
+    base = thin.capture_baseline(str(h.repo), [])
+    (h.repo / "a.css").write_text("@media(width < 30em){}\n\n@media(width > 40em){}\n\n@media(width > 60em){}")
+    code = ("window.onstorage=refresh;", "d.showModal();", "d.close();",
+            "sessionStorage.getItem('pref');", "JSON.parse(settings);")
+    (h.repo / "b.js").write_text(("\n" * 12).join(code))
+    (h.repo / "store.js").write_text("let d=JSON.parse(store.getItem(key));\nstore.setItem(key,d);")
+    (h.repo / "store.test.js").write_text("let d=JSON.parse(store.getItem(key));\nstore.setItem(key,d);")
+    spans = thin.turn_delta(str(h.repo), base, [], review=True)["review_ranges"]
+    assert len(spans) <= 8 and "store.js:1-2" in spans
+    assert not any("test.js" in item for item in spans)
+
+
+@pytest.mark.parametrize("placement", [
+    "first", "last", "inline", "separate-writer", "local-pref", "many-styles",
+    "early-settings", "late-settings", "inline-settings",
+])
+def test_saturated_review_keeps_the_write_readback_and_close_handler(h, placement):
+    base = thin.capture_baseline(str(h.repo), [])
+    padding = "\n" * 14
+    (h.repo / "b.css").write_text(padding.join(
+        f"@media(width < {width}em){{}}" for width in (25, 40, 55)))
+    screen = padding.join((
+        "JSON.parse(sessionStorage.getItem(pref)); sessionStorage.setItem(pref, value);",
+        "if (panel.open) panel.close();", "panel.showModal();",
+        "panel.addEventListener('close', () => opener.focus());", "window.onstorage=refresh;",
+    ))
+    write = "db.setItem(k, next);\nconst verified = db.getItem(k);"
+    store = padding.join(("JSON.parse(raw);", "const data=db.getItem(k);", write))
+    if placement == "local-pref":
+        screen = screen.replace("sessionStorage", "localStorage")
+    settings = "JSON.parse(localStorage.getItem(pref)); localStorage.setItem(pref, value);"
+    if placement == "early-settings":
+        (h.repo / "settings.js").write_text(settings)
+    if placement in {"late-settings", "inline-settings"}:
+        store += padding + settings
+    if placement == "many-styles":
+        for i in range(10):
+            (h.repo / f"c{i}.css").write_text(f"@media(width < {i + 30}em){{}}")
+    if placement in {"inline", "inline-settings"}:
+        screen += padding + store
+    else:
+        name = "a.js" if placement == "first" else "z.js"
+        (h.repo / name).write_text(write if placement == "separate-writer" else store)
+    (h.repo / "ui.js").write_text(screen)
+    (h.repo / "a.test.js").write_text(store)
+    (h.repo / "y.js").write_text('const sample = "db.setItem(k,v); db.getItem(k)";')
+    post = thin.turn_delta(str(h.repo), base, [], review=True)
+    spans = post["review_ranges"]
+    assert len(spans) <= 8 and len(" ".join(spans).encode()) <= 512
+    lines = []
+    for span in spans:
+        path, bounds = span.split(":")
+        assert path not in {"a.test.js", "y.js"}
+        lo, hi = map(int, bounds.split("-"))
+        lines.extend((h.repo / path).read_text().splitlines()[lo-1:hi])
+    text = "\n".join(lines)
+    for mark in ("const verified", "db.setItem", "opener.focus()", "onstorage", "@media", "showModal()", "panel.close()"):
+        assert mark in text, (placement, mark, spans)
+
+
+def test_review_ranges_point_to_verified_changes_once_without_reopening_or_leaking_source(h, monkeypatch):
+    task = thin.create_session(h.ctx, str(h.repo), "review anchors")
+    src = h.repo / "ui.js"
+    src.write_text("dialog.showModal(); dialog.onclose = clear;", encoding="utf-8")
+    base = thin.capture_baseline(str(h.repo), [])
+    code = ("// prior\n" * 6 + "window.onstorage=update;\n" + "// separate\n" * 9
+            + "const old = JSON.parse(localStorage.getItem('sensitive'));\n")
+    src.write_bytes(code.replace("\n", "\r\n").encode())
+    (h.repo / "panel.css").write_bytes(b"p{font-size:1em}\n/* @media print {} */\n@media(max-width:33rem){}\n")
+    (h.repo / "tests").mkdir(exist_ok=True)
+    (h.repo / "tests/check.js").write_bytes(b"window.onstorage=update;")
+    reads = []
+    original = Path.read_bytes
+
+    def record(path):
+        if path == src:
+            reads.append(path)
+        return original(path)
+
+    monkeypatch.setattr(Path, "read_bytes", record)
+    turn = {"role": "claude", "context_json": json.dumps({"baseline": base})}
+    post = Controller._thin_writer_report(SimpleNamespace(ctx=h.ctx), turn, task)
+    assert reads == [src]
+    spans = post["review_ranges"]
+    assert spans == ["panel.css:3-3", "ui.js:4-10", "ui.js:14-17"]
+    assert "sensitive" not in json.dumps(post)
+    root, _, proof = receipt_fixture(h, post=post)
+    result = thin.result_view(h.ctx, root)
+    assert result["review_ranges"] == spans and "ranges.py" in result["next"]
+    assert "[remaining]" in result["next"] and len(result["next"]) <= 235
+    assert result["next"].index("--context-range") < result["next"].index("--from-git-diff")
+    assert "checkUpdates" in result["review_hint"] and "checkBreakpoints" in result["review_hint"]
+    saved = json.loads(proof.read_text(encoding="utf-8"))
+    proof.write_text(json.dumps(dict(saved, turn_id=root)), encoding="utf-8")
+    one = h.inject_turn(result["session"], "claude", "code", "COMPLETED")
+    h.store.update("turns", {"turn_id": one}, {
+        "gate": "PASS", "result_path": str(proof), "context_json": json.dumps({"joined_to": root})})
+    assert "review_ranges" not in thin.result_view(h.ctx, one)
+    assert "review_ranges" not in thin.turn_delta(str(h.repo), base, [], review=False)
+    assert "review_ranges" not in thin.turn_delta(str(h.repo), thin.capture_baseline(str(h.repo), []), [], review=True)
+
+
+def test_storage_prompts_are_conditional_and_fit_the_existing_review_budget():
+    review = thin.review
+    sync = review.hint(review.scope({"client_sync": True}))
+    history = review.hint(review.scope({"stored_records": True}))
+    assert "revert" in sync and "reset" in sync and "checkHistory" not in sync
+    assert "checkHistory" in history and "checkIsolation" in history and "checkStale" not in history
+    assert review.hint(review.scope({})) == ""
+    assert len(review.hint(["reopen", "sync", "focus", "scale", "history"]).encode()) <= 320
+
+
+def test_short_review_hints_skip_uncertain_or_overlong_code_and_never_expand_the_budget():
+    spans = []
+    for name in ("tests/check.js", "../a.js", "sub/../a.js", "a;cmd.js", "-opt.js", "a'file.js", ".env.js",
+                 "project/.env.js", "project/.git/code.js"):
+        thin.review.signals(name, b"window.onstorage=sync;", anchors=spans)
+    for source in (b"// window.onstorage=sync;", b"window.onstorage=sync;" + b"x" * 26000,
+                   b"window.onstorage=sync;\n" + b"a\n" * 524288,
+                   b"function unrelated(){return JSON.parse(x)}"):
+        thin.review.signals("main.js", source, anchors=spans)
+    assert spans == []
+    thin.review.signals("main.js", b"dialog.onclose=clear;\ndialog.showModal();\n", anchors=spans)
+    assert spans == ["main.js:1-2"]
+    for i in range(32):
+        thin.review.signals("sub/" + "x" * 40 + str(i) + ".js", b"window.onstorage=sync;", anchors=spans)
+    assert 1 < len(spans) <= 8 and len(" ".join(spans).encode()) <= 512
+
+
+def test_brief_cli_keeps_evidence_and_actions_and_resumes_in_one_session(h):
+    h.start_controller()
+    body = "CMD:WRITE|panel.js|const log = JSON.parse(localStorage.getItem('x'));"
+    rc, short = h.run_cli("delegate", "code", "--project", str(h.repo),
+                          "--message-file", message_file(h, body), "--brief")
+    assert rc == 0 and short["gate"] == "PASS" and short["ok"]
+    full = thin.result_view(h.ctx, short["turn_id"])
+    assert short == thin.brief_receipt(full)
+    assert short["review_ranges"] == ["panel.js:1-1"]
+    assert short["changed_files"] == ["panel.js"]
+    assert "workspace" not in short and "result_path" not in short
+    for k in ("workspace", "result_path", "checks", "denials", "violations"):
+        assert k in full
+    for k in ("session", "turn_id", "model", "effort", "accounting_turn_id", "evidence_path",
+              "result_text_path", "gate", "status", "note", "next", "review_hint"):
+        assert short[k] == full[k]
+    assert len(json.dumps(short)) < len(json.dumps(full))
+    rc, other = delegate(h, "code", "CMD:WRITE|panel.js|kept", session=full["session"])
+    assert rc == 0 and other["session"] == short["session"] and other["workspace"] == full["workspace"]
+
+
+def test_brief_never_masks_denials_failures_unknown_results_or_nonempty_diagnostics():
+    base = {"status": "COMPLETED", "gate": "PASS", "ok": True, "workspace": "cwd",
+            "result_path": "full", "result_text_path": "text", "evidence_path": "proof",
+            "denials_count": 0, "denials": [], "checks": {"verdict": "unknown"},
+            "changed_files_truncated": True, "delivery_ms": {"send_to_start": None, "submit_to_send": 8},
+            "review_gaps": {"missing": ["sync"]}, "record_warning": "inspect",
+            "verification_warning": "inspect", "future_diagnostic": False, "pending_code_turns": ["pending"]}
+    short = thin.brief_receipt(base)
+    assert not set(short) & {"denials", "denials_count", "workspace"}
+    for key, value in base.items():
+        if key not in {"denials", "denials_count", "workspace"}:
+            assert short[key] == value
+    for diff in ({"gate": "PASS_WITH_DENIALS"}, {"status": "OUTCOME_UNKNOWN"}, {"ok": False},
+                 {"denials_count": 1}, {"violations": ["forbidden"]}, {"error": "error"},
+                 {"response_included": True}, {"evidence_path": None}, {"gate": "UNKNOWN"}):
+        expanded = {**base, **diff}
+        assert thin.brief_receipt(expanded) == expanded
+    assert thin.brief_receipt({"ok": True}) == {"ok": True}
+    assert "workspace" in base
+
+
+def test_brief_and_preview_cannot_be_combined_before_submission(tmp_path):
+    from autodispatch import cli
+    with pytest.raises(SystemExit) as info:
+        cli.build_parser().parse_args(["delegate", "code", "--message-file", "x", "--project", str(tmp_path),
+                                       "--brief", "--include-response"])
+    assert info.value.code == 2
+
+
+def test_one_session_carries_runner_exits_without_copying_scratch_or_claiming_ui_coverage(h):
+    """Cross the code → addition → independent check → read-only record boundary."""
+    h.start_controller()
+    init = "CMD:WRITE|panel.js|window.onstorage=sync;const r=JSON.parse(localStorage.getItem('cache'));"
+    code, first = h.run_cli("delegate", "code", "--project", str(h.repo),
+                            "--message-file", message_file(h, init), "--brief")
+    assert code == 0 and first["ok"] and "checkCommit" in first["review_hint"]
+    session = first["session"]
+    followup = "  추가 요청 ! %\r\nCMD:WRITE|panel.css|@media(max-width: 640px){button{width:77px}}\r\n"
+    extra = h.root / "add-계속.txt"
+    extra.write_bytes(followup.encode("utf-8"))
+    code, second = h.run_cli("delegate", "code", "--session", session, "--message-file", str(extra), "--brief")
+    assert code == 0 and second["session"] == session and "checkBreakpoints" in second["review_hint"]
+    msg = h.store.q1("SELECT message_path FROM turns WHERE turn_id=?", (second["turn_id"],))
+    sent = Path(msg["message_path"]).with_suffix(".sent.txt").read_bytes().decode("utf-8")
+    assert sent.endswith("\n\n" + followup) and sent.count(followup) == 1
+    # Test source, prior console output and a protected file must stay out of a normal summary.
+    (h.repo / "panel.test.cjs").write_bytes(b"// omit-test-body\n")
+    (h.repo / ".env").write_bytes(b"OMIT=private-setting\n")
+    (h.repo / "extra.js").write_bytes(b"// retain-primary-body\n" * 1800)
+    helper = Path(installer.detect_source_layout()["skill_src"]) / "scripts/checks.py"
+    for status in (1, 0):
+        proc = subprocess.run([sys.executable, str(helper), sys.executable, "-c",
+                               f"print('local-only'); raise SystemExit({status})"],
+                              capture_output=True, cwd=h.repo, timeout=15)
+        assert proc.returncode == status
+        run = json.loads(proc.stdout)
+        proof = h.repo / run["dir"] / run["evidence"]
+        assert f"exit={status}" in proof.read_text(encoding="utf-8")
+    code, rec = h.run_cli(
+        "delegate", "record", "--session", session, "--context-only", "--from-git-diff",
+        "--diff-summary", "--structured", "--brief", "--context-file", str(proof),
+        "--message-file", message_file(h, "CMD:DOCS|NOTES.md|Verification summary only\\n"),
+    )
+    assert code == 0 and rec["ok"] and rec["session"] == session
+    assert set(rec["review_gaps"]["missing"]) == {"history", "scale", "sync"}
+    assert "failed" not in rec["review_gaps"] and not (h.repo / "NOTES.md").exists()
+    snapshot = next((h.ctx.task_dir(session) / "shared").rglob("01.txt"))
+    body = snapshot.read_bytes()
+    assert b"retain-primary-body" in body and b"window.onstorage" in body
+    assert b"panel.css" in body and b"panel.test.cjs" in body
+    assert all(x not in body for x in (b"private-setting", b"local-only", b"omit-test-body", b"width:77px"))
+    assert snapshot.with_name("02.txt").read_bytes() == proof.read_bytes()
+    files = json.loads(snapshot.with_name("manifest.json").read_text(encoding="utf-8"))["files"]
+    assert set(files[0]["sections"]) == {"panel.js", "extra.js"}
+    assert len(h.launches()) == 2
+
+
+@pytest.mark.parametrize("tagged", [False, True])
+def test_native_record_scopes_and_scratch_stay_local_at_handoff(h, tagged):
+    from autodispatch import record_context as rc
+    task = thin.create_session(h.ctx, str(h.repo), "verify output")
+    session = task["task_id"]
+    h.store.notice(session, "turn_finished", "author", status="COMPLETED", gate="PASS", role="claude",
+                   turn_kind="code", review_targets=["sync", "focus", "history"])
+    folder = h.repo / (".nexus-captures-" + "b0" * 16)
+    folder.mkdir()
+    (folder / "draft.txt").write_bytes(b"temporary instruction\n")
+    (h.repo / "logic.js").write_bytes(b"// changed logic\n")
+    (h.repo / "style.css").write_bytes(b"/* theme */\n")
+    (h.repo / "logic.test.js").write_bytes(b"// suite\n")
+    note = folder / "evidence.log"
+    note.write_bytes(b"Commands and caveats are in the final logs.\n")
+    actual = folder / "final.log"
+    actual.write_bytes(b"PASS [nexus:focus] done\nFAIL [nexus:sync] edit\nPASS [nexus:sync] other\n"
+                       if tagged else b"PASS success button\nPASS peer edit\n2/2 independent scenarios passed\n")
+    attachments = rc.load_sources([str(note), str(actual)])
+    patch = rc.build_git_diff_source(h.repo, diff_summary=True, record_request="Update usage notes.",
+                                    attachments=attachments)
+    assert b"changed logic" in patch["data"]
+    assert all(x not in patch["data"] for x in [b"temporary instruction", b"/* theme */", b"// suite"])
+    tid = thin.submit(h.ctx, session, "record", "Write usage.", context_only=True,
+                      context_sources=[patch, *attachments])
+    row = h.store.q1("SELECT * FROM turns WHERE turn_id=?", (tid,))
+    expected = ({"missing": ["history"], "failed": ["sync"]} if tagged
+                else {"missing": ["sync", "focus", "history"]})
+    assert thin.turn_context(row)["review_gaps"] == expected
+    saved = Path(row["message_path"]).read_text(encoding="utf-8")
+    assert json.loads(saved.splitlines()[-1])["files"][1]["source_path"] == str(note.resolve())
+    outbound = prompts.thin_gemini_turn(task, saved, True, context_only=True, cwd="reader")
+    assert "review_gaps" not in outbound and "peer edit" not in outbound and "temporary instruction" not in outbound
+    assert folder.name not in outbound and "evidence.log" in outbound
+    assert not h.launches()

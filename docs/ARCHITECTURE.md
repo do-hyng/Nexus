@@ -85,15 +85,17 @@ flowchart TD
 | 캡처 폴더 | 정상 완료 또는 권한 거절만 있는 코드 작업의 짧은 요약은 최상위 `.nexus-captures-<id>/` 경로를 `capture_files_count`로 묶습니다. 이 개수는 `changed_files_count`에 포함됩니다. |
 | 200개를 넘는 변경 | `evidence_path`의 `post.changed_files`는 전체 개수이며 `post.changed`는 처음 200개 경로입니다. 화면의 개수는 저장한 경로 목록을 기준으로 합니다. `git status --short -uall`로 현재 상태를 확인하고 기존 변경과 대조하세요. |
 | 권한 거절 | `next`와 `denials_from`을 따라 같은 근거를 한 번만 읽습니다. 요약을 줄여도 `PASS_WITH_DENIALS`와 실패 상태는 유지합니다. |
-| 검증 범위 | `review_hint`가 있으면 해당 동작을 확인하거나 확인하지 못한 범위를 기록합니다. [검토 신호](TROUBLESHOOTING.md#검토-신호)를 참고하세요. |
+| 검증 범위 | 변경 파일의 해시를 구할 때 [검토 구간](../autodispatch/review.py)을 함께 고릅니다. `review_ranges`는 최대 8개이며 공백으로 연결한 표현은 512바이트 이내입니다. 임시 설정보다 실제 쓰기와 저장 직후 재확인을 우선합니다. [검토 신호](TROUBLESHOOTING.md#검토-신호)를 참고하세요. |
+| 검증 기록 | 같은 세션에서 직전 기록 요청이 성공한 뒤 완료된 코드 변경과 첨부 로그를 대조합니다. `review_gaps`는 로컬 결과에만 표시합니다. 같은 항목에 성공과 실패가 섞이면 실패를 우선하고 표식이 없으면 미확인으로 남깁니다. 합류한 요청에는 같은 안내를 반복하지 않습니다. |
+| 구조화 문서 | `--context-only --structured`에서 프로젝트 내부 출처는 상대 경로로 표시합니다. Neon은 고정한 `files[].path`를 읽습니다. 원본 목록과 SHA-256은 반영 검사를 위해 보존합니다. |
 
-[컨트롤러](../autodispatch/controller.py)는 응답 전후의 파일 해시와 Git 상태를 비교합니다. 인덱스 변경과 기존 수정, 작업 중 변경을 구분합니다. 변경된 앱 파일에서 같은 대상의 `showModal()`과 `onclose` 할당 또는 `close` 이벤트 등록을 찾을 때 해시 계산용 바이트를 재사용합니다. 같은 결과에 합류한 요청은 조건을 확인한 뒤 중복 안내를 생략합니다.
+[컨트롤러](../autodispatch/controller.py)는 응답 전후의 해시와 Git 상태를 대조해 인덱스 변경과 기존 수정을 구분합니다. 해시 계산용 바이트에서 같은 대상의 `showModal()`과 `close()` 호출, `onclose` 할당, `close` 이벤트 등록을 찾습니다. `review_ranges`는 너비 분기, 닫기 호출과 지연 처리, 읽기·쓰기 등 검토할 위치를 최대 8구간, 512바이트까지 제안합니다. 후보가 많으면 추가 CSS 분기보다 저장 직후 확인과 지연된 닫기 처리를 우선합니다. 실제 동작과 저장 상태는 별도로 확인합니다. 본문을 추가로 읽지 않으며 같은 근거에 합류한 요청에는 중복 안내를 생략합니다.
 
 - Claude는 파일별 편집과 셸 검사를 분리하고 기존 로컬 스크립트를 재사용합니다. 실패하면 이미 저장된 내용을 확인하고 실패 지점만 수정합니다. 별도 도구를 차단하거나 명령을 자동 재전송하지 않습니다.
 - 작업·상태·판정·근거 파일이 모두 일치해야 추가 요청의 미리보기를 줄입니다. `--include-response`를 요청하면 기본 경로 미리보기와 최대 4,000자의 응답이 함께 표시됩니다.
-- 기록을 만들 때 Git 루트와 기준 커밋을 한 번에 조회합니다. 큰 스냅샷의 행 번호는 UTF-8 본문을 자르지 않고 읽기 구간을 안내합니다. 동일한 두 해시와 가상 Git 원본 경로의 중복 표시는 고정 자료 전용 기록 요청에서만 줄입니다. 문서 적용은 원래 메시지와 저장된 해시로 검증합니다.
+- 기록을 만들 때 Git 루트와 기준 커밋을 한 번에 조회합니다. 큰 스냅샷의 행 번호는 UTF-8 본문을 자르지 않고 읽기 구간을 안내합니다. 동일한 두 해시와 가상 Git 원본 경로의 중복 표시는 고정 자료 전용 기록 요청에서만 줄입니다. 고정 자료로 구조화한 초안을 요청할 때 프로젝트 내부의 원본 이름은 상대 경로로 표시합니다. 읽기는 사본 경로로만 하며 문서 적용은 원래 메시지와 저장된 해시로 검증합니다.
 - [범위 도구](../skill/scripts/ranges.py)와 [브라우저 검사 도구](../skill/scripts/probes.cjs)는 선택 사항입니다. 경로와 행 범위는 작업자가 정합니다. 연속 키 입력과 단일 탭 재시도는 실제 표시와 동작을 대조하며, 과거 계산식과 고유 키의 기준은 프로젝트에 맞게 전달합니다.
-- [산출물 검사](../skill/scripts/delivery.py)는 명시한 문서만 읽습니다. 임시 캡처에 의존하는 링크와 명령은 배포 사본의 파일 목록과 대조합니다.
+- [산출물 검사](../skill/scripts/delivery.py)는 ZIP의 일반 파일 또는 폴더에서 지정한 문서·명령 스크립트·추가 파일을 검사합니다. 문서 경로 문제와 실행용 캡처 ID를 위치로만 보고합니다. 명령 실행, ZIP 추출, 작업 폴더 전체 탐색은 하지 않습니다.
 
 ## 모듈 맵
 
@@ -106,7 +108,7 @@ flowchart TD
 | [`autodispatch/cli.py`](../autodispatch/cli.py) | 단일 JSON 문서 출력 CLI 파서(`build_parser()`)와 명령 핸들러(종료 코드 `0`/`1`/`2`) |
 | [`autodispatch/thin.py`](../autodispatch/thin.py) | `delegate code`, `delegate record`, `delegate research`의 세션 생성·재사용, 공급자별 사전 점검, 자동 대기와 결과 반환 |
 | [`autodispatch/record_context.py`](../autodispatch/record_context.py) | 읽기 전용 Neon 기록용 고정 근거 스냅샷(`--context-file`, `--from-git-diff`, `--diff-path`/`--diff-exclude`/`--diff-summary`/`--diff-stat-only`) 및 비밀·바이너리 제외 검증 |
-| [`autodispatch/record_apply.py`](../autodispatch/record_apply.py) | `nexus apply-record`: 검토된 Neon 문서 제안(`content` / `replacements`)의 경로 허용목록·원본 SHA-256·유일 매칭 검증 및 원자적 적용 |
+| [`autodispatch/record_apply.py`](../autodispatch/record_apply.py) | `nexus apply-record`가 경로와 문서 원본 해시, 치환의 유일성, 최종 본문을 검사합니다. 미리보기는 응답 바이트의 SHA-256을 `record_previewed`로 기록합니다. 반영 시 같은 턴의 미리보기가 있으면 쓰기 잠금 안에서 마지막 해시와 대조하고 파일별로 원자적으로 저장합니다. |
 | `autodispatch/config.py` | JSON 설정 로더(`Config`), `DEFAULT_CONFIG`, 고정 모델/effort 정책(`enforce_fixed_models`), 유료 API 환경변수 목록 |
 | [`autodispatch/store.py`](../autodispatch/store.py) | SQLite WAL 스키마, `thin`/`audited` 모드·턴·역할 세션 기록, 트랜잭션(`tx()`), 컨트롤러 lease + monotonic `epoch` fencing(`fenced()`) |
 | [`autodispatch/controller.py`](../autodispatch/controller.py) | 상태 루트당 1개 실행되는 백그라운드 컨트롤러: 명령 큐 소비, 은퇴 경로 디스패치 차단, 워커 생명주기, 타임아웃·유휴 종료·크래시 복구 |
@@ -164,10 +166,12 @@ flowchart TD
 
 ## 기본 위임의 세션과 파일 경계
 
+`delegate record --context-only`의 `--context-range 파일:시작-끝`은 프로젝트 루트 기준으로 양 끝을 포함하는 1부터 시작하는 범위입니다. 최대 16개 범위를 받아 파일별로 겹치거나 인접한 구간을 합치고 행 번호와 함께 하나의 `source_excerpt`로 보관합니다. 제목을 포함해 32 KiB를 넘거나 지정한 행이 없으면 전송 전에 중단합니다. 원본은 첨부 파일과 같은 크기·형식·보호 경로 검사를 받습니다. 작업 폴더에 임시 파일을 만들지 않습니다. 발췌문은 테스트 결과나 문서 전체의 기준 해시로 쓰지 않습니다.
+
 - 사용자 원문을 담은 `<REQUEST_FILE>`로 `delegate code --project <PATH> --message-file <REQUEST_FILE>`를 실행합니다. Codex의 사전 프로젝트 분석·설계 지시서 없이 Claude가 실제 프로젝트와 지침을 읽고 필요한 구조·구현 방법·시각 배치·스타일·반응형 UI를 정해 초기 구현까지 수행합니다. 별도 설계 호출·계획 보고서·승인 단계는 없습니다. 일반 권한·인증·모델·작업 폴더·작성자 충돌 검사는 유지합니다. 코드 호출의 논리 세션 핸들을 `record --session <HANDLE> --context-only`에도 사용하며 일반적인 구현 요청에서는 Codex가 최종 검증을 마친 뒤 Neon 기록 세션을 시작합니다. 이후 교정도 같은 Neon 세션·읽기 모드를 이어 씁니다. 관련 설정 변경이나 프로세스 종료 시 재기동·세션 재개가 필요할 수 있으며 캐시 적중을 보장하지 않습니다.
 - Claude는 현재 Git 작업 폴더에 최초·추가 기능과 관련 테스트를 작성하고 자체 기본 검증에서 발견한 오류를 고친 뒤 인계합니다. 기본 위임은 `claude.delegate_tools`의 `Read`, `Write`, `Edit`, `Glob`, `Grep`, `Bash`, `PowerShell`, `Skill`, `Agent`, `WebSearch`, `WebFetch`를 사용하며, Claude 서브에이전트(`Agent`)는 `CLAUDE_CODE_SUBAGENT_MODEL`로 동일 승인 모델에 고정됩니다. `claude.delegate_mcp_servers`(기본 `{}`)에 명시 허용한 MCP 서버만 엄격한 MCP 구성으로 전달합니다. 기존 감사 모드의 `claude.tools`와 셸 없는 정책은 유지합니다. 기존 미커밋 변경을 stash/reset하거나 과거 코드로 복원하지 않으며 같은 폴더의 활성/종료 중 작성자와 미정산 불확실 턴은 겹치지 않습니다. Codex는 인계 뒤 자신의 기본 방식으로 리뷰·검증·오류 수정을 하고, 새 기능 요청은 같은 Claude 세션에 전달합니다.
 - `record --context-only`는 하나 이상의 `--context-file` 또는 `--from-git-diff`를 요구합니다. `--from-git-diff`는 현재 작업 폴더의 `git status`, `git diff --stat`, 통합 diff, 추적되지 않은 텍스트 파일(비밀·Git 경로·바이너리 제외)을 읽기 전용 공유 디렉터리의 UTF-8 스냅샷으로 고정하며, `--diff-exclude`/`--diff-path`/`--diff-stat-only`로 비문서 잡음 본문을 선택적으로 생략할 수 있습니다. 첫 기록 턴 이후 같은 세션의 읽기 모드는 바꿀 수 없으며, 기본값은 Codex 검토·수정·최종 검증이 확정된 뒤 Neon을 **1회** 호출해 문서·기록을 작성하고 Codex가 내용을 확인한 뒤 `nexus apply-record --turn <TURN> --apply`로 반영하는 것입니다(대형 독립 문서에만 선택적 병렬 초안 허용).
-- `delegate record --from-git-diff --diff-summary`는 먼저 경로 범위를 정한 뒤 그 안에 실제 구현 변경과 결과 로그가 있을 때 보조 스타일·테스트 본문을 선별합니다. 검증 방식·담당자와 실행 명령의 파일 인수는 본문 요청과 구분합니다. 명령과 로그 원문은 보존합니다. 구체적인 자료 요청과 범위에 든 개별 파일 지정은 유지합니다. 프로젝트 루트의 `.nexus-captures-<id>/`에서 결과 로그를 첨부하면 같은 폴더의 미추적 임시 파일을 개수로 표시합니다. 미추적 의존성·캐시·소스 맵과 주요 바이너리는 본문을 열기 전 거릅니다. 추적 파일은 상태에 남기고 포함한 파일만 줄 수를 계산합니다. 첨부 근거는 별도로 보냅니다. 기존 수동 경로 선택과 조사는 그대로 동작합니다.
+- `delegate record --from-git-diff --diff-summary`는 먼저 경로 범위를 정한 뒤 그 안에 실제 구현 변경과 결과 로그가 있을 때 보조 스타일·테스트 본문을 선별합니다. 검증 방식·담당자와 실행 명령의 파일 인수는 본문 요청과 구분합니다. 명령과 로그 원문은 보존합니다. 구체적인 자료 요청과 범위에 든 개별 파일 지정은 유지합니다. 루트의 `.nexus-captures-<id>/`에 선택한 로그가 있거나 ID가 32자리 16진수이면 로그 판정 전에도 미추적 임시 파일을 본문에서 빼고 개수로 표시합니다. 직접 지정한 파일과 명시적인 전체 요청은 유지합니다. 미추적 의존성·캐시·소스 맵과 주요 바이너리는 본문을 열기 전 거릅니다. 추적 파일은 상태에 남기고 포함한 파일만 줄 수를 계산합니다. 첨부 근거는 별도로 보냅니다. 기존 수동 경로 선택과 조사는 그대로 동작합니다.
 - `record --context-only`에서 검증 로그 전체가 더 큰 캡처 로그에 포함되면 `covered_by`로 그 자료의 번호를 안내합니다. 파일과 해시, 실패 기록은 그대로 보존합니다. 한 줄 결과나 부분 일치에는 적용하지 않습니다. 같은 캡처 폴더의 다른 로그를 이름으로 인용하면 `mentions`로 위치만 표시합니다. 실패·상충·누락은 원본에서 대조합니다.
 - `delegate research`는 별도 `gemini-research` 읽기 전용 `agy` 세션(`read_url` 허용, `write_file`/`command`/`execute_url`/`mcp` 차단, `max_busy_per_provider.agy = 2`)으로 Claude 코딩·Codex 검증·Neon 기록과 병렬 실행되며, 광범위 탐색 시 Antigravity 내장 읽기 전용 조사 서브에이전트를 활용해 핵심 요약만 반환합니다. `delegate record --structured`는 `agy --json-schema`로 `record_proposal.schema.json` 출력을 강제해 파싱 실패 재시도와 장황한 출력 토큰을 줄입니다.
 - 대규모 독립 문서에 한해 Claude 인계 뒤 Codex 검토와 초안 작성을 병행할 수 있습니다. 공유 디렉터리 밖에서 먼저 만든 변경 불가능한 요청·선택 소스·완료 로그 사본만 첨부하고 수집 전까지 보존합니다. 활성 기록 턴에는 새 근거를 첨부하지 않으며 미완료 검증을 통과로 기록하지 않습니다. 최종 결과가 초안에 영향을 줄 때만 같은 Neon 세션에서 정정합니다. Claude와 Codex가 각각 실제 수행한 구현·수정·검증을 구분해 기록하고, Codex가 문서 확인·적용·Git·완료를 맡습니다. 기본 경로는 자동 문서 반영이나 export-docs를 실행하지 않습니다.

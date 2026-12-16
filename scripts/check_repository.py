@@ -49,10 +49,12 @@ REQUIRED_FILES = (
     "nexus.cmd",
     "run.py",
     "skill/SKILL.md",
+    "skill/references/browser.md",
     "skill/agents/openai.yaml",
     "skill/scripts/probes.cjs",
     "skill/scripts/delivery.py",
     "skill/scripts/ranges.py",
+    "skill/scripts/checks.py",
 )
 
 REQUIRED_PR_HEADINGS = ("## 변경 내용", "## 확인 방법과 결과")

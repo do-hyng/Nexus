@@ -1316,7 +1316,9 @@ class Controller:
                     task["task_id"], "REVIEW_TEST",
                     reason=f"{turn['role']} fix completed with no file changes; re-review/verify or decide fix",
                 )
+            targets = thin.review.scope(extra) if turn["kind"] == "code" and tasks.is_thin(task) else []
             self.store.notice(task["task_id"], "turn_finished", turn["turn_id"], status=outcome.status,
+                              **({"review_targets": targets} if targets else {}),
                               gate=outcome.gate, error=clip(outcome.error, 300), role=turn["role"],
                               turn_kind=turn["kind"],
                               denials=len(outcome.result.permission_denials) if outcome.result else 0,
@@ -1420,7 +1422,9 @@ class Controller:
                                   violations=chk["violations"][:50], shared_dir_changes=chk["shared_dir_changes"][:50],
                                   case_collisions=chk["case_collisions"][:20])
         return {"writer_role": turn["role"], "attributed": False, "delta_checked": True,
-                **{k: True for k in ("dialog_reentry", "client_sync") if chk["ok"] and chk.get(k) is True},
+                **{k: True for k in ("dialog_reentry", "client_sync", "text_layout", "stored_records")
+                   if chk["ok"] and chk.get(k) is True},
+                **({"review_ranges": chk["review_ranges"]} if chk["ok"] and chk.get("review_ranges") else {}),
                 "changed_files": len(chk["changed"]),
                 "changed": chk["changed"][:200], "policy_violations": len(chk["violations"]),
                 "violations": chk["violations"][:20], "shared_dir_changes": chk["shared_dir_changes"][:20],

@@ -77,6 +77,8 @@ class TurnHandle:
         self.native_usage: list = []
         self.web_search: dict | None = None
         self.powershell_early_limit = False
+        self.pending_shell_status: dict[str, set[str]] = {}
+        self.masked_check_exit = False
         self.finalizing = False
         self.write_started = False
         self.activity: str | None = None
@@ -362,6 +364,8 @@ class PersistentWorker:
                     result.meta["web_search"] = dict(handle.web_search)
                 if handle.powershell_early_limit:
                     result.meta["powershell_early_limit"] = True
+                if handle.masked_check_exit:
+                    result.meta["masked_check_exit"] = True
             outcome = TurnOutcome(status=status, gate=gate, result=result,
                                   usage=list(handle.native_usage) if usage is None else usage, error=error,
                                   elapsed=time.monotonic() - handle.started, acked=handle.acked,
@@ -674,6 +678,10 @@ class PersistentWorker:
                         h.activity = ev.activity
                         if self.provider == "claude" and ev.kind == "assistant" and not h.powershell_early_limit:
                             h.powershell_early_limit = self.adapter.powershell_early_limit(ev)
+                    if (h is not None and self.provider == "claude" and not h.masked_check_exit
+                            and (ev.kind == "assistant" or (ev.kind == "user" and h.pending_shell_status))
+                            and to_abort is None and not terminate_now):
+                        h.masked_check_exit = self.adapter.masked_check_exit(ev, h.pending_shell_status)
                     if (self.search_ledger is not None and (h is not None or ev.is_init)
                             and to_abort is None and not terminate_now):
                         self.search_ledger.observe(ev)

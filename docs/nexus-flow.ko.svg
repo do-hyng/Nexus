@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1120" height="1556" viewBox="0 0 1120 1556" lang="ko" role="img" aria-labelledby="name overview">
   <title id="name">Nexus 요청 처리 흐름</title>
-  <desc id="overview">Codex가 요청을 분류하고 Claude가 구현하며 Neon은 독립적으로 조사합니다. Codex가 탭 간 변경과 대화상자 재진입을 검증하고 로그를 대조한 뒤 문서를 승인합니다. 보고 전에 폴더나 ZIP의 링크와 스크립트 경로를 검사할 수 있습니다.</desc>
+  <desc id="overview">Codex가 요청을 분류하고 Claude가 구현하며 Neon은 독립적으로 조사합니다. Codex가 추천 범위부터 검토하고 변경 사항과 검사 근거를 확인한 뒤 문서를 승인합니다. 보고 전에 폴더나 ZIP에서 링크, 스크립트와 캡처 ID를 검사할 수 있습니다.</desc>
   <defs>
     <style>
       text {font-family:Arial,"Malgun Gothic","Apple SD Gothic Neo","Noto Sans CJK KR",sans-serif;fill:#081413;text-anchor:middle}
@@ -96,7 +96,7 @@
   <g id="result">
     <rect class="nexus" x="386" y="850" width="330" height="82" rx="0" stroke-width="1.6"/>
     <text class="main" x="551" y="883">결과와 검토 항목 확인</text>
-    <text class="code" x="551" y="911">thin.py · result_view</text>
+    <text class="code" x="551" y="911">thin.py · review.py</text>
   </g>
   <path id="uncertain" class="optional" d="M716 891 H750"/>
   <g id="stopped">
@@ -115,7 +115,7 @@
   <g id="verify">
     <rect class="codex" x="386" y="996" width="330" height="82" rx="0" stroke-width="1.6"/>
     <text class="main" x="551" y="1029">Codex · 독립 검증</text>
-    <text class="hint" x="551" y="1057">탭 간 변경 · 초점 복원 · 화면 배치</text>
+    <text class="hint" x="551" y="1057">저장·재확인·초점·화면 배치</text>
   </g>
   <path id="fault" class="route" d="M386 1037 H352"/>
   <g id="repair">
@@ -134,7 +134,7 @@
   <g class="annotation"><rect x="504" y="1110" width="94" height="28" fill="#F0F0F0"/><text class="edge" x="551" y="1130">검증 완료</text></g>
   <g id="select">
     <rect class="codex" x="386" y="1172" width="330" height="82" rx="0" stroke-width="1.6"/>
-    <text class="main" x="551" y="1205">Codex · 검증 로그 대조</text>
+    <text class="main" x="551" y="1205">Codex · 최종 로그 대조</text>
     <text class="code" x="551" y="1233">record_context.py</text>
   </g>
   <path id="record" class="optional" d="M716 1213 H750"/>
@@ -156,6 +156,6 @@
   <g id="report">
     <rect class="codex" x="377" y="1446" width="348" height="82" rx="41" stroke-width="1.6"/>
     <text class="main" x="551" y="1480">Codex · 최종 결과 보고</text>
-    <text class="hint" x="551" y="1507">경로 검사(선택) · delivery.py</text>
+    <text class="hint" x="551" y="1507">경로와 캡처 ID · delivery.py</text>
   </g>
 </svg>

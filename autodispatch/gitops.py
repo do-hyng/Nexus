@@ -153,14 +153,32 @@ def _diff_batches(paths: list[str]):
 
 
 def diff_for_paths(root, paths: list[str], *, revision: str | None = None,
-                   cached: bool = False, stats: bool = False) -> str:
-    """Diff explicit literal paths only. Empty selections must never fall back to the whole tree."""
+                   cached: bool = False, stats: bool = False,
+                   with_stat: bool = False) -> str | tuple[str, str]:
+    """Diff literal paths. Return (patch, stat) for a combined, same-scope request."""
     if not paths:
-        return ""
+        return ("", "") if with_stat else ""
     batches = list(_diff_batches(paths))
     args = ["--no-literal-pathspecs", "diff", "--no-ext-diff", "--no-textconv"]
     if cached:
         args.append("--cached")
+    if with_stat:
+        if stats:
+            raise ValueError("choose stats only or a patch with stats")
+        if len(batches) == 1:
+            rev = [revision] if revision else []
+            combined = git([*args, "--stat", "--patch", *rev, "--", *batches[0]], root)
+            if not combined:
+                return "", ""
+            # Git terminates the stat block with a blank line. Only split on
+            # the first real patch header, never on header-like hunk content.
+            boundary = combined.find("\n\ndiff --git ")
+            if boundary >= 0 and "\ndiff --" not in combined[:boundary]:
+                return combined[boundary + 2:], combined[:boundary + 1]
+        # Keep the original counts for batched pathspecs and unusual output,
+        # including combined merge diffs without an ordinary patch header.
+        return (diff_for_paths(root, paths, revision=revision, cached=cached),
+                diff_for_paths(root, paths, revision=revision, cached=cached, stats=True))
     if len(batches) > 1:
         # A rename pair can straddle two batches. Render it as delete + add
         # consistently, and aggregate machine-readable counts, not localized totals.

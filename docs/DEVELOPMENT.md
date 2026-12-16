@@ -46,33 +46,100 @@ python -B -m pytest tests
 
 ### 선택형 검증 도구
 
+`ranges.py`, `checks.py`, `delivery.py`는 `--help` 또는 `-h`만 넘기면 파일 검사나 명령 실행 없이 사용법을 표시합니다. 여러 범위를 읽다가 끝 행이 맞지 않으면 첫 오류와 함께 작은 파일의 행 수도 대조합니다. 추가로 읽는 양은 총 256 KiB 이내이고 오류는 최대 8개까지 표시합니다. 이때 코드 일부를 반환하지 않습니다. 끝 행을 모르면 `파일:시작행-`을 사용하세요.
+
 Node.js 18 이상에서 [도구](../skill/scripts/probes.cjs)의 [오프라인 테스트](../tests/test_probes.cjs)를 실행할 수 있습니다. 실제 화면 검사는 프로젝트에 맞는 페이지와 예상 동작을 별도로 준비합니다.
 
 ```cmd
 node --test tests/test_probes.cjs
 python skill/scripts/ranges.py --locate "checkKeys|checkRetry" skill/scripts/probes.cjs
 python skill/scripts/ranges.py --topic code,wait,receipts
+python skill/scripts/ranges.py --topic probes,context
 ```
 
+- `checked(name, fn)`에는 격리된 함수 배열도 넘길 수 있습니다. 각 함수는 새 사본을 사용하며 단언을 마친 뒤 `true`를 반환합니다. 실패해도 다른 사례를 한 번씩 실행하고 성공과 실패를 따로 기록한 뒤 오류를 전달합니다. 같은 데이터의 변경·삭제·되돌리기는 경로별로 확인하세요.
 - `checkKeys`에 `[['Enter', 'Escape', 'Enter']]`를 넘기면 중간 확인 없이 누른 뒤 화면 갱신을 기다립니다. 호출자가 제공한 함수에서 새 창의 버튼과 실제 동작을 대조합니다. 초점이 가려졌는지는 스크롤하기 전에 확인합니다.
 - `checkReturn(page, dismiss, expected)`은 닫기와 화면 갱신 후 초점을 확인합니다. `expected`에는 원래 항목의 ID로 찾는 로케이터를 넘기고, 항목을 지웠다면 제목 등 대체 대상을 지정합니다. 비동기 닫기는 `dismiss`에서 기다립니다. `needsReview`가 있으면 실제 화면을 확인합니다.
-- `checkBreakpoints(page, widths, expand)`는 각 너비와 앞뒤 1px를 중복 없이 검사한 뒤 원래 크기로 복원합니다. `expand(width)`에서 키보드나 마우스로 내용을 펼치고 배치가 안정되면 텍스트 로케이터를 반환합니다. 여러 줄은 허용하되 잘린 글자를 보고합니다. 숫자와 단위처럼 한 줄이어야 하는 부분은 `textIssues`로 따로 확인합니다.
+- `checkBreakpoints(page, widths, expand)`는 각 너비와 앞뒤 1px를 중복 없이 검사한 뒤 원래 크기로 복원합니다. `expand(width)`에서 키보드나 마우스로 내용을 펼치고 배치가 안정되면 텍스트 로케이터를 반환합니다. 버튼 중앙이 다른 조작 대상을 가리키면 `intercepted`, 화면 밖에서 중앙이 다른 버튼과 겹치면 `overlap`을 반환합니다. 실제 클릭은 수행하지 않습니다. 화면 밖 위험은 스크롤한 뒤 다시 확인하세요. 의도한 겹침에서 글자만 보려면 `{checkTargets: false}`를 씁니다.
+- `widths`를 `"auto"`로 주면 읽을 수 있는 스타일시트의 px·em·rem 단위 화면 너비를 찾습니다. 소수 경계는 양쪽 정수로 잡습니다. 범위가 2~8192px를 벗어나거나 경계가 12개를 넘을 때, 시트를 읽을 수 없거나 너비를 찾지 못할 때는 직접 좁혀서 지정합니다. 컨테이너·동적 조건은 직접 준비하세요. `{fit: true, after}`로 상태 전후를 봅니다. `review: "overlay"`는 버튼 글자와 절대 위치 가상 요소의 상자가 겹쳤다는 표시입니다. 실제로 가려졌는지 화면을 대조합니다.
+- `checkBreakpoints`의 `{fit:true, after}`로 같은 너비에서 동작 전후를 비교합니다. `after(width)`는 동작을 완료하고 결과 화면의 로케이터를 반환합니다. 완료 화면에서 발견한 문제에는 `phase`가 `after`로 기록됩니다.
+- `checkCommit(page, key, {act, read, target, reload, view})`는 격리한 탭에서 해당 키의 쓰기가 성공한 직후 첫 읽기만 실패시킵니다. `target`은 독립적으로 계산한 저장 기대값입니다. 쓰기 거부를 검사하려면 `target`을 빼고 `fail: "write"`를 넣습니다. 이때 기준은 변경 전 값입니다. 두 시나리오는 새 상태에서 따로 준비합니다. `act`는 한 번만 실행하고 안내가 확정될 때까지 기다립니다. `view(expected, phase)`는 `settled`와 `reload`에서 사용자 안내와 데이터를 확인한 뒤 일치할 때만 `true`를 반환합니다.
+- `checkStale(read, {begin, peer, confirm, target}, reload, matchesView)`로 확정 직전에 다른 탭이 대상을 바꾸는 상황을 검사합니다. 충돌 시 보존할 값 `target`을 먼저 정합니다. `begin`으로 확정을 보류하고 `peer`로 다른 탭에서 저장한 뒤 `confirm`에서 확정을 시도하거나 이미 차단됐는지 확인합니다. `matchesView(target, phase)`에서는 `settled`와 `reload`의 안내와 표시를 각각 대조합니다. 정상적인 병합을 허용하는 작업은 `checkWrites`로 기대 결과를 직접 지정합니다. 여러 번 바뀌면 `target` 없이 `peer: [[edit, state], [restore, next]]`로 중간 상태까지 대조합니다. 삭제된 키는 `null`처럼 명시적으로 표현합니다. 같은 요청 ID를 다른 내용에 썼을 때는 `checkWrites`에서 저장값과 반환 결과를 모두 확인합니다.
+- Web Locks가 있는 로컬 테스트에서 `queueWrites(tab, lock, [dispatch], leave)`로 저장 도중의 이동을 재현합니다. `tab`은 같은 출처의 별도 유휴 탭입니다. `dispatch`는 저장을 시작하고 결과를 기다리지 않습니다. 쓰기가 대기열에 들어가면 `leave`에서 작업 화면을 닫거나 이동합니다. 잠금을 풀고 대기열이 비면 현재 화면과 새로고침 뒤 데이터를 대조합니다. 기존의 `queueWrites(tab, lock, [a, b])`도 그대로 쓸 수 있습니다.
+- `textIssues`의 `fit:true`는 클릭이 통과하는 고정 상태 알림이 조작 대상의 글자와 겹쳐도 `review: 'overlay'`를 표시합니다. 위치를 바탕으로 한 검토 신호입니다. 알림이 나타난 동안의 실제 가림은 화면에서 확인합니다.
 - `checkUpdates(read, [[act, target], ...], view, reload)`로 다른 탭에서 정상 변경을 연이어 수행합니다. `read`는 저장값을 새로 읽고 `target`은 작업 전 독립적으로 정합니다. 매 변경 직후와 마지막 새로고침 뒤 `view(target, index, phase)`에서 안내·화면이 일치할 때만 `true`를 반환합니다.
+- 여러 항목을 한 시점에 대조하려면 `[act, target, {list, notice, dialog}]`처럼 기대값 객체를 더하고 `view`에서 관측한 객체를 반환합니다. 관련 없는 항목도 함께 확인할 수 있습니다. 마지막 동작만 네 번째 값에 새로고침 뒤의 기대값을 지정할 수 있습니다. 생략하면 직전 기대값을 그대로 씁니다.
 - `checkRetry`의 두 번째 인수가 `null`이면 한 탭에서 재시도합니다. 이때 마지막 인수 `matchesView(state, phase)`는 필수입니다. `settled`와 `reload`에서 저장 결과와 화면을 대조합니다. 다른 탭이 개입하는 경우는 별도로 검사합니다.
-- `checkRecords`에는 각 행이 차지하는 키 목록과 독립적인 검증 함수를 넘깁니다. 중복 키, 한 자원을 동시에 점유한 행, 잘못된 과거 계산값을 정상 사례와 비교합니다.
-- `--locate`는 대소문자를 구분하는 문자열과 행 번호를 찾고 본문은 출력하지 않습니다. 전체 길이가 확실하지 않으면 `파일:시작행-` 형식을 사용합니다. 파일 끝을 넘는 명시적 범위는 실패합니다.
+- `checkRecords`에는 각 행이 차지하는 키 목록과 독립적인 검증 함수를 넘깁니다. 검증 함수 `valid(row, index, previous)`는 첫 행에서 `previous`로 `undefined`를 받습니다. 중복 점유, 잘못된 과거 계산값, 시간 역전, 끊긴 이력, 허용되지 않는 무변경 입력을 도메인 기준에 맞춰 검사합니다.
+- `checkHistory(steps, current, validState, {initial, start, end, distinct, keyOf})`는 `{from, to, at}`의 연결과 최종 상태를 대조합니다. 초기 상태와 시작·종료 시각은 알 때만 지정합니다. 시각은 유한한 숫자이며 같은 시각을 허용합니다. 값이 바뀌어야 하는 전환은 `distinct: true`로 동일 상태를 거부합니다. 검증 함수는 전달받은 사본에서 각 상태의 계산값과 제약을 독립적으로 확인한 뒤 참일 때만 `true`를 반환합니다. 작업별 식별자가 고유해야 하면 `keyOf: step => step.operationId`를 지정합니다. 문자열 또는 안전한 정수를 반환해야 합니다. 여러 이력이 공유하는 항목 ID와 구분하세요. 실제 앱의 거부·격리도 따로 확인합니다.
+- `checkIsolation(damaged, peers, roundTrip)`은 손상된 항목을 포함한 사본으로 읽기·수정을 시험합니다. 콜백에서 복구한 정상 항목을 반환하면 기준값과 순서까지 대조합니다. 화면·저장·재시작 결과는 `{visible, stored, reloaded}`로 나눌 수 있습니다. 원문 보존도 필요하면 네 번째 인수에 `{retained: expected}`를 지정하고 반환값에 실제 `retained`를 넣습니다. 접두어나 길이가 일치해도 전체 값이 다르면 실패합니다.
+- `withTestPage(context, run)`은 처리하지 않은 페이지 예외에 즉시 실패하고 검사 탭만 닫습니다. 세 번째 인수 `{actionTimeout: 3000}`은 그 탭의 기본 동작 대기를 밀리초 단위로 지정합니다. 생략하면 기존 설정을 따릅니다. `checkBreakpoints`는 일반 문장의 줄바꿈을 허용하면서 짧은 숫자나 숫자가 든 식별자가 두 줄이 되는 현상을 찾습니다. 항상 한 줄이어야 하는 식별자는 `{allowWrap: false}`로 검사합니다.
+- `--near 4 "term|other" 파일`은 일치하는 각 줄의 앞뒤 4줄을 합쳐 보여줍니다. 반경은 0~40입니다. `[remaining]`이 있으면 파일 변경 여부를 확인한 뒤 남은 범위만 읽습니다.
+- `--locate`는 대소문자를 구분하는 문자열과 행 번호를 찾고 본문은 출력하지 않습니다. 전체 길이가 확실하지 않으면 `파일:시작행-` 형식을 사용합니다. 파일 끝을 넘는 명시적 범위는 실패합니다. 설치된 `references/commands.md`는 그 파일의 절대 경로와 양 끝을 지정한 단일 범위도 지원합니다. 보통 `--topic record` 또는 `--topic filters`만 읽으면 됩니다.
+
+독립 검사와 범위 조회를 병행하려면 프로젝트 루트에서 아래 형식을 사용할 수 있습니다.
+
+```text
+python <SKILL>/scripts/ranges.py --outline src/editor.js src/store.js
+python <SKILL>/scripts/checks.py node --test tests/model.js ::: node tests/browser.mjs
+python <SKILL>/scripts/checks.py --preview index.html app.js style.css -- node tests/a.js "{url}" ::: node tests/b.js "{url}"
+```
+
+- `--outline`은 알려진 선언·테스트 패턴을 파일별로 최대 96곳까지 표시합니다. `lines`는 실제 줄 수이며 `omitted`는 생략된 일치 건수입니다. 전체 구문 분석이 필요한 경우에는 해당 언어의 도구를 사용합니다.
+- `checks.py`에는 직접 검토한 독립 실행 파일과 인자만 지정합니다. 입력 대기, 셸 문법, 배치 파일, 같은 포트나 출력 파일을 공유하는 검사에는 사용하지 않습니다. 각 검사에 필요한 제한 시간은 해당 도구에서 설정합니다. 새 `.nexus-captures-*/`의 번호별 원본 로그와 `results.json`을 확인합니다. `evidence.log`에는 번호별 로그 이름, 실행기 종류, 바이트 수와 실제 종료 코드만 남깁니다. 알 수 없는 실행기 이름은 `native`로 표시합니다. 검증 요약에 필요한 명령, 단언 수와 결과는 원본과 대조하세요. 실행 기록만으로 개별 위험 검사가 통과되지는 않습니다. 실패 시 앞 64 KiB에서 찾은 첫 진단과 끝부분을 합쳐 최대 480바이트의 원본을 미리 보여 줍니다. 하나라도 실패하면 묶음도 실패합니다. 중단되면 생략된 검사를 통과로 처리하지 않습니다.
+- 정적 사이트는 `--preview`와 `--` 사이에 비어 있지 않은 `index.html`과 필요한 공개 정적 파일을 프로젝트 상대 경로로 지정합니다. 지정한 파일은 시작할 때 읽으며 실행 중의 변경은 반영하지 않습니다. 실행기는 독립 인자 `"{url}"`을 공유 임시 주소로 바꿉니다. 브라우저 상태와 출력 폴더는 분리합니다. 자체 서버나 고정 포트가 필요한 검사는 별도로 실행합니다. 종료 시 실행기가 연 연결과 포트만 닫습니다.
+- `checkBreakpoints(page, widths, expand, {fit:true})`의 `expand`에서 글자를 키우고 짧은 버튼의 외곽 요소를 반환합니다. `review` 표시가 있는 경계 이탈은 실제 화면에서 확인합니다. `queueWrites(tab, lock, [edit, confirm])`에는 같은 출처의 별도 탭과 작업 시작만 하는 함수를 넘깁니다. 순서를 뒤집어 다시 검사하고 확정 대상과 버전, 피드백을 검증합니다. 저장 직후 연속 두 번의 읽기 실패는 `failReadAfterWrite(page, key, {first:2}, act)`로 재현합니다.
 
 최종 산출물에서는 [경로 검사](../skill/scripts/delivery.py)를 사용할 수 있습니다.
+
+Python 예시의 `-I`, `-B`, `-u`를 구분해 스크립트 경로를 확인합니다. 스크립트 인수, `-m`으로 지정한 모듈과 `-c`로 전달한 코드는 검사 대상에서 제외합니다.
 
 ```text
 python skill/scripts/delivery.py release.zip README.md docs/CHECKS.md
 ```
 
-ZIP 대신 폴더도 됩니다. 인라인 링크와 이미지는 해당 문서 기준, 코드에 적힌 단순한 Node·Python·셸 스크립트 경로는 최상위 폴더 기준으로 확인합니다. 외부 URL, 문서 안 제목, 변수, 복잡한 셸 문법과 실행 성공 여부는 따로 검증합니다. 파일을 추출하거나 명령을 실행하지 않습니다. `doc`은 입력 순서로 1부터 시작합니다. 종료 코드 0은 확인한 대상에서 누락 없음, 1은 경로 문제, 2는 입력 오류입니다. `checked`가 0이면 확인한 대상이 없습니다. 문제는 20개까지 표시하고 나머지 개수는 `omitted`에 남깁니다.
+ZIP은 일반 파일을 추출 없이 확인합니다. 폴더는 지정한 문서와 문서의 명령에서 참조한 스크립트를 검사합니다. 폴더에서만 `--files src/app.js tests/manual.cjs`와 같이 전달할 파일을 더 지정할 수 있습니다. 인라인 링크·이미지는 문서 기준이고 명령의 스크립트 경로는 최상위 폴더 기준입니다. 외부 URL, 문서 안 제목, 변수, 복잡한 셸 문법과 실행 성공 여부는 따로 검증합니다.
+
+실행용 `.nexus-captures-` 뒤에 32자리 16진수가 붙은 흔적은 `capture`로 표시합니다. 임의 해시나 예시 이름은 대상이 아닙니다. `doc`은 문서 순서, `file`은 ZIP 항목 순서 또는 폴더에서 처음 등장한 스크립트와 추가 파일 순서로 1부터 시작합니다. `line`이 0이면 파일명에서 발견한 경우입니다. `checked`는 링크와 명령 경로 수입니다. 문제는 20개까지 표시하고 나머지 개수는 `omitted`에 남깁니다. 문서당 2 MiB, 전체 32 MiB, ZIP 4,096항목까지 검사합니다. 종료 코드 0은 검사한 범위에서 발견 사항 없음, 1은 문제 발견, 2는 입력 오류나 한도 초과입니다.
 
 자체 검사의 세부 방법은 프로젝트에 맞춰 고릅니다. [인계 결과](ARCHITECTURE.md#인계-결과-읽기)와 실제 명령 종료 코드를 함께 확인합니다.
 
+### STAGEPASS 사후 채점 확인
+
+단독 실행 폴더에 `metrics.json`이 먼저 저장되면 실제 채점이 끝나도 해당 파일에 대기 상태가 남을 수 있습니다. 채점 후 저장소에서 다음 명령으로 원본을 수정하지 않고 결과를 확인합니다.
+
+```text
+python scripts/stagepass_report.py <RUN_DIRECTORY>
+```
+
+이 도구는 종료된 Nexus 단독 실행의 지표, 고정된 검사 목록과 `evaluator/results.json` 또는 같은 형식의 `evaluator/nexus-grade.json`을 대조합니다. 입력 검증은 완료 당시 기록과 파일 시각에 의존합니다. 복사한 결과의 출처를 인증하거나 브라우저 검사를 다시 실행하지 않습니다.
+
+- 종료 코드 0은 공통·추가 검사 전체 통과, 1은 실패·미확인·평가 오류·외부 요청, 2는 파일 누락·미종료·모순된 근거를 뜻합니다.
+- `comparison_tokens`는 Codex 신규 입력과 출력, Claude 입력·캐시 쓰기·출력, Gemini 보고 합계를 더합니다. 추론 토큰과 캐시 읽기를 따로 더하지 않습니다. 필요한 수치가 빠지면 `null`을 표시합니다.
+
+### 성능 비교
+
+동일한 과제·권한·모델·검사 기준을 맞추고 최종 결과가 같은지 먼저 확인합니다. 구현과 추가 요청, Codex 검토, Neon 초안, 반영 시간을 구분합니다. 겹쳐 실행한 구간은 전체 경과 시간에 한 번만 계산합니다. `accounting_turn_id`가 같은 합류 요청의 사용량도 한 번만 집계합니다.
+
+- [읽기 전용 보고 도구](../scripts/stagepass_report.py)와 [오프라인 검증 사례](../tests/test_stagepass_report.py)에서 계산 규칙을 확인합니다. 요청문 바이트 수와 실제 토큰, 정적 추정과 실측을 구분합니다.
+- 파일 경로, 토큰 수, 응답 시간은 작업 환경에 따라 달라집니다. 공개 결과에는 작업 폴더나 세션 식별자를 포함하지 않습니다.
+- 현재 자료는 [스킬 작성 안내](https://learn.chatgpt.com/docs/build-skills)와 [Codex App Server](https://learn.chatgpt.com/docs/app-server)를 참고합니다. [초기 설계](../inputs/design-v2.md)와 [기존 성능 기록](PERFORMANCE_REVIEW.md)은 작성 당시의 버전과 조건을 보존합니다.
+
 ## 4. 확장 절차
+
+검토 결과를 첨부할 때는 실제로 확인한 항목만 적습니다. 예를 들어 검사를 두 번 통과했다면 `nexus-check scale 2 passed`를 로그에 한 줄로 기록할 수 있습니다. 뒤에 짧은 괄호 설명을 하나 붙이거나 다음 줄에 설명합니다. 예시·추정·누락은 실측 통과 건수로 쓰지 않습니다. 지원 항목은 `reopen`, `sync`, `focus`, `scale`, `history`입니다. `.log`, `.txt`, `.tap`, `.out` 파일에서 같은 항목의 성공과 실패가 섞이면 실패가 우선합니다. 결과는 예시나 코드 블록 밖에 한 줄씩 씁니다. 누락만으로 검사를 실패로 판정하지 않습니다.
+
+자체 검사에서 실제 판정한 항목만 `PASS [nexus:focus] return after success` 또는 `FAIL [nexus:focus] return after success`처럼 출력할 수도 있습니다. TAP에서는 `ok 1 - [nexus:sync] peer edit` 형식을 사용합니다. 개별 실패가 있으면 같은 항목의 성공보다 우선합니다. 건너뛴 검사와 설명용 예시는 근거가 되지 않습니다. 일반 실행 로그는 자료 선별에 쓰이지만, 합계만으로 위험별 검증을 대신하지 않습니다. `missing` 항목은 실제 단언과 대조한 뒤 부족한 조합만 다시 확인하세요.
+
+```js
+// 화면이 안정된 뒤 선택한 숫자 레이블을 검사합니다.
+await checked('scale', async () => {
+  const issues = await labels.evaluateAll(textIssues)
+  return issues.length === 0
+})
+```
+
+`checked`는 콜백이 명시적으로 `true`를 반환할 때만 성공 한 건을 기록합니다. 이 표시는 사용자가 첨부한 검증 기록입니다. Codex는 실제 명령, 종료 코드, 판정 근거를 직접 대조합니다.
 
 ### 기본 위임과 감사 모드의 구분
 
@@ -84,7 +151,7 @@ ZIP 대신 폴더도 됩니다. 인라인 링크와 이미지는 해당 문서 �
 - Claude는 설계·초기 UI/코드/테스트와 이후 새 기능을 같은 대화에서 구현합니다. 활성 작업 중 추가 요청은 `delegate code --session <HANDLE> --message-file <ADDITION_FILE>`로 같은 워커 입력 대기열에 바로 전달합니다. 도구 호출 뒤 같은 공급자 턴에서 읽거나 현재 응답이 먼저 끝나면 다음 턴에서 이어 처리하며, 각 명령은 해당 입력의 결과까지 기다립니다. 큐 접수·입력 ACK와 처리 완료를 구분하고 모든 접수 요청의 결과 확인 전 Codex 리뷰를 시작하지 않습니다. Codex 리뷰·테스트 중 새 동작 요청이 오면 검토를 중단하고 충돌하는 자체 편집·검사를 안전하게 멈춘 뒤 같은 Claude에 즉시 전달합니다. 이미 고친 코드와 사용자 변경을 보존하고 반환 뒤 변경·영향 범위를 검토합니다. Codex는 기존 합의 동작의 오류만 수정하며 새 기능을 구현하지 않습니다. 상태 질문은 작업을 중단하지 않습니다. 취소·전면 변경과 불확실 결과 정산을 유지하고 자동 재전송하지 않습니다.
 - Claude와 Codex는 각자의 기본 검증 방식과 해당 프로젝트 지침을 사용합니다. Claude든 Codex든 오류를 고친 담당자가 필요한 테스트도 함께 보완합니다. Nexus 전용 검증 절차·체크리스트·고정 개수·필수 사용 경로·예제 실행을 두지 않습니다. 안정된 코드에서 검사를 병행할 수 있으나 자원 충돌과 단일 작성자 조건을 지키며 변경 전 결과를 변경 후 결과로 쓰지 않습니다.
 - 대기·진행 확인은 명령 안에서 처리하고, 중간 진행은 stderr와 로그에, 미리보기 없는 간결한 최종 JSON과 `result_text_path`·`evidence_path`는 stdout에 반환합니다. `--include-response`만 최대 4,000자 미리보기와 길이·잘림 정보를 포함합니다. 작업마다 반복 `wait/status/result` 호출이나 호스트의 중간 반환이 전혀 없다는 전제를 두지 않습니다.
-- `record --context-only`는 요청마다 `--context-file` 또는 `--from-git-diff`로 새 근거를 받습니다. 일반적인 기록에는 `--from-git-diff --diff-summary`와 검증 로그, 대상 문서를 사용합니다. 첫 기록 이후 읽기 모드를 유지하고 [자료 선별 규칙](../skill/references/commands.md#evidence-options)을 확인합니다.
+- `record --context-only`는 요청마다 최신 검증 로그와 기존 대상 문서를 `--context-file`로 받습니다. 코드 근거가 빠졌다면 `--context-range src/app.js:20-35`처럼 확인한 행만 첨부합니다. 범위가 넓으면 `--from-git-diff --diff-summary`를 사용합니다. 첫 기록 이후 읽기 모드를 유지하고 [자료 선별 규칙](../skill/references/commands.md#evidence-options)을 확인합니다.
 - `nexus apply-record --turn <TURN>`으로 먼저 미리 봅니다. Codex가 확인한 제안에만 `--apply`를 붙입니다. 원본 해시·경로 정책·유일 매칭을 검사하며, 일부 문서만 저장된 경우 `details.applied_files`와 현재 파일을 대조합니다.
 - 최종 Neon 기록 중 새 코드 요청은 같은 Claude 세션으로 전달하며 기존 고정 근거를 보호합니다. Claude 추가 구현·자체 검증과 Codex 검토·수정 뒤 결과가 문서에 영향을 줄 때만 활성 기록 턴 종료 후 같은 Neon 세션·읽기 모드로 필요한 부분을 갱신합니다. Neon은 실제 명령·관찰 결과를 사용하며 확인하지 않은 사실은 미확인으로 남깁니다. Claude와 Codex가 실제 수행한 구현·수정·검증을 구분하고 문서는 Neon 작성으로 기록합니다. Codex가 문서와 최종 상태의 일치를 확인하며, 대상 문서의 기존 변경을 보존하고 오래된 제안을 최종본으로 적용하지 않습니다.
 - 기존 `tasks.py`의 감사 모드는 별도로 보존합니다. 두 모드의 명령 혼용 거부, 같은 폴더의 작성 충돌, 호출자 종료·불확실 결과의 자동 재전송 금지를 회귀 검증합니다.

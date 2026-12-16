@@ -349,6 +349,19 @@ def _claude_result(number, ids=None, **overrides):
 
 
 class TestClaudeActiveAdditions(unittest.TestCase):
+    def test_failure_and_visibility_guards_stay_in_the_stable_prefix(self):
+        from autodispatch import prompts
+
+        prefix = prompts.THIN_CLAUDE_SYSTEM
+        self.assertLess(len(prefix), 2234)
+        for rule in ("If prerequisites fail, skip dependent waits", "reuse valid results",
+                     "Block stale exports until reads recover", "visual viewport", "Preserve exit codes"):
+            self.assertIn(rule, prefix)
+        request = "  새 요청\r\nKeep all user text.\n"
+        followup = prompts.thin_claude_turn({"worktree": "."}, request, False, tools=["PowerShell", "Write"])
+        self.assertEqual(followup.partition("\n\n")[2], request)
+        self.assertNotIn("prerequisites", followup)
+
     def test_limit_requires_a_live_producer_and_effective_head_option(self):
         for suffix in ("Select-Object -Skip 10 -First 30", "Select-Object -First 30 > out.txt",
                        "Select-Object -First 30 # trim", "Select -f 30", "Select -Head:3",
@@ -391,6 +404,63 @@ class TestClaudeActiveAdditions(unittest.TestCase):
         emit_tool("node --test | Select-Object -First 10", "Read")
         _feed(w, _claude_result(3, ["input-3"]))
         self.assertNotIn("powershell_early_limit", second.outcome.result.meta)
+
+    def test_check_exit_advisory_pairs_shell_ids_and_forgets_prior_turns(self):
+        w, _ = _claude_worker()
+        first = w.send("first", "turn-1", msg_uuid="input-1")
+
+        def shell(uid, name, cmd, answer, *, reported=False, result_id=None):
+            _feed(w, {"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": uid, "name": name, "input": {"command": cmd}}]}})
+            _feed(w, {"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": result_id or uid, "content": answer, "is_error": reported}]}})
+
+        masked = 'node tests/checkout.js | tee out.log; echo "exit $?"; date'
+        shell("a", "Bash", masked, "exit 0")
+        shell("b", "Read", masked, "exit 1")
+        shell("c", "Bash", masked, "exit 1", reported=True)
+        shell("d", "Bash", "cat test.log", "exit 1")
+        shell("e", "Bash", masked, "exit 1", result_id="not-e")
+        shell("f", "Bash", masked, "expected exit 1")
+        shell("g", "PowerShell", "node tests/run.js; echo $LASTEXITCODE; Get-Date", "7")
+        _feed(w, _claude_result(1, ["input-1"]))
+        self.assertNotIn("masked_check_exit", first.outcome.result.meta)
+        second = w.send("next", "turn-2", msg_uuid="input-2")
+        shell("h", "Bash", masked, "private-output\n18/20\nexit 1\nother")
+        _feed(w, _claude_result(2, ["input-2"]))
+        self.assertTrue(second.outcome.result.meta["masked_check_exit"])
+        self.assertEqual(second.outcome.gate, "PASS")
+        self.assertNotIn("private-output", json.dumps(second.outcome.to_dict()))
+        third = w.send("next", "turn-3", msg_uuid="input-3")
+        shell("i", "PowerShell", 'node test.js; Write-Output "exit $LASTEXITCODE"; Get-Date',
+              [{"type": "text", "text": "exit -2\r\n"}])
+        _feed(w, _claude_result(3, ["input-3"]))
+        self.assertTrue(third.outcome.result.meta["masked_check_exit"])
+
+    def test_bash_pipeline_receipts_only_count_a_real_hidden_producer_failure(self):
+        w, _ = _claude_worker()
+
+        def attempt(i, expression, output, *, name="Bash", reported=False):
+            uid = f"check-{i}"
+            handle = w.send("check", f"turn-{i}", msg_uuid=f"input-{i}")
+            command = 'set -o pipefail && node check.js | tee file.log | tail -10; echo "exit=' + expression + '"'
+            _feed(w, {"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": uid, "name": name, "input": {"command": command}}]}})
+            _feed(w, {"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": uid, "content": output, "is_error": reported}]}})
+            _feed(w, _claude_result(i, [f"input-{i}"]))
+            self.assertEqual(handle.outcome.gate, "PASS")
+            return handle.outcome.result.meta.get("masked_check_exit", False)
+
+        token = "${PIPESTATUS[0]}"
+        self.assertFalse(attempt(1, token, "exit=0"))
+        self.assertFalse(attempt(2, token, "exit=1", reported=True))
+        self.assertFalse(attempt(3, token, "exit=1", name="PowerShell"))
+        self.assertFalse(attempt(4, "\\" + token, "exit=1"))
+        self.assertFalse(attempt(5, "${PIPESTATUS[1]}", "exit=7"))
+        self.assertFalse(attempt(6, token, "example: exit=1"))
+        self.assertTrue(attempt(7, token, "error\r\nexit=7\r\n"))
+        self.assertFalse(attempt(8, token, "exit=0"))
 
     def test_legacy_single_input_without_correlation_still_finishes(self):
         w, owned = _claude_worker()

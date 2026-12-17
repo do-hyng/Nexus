@@ -15,6 +15,7 @@ import stat
 from pathlib import Path
 
 from . import PROTOCOL
+from .delegation import turn_context
 from .policy import check_paths, normalize_rel, resolves_inside
 from .schemas import check as schema_check, extract_json_object
 from .tasks import Ctx, is_thin, workspace_writer_conflict
@@ -269,10 +270,16 @@ def apply_record(ctx: Ctx, turn_id: str, *, apply: bool = False) -> dict:
         raise AutoDispatchError("NO_PROPOSAL", "record turn has no saved response text", turn_id=turn_id)
     try:
         raw = Path(text_path).read_bytes()
+        proposal_sha256 = sha256_bytes(raw)
+        # Older turns only have the digest saved by the preview step.
+        received = turn_context(turn).get("provider_text_sha256")
+        if received is not None and received != proposal_sha256:
+            raise AutoDispatchError("PROPOSAL_MODIFIED",
+                                    "saved proposal changed since receipt. Preserve the provider response "
+                                    "and review corrections separately", turn_id=turn_id)
         proposal = extract_json_object(raw.decode("utf-8-sig"))
     except (OSError, UnicodeError) as exc:
         raise AutoDispatchError("INVALID_RECORD_PROPOSAL", "cannot read saved proposal as UTF-8") from exc
-    proposal_sha256 = sha256_bytes(raw)
     files = _validate_proposal_object(proposal)
 
     wt = task["worktree"]

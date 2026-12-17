@@ -17,7 +17,10 @@ from pathlib import Path
 
 from . import PROTOCOL, gitops, support
 from .config import Config
-from .policy import check_paths, dir_manifest, normcase_collisions, normalize_rel, protected_ignored
+from .delegation import THIN_ROUTES, is_thin, turn_context
+from .policy import check_paths, normcase_collisions, normalize_rel, protected_ignored
+from .workspace_delta import (CONTROLLER_SHARED_PREFIXES, check_turn_delta, record_shared_manifest,
+                              shared_changes, shared_manifest, writer_policy)
 from .schemas import check, decision_envelope
 from .store import ACTIVE_TURN, TERMINAL_TASK, Store
 from .util import (AutoDispatchError, atomic_write_json, atomic_write_text, canonical_json, iso, new_id, new_uuid,
@@ -60,7 +63,6 @@ KIND_STATES = {
     "code": {"QUEUED", "RUNNING"},
     "record": {"QUEUED", "RUNNING"},
 }
-THIN_ROUTES = {("claude", "code"), ("gemini", "record"), ("gemini-research", "research")}
 AUDITED_ROUTES = {(role, kind) for role, kinds in KINDS.items() for kind in kinds}
 SNAPSHOT_ALLOWED_STATES = {"RUNNING", "REVIEW_TEST", "MERGING"}
 DOCS_APPLY_STATES = SNAPSHOT_ALLOWED_STATES | {"QUEUED"}
@@ -75,10 +77,6 @@ def retired_route_error(role: str, kind: str) -> AutoDispatchError:
         f"`{role} {kind}` is retired: {RETIRED_ROUTES[(role, kind)]}. No automatic provider fallback is used.",
         role=role, kind=kind,
     )
-
-
-def is_thin(t: dict) -> bool:
-    return (t.get("mode") or "audited") == "thin"
 
 
 def require_audited(t: dict, op: str) -> None:
@@ -97,7 +95,8 @@ def workspace_key(path: str) -> str:
 
 def workspace_writer_conflict(store: Store, t: dict, *, exclude_turn_id: str | None = None,
                               statuses: tuple[str, ...] = ACTIVE_TURN, include_workers: bool = True,
-                              exclude_worker_id: str | None = None) -> dict | None:
+                              exclude_worker_id: str | None = None,
+                              reconcile_group: frozenset[str] = frozenset()) -> dict | None:
     """Writer exclusion for one physical workspace across every task (thin or audited) using it.
 
     Reports an active writer turn, a busy/stopping writer worker, or an unreconciled
@@ -126,6 +125,9 @@ def workspace_writer_conflict(store: Store, t: dict, *, exclude_turn_id: str | N
     for row in candidates:
         if matches(row):
             if row["status"] == "OUTCOME_UNKNOWN":
+                # Only a reconciliation may inspect siblings of this same stopped write.
+                if row["turn_id"] in reconcile_group:
+                    continue
                 del row["status"]
                 return dict(row, conflict="OUTCOME_UNKNOWN_PENDING")
             return dict(row, conflict="WRITER_IN_FLIGHT")
@@ -293,12 +295,6 @@ def queued_wait_reason(store: Store, turn_id: str) -> str | None:
         return None
     reason = detail.get("waiting_for") if isinstance(detail, dict) else None
     return reason if isinstance(reason, str) and reason else None
-
-
-def writer_policy(cfg: Config, role: str) -> dict:
-    if role == "gemini-fix":
-        return cfg.get("policy.gemini_fix") or cfg.get("policy.claude")
-    return cfg.get("policy.claude")
 
 
 def unreconciled_unknown(store: Store, task_id: str, role: str | None = None) -> dict | None:
@@ -1463,11 +1459,10 @@ def recover_view(ctx: Ctx, task_id: str) -> dict:
         out.append({"turn_id": u["turn_id"], "role": u["role"], "kind": u["kind"], "acked": bool(u["acked"]),
                     "reconciled_as": u["reconciled_as"], "error": u["error"], "last_events": events})
     if is_thin(t):
-        from . import thin
         for item, turn in zip(out, unknown):
             if turn["role"] in CODE_WRITER_ROLES:
                 try:
-                    delta = thin.check_turn_delta(ctx, t, thin.turn_context(turn).get("baseline"), turn["role"])
+                    delta = check_turn_delta(ctx, t, turn_context(turn).get("baseline"), turn["role"])
                     item["changed_files"] = delta["changed"]
                     item["violations"] = delta["violations"]
                 except AutoDispatchError as exc:
@@ -1479,6 +1474,33 @@ def recover_view(ctx: Ctx, task_id: str) -> dict:
             "guidance": "acked=true means the provider received the message. Inspect worktree_changes, then "
                         "`nexus reconcile --turn ID --as completed|failed|abandoned`. Nothing is replayed automatically; "
                         "a follow-up turn resumes the same session and should describe only what remains."}
+
+
+def _interrupted_group(store: Store, task: dict, turn: dict) -> tuple[dict, frozenset[str]]:
+    """Identify delivered inputs of one interrupted writer, not pending appends.
+
+    A stopped controller may leave no result file. Only the recorded delivery
+    link within the same native run can associate a child with the root baseline.
+    """
+    if (not is_thin(task) or turn["role"] != "claude" or turn["kind"] != "code"
+            or not turn["worker_id"] or turn["session_pk"] is None):
+        return turn, frozenset()
+    root_id = turn_context(turn).get("joined_to", turn["turn_id"])
+    rows = store.q(
+        "SELECT turn_id, context_json FROM turns WHERE task_id=? AND role='claude' AND kind='code' "
+        "AND worker_id=? AND session_pk=? AND result_path IS ? AND status='OUTCOME_UNKNOWN'",
+        (turn["task_id"], turn["worker_id"], turn["session_pk"], turn["result_path"]))
+    root = next((row for row in rows if row["turn_id"] == root_id), None)
+    if not root or "joined_to" in turn_context(root):
+        return turn, frozenset()
+    group = {root_id}
+    for row in rows:
+        ctx = turn_context(row)
+        if ctx.get("delivery") == "streaming_input" and ctx.get("joined_to") == root_id:
+            group.add(row["turn_id"])
+    if turn["turn_id"] not in group:
+        return turn, frozenset()
+    return root, frozenset(group)
 
 
 def reconcile(ctx: Ctx, turn_id: str, as_: str, note: str) -> dict:
@@ -1494,7 +1516,9 @@ def reconcile(ctx: Ctx, turn_id: str, as_: str, note: str) -> dict:
         t = ctx.store.task(turn["task_id"])
         attributed = False
         if turn["role"] in CODE_WRITER_ROLES:
-            conflict = workspace_writer_conflict(ctx.store, t, exclude_turn_id=turn_id)
+            owner, group = _interrupted_group(ctx.store, t, turn)
+            conflict = workspace_writer_conflict(ctx.store, t, exclude_turn_id=turn_id,
+                                                 reconcile_group=group)
             if conflict:
                 raise AutoDispatchError(conflict["conflict"],
                                         "cannot reconcile while another writer owns this workspace", conflict=conflict)
@@ -1511,8 +1535,7 @@ def reconcile(ctx: Ctx, turn_id: str, as_: str, note: str) -> dict:
                                         worker_id=wbusy["worker_id"], role=wbusy["role"], state=wbusy["state"])
             if as_ == "completed" and Path(t["worktree"]).exists():
                 if is_thin(t):  # judge only this turn's delta, never the user's pre-existing changes
-                    from . import thin
-                    chk = thin.check_turn_delta(ctx, t, thin.turn_context(turn).get("baseline"), turn["role"])
+                    chk = check_turn_delta(ctx, t, turn_context(owner).get("baseline"), turn["role"])
                 else:
                     chk = check_writer_outputs(ctx, t, turn["role"], expected_head=writer_expected_head(t, turn))
                 if not chk["ok"]:
@@ -1539,36 +1562,13 @@ def reconcile(ctx: Ctx, turn_id: str, as_: str, note: str) -> dict:
             )
         ctx.store.notice(t["task_id"], "turn_reconciled", turn_id, reconciled_as=as_, role=turn["role"],
                          attributed=attributed)
-    return {"ok": True, "turn_id": turn_id, "reconciled_as": as_, "attributed": attributed}
-
-
-def shared_manifest(t: dict) -> dict:
-    return dir_manifest(t["shared_dir"])
-
-
-def record_shared_manifest(ctx: Ctx, task_id: str) -> None:
-    t = ctx.store.task(task_id)
-    atomic_write_json(ctx.task_dir(task_id) / "shared.manifest.json", shared_manifest(t))
-
-
-CONTROLLER_SHARED_PREFIXES = ("attachments/", "reviews/", "support/", "organized.md")
-
-
-def shared_changes(ctx: Ctx, task_id: str) -> list[str]:
-    """Files in the read-only shared dir that a worker changed during its turn.
-
-    Pre-existing files must be byte-identical afterwards; new files are only
-    tolerated under the prefixes the controller itself writes concurrently.
-    """
-    from .util import read_json
-    t = ctx.store.task(task_id)
-    before = read_json(ctx.task_dir(task_id) / "shared.manifest.json", default=None)
-    if before is None:
-        return []
-    after = shared_manifest(t)
-    changed = [k for k in before if before[k] != after.get(k)]
-    created = [k for k in after if k not in before and not k.startswith(CONTROLLER_SHARED_PREFIXES)]
-    return sorted(changed + created)
+        result = {"ok": True, "turn_id": turn_id, "reconciled_as": as_, "attributed": attributed}
+        if (turn["gate"] == "FAIL_QUOTA" and t["status"] == "PAUSED" and is_thin(t)
+                and not unreconciled_unknown(ctx.store, t["task_id"])):
+            result.update(status="PAUSED", next=(
+                f"When capacity and authorization permit, use `nexus resume --task {t['task_id']}` "
+                "before new work. Never replay automatically."))
+    return result
 
 
 def file_digest(path: str) -> str | None:

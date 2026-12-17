@@ -16,7 +16,7 @@ from pathlib import Path
 
 from . import gitops, review
 from .adapters.agy import SECRET_AND_GIT_PATTERNS
-from .policy import glob_match, is_test_source, normalize_rel, resolves_inside
+from .policy import RUN_CAPTURE, glob_match, is_test_source, normalize_rel, resolves_inside
 from .util import AutoDispatchError, atomic_write_bytes, atomic_write_json, decode_text, new_id, sha256_bytes
 
 MAX_FILES = 16
@@ -248,7 +248,7 @@ def _matches_diff_pattern(pattern: str, rel: str) -> bool:
 _CODE_SUFFIXES = frozenset(
     ".c .cc .cjs .cpp .cs .cts .go .htm .html .java .js .jsx .kt .mjs .mts .php .py .rb .rs .svelte .swift .ts .tsx .vue".split()
 )
-
+_SNAPSHOT_SUFFIXES = _CODE_SUFFIXES | {".json"}
 
 # A missed log only costs tokens, while a memo mistaken for a log drops evidence.
 # Accept runner-shaped lines, not every sentence that mentions a result.
@@ -290,18 +290,21 @@ _NOT_OBSERVED = re.compile(
 )
 
 
-_RECEIPT = re.compile(r"\s[—–-]\s+exit\s+(-?\d{1,10}),\s*(?=\d+/)", re.I)
+_RECEIPT = re.compile(r"(?:\s[—–-]|:)\s+exit[=:]?\s*(-?\d{1,10}),\s*(?=(?:final\s*)?\d+/)", re.I)
+# Optional suffix is a log path, optionally preceded by a counted subset.
+# Don't interpret free-form claims, even when they end in a log filename.
+_FINAL_COUNT = re.compile(
+    r"final\s*([1-9]\d{0,8})/\1(?:\.\s+(?:[^\W\d]{0,32}\s*([1-9]\d{0,8})/\2"
+    r"(?:\s+(?:plus|\+)\s+([^\d.\r\n]{1,96}))?\.\s+)?[\w./\\-]+\.(?:log|out|tap|txt))?\.?", re.I,
+)
 _OUTCOME = re.compile(
-    r"(\d{1,9})/([1-9]\d{0,8})\s+(PASS|FAIL)"
-    r"(?:,\s*(?:no|0)\s+[a-z][a-z -]{0,95})?\.?(?:\s+log:\s+\S+\.(?:log|out|tap|txt)\.?)?$", re.I,
+    r"(\d{1,9})/([1-9]\d{0,8})\s+(?:(?:tests?|cases?|scenarios?)\s+)?(PASS|FAIL)(?:ED)?"
+    r"(?:,\s*(?:no|0)\s+[a-z][a-z -]{0,95})?\.?(?:\s+(?:raw\s+)?log:?\s+\S+\.(?:log|out|tap|txt)\.?)?$", re.I,
 )
 
 
 def _command_receipt(line: str, marker: re.Match) -> bool:
     """Recognize a completed runner command and count, never an arbitrary shell prompt."""
-    match = _OUTCOME.fullmatch(line.rstrip(), marker.end())
-    if not match:
-        return False
     cmd = re.sub(r"^(?:\d+[.)]|[-*])\s+", "", line[:marker.start()].strip()).removeprefix("$ ")
     if cmd.casefold().startswith("$env:"):
         cmd = cmd.partition(";")[2].lstrip()
@@ -311,6 +314,16 @@ def _command_receipt(line: str, marker: re.Match) -> bool:
         args = cmd.split(None, 1)[1]
         if not re.match(r"(?:--test|-m\s+\w+|[\w./\\-]+\.(?:[cm]?[jt]s|py))(?:\s|$)", args, re.I):
             return False
+    # Compact totals may carry a log reference. Reject mixed counts and
+    # ambiguous notes. A receipt scopes file selection only, never coverage.
+    text = line.rstrip()
+    final = _FINAL_COUNT.fullmatch(text, marker.end())
+    if final:
+        return (int(marker[1]) == 0 and int(final[2] or 0) <= int(final[1])
+                and not review.ambiguous_pass(final[3] or ""))
+    match = _OUTCOME.fullmatch(text, marker.end())
+    if not match:
+        return False
     exit_code, count, total = int(marker[1]), int(match[1]), int(match[2])
     return (exit_code == 0 and count == total) if match[3].upper() == "PASS" else (exit_code != 0 and count <= total)
 
@@ -738,14 +751,14 @@ _BINARY_SUFFIXES = frozenset(
     ".png .jpg .jpeg .gif .webp .avif .ico .bmp .woff .woff2 .ttf .otf .mp3 .mp4 .webm .wav "
     ".zip .gz .7z .rar .pdf .pyc .class .dll .exe .wasm".split()
 )
-_RUN_CAPTURE = re.compile(r"\.nexus-captures-[0-9a-fA-F]{32}")
+_CAPTURE_DIR = re.compile(r"\.nexus-captures-[a-zA-Z0-9_-]+")
 _CHECK_OUTPUTS = frozenset({"results.json", "evidence.log", "1.log", "2.log", "3.log", "4.log"})
 
 
 def _summary_artifact(rel: str, scratch: set[str], *, summary: bool, compact: bool) -> bool:
     parts = rel.split("/")
     if len(parts) > 1 and (parts[0] in scratch or
-                           (summary and _RUN_CAPTURE.fullmatch(parts[0]))):
+                           (summary and RUN_CAPTURE.fullmatch(parts[0]))):
         return True
     if not compact:
         return False
@@ -753,7 +766,7 @@ def _summary_artifact(rel: str, scratch: set[str], *, summary: bool, compact: bo
         return True
     # Previous checks.py batches may contain private arguments or console output.
     # Only their fixed untracked output names are reserved, never other user files.
-    if len(parts) == 2 and parts[1] in _CHECK_OUTPUTS and re.fullmatch(r"\.nexus-captures-[a-zA-Z0-9_-]+", parts[0]):
+    if len(parts) == 2 and parts[1] in _CHECK_OUTPUTS and _CAPTURE_DIR.fullmatch(parts[0]):
         return True
     file = parts[-1].lower()
     return (file.endswith((".tsbuildinfo", ".js.map", ".css.map")) or
@@ -767,7 +780,7 @@ def _capture_roots(root: Path, sources: Iterable[dict]) -> set[str]:
         source = Path(row["source_path"])
         if not row.get("kind") and source.suffix.lower() in _LOG_EXTENSIONS and source.is_relative_to(root):
             parts = source.relative_to(root).parts
-            if len(parts) > 1 and re.fullmatch(r"\.nexus-captures-[a-zA-Z0-9_-]+", parts[0]):
+            if len(parts) > 1 and _CAPTURE_DIR.fullmatch(parts[0]):
                 result.add(parts[0])
     return result
 
@@ -828,10 +841,15 @@ def build_git_diff_source(
     # Index retained files even when manual selection or insufficient evidence
     # forbids omission. Keep unscoped research and stat-only views unchanged.
     record_view = bool(record_request) and not diff_stat_only
-    automatic = diff_summary or not (include_patterns or exclude_patterns or diff_stat_only)
-    # Verify the evidence once. An explicit body selection keeps its original semantics.
-    summary = record_view and diff_summary
+    # Excluding only Nexus scratch does not ask for test or style bodies.
+    # Keep manual selection for a bare all-files override or any product filter.
+    excluded_roots = {p.partition("/")[0] for p in exclude_patterns}
+    scratch_only = (bool(excluded_roots) and include_patterns in ([], ["**"])
+                    and all(p == ".nexus-captures-*" or _CAPTURE_DIR.fullmatch(p) for p in excluded_roots))
+    automatic = diff_summary or scratch_only or not (include_patterns or exclude_patterns or diff_stat_only)
+    # Verify the evidence once. Without it no product body is dropped.
     logs = list(_verification_logs(attachments or [])) if record_view and automatic else []
+    summary = record_view and (diff_summary or (scratch_only and bool(logs)))
     message = (record_request or "").casefold().replace("\\", "/")
     positive = _material_scopes(message)[0] if logs or summary else ""
     full_request = bool(_FULL_DIFF.search(positive))
@@ -1026,11 +1044,13 @@ def build_git_diff_source(
             if loaded is None:
                 continue
             digest, text = loaded
-            # A new source supplied separately is already readable in full.
+            # New sources and JSON results attached separately are already readable
+            # in full. A JSON attachment alone is not a verified run.
             # Compare after filtering so an omitted body is never opened here.
             if (compact and not include_patterns and len(text) > 256
                     and attached.get(os.path.normcase(str(root / norm))) == digest
-                    and Path(norm).suffix.lower() in _CODE_SUFFIXES and Path(norm).name.casefold() not in positive):
+                    and Path(norm).suffix.lower() in _SNAPSHOT_SUFFIXES
+                    and Path(norm).name.casefold() not in positive):
                 attachment_refs[norm] = digest
                 continue
             block = f"### New File: {norm} (sha256: {digest})\n{text.rstrip()}"
@@ -1118,6 +1138,27 @@ def _read_ranges(data: bytes) -> list[str]:
     return spans if len(spans) > 1 else []
 
 
+def _record_sections(source: dict) -> dict:
+    """Index a plain multi-file patch for navigation only. Never replace selected evidence."""
+    if source.get("kind"):
+        return source.get("sections", {}) if source["kind"] == "git_diff" else {}
+    if Path(source["source_path"]).suffix.lower() not in {".diff", ".patch"}:
+        return {}
+    data = source["data"]
+    if not data.startswith(b"diff --git a/") or not 2 <= data.count(b"\ndiff --git ") + 1 <= 32:
+        return {}
+    patch = data.decode("utf-8").replace("\r\n", "\n").removesuffix("\n")
+    names = []
+    for line in patch.split("\n"):
+        if line.startswith("diff --git "):
+            path = line.removeprefix("diff --git a/").partition(" b/")[0]
+            if not re.fullmatch(r"[\w./-]{1,150}", path) or _is_protected_rel(path):
+                return {}
+            names.append(path)
+    sections = _patch_sections(patch, names, 1)
+    return sections if len(json.dumps(sections, ensure_ascii=False).encode()) <= 768 else {}
+
+
 def _section_breaks(data: bytes, sections: dict) -> list[int]:
     """Send only continuation starts inside a large file, never a second full read plan."""
     starts = []
@@ -1146,9 +1187,9 @@ def _index_captures(entries: list[dict], sources: list[dict]) -> None:
             continue
         # A private run folder need not appear in the worker index. This is
         # independent of proof and never changes the saved source path.
-        if any(_RUN_CAPTURE.fullmatch(part) for part in path.parts[:-1]):
+        if any(RUN_CAPTURE.fullmatch(part) for part in path.parts[:-1]):
             entries[i]["label"] = path.name
-        if re.fullmatch(r"\.nexus-captures-[a-zA-Z0-9_-]+", path.parent.name):
+        if _CAPTURE_DIR.fullmatch(path.parent.name):
             text = source["data"].decode("utf-8")
             if _has_observed_result(text):
                 entries[i]["label"] = path.name
@@ -1214,9 +1255,9 @@ def stage_sources(ctx, task: dict, sources: list[dict], *, record: bool = False)
             entry["kind"] = source["kind"]
         if ranges := _read_ranges(data):
             entry["ranges"] = ranges
-            if record and source.get("kind") == "git_diff" and source.get("sections"):
-                entry["sections"] = source["sections"]
-                if ranges and (cuts := _section_breaks(data, source["sections"])):
+            if record and (sections := _record_sections(source)):
+                entry["sections"] = sections
+                if cuts := _section_breaks(data, sections):
                     entry["split_before"] = cuts
         entries.append(entry)
     if record:
@@ -1232,7 +1273,7 @@ def stage_sources(ctx, task: dict, sources: list[dict], *, record: bool = False)
     if any("mentions" in e for e in entries):
         hint += " Start with summaries. mentions lists related logs (1-based). Check failures, conflicts and missing details."
     if any("sections" in e for e in entries):
-        hint += " Logs first. Read short spans in sections [first,last] only for gaps."
+        hint += " Logs first. Read short spans in sections [first,last] only for gaps. Skip unrelated test/style bodies."
         if any("split_before" in e for e in entries):
             hint += " split_before marks continuation lines."
     elif any("ranges" in e for e in entries):

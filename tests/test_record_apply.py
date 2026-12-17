@@ -713,3 +713,67 @@ def test_new_record_publishes_only_after_sync_and_never_clobbers(tmp_path, monke
         util.atomic_create_new_text(target, "Proposal")
     assert target.read_bytes() == b"User save"
     assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_provider_record_is_pinned_before_its_first_preview(h):
+    h.start_controller()
+    code, result = _delegate_with_diff(
+        h, "record", "CMD:DOCS|docs/WORKLOG.md|Original\n",
+        context_only=True, from_git_diff=True, structured=True,
+    )
+    assert code == 0 and result["ok"]
+    turn = result["turn_id"]
+    path = Path(result["result_text_path"])
+    original = path.read_bytes()
+    target = h.repo / "docs" / "NEW.md"
+    path.write_text(json.dumps({"protocol": "nexus/1", "kind": "record_proposal", "files": [
+        {"path": "docs/NEW.md", "base_sha256": "absent", "content": "Changed\n"}
+    ]}), encoding="utf-8")
+    for args in ((), ("--apply",)):
+        code, result = h.run_cli("apply-record", "--turn", turn, *args)
+        assert code and result["error"] == "PROPOSAL_MODIFIED"
+        assert not target.exists()
+    path.write_bytes(original)
+    row = h.store.q1("SELECT context_json FROM turns WHERE turn_id=?", (turn,))
+    flags = json.loads(row["context_json"])
+    assert flags["provider_text_sha256"] == sha256_bytes(original)
+    assert flags["record_context_only"] is True
+    assert len([row for row in h.launches() if row["provider"] == "agy"]) == 1
+
+
+def test_exact_new_json_attachment_is_one_snapshot_even_when_the_result_is_long(h):
+    from autodispatch.record_context import build_git_diff_source, load_sources
+    log = h.repo / "verify.log"
+    log.write_text("pytest -q\n17 passed in 0.41s\n", encoding="utf-8")
+    path = h.repo / "observations.json"
+    path.write_text(json.dumps({"samples": ["opaque-marker"] * 78}), encoding="utf-8")
+    attachments = load_sources([str(path), str(log)])
+
+    def render(**overrides):
+        return build_git_diff_source(h.repo, attachments=attachments,
+                                     record_request="Describe changes.", **overrides)["data"].decode()
+
+    body = render(diff_summary=True)
+    assert "opaque-marker" not in body
+    assert "observations.json" in body and sha256_bytes(path.read_bytes()) in body
+    assert b"opaque-marker" in attachments[0]["data"]
+    assert "opaque-marker" in render(diff_paths=["observations.json"])
+    path.write_text(json.dumps({"samples": ["newer-marker"] * 64}), encoding="utf-8")
+    assert "newer-marker" in render(diff_summary=True)
+
+
+def test_attached_document_survives_base_omission_but_rejects_a_wrong_hash(h):
+    target = h.repo / "README.md"
+    original = target.read_bytes()
+    entry = {"path": "README.md", "content": "Changed\n"}
+    body = {"protocol": "nexus/1", "kind": "record_proposal", "files": [entry]}
+
+    def preview():
+        _, turn = _seed_record_turn(h, json.dumps(body), context_files=[str(target)])
+        return h.run_cli("apply-record", "--turn", turn)
+
+    assert preview()[0] == 0
+    entry["base_sha256"] = "a" * 64
+    code, response = preview()
+    assert code and response["error"] == "TARGET_MODIFIED"
+    assert target.read_bytes() == original

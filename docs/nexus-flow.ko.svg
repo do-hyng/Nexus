@@ -80,7 +80,7 @@
   <path id="self-test" class="route" d="M551 640 V704"/>
   <g id="checks">
     <rect class="claude" x="386" y="706" width="330" height="82" rx="0" stroke-width="1.6"/>
-    <text class="main" x="551" y="739">Claude · 자체 검증과 수정</text>
+    <text class="main" x="551" y="739">Claude · 첫 실행과 회귀 검사</text>
     <text class="hint" x="551" y="767">수정 파일과 테스트 결과 정리</text>
   </g>
   <path id="findings" class="optional" d="M185 344 V704"/>
@@ -96,7 +96,7 @@
   <g id="result">
     <rect class="nexus" x="386" y="850" width="330" height="82" rx="0" stroke-width="1.6"/>
     <text class="main" x="551" y="883">결과와 검토 항목 확인</text>
-    <text class="code" x="551" y="911">thin.py · review.py</text>
+    <text class="code" x="551" y="911">review.py · review_web.py</text>
   </g>
   <path id="uncertain" class="optional" d="M716 891 H750"/>
   <g id="stopped">
@@ -115,7 +115,7 @@
   <g id="verify">
     <rect class="codex" x="386" y="996" width="330" height="82" rx="0" stroke-width="1.6"/>
     <text class="main" x="551" y="1029">Codex · 독립 검증</text>
-    <text class="hint" x="551" y="1057">저장·재확인·초점·화면 배치</text>
+    <text class="hint" x="551" y="1057">동시 저장·재확인·초점·배치</text>
   </g>
   <path id="fault" class="route" d="M386 1037 H352"/>
   <g id="repair">

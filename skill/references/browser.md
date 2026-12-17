@@ -1,10 +1,11 @@
 # Browser review on demand
 
-For `review_hint` use native checks or [probes.cjs](../scripts/probes.cjs) (`ranges.py --topic probes`). Check `review_gaps`. Log `PASS [nexus:focus] return` only on pass or use `checked`.
+Use native tests or [probes.cjs](../scripts/probes.cjs) (`ranges.py --topic probes`) for review_hint/review_gaps. Label passes (PASS [nexus:focus] return) or use checked.
 
-- At breakpoints ±1 test clicks, 200% text, long values, digit splits, clipping and overlap inside components. Check overlays on open/done (checkBreakpoints 'auto', {fit:true,after}, textIssues).
-- Test rapid re-entry, cancel then switch back unchanged, delayed events, keyboard focus before scrolling after Tab, arrows and dialog return across redraw on OK/cancel (checkKeys, checkReturn, checkFocus).
-- Race peer edits/deletion both ways from a known baseline. Include reset, edit then revert mid-confirm (checkStale), go back mid-save (queueWrites(tab,lock,[dispatch],leave)). Recheck revisions under lock. Expect effects or explicit conflict. Check settled feedback before reload, identity and count after reload (checkUpdates, checkWrites).
-- Test rejection vs readback failure (checkCommit), transient and sustained faults (failReadAfterWrite, blockReads), lost acknowledgements alone or after edits before retry or rollback (checkRetry). Try missing key, same ID + changed payload.
-- Isolate corrupt records, duplicate IDs and invalid derived values beside intact peers (checkRecords, checkIsolation, exact retained data). Validate links, time bounds and distinct revisions (checkHistory, keyOf for operation IDs).
-- List `--preview` assets. Isolate clients/outputs. withPreview serves memory. withTestPage traps page errors ({actionTimeout:3000} locally).
+- Race actual commits first, known baseline. With and without Web Locks: `checkWrites(read,[saveA,saveB],expected,reload)` or `checkRace([buttonA,buttonB],{read,target,settle,reload})` on two pages. Check Enter timing and both replies in settle (true). Require both effects or explicit conflict, immediate and settled feedback before reload, identity and count after reload. Lock reread-commit or stop.
+- Open → peer edit → confirm old target. Require rejection or reconfirmation (checkStale). Preserve peer edits/deletion (checkUpdates), drafts, same-ID reset, edit then revert. Back mid-save with queueWrites(tab,lock,[dispatch],leave). To test pending reload warnings on disposable loopback tabs use leave={reload:writer}. Test input mid-save and after commit.
+- Rejection vs readback retry limit±1 (checkCommit), transient and sustained faults (failReadAfterWrite, blockReads), lost acknowledgements alone/with peers before retry or rollback. Check notices (checkRetry view(now,phase,committed)). Test missing key, idempotent retry. Reject same ID/new payload.
+- Isolate corrupt records, duplicate IDs and invalid derived values from peers (checkRecords, checkIsolation, retained). Verify past states/links, time bounds, distinct revisions and unique operation IDs (checkHistory, keyOf).
+- Test narrow 200% text and 3+ digits together. Measure digit splits, clipping and overlap inside components/overlays. Distinguish fit from viewport overflow (pageOverflow). Try center/edge clicks at breakpoints ±1 (checkBreakpoints 'auto',{fit:true,after,extraWidths}, textIssues).
+- Try crops, rapid re-entry in the same task, switch back, delayed events, keyboard focus before scrolling, Tab, arrows and dialog return on redraw (checkKeys, checkReturn, checkFocus). Verify draft/focus before Enter, exact labels.
+- No standalone servers. checks.py --get PORT checks index.html. List --preview assets. Isolate clients/outputs. withPreview serves memory. withTestPage traps page errors ({actionTimeout:3000}).

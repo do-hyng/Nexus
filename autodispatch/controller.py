@@ -19,7 +19,8 @@ import time
 import traceback
 from pathlib import Path
 
-from . import gitops, preflight, prompts, support, tasks, thin
+from . import gitops, preflight, prompts, review, support, tasks, thin
+from .delegation import QUOTA_PAUSE_REASON, turn_context
 from .adapters import agy as agy_adapter
 from .adapters import claude as claude_adapter
 from .adapters.base import LaunchSpec
@@ -216,7 +217,7 @@ class Controller:
 
     @staticmethod
     def _thin_waiter_problem(turn: dict) -> str | None:
-        if thin.waiter_alive(thin.turn_context(turn)) is True:
+        if thin.waiter_alive(turn_context(turn)) is True:
             return None
         return "the waiting `nexus delegate` process is gone; the turn is not delivered (resubmit explicitly)"
 
@@ -231,7 +232,7 @@ class Controller:
                 continue
             rows = self.store.q("SELECT u.context_json, t.mode FROM turns u JOIN tasks t ON t.task_id=u.task_id "
                                 "WHERE u.worker_id=? AND u.status='SENT'", (w.worker_id,))
-            if any(row["mode"] == "thin" and thin.waiter_alive(thin.turn_context(row)) is False for row in rows):
+            if any(row["mode"] == "thin" and thin.waiter_alive(turn_context(row)) is False for row in rows):
                 self.log(f"thin waiter gone; aborting turn {h.turn_id} on worker {w.worker_id}")
                 w.abort_current("FAIL_OWNER", "the waiting `nexus delegate` process exited mid-turn; partial "
                                 "changes are kept and the outcome is unknown (reconcile explicitly)")
@@ -597,9 +598,9 @@ class Controller:
             return self._reject(turn, "OUTCOME_UNKNOWN_PENDING",
                                 f"unresolved {unk['role']} OUTCOME_UNKNOWN turn {unk['turn_id']}; reconcile first")
         w = self._worker(task["task_id"], role)
-        if is_thin and kind == "code" and thin.turn_context(turn).get("append_to"):
+        if is_thin and kind == "code" and turn_context(turn).get("append_to"):
             parent = self.store.q1("SELECT * FROM turns WHERE turn_id=?",
-                                  (thin.turn_context(turn)["append_to"],))
+                                  (turn_context(turn)["append_to"],))
             if not parent or parent["status"] not in ("QUEUED", "SENT", "COMPLETED"):
                 return self._reject(turn, "PARENT_NOT_COMPLETED",
                                     "the preceding request did not complete; preserve partial work and resolve it explicitly")
@@ -655,7 +656,7 @@ class Controller:
         pf_row = preflight.latest(self.store, provider, pf_profile, self.cfg.get("preflight.max_age_hours", 24))
         pf_run_id = pf_row["run_id"] if pf_row else None
         pf_evidence = preflight.qualification_evidence(pf_row)
-        structured = is_thin and role == "gemini" and thin.turn_context(turn).get("record_structured") is True
+        structured = is_thin and role == "gemini" and turn_context(turn).get("record_structured") is True
         try:
             cwd, sha = self._turn_cwd(task, turn)
             plan = self._worker_plan(task, role, cwd, structured=structured)
@@ -690,16 +691,16 @@ class Controller:
             elif role == "gemini-research":
                 text = prompts.thin_research_turn(
                     task, message, first,
-                    context_only=thin.turn_context(turn).get("record_context_only") is True,
+                    context_only=turn_context(turn).get("record_context_only") is True,
                     cwd=cwd,
                 )
             else:
                 text = prompts.thin_gemini_turn(
                     task, message, first,
-                    context_only=thin.turn_context(turn).get("record_context_only") is True,
+                    context_only=turn_context(turn).get("record_context_only") is True,
                     cwd=cwd,
                     structured=structured,
-                    refresh_format=not first and (thin.turn_context(sess).get("record_structured") is True) != structured,
+                    refresh_format=not first and (turn_context(sess).get("record_structured") is True) != structured,
                 )
         elif role == "claude":
             text = prompts.claude_turn(kind, task, message, first, task["rounds_used"], attachments,
@@ -770,7 +771,7 @@ class Controller:
                 return self._reject_in_tx(turn, "FAIL_START", f"worker {w.worker_id} exited before turn delivery")
             if w.stopping or w.busy():
                 return "DEFER", None, None
-            context = thin.turn_context(turn) if is_thin else None
+            context = turn_context(turn) if is_thin else None
             if is_thin and context.get("append_to"):
                 context["delivery"] = "next_turn"
             if role in tasks.CODE_WRITER_ROLES:
@@ -880,7 +881,7 @@ class Controller:
             if conflict and (conflict["conflict"] == "OUTCOME_UNKNOWN_PENDING"
                              or conflict["task_id"] != task["task_id"] or conflict["role"] != "claude"):
                 return self._reject_in_tx(turn, conflict["conflict"], "workspace ownership changed before delivery")
-            context = thin.turn_context(fresh)
+            context = turn_context(fresh)
             context.update(joined_to=root["turn_id"], delivery="streaming_input")
             self.store.update("turns", {"turn_id": turn["turn_id"]}, {
                 "status": "SENT", "sent_at": now(), "worker_id": w.worker_id,
@@ -909,7 +910,7 @@ class Controller:
         role, kind = turn["role"], turn["kind"]
         if tasks.is_thin(task):  # the user's own project workspace (read-only for Gemini)
             if (role == "gemini" and kind == "record") or (role == "gemini-research" and kind == "research"):
-                context_only = thin.turn_context(turn).get("record_context_only") is True
+                context_only = turn_context(turn).get("record_context_only") is True
                 thin.validate_record_mode(self.ctx, task, context_only, role=role, exclude_turn_id=turn["turn_id"])
                 if context_only:
                     from .record_context import reader_directory
@@ -1246,15 +1247,20 @@ class Controller:
         atomic_write_json(result_path, result)
         acked = 1 if (outcome.acked or turn["acked"]) else 0
         with self.fenced():
-            self.store.update("turns", {"turn_id": turn["turn_id"]}, {
-                "status": outcome.status, "gate": outcome.gate, "finished_at": now(), "acked": acked,
-                "result_path": str(result_path), "error": outcome.error})
+            fields = {"status": outcome.status, "gate": outcome.gate, "finished_at": now(), "acked": acked,
+                      "result_path": str(result_path), "error": outcome.error}
+            if text is not None and turn["kind"] == "record" and tasks.is_thin(task):
+                # Pin the received bytes, even if the first preview is rejected.
+                context = turn_context(turn)
+                context["provider_text_sha256"] = sha256_text(text)
+                fields["context_json"] = canonical_json(context)
+            self.store.update("turns", {"turn_id": turn["turn_id"]}, fields)
             # Joined input rows share one result/evidence record. Account native
             # result usage once on the root, never once per accepted message.
             messages = set(getattr(handle, "message_uuids", [handle.msg_uuid]))
             for child in self.store.q("SELECT * FROM turns WHERE worker_id=? AND status='SENT' AND turn_id!=?",
                                       (w.worker_id, turn["turn_id"])):
-                context = thin.turn_context(child)
+                context = turn_context(child)
                 if child["msg_uuid"] in messages and context.get("joined_to") == turn["turn_id"]:
                     child_acked = child["msg_uuid"] in getattr(handle, "acknowledged_uuids", set())
                     started = handle.command_started_at.get(child["msg_uuid"])
@@ -1293,17 +1299,17 @@ class Controller:
                         )
                         self.store.set_task_status(
                             task["task_id"], "PAUSED",
-                            reason="provider quota/rate limit reached", remember_prev=True,
+                            reason=QUOTA_PAUSE_REASON, remember_prev=True,
                         )
                     elif cur == "PAUSED":
                         self._patch_paused_running_to_fix_pending(task["task_id"])
                     elif cur not in ("MANUAL", "CANCELED", "DONE", "FAILED"):
                         self.store.set_task_status(
                             task["task_id"], "PAUSED",
-                            reason="provider quota/rate limit reached", remember_prev=True,
+                            reason=QUOTA_PAUSE_REASON, remember_prev=True,
                         )
                 elif cur not in ("PAUSED", "MANUAL", "CANCELED", "DONE", "FAILED"):
-                    self.store.set_task_status(task["task_id"], "PAUSED", reason="provider quota/rate limit reached",
+                    self.store.set_task_status(task["task_id"], "PAUSED", reason=QUOTA_PAUSE_REASON,
                                                remember_prev=True)
             elif outcome.gate in ("FAIL_INIT", "FAIL_MODEL") and cur not in (
                     "BLOCKED", "PAUSED", "MANUAL", "CANCELED", "DONE", "FAILED"):
@@ -1316,7 +1322,7 @@ class Controller:
                     task["task_id"], "REVIEW_TEST",
                     reason=f"{turn['role']} fix completed with no file changes; re-review/verify or decide fix",
                 )
-            targets = thin.review.scope(extra) if turn["kind"] == "code" and tasks.is_thin(task) else []
+            targets = review.scope(extra) if turn["kind"] == "code" and tasks.is_thin(task) else []
             self.store.notice(task["task_id"], "turn_finished", turn["turn_id"], status=outcome.status,
                               **({"review_targets": targets} if targets else {}),
                               gate=outcome.gate, error=clip(outcome.error, 300), role=turn["role"],
@@ -1407,7 +1413,7 @@ class Controller:
         """Attribute only this turn's delta against its pre-turn baseline; report, never repair."""
         if not Path(task["worktree"]).is_dir():
             return {"writer_role": turn["role"], "post_process_error": "project workspace is missing"}
-        chk = thin.check_turn_delta(self.ctx, task, thin.turn_context(turn).get("baseline"), turn["role"],
+        chk = thin.check_turn_delta(self.ctx, task, turn_context(turn).get("baseline"), turn["role"],
                                     review=True)
         if not chk["ok"]:
             with self.fenced():
@@ -1424,7 +1430,7 @@ class Controller:
         return {"writer_role": turn["role"], "attributed": False, "delta_checked": True,
                 **{k: True for k in ("dialog_reentry", "client_sync", "text_layout", "stored_records")
                    if chk["ok"] and chk.get(k) is True},
-                **({"review_ranges": chk["review_ranges"]} if chk["ok"] and chk.get("review_ranges") else {}),
+                **{k: chk[k] for k in ("review_ranges", "capture_refs") if chk["ok"] and chk.get(k)},
                 "changed_files": len(chk["changed"]),
                 "changed": chk["changed"][:200], "policy_violations": len(chk["violations"]),
                 "violations": chk["violations"][:20], "shared_dir_changes": chk["shared_dir_changes"][:20],

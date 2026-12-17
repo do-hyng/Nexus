@@ -125,7 +125,8 @@ def test_default_path_is_self_contained_and_reuses_only_current_evidence():
     start = entry.split("<NEXUS> delegate code --project", 1)[0]
     assert "no help or manuals" in start and "missing" in start
     assert "full command" in start and "`& \"<NEXUS>\"` first" not in start
-    assert "[remaining]" in entry and "unchanged inputs" in entry
+    assert "[remaining] lists args" in entry and "unchanged inputs" in entry
+    assert "--remaining" not in entry and "skill status" in prompts.THIN_CLAUDE_SYSTEM
     assert "checks.py --preview" in entry and "{url}" in entry
     assert len(entry.encode()) <= 3566
     assert len(prompts.THIN_CLAUDE_SYSTEM.encode()) <= 2213
@@ -134,8 +135,10 @@ def test_default_path_is_self_contained_and_reuses_only_current_evidence():
     assert "shorter" in proposal and "Preserve other text" in proposal
     browser = (SKILL / "references/browser.md").read_text(encoding="utf-8")
     assert "checkHistory" in browser and "checkStale" in browser
+    # The implementation invariant and the independent stress cases are separate.
+    assert "same ID" in prompts.THIN_CLAUDE_SYSTEM and "invalid history" in prompts.THIN_CLAUDE_SYSTEM
     for cue in ("reset", "edit then revert", "missing key", "same ID", "time bounds"):
-        assert cue in browser and cue in prompts.THIN_CLAUDE_SYSTEM
+        assert cue in browser
 
 
 def test_review_uses_gaps_and_keeps_independent_work_out_of_the_frozen_record():
@@ -149,7 +152,7 @@ def test_review_uses_gaps_and_keeps_independent_work_out_of_the_frozen_record():
     assert "short local" in prompts.THIN_CLAUDE_SYSTEM.lower() and "actionTimeout" in browser
     for key, cue in (("history", "readback"), ("sync", "mid-save"), ("reopen", "switch back"),
                      ("scale", "overlay")):
-        assert cue in review.hint([key]) and cue in browser and cue in prompts.THIN_CLAUDE_SYSTEM
+        assert cue in review.hint([key]) and cue in browser
         assert cue not in review.hint([k for k in review._CUES if k != key])
     assert "queueWrites(tab,lock,[dispatch],leave)" in browser
     # 'auto' selects breakpoint widths, fit is a separate measurement option.
@@ -187,7 +190,10 @@ def test_hot_topics_retain_quality_and_recovery_rules_without_advanced_help():
                  "breakpoints", "redraw", "peer edit",
                  "settled feedback before reload", "explicit conflict", "lost acknowledgements alone",
                  "edits/deletion", "before retry or rollback", "identity and count after reload"):
-        assert term in browser and term in prompts.THIN_CLAUDE_SYSTEM
+        assert term in browser
+    for term in ("keyboard focus", "visible controls", "atomic competing writes", "readback",
+                 "identity and count after reload", "confirmed targets before commit"):
+        assert term in prompts.THIN_CLAUDE_SYSTEM
     for term in ("Write/Edit per file, separate from short shell checks", "No multi-file heredocs",
                  "inspect partial writes", "patch in place", "Reuse scripts", "Keep full logs",
                  "Preserve exit codes", "Respect denials", "without weakening tests"):
@@ -643,6 +649,23 @@ def test_range_failure_routes_to_one_batch_outline_and_keeps_explicit_bounds(tmp
         ranges.render([str(SKILL / "scripts/delivery.py") + ":135-"])
 
 
+def test_cached_short_request_fails_before_returning_a_partial_page(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    folder = ".nexus-captures-delta"
+    Path(folder).mkdir()
+    Path("large.py").write_bytes(b"unseen = 1234567890\r\n" * 1800)
+    Path("small.py").write_bytes(b"hidden = 0")
+    args = ["--once", folder + "/check", "large.py:1-1600", "large.py:1690-1801", "small.py:1-300"]
+    with pytest.raises(ValueError) as exc:
+        ranges.render(args)
+    assert "large.py ends at line 1800" in str(exc.value)
+    assert "small.py ends at line 1" in str(exc.value)
+    assert not list(Path(folder).iterdir())
+    # Invalid reads cannot hide data on the next valid request.
+    text = ranges.render([*args[:2], "large.py:1-", "small.py:1-"])
+    assert b"[remaining]" in text and b"[large.py:1] [EOF 1800]" in text and b"[seen]" not in text
+
+
 def test_batch_reports_all_short_files_together_without_partial_code_or_retry(tmp_path):
     # One end past EOF and another start past EOF previously cost two failed calls.
     (tmp_path / "app.js").write_bytes(b"private\r\n" * 1079)
@@ -1041,6 +1064,19 @@ def test_command_direct_link_does_not_follow_a_substitute_or_dump_large_help(tmp
         ranges.render([str(reference) + ":1-1"])
 
 
+def test_compact_next_steps_direct_the_reader_to_symbols_and_specific_risks():
+    from autodispatch import prompts, review
+
+    entry = (SKILL / "SKILL.md").read_text(encoding="utf-8")
+    browser = (SKILL / "references/browser.md").read_text(encoding="utf-8")
+    assert "--outline" in entry and "exit=N" in entry
+    assert "edge" in review.hint(["scale"]) and "edge" in browser
+    assert "past" in review.hint(["history"]) and "past" in browser
+    assert "edge" not in review.hint(["history"]) and "past" not in review.hint(["scale"])
+    assert "invalid history" in prompts.THIN_CLAUDE_SYSTEM and "test file paths" in prompts.THIN_CLAUDE_SYSTEM
+    assert len(entry.encode()) <= 3369
+
+
 def test_handoff_prioritizes_positions_and_inspection_without_loading_browser_code():
     from autodispatch import prompts, review
 
@@ -1090,6 +1126,40 @@ def test_first_review_batch_contains_deferred_focus_and_verified_write_without_f
     assert "db.setItem(key, next)" in result and "throw Error('lost')" in result
     assert "JSON.parse" in result and "unrelated" not in result
     assert len(anchors) <= 8 and len(" ".join(anchors).encode()) <= 512
+
+
+@pytest.mark.parametrize("gap", [1, 5, 8])
+def test_first_commit_survives_a_later_paired_write(tmp_path, monkeypatch, gap):
+    from autodispatch import review
+    monkeypatch.chdir(tmp_path)
+    # Error handling often separates a mutation from its verification. A later
+    # cache or snapshot can have a much shorter, but unrelated, readback.
+    code = ("const data = JSON.parse(cache.getItem(k));\n" + "\n" * 12
+            + "store.setItem(k, data);\n" + "// cleanup\n" * (gap - 1)
+            + "const actual = store.getItem(k);\n" + "\n" * 18
+            + "cache.setItem(copy, data);\nconst fallback = cache.getItem(copy);\n")
+    Path("db.js").write_bytes(code.replace("\n", "\r\n").encode())
+    spans = []
+    review.signals("db.js", Path("db.js").read_bytes(), anchors=spans)
+    text = ranges.render(spans)
+    assert b"store.setItem" in text and b"const actual" in text
+    assert b"cache.setItem" in text and b"const fallback" in text
+    assert text.count(b"// cleanup") == gap - 1 and len(spans) == 3
+    assert len(spans) <= 8 and len(" ".join(spans).encode()) <= 512
+
+
+def test_delayed_readback_does_not_promote_a_different_receiver_or_key(tmp_path, monkeypatch):
+    from autodispatch import review
+    monkeypatch.chdir(tmp_path)
+    guard = "\n" * 6
+    for name in ("other.getItem(k)", "store.getItem(b)", "store.getItem(compute())"):
+        code = ("store.setItem(k, value);" + guard + "const unrelated = " + name + ";\n"
+                + "\n" * 18 + "cache.setItem(b, v);\ncache.getItem(b);")
+        Path("db.js").write_text(code, encoding="utf-8")
+        spans = []
+        review.signals("db.js", Path("db.js").read_bytes(), anchors=spans)
+        text = ranges.render(spans)
+        assert b"cache.setItem" in text and b"unrelated" not in text
 
 
 def test_first_review_batch_traces_a_separate_close_callback_without_unrelated_listeners(tmp_path, monkeypatch):
@@ -1234,3 +1304,385 @@ def test_long_neighbor_cannot_hide_a_short_close_or_earlier_storage_observation(
     result = ranges.render(anchors)
     assert b"popup.close()" in result and b"JSON.parse" in result
     assert b"xxxx" not in result
+
+
+def test_packaged_checks_topic_never_runs_scripts_or_reads_project_paths(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "checks.py").write_text('raise RuntimeError("untrusted")\n')
+    usage = ranges.render(["--topic", "checks,checks"])
+    assert b"--get PORT" in usage and b"--preview" in usage and b"--compare" in usage
+    assert b"untrusted" not in usage and b"import " not in usage and len(usage) < 800
+    assert ranges.render(["--topic", "probes,checks"]) == ranges.render(["--topic", "probes"]) + usage
+    with pytest.raises(ValueError):
+        ranges.render(["--topic", "../checks"])
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    monkeypatch.setattr(ranges, "__file__", str(scripts / "ranges.py"))
+    for text in ('"""unfinished', '"""ok""" + payload', '"""' + 'x' * 5000 + '\n"""\n', '"""a\x00b\n"""\n'):
+        (scripts / "checks.py").write_text(text, encoding="utf-8")
+        with pytest.raises(ValueError):
+            ranges.render(["--topic", "checks"])
+    (scripts / "checks.py").write_text('"""safe\n"""\nraise RuntimeError("hidden")\n', encoding="utf-8")
+    assert ranges.render(["--topic", "checks"]) == b"safe\n"
+
+
+def test_standard_path_leaves_the_setup_index_for_explicit_recovery():
+    from autodispatch import skillcheck
+
+    package = skillcheck.validate(SKILL)
+    assert package["ok"]
+    edges = {(item["source"], item["target"]) for item in package["referenced_resources"]}
+    # Following on-demand links for a normal UI task shouldn't lead to the full CLI reference.
+    for source in ("SKILL.md", "references/browser.md"):
+        assert not any(Path(dest).name in {"commands.md", "manuals.md"} for origin, dest in edges if origin == source)
+    assert ("references/recovery.md", "manuals.md") in edges
+    assert ("references/manuals.md", "commands.md") in edges
+    start = (SKILL / "SKILL.md").read_text(encoding="utf-8")
+    assert "--topic code" in start and "--topic launcher" in start
+    assert "references/recovery.md" in start
+
+
+def test_packaged_python_helpers_stay_within_the_review_width():
+    too_long = [(path.name, index) for path in (SKILL / "scripts").glob("*.py")
+                for index, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1) if len(line) > 120]
+    assert not too_long
+
+
+def test_default_gap_lookup_uses_the_actual_helper_without_replaying_seen_code(tmp_path, monkeypatch):
+    import shlex
+
+    flow = (SKILL / "SKILL.md").read_text(encoding="utf-8").split("## Default flow", 1)[1].split("\n## ", 1)[0]
+    examples = [item for item in flow.split("`")[1::2] if "--near" in item]
+    assert len(examples) == 1
+    query = shlex.split(examples[0])
+    assert query[:4] == ["--once", "DIR", "--near", "3"] and query[-1] == "FILE"
+    a, b = query[4].split("|")
+    assert a and b and a != b
+    query[1], query[-1] = ".nexus-captures-a0123456", "module.txt"
+    monkeypatch.chdir(tmp_path)
+    assert "Create DIR=" in flow
+    (tmp_path / query[1]).mkdir()
+    path = tmp_path / query[-1]
+    path.write_text(f"1\n2\n3\n4\n{a}\n6\n{b}\n8\n9\n10\n11\n", encoding="utf-8")
+    first = ranges.render(query[:2] + ["module.txt:4-5"])
+    second = ranges.render(query)
+    assert f"4\n{a}\n".encode() in first and f"4\n{a}\n".encode() not in second
+    assert b"2\n3\n" in second and f"6\n{b}\n8\n9\n10\n".encode() in second and b"11\n" not in second
+    assert b"[seen]" in second
+    path.write_text(f"1\n2\n3\n4\n{a}-new\n", encoding="utf-8")
+    assert f"{a}-new\n".encode() in ranges.render(query)
+
+
+@pytest.mark.parametrize("diagnostic", [
+    "locator.click: Timeout 1800ms exceeded.",
+    "page.evaluate: Error: pending save",
+    "AssertionError [ERR_ASSERTION]: wrong total",
+    "TypeError: invalid input",
+    "SyntaxError: unexpected token",
+    "\x1b[31mFAIL\x1b[0m item",
+])
+def test_failed_check_keeps_actionable_error_ahead_of_long_stack(diagnostic):
+    import io
+    import runpy
+
+    summarize = runpy.run_path(str(SKILL / "scripts" / "checks.py"))["_summary"]
+    raw = ("error_rate=0\nno TypeError: expected\n" + diagnostic + "\n" + "  at 호출\n" * 100 + "끝\n").encode()
+    stream = io.BytesIO(raw)
+    row = summarize(stream, 11)
+    assert row["exit"] == 11 and row["first_failure"].startswith(diagnostic)
+    assert row["tail"].endswith("끝") and len((row["first_failure"] + row["tail"]).encode()) <= 480
+    assert stream.getvalue() == raw and "first_failure" not in summarize(stream, 0)
+
+
+def test_once_merges_interleaved_pages_instead_of_replaying_them(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    folder = ".nexus-captures-parallel"
+    (tmp_path / folder).mkdir()
+    path = tmp_path / "notes.txt"
+    path.write_text("one\ntwo\nthree\nfour\nfive\n", encoding="utf-8")
+    # Both calls inspect the same generation before either finishes.
+    left, right = ranges._Reads(folder), ranges._Reads(folder)
+    assert b"one" in ranges._render(["notes.txt:1-2"], left)
+    assert b"four" in ranges._render(["notes.txt:3-4"], right)
+    right.save()
+    left.save()
+    fresh = ranges.render(["--once", folder, "notes.txt:1-"])
+    assert b"five" in fresh and b"one" not in fresh and b"three" not in fresh
+    assert b"four" not in fresh and b"two" not in fresh
+    assert b"two" in ranges.render(["notes.txt:2-2"])
+    path.write_text("one\ntwo\nthree\nfour\nchanged\n", encoding="utf-8")
+    assert b"one" in ranges.render(["--once", folder, "notes.txt:1-"])
+
+
+@pytest.mark.parametrize("failed", ["write", "flush", "partial"])
+def test_once_retries_after_broken_output(tmp_path, monkeypatch, failed):
+    import runpy
+    from types import SimpleNamespace
+
+    monkeypatch.chdir(tmp_path)
+    folder = ".nexus-captures-incomplete"
+    (tmp_path / folder).mkdir()
+    (tmp_path / "demo.txt").write_bytes(b"visible on retry\n")
+    specs = ["--once", folder, "demo.txt:1-"]
+
+    class Closed:
+        def write(self, data):
+            if failed == "write":
+                raise BrokenPipeError("stream closed")
+            return len(data) - int(failed == "partial")
+
+        def flush(self):
+            if failed == "flush":
+                raise BrokenPipeError("stream closed")
+
+    with monkeypatch.context() as scope:
+        scope.setattr(sys, "argv", [str(SCRIPT), *specs])
+        scope.setattr(sys, "stdout", SimpleNamespace(buffer=Closed()))
+        with pytest.raises(SystemExit, match="stream closed|Incomplete output"):
+            runpy.run_path(str(SCRIPT), run_name="__main__")
+    assert b"visible on retry" in ranges.render(specs)
+    assert b"visible on retry" not in ranges.render(specs)
+
+
+def test_once_leaves_abandoned_reservation_alone_and_retries_later(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    folder = ".nexus-captures-busy"
+    root = tmp_path / folder
+    root.mkdir()
+    (tmp_path / "note").write_bytes(b"old\nnew\n")
+    mode = ["--once", folder]
+    ranges.render(mode + ["note:1-1"])
+    marker, = root.iterdir()
+    pending = root / marker.name.replace(".read-", ".save-")
+    pending.write_bytes(b"busy")
+    assert b"new" in ranges.render(mode + ["note:2-2"])
+    assert pending.read_bytes() == b"busy"
+    pending.unlink()
+    remaining = ranges.render(mode + ["note:1-"])
+    assert b"new" in remaining and b"old" not in remaining
+    assert b"new" not in ranges.render(mode + ["note:1-"])
+
+
+def test_once_preserves_last_complete_map_when_publish_fails(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    folder = ".nexus-captures-last"
+    root = tmp_path / folder
+    root.mkdir()
+    (tmp_path / "file").write_bytes(b"saved\nlater\n")
+    mode = ["--once", folder]
+    ranges.render(mode + ["file:1-1"])
+    marker, = root.iterdir()
+    before = marker.read_bytes()
+
+    def replace(*_):
+        raise OSError("disk full")
+
+    with monkeypatch.context() as scope:
+        scope.setattr(ranges.os, "replace", replace)
+        with pytest.raises(OSError, match="disk full"):
+            ranges.render(mode + ["file:2-2"])
+    assert list(root.iterdir()) == [marker] and marker.read_bytes() == before
+    page = ranges.render(mode + ["file:1-"])
+    assert b"saved" not in page and b"later" in page
+
+
+@pytest.mark.parametrize("once", [False, True])
+def test_range_within_output_budget_uses_one_page(tmp_path, monkeypatch, once):
+    monkeypatch.chdir(tmp_path)
+    folder = ".nexus-captures-budget"
+    (tmp_path / folder).mkdir()
+    rows = [f"{n:03d}-" + "한" * 31 for n in range(239)]
+    Path("module.py").write_text("\n".join(rows), encoding="utf-8", newline="\n")
+    prefix = ["--once", folder] if once else []
+    page = ranges.render(prefix + ["module.py:1-"])
+    assert len(page) <= 24576 and page.decode().splitlines()[1:] == rows
+    Path("flat.txt").write_bytes(b"x" * 23500 + b"\n")
+    line = ranges.render(prefix + ["flat.txt:1-1"])
+    assert line.endswith(b"x" * 23500 + b"\n") and len(line) <= 24576
+
+
+def test_tight_ranges_keep_utf8_resume_and_do_not_mark_missing_lines(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    folder = ".nexus-captures-tight"
+    Path(folder).mkdir()
+    first, second = "한 글.txt", "next file.py"
+    rows = [f"{n:03d} " + "한" * 97 for n in range(600)]
+    Path(first).write_bytes(("\r\n".join(rows) + "\r\n").encode("utf-8-sig"))
+    Path(second).write_bytes(b"last\n")
+    base = ["--once", folder]
+    args = [first + ":1-300", first + ":250-", second + ":1-1"]
+    # A mistaken output label must not consume any part of the first page.
+    with pytest.raises(ValueError):
+        ranges.render([*base, *args, "--remaining"])
+    delivered = []
+    for n in range(16):
+        part = ranges.render([*base, *args])
+        assert len(part) <= 24576
+        output, sep, more = part.decode().partition("\n[remaining] ")
+        delivered.extend(row for row in output.splitlines() if not row.startswith("["))
+        if not sep:
+            break
+        args = json.loads(more)
+    assert delivered == rows + ["last"]
+    assert b"[seen]" in ranges.render(base + [first + ":1-", second + ":1-"])
+
+
+@pytest.mark.parametrize("mode", ["--outline", "--locate"])
+def test_once_allows_stateless_indexes_without_consuming_file_contents(tmp_path, monkeypatch, mode):
+    monkeypatch.chdir(tmp_path)
+    folder = ".nexus-captures-index"
+    (tmp_path / folder).mkdir()
+    Path("core.py").write_bytes(b"def active():\n    return True\n")
+    prefix = ["--once", folder + "/review"]
+    args = [mode, "core.py"] if mode == "--outline" else [mode, "active", "core.py"]
+    expected = ranges.render(args)
+    assert expected and ranges.render(prefix + args) == expected
+    assert ranges.render(prefix + args) == expected
+    assert not list(Path(folder).iterdir())
+    assert b"return True" in ranges.render(prefix + ["core.py:1-"])
+    assert ranges.render(prefix + args) == expected
+    assert b"[seen]" in ranges.render(prefix + ["core.py:1-"])
+    with pytest.raises(ValueError):
+        ranges.render(["--once", ".", *args])
+    with pytest.raises(ValueError):
+        ranges.render(prefix + args[:-1] + [str(tmp_path / "core.py")])
+
+
+def test_once_packaged_command_link_preserves_bounds_and_rejects_other_paths(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    folder = ".nexus-captures-reference"
+    Path(folder).mkdir()
+    prefix = ["--once", folder + "/reference-reads"]
+    ref = SKILL / "references/commands.md"
+    external = tmp_path / "references/commands.md"
+    external.parent.mkdir()
+    external.write_text("sensitive\n" * 60, encoding="utf-8")
+    link = str(ref) + ":30-56"
+    for name in [str(external), str(ref.with_name("audited.md")), str(ref.parent / ".." / "references/commands.md")]:
+        with pytest.raises(ValueError):
+            ranges.render(prefix + [name + ":30-56"])
+    for args in [[link, "file.txt:1-"], [str(ref) + ":56-30"], [str(ref) + ":1-999"]]:
+        with pytest.raises(ValueError):
+            ranges.render(prefix + args)
+    assert not list(Path(folder).iterdir())
+    assert ranges.render(prefix + [link]) == ranges.render([link])
+    assert ranges.render(prefix + [link]) == ranges._SEEN
+    more = ranges.render(prefix + [str(ref) + ":53-58"])
+    assert more == ranges._SEEN + ranges.render([str(ref) + ":57-58"])
+    with pytest.raises(ValueError):
+        ranges.render(["--once", str(tmp_path / folder), link])
+    assert all(b"sensitive" not in f.read_bytes() for f in Path(folder).rglob(".read-*"))
+
+
+def test_storage_prompts_cover_retry_boundary_and_operation_identity_without_more_guidance():
+    from autodispatch import prompts, review
+
+    worker = prompts.THIN_CLAUDE_SYSTEM
+    doc = (SKILL / "references/browser.md").read_text(encoding="utf-8")
+    assert "uncertain readback" in worker and "retry limit" in doc and "idempotent retries" in prompts.thin_claude_turn({}, "", True)
+    assert "operation IDs" in doc and "duplicate IDs" in worker
+    assert "readback" in review.hint(["history"])
+    assert len(worker.encode()) <= 2077 and len(doc.encode()) <= 2226
+
+
+@pytest.mark.parametrize("lookup", ["$", "document.querySelector", "document.getElementById", "ui.byId"])
+def test_dialog_lookup_uses_the_same_literal_for_reopening_and_delayed_close(lookup):
+    from autodispatch import review
+
+    start = f"{lookup}('editor-pane').showModal()"
+    end = f'{lookup}( "editor-pane" )?.close()'
+    handler = f"{lookup}('editor-pane').addEventListener('close', clear)"
+    source = ("\n" * 18).join([start, end, handler])
+    marks = review.ReviewRanges()
+    assert review.signals("src/editor.ts", source.encode(), anchors=marks) == (True, False, False, False)
+    for line in (1, 19, 37):
+        assert any(lo <= line <= hi for lo, hi in
+                   (map(int, r.split(":")[1].split("-")) for r in marks))
+    for text in (handler + "\n" + start, end + "\n" + start, start + "\n" + handler):
+        assert review.signals("src/editor.ts", text.encode())[0]
+    assert not review.signals("tests/editor.ts", source.encode())[0]
+
+
+@pytest.mark.parametrize("other", [
+    "lookup('preview').close()", "other('editor').close()", "lookup.close()",
+    "lookup(key).close()", "lookup('editor' + suffix).close()", "lookup(prefix, 'editor').close()",
+    "lookup('editor').addEventListener('cancel', clear)", "lookup('editor').onclose = null",
+    "// lookup('editor').close()", "/* lookup('editor').close() */", '"lookup(\'editor\').close()"',
+    "lookup('editor').removeEventListener('close', clear)", "a.lookup('editor').close()",
+])
+def test_dialog_lookup_rejects_unrelated_and_computed_targets(other):
+    from autodispatch import review
+
+    code = ("lookup('editor').showModal();\n" + other).encode()
+    assert not review.signals("view.js", code)[0]
+
+
+def test_dialog_lookup_exposes_only_bounded_ranges_and_keeps_reentry_specific():
+    from autodispatch import review
+
+    marks = review.ReviewRanges()
+    key = "개인-문서"
+    text = f"$('#{key}').showModal();\n$('#{key}').onclose = reset;"
+    flags = review.signals("src/editor.js", text.encode(), anchors=marks)
+    targets = review.scope({"dialog_reentry": flags[0]})
+    assert targets == ["reopen"] and list(marks) == ["src/editor.js:1-2"]
+    assert key not in str(marks) + review.hint(targets)
+    assert "same task" in (SKILL / "references/browser.md").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("shell", ["Bash", "PowerShell", "both"])
+def test_long_scripts_use_the_file_tool_at_first_handoff_only(shell):
+    from autodispatch import prompts
+
+    task = {"worktree": "work/" + "nested/" * 70}
+    body = "  Preserve my script, even when it names a shell.\r\nReview output.\r\n"
+    tools = ["Bash", "PowerShell"] if shell == "both" else [shell]
+    first = prompts.thin_claude_turn(task, body, True, tools=[*tools, "Write", "Edit"])
+    lead, sep, message = first.partition("\n\n")
+    assert sep and message == body
+    assert "Write for long scripts" in lead and "successful Write" in lead
+    assert "nonempty regular files" in lead and "No links" in lead
+    assert task["worktree"] not in lead and "launch cwd" in lead
+    # Keep the complete first handoff within the previous two-shell lab budget,
+    # including capture ownership and concurrent-save guidance. Single-shell
+    # requests must remain shorter even when the workspace name is long.
+    assert "Codex owns external copies" in lead
+    assert len(lead.encode()) <= (482 if shell == "both" else 439)
+    follow = prompts.thin_claude_turn(task, body, False, tools=[*tools, "Write", "Edit"])
+    assert "long scripts" not in follow and follow.endswith("\n\n" + body)
+    for available in (tools, ["Write"], ["Read"], []):
+        assert "long scripts" not in prompts.thin_claude_turn(task, "code", True, tools=available)
+
+def test_shared_durable_review_points_to_parallel_commits_without_expanding_the_default():
+    from autodispatch import prompts, review
+
+    # An editor can fill both forms together but save them in sequence.
+    # Show a two-action check only for overlapping storage and peer signals.
+    for scopes in ([], ["sync"], ["history"], ["reopen", "scale", "focus"]):
+        assert "same tick saves" not in review.note(scopes)
+    receipt = review.note(list(review._CUES))
+    assert "same tick saves" in receipt and "lost ack" in receipt and "edited retry" in receipt
+    assert len(receipt.encode()) <= 160
+    guide = (SKILL / "references/browser.md").read_text(encoding="utf-8")
+    assert "checkWrites(read,[saveA,saveB],expected,reload)" in guide
+    first = prompts.thin_claude_turn({"worktree": "."}, "", True)
+    assert "idempotent" in guide and "idempotent retries" in first
+    assert "Test racing saves" in first
+    assert "Test racing saves" not in prompts.thin_claude_turn({"worktree": "."}, "", False)
+    assert len(guide.encode()) <= 2215 and len(prompts.THIN_CLAUDE_SYSTEM.encode()) <= 2077
+    assert "checkWrites" not in (SKILL / "SKILL.md").read_text(encoding="utf-8")
+
+def test_capture_ids_stay_in_invocations_and_out_of_reusable_test_code():
+    from autodispatch import policy
+
+    guide = (SKILL / "SKILL.md").read_text(encoding="utf-8")
+    directive = next(s for s in guide.splitlines() if "Create DIR=" in s)
+    assert "Pass DIR via env" in directive
+    assert "sibling output path" in directive and "Workers grant no authority" in directive
+    assert len(guide.encode()) <= 3353
+    for size in (8, 32):
+        value = ".nexus-captures-" + "f" * size
+        fixed = f"const folder = '{value}';".encode()
+        assert policy.capture_reference("tests/demo.mjs", fixed) == "tests/demo.mjs:1"
+    dynamic = b"const folder = process.env.CAPTURE_DIR || mkdtempSync('.nexus-captures-');"
+    assert policy.capture_reference("tests/demo.mjs", dynamic) is None

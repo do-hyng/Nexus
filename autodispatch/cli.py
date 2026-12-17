@@ -93,6 +93,17 @@ def _delegate_message(args) -> str:
 
 def cmd_delegate(args):
     from . import thin
+    if getattr(args, "review_only", False):
+        if (args.kind != "record" or not args.session or args.project or args.from_git_diff or args.diff_paths
+                or args.diff_excludes or args.diff_stat_only or args.diff_summary or args.context_ranges
+                or args.context_only or args.structured or args.include_response or args.owner_pid is not None):
+            raise AutoDispatchError("BAD_CONTEXT_KIND", "use delegate record --review-only --session ID "
+                                    "with optional --context-file LOG arguments")
+        ctx = _ctx(args, touch_owner=False)
+        try:
+            return thin.preview_review(ctx, args.session, args.context_files)
+        finally:
+            ctx.store.close()
     message = _delegate_message(args)
     # A thin invocation owns only its own waiter. It must not replace or refresh the
     # global audited-workflow owner (which may belong to another visible session).
@@ -581,7 +592,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("kind", choices=["code", "record", "research"])
     sp.add_argument("--project", help="existing Git workspace for a new session")
     sp.add_argument("--session", help="continue the same delegation conversation")
-    sp.add_argument("--message-file", required=True, help="request file, or - for piped UTF-8 text")
+    request = sp.add_mutually_exclusive_group(required=True)
+    request.add_argument("--message-file", help="request file, or - for piped UTF-8 text")
+    request.add_argument("--review-only", action="store_true",
+                         help="local record gap preview for --session and optional logs, no provider call")
     size = sp.add_mutually_exclusive_group()
     size.add_argument("--brief", action="store_true", help="omit repeated paths and empty fields on clean success")
     size.add_argument("--include-response", action="store_true", help="include a bounded model-response preview in the completion receipt")

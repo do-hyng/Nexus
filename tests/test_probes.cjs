@@ -2,7 +2,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const {
-  checked, checkCommit, checkIsolation, withTestPage, checkWrites, queueWrites, checkRetry, checkUpdates, checkKeys, checkRecords, failReadAfterWrite, blockReads,
+  checked, checkCommit, checkIsolation, withTestPage, checkWrites, checkRace, queueWrites, checkRetry, checkUpdates, checkKeys, checkRecords, failReadAfterWrite, blockReads,
   checkFocus, checkReturn, checkBreakpoints, checkStale, checkHistory, textIssues, widthIssues, withPreview,
 } = require('../skill/scripts/probes.cjs');
 
@@ -503,6 +503,84 @@ test('Web Lock probe orders prepared writers, checks the queue and drains after 
     assert.deepEqual(phases, stale ? ['pending', 'settled'] : ['pending', 'settled', 'reload']);
     assert.deepEqual(trace, ['remove', 'edit']);
     assert.equal(held, false);
+  }
+
+  // Only an actual beforeunload dialog on a queued writer counts. A sibling
+  // frame navigation, an ordinary confirm and the final reload are distinct.
+  const { EventEmitter } = require('node:events');
+  const context = new EventEmitter(), writer = new EventEmitter(), main = {};
+  const url = 'http://127.0.0.1:8380/';
+  page.context = () => context;
+  page.url = () => url;
+  writer.context = () => context;
+  writer.mainFrame = () => main;
+  writer.url = () => url + 'write';
+  let response = 'beforeunload', active = true, dismissed = 0;
+  writer.evaluate = async (fn, origin) => {
+    assert.equal(held, true);
+    assert.equal(pending.length, 1);
+    writer.emit('framenavigated', {});
+    const reload = () => {
+      if (response === 'cancelled') pending.length = 0;
+      if (response === 'navigate') return writer.emit('framenavigated', main);
+      writer.emit('dialog', {
+        type: () => response === 'cancelled' ? 'beforeunload' : response,
+        async dismiss() {
+          if (response === 'broken') throw error;
+          dismissed++;
+        },
+      });
+    };
+    return require('node:vm').runInNewContext('(' + fn.toString() + ')', {
+      location: { origin: new URL(writer.url()).origin, reload },
+      navigator: { userActivation: { hasBeenActive: active } },
+      setTimeout: fn => fn(),
+    })(origin);
+  };
+  const reload = () => queueWrites(page, name, [edit], { reload: writer });
+  trace.length = 0;
+  await reload();
+  assert.equal(dismissed, 1);
+  assert.equal(held, false);
+  for (const [kind, reason] of [['navigate', /unprotected/i], ['confirm', /beforeunload/], ['broken', e => e === error]]) {
+    response = kind;
+    await assert.rejects(reload(), reason);
+    assert.equal(held, false);
+    assert.equal(pending.length, 0);
+    assert.deepEqual(writer.eventNames(), []);
+  }
+  response = 'cancelled';
+  await assert.rejects(reload(), /did not queue/);
+  assert.equal(held, false);
+  active = false;
+  await assert.rejects(reload(), /activation/);
+  assert.deepEqual(writer.eventNames(), []);
+  assert.deepEqual(trace, Array(5).fill('edit'));
+});
+
+test('pending reload validates both tabs before queuing a save', async () => {
+  const { EventEmitter } = require('node:events');
+  const shared = new EventEmitter();
+  const tab = (url, context = shared) => Object.assign(new EventEmitter(), {
+    url: () => url, context: () => context, mainFrame() {},
+    evaluate: assert.fail, evaluateHandle: assert.fail,
+  });
+  const here = 'http://127.0.0.1:8000/', other = 'http://127.0.0.1:8001/';
+  const idle = tab(here);
+  for (const reload of [idle, null, tab(other), tab(here, new EventEmitter())]) {
+    await assert.rejects(queueWrites(idle, 'write', [assert.fail], { reload }), TypeError);
+  }
+  for (const url of ['https://example.org/', 'file:///demo', 'http://localhost.example.org/']) {
+    await assert.rejects(queueWrites(tab(url), 'write', [assert.fail], { reload: tab(url) }), /loopback/);
+  }
+  const writer = tab(here);
+  for (const steps of [[], [assert.fail, assert.fail]]) {
+    await assert.rejects(queueWrites(idle, 'write', steps, { reload: writer }), TypeError);
+  }
+  for (const obj of [shared, writer]) {
+    obj.on('dialog', assert.fail);
+    await assert.rejects(queueWrites(idle, 'write', [assert.fail], { reload: writer }), /dialog/);
+    obj.off('dialog', assert.fail);
   }
 });
 
@@ -1171,6 +1249,47 @@ test('breakpoint labels distinguish real intercepts from off-screen risks withou
   assert.doesNotMatch(JSON.stringify(issues), /disclose/);
   assert.equal(measure(many, { checkTargets: false }).length, 0);
   assert.equal(measure([c, child, child]).length, 0);
+  // A non-interactive sibling can intercept one side of a text field while the centre passes.
+  const field = Object.assign(control(150, 10), { localName: 'input', type: 'search' });
+  const label = { closest: () => null, textContent: 'do not disclose' };
+  for (const left of [true, false]) {
+    doc.elementFromPoint = x => (left ? x < 155 : x > 165) ? label : field;
+    const result = measure([field], { fit: true });
+    assert.deepEqual(Array.from(result, i => [i.review, i.index]), [['edge', 0]]);
+    assert.doesNotMatch(JSON.stringify(result), /disclose/);
+    assert.equal(measure([field], { fit: true, checkTargets: false }).length, 0);
+    assert.equal(measure([field]).length, 0);
+  }
+  const caption = { control: field };
+  const labelChild = { closest: selector => selector === 'label' ? caption : null };
+  doc.elementFromPoint = x => x < 155 ? labelChild : field;
+  assert.equal(measure([field], { fit: true }).length, 0);
+  caption.control = null;
+  assert.equal(measure([field], { fit: true })[0].review, 'edge');
+  doc.elementFromPoint = () => field;
+  assert.equal(measure([field], { fit: true }).length, 0);
+  // Both centres receive the right click, but a neighbour takes part of each edge.
+  const left = control(120, 20), middle = control(134, 20), right = control(148, 20);
+  const stack = [left, middle, right];
+  let hitCount = 0;
+  doc.elementFromPoint = x => { hitCount++; return x < 134 ? left : x < 148 ? middle : right; };
+  const flags = measure(stack, { fit: true });
+  assert.deepEqual(Array.from(flags, i => [i.review, i.index, i.peer, i.count]), [['edge', 0, 1, 2]]);
+  assert.equal(hitCount, 5);
+  assert.equal(measure(stack).length, 0);
+  assert.equal(measure(stack, { fit: true, checkTargets: false }).length, 0);
+  assert.equal(measure([left, control(134, 20, true)], { fit: true }).length, 0);
+  const border = control(139, 20);
+  doc.elementFromPoint = x => x < 139 ? left : border;
+  assert.equal(measure([left, border], { fit: true }).length, 0);
+  doc.elementFromPoint = x => x === 137 ? null : x < 134 ? left : middle;
+  assert.equal(measure([left, middle], { fit: true }).length, 0);
+  // DOM order need not match stacking order. Handle a vertical intersection too.
+  const lower = control(120, 34);
+  doc.elementFromPoint = (_, y) => y <= 40 ? left : lower;
+  const vertical = measure([left, lower], { fit: true });
+  assert.deepEqual(Array.from(vertical, i => [i.review, i.index, i.peer]), [['edge', 1, 0]]);
+  assert.doesNotMatch(JSON.stringify(flags), /disclose/);
   // An overflowing page on mobile can expand innerWidth past the layout
   // viewport. The number and its click target may still fit each other.
   doc.documentElement = { clientWidth: 390 };
@@ -1191,6 +1310,12 @@ test('breakpoint labels distinguish real intercepts from off-screen risks withou
   const pageOnly = measure([local], fit);
   assert.deepEqual(Array.from(pageOnly, i => [i.page, i.index, i.viewport]), [[true, null, 161]]);
   assert.equal(measure([digit], fit).length, 1);
+  // A scrollable control and a page-wide overflow can coexist. Keep one
+  // independent page measurement without duplicating every control issue.
+  const combined = measure([digit, control(-2, 0)], fit);
+  assert.deepEqual(Array.from(combined, i => [i.index, i.viewport, i.pageOverflow]),
+    [[0, 20, 161], [1, 2, undefined]]);
+  assert.equal(measure([digit], { ...fit, viewport: false }).length, 0);
   assert.equal(measure([local], { ...fit, viewport: false }).length, 0);
   doc.documentElement.scrollWidth = 390;
   assert.equal(measure([local], fit).length, 0);
@@ -1445,6 +1570,36 @@ test('history can disallow no-op revisions and isolate same-length corruption wi
 });
 
 
+test('sample explicit viewports once alongside CSS neighbors and restore the original on an extra failure', async () => {
+  const original = { width: 910, height: 700 };
+  let current = original;
+  const page = {
+    viewportSize: () => current, setViewportSize(size) { current = size; },
+    evaluate: async () => [640],
+  };
+  const measured = [];
+  const read = width => {
+    measured.push(width);
+    assert.equal(current.width, width);
+    return { evaluateAll: () => width === 350 ? [{ index: 0, split: true }] : [] };
+  };
+  const found = await checkBreakpoints(page, 'auto', read, { fit: true, extraWidths: [350, 639, 350, 910] });
+  assert.deepEqual(found, [{ width: 350, index: 0, split: true }]);
+  assert.deepEqual(measured, [639, 640, 641, 350, 910]);
+  assert.deepEqual(current, original);
+  for (const extraWidths of [[0], [640, -1], ['320'], [3.5], [Infinity], null, true, Array(1)]) {
+    await assert.rejects(checkBreakpoints(page, [640], read, { extraWidths }), /width/i);
+  }
+  assert.equal(measured.length, 5);
+  const boom = width => {
+    if (width === 350) throw new Error('explicit viewport failed');
+    return read(width);
+  };
+  await assert.rejects(checkBreakpoints(page, [640], boom, { extraWidths: [350] }), /viewport failed/);
+  assert.deepEqual(current, original);
+});
+
+
 test('auto breakpoints use screen widths from loaded styles and measure both states at each neighbor', async () => {
   const media = mediaText => ({ type: 4, media: { mediaText }, cssRules: [] });
   const shared = { cssRules: [media('(width >= 600px)'), media('(max-width: 40em)')] };
@@ -1586,4 +1741,183 @@ test('history keys catch reused revisions with different effects without confusi
   const saved = structuredClone(rows);
   assert.equal(check(rows, { keyOf(step) { step.from.value = -1; return step.operation; } }), true);
   assert.deepEqual(rows, saved);
+});
+
+test('retry distinguishes a saved change from a later peer change or removal in feedback', async () => {
+  for (const peer of [{ value: 'next' }, null]) {
+    for (const wrong of [false, true]) {
+      const first = { value: 'own' };
+      let state = first;
+      const phases = [];
+      const view = (current, phase, committed) => {
+        assert.deepEqual(committed, first);
+        assert.deepEqual(current, phase === 'pending' ? first : peer);
+        assert.notEqual(committed, current);
+        // Neither a broken UI check nor a later revision may alter the independent reference.
+        committed.value = 'mutated';
+        phases.push(phase);
+        const notice = wrong ? peer?.value : first.value;
+        return phase !== 'settled' || notice === first.value;
+      };
+      const check = checkRetry(() => state, () => { state = peer; }, () => {}, () => state, view, { pending: true });
+      if (wrong) await assert.rejects(check, /settled/);
+      else assert.deepEqual(await check, peer);
+      assert.deepEqual(phases, wrong ? ['pending', 'settled'] : ['pending', 'settled', 'reload']);
+      assert.equal(first.value, 'own');
+    }
+  }
+});
+
+function preparedPair(times = [9, 9]) {
+  const rows = [], clean = [], pressed = [], focused = [];
+  const controls = times.map((time, i) => {
+    const page = { keyboard: { async press(key) {
+      assert.equal(key, 'Enter');
+      assert.equal(focused.length, 2);
+      pressed.push(i);
+      await Promise.resolve();
+      assert.equal(pressed.length, 2);
+      rows.push(i);
+    } } };
+    return {
+      page: () => page,
+      async focus() { focused.push(i); },
+      async evaluateHandle() {
+        return {
+          async evaluate(fn) { return fn({ ready: () => true, stop: () => time }); },
+          async dispose() { clean.push(i); },
+        };
+      },
+    };
+  });
+  const config = { read: () => [...rows], target: [0, 1], settle: () => true, reload: () => [...rows] };
+  return { controls, config, clean, pressed, rows };
+}
+
+test('checkRace pairs actual submissions and checks durable state after both settle and reload', async () => {
+  const { controls, config, clean } = preparedPair();
+  const lines = [];
+  await checked('sync', () => checkRace(controls, config), line => lines.push(line));
+  assert.deepEqual(lines, ['nexus-check sync 1 passed']);
+  assert.deepEqual(clean.sort(), [0, 1]);
+
+  for (const times of [[10, 150], [9, null], [null, null], [NaN, NaN]]) {
+    const x = preparedPair(times);
+    const log = [];
+    await assert.rejects(checked('sync', () => checkRace(x.controls, x.config), line => log.push(line)), /timing|dispatch|race/i);
+    assert.deepEqual(log, ['nexus-check sync 1 failed']);
+    assert.deepEqual(x.clean.sort(), [0, 1]);
+  }
+  const close = preparedPair([11, 9]);
+  assert.equal(await checkRace(close.controls, { ...close.config, maxGap: 2 }), true);
+});
+
+test('checkRace fails on lost writes, missing acknowledgement, or a stale restart', async () => {
+  for (const fail of ['loss', 'view', 'reload', 'drift']) {
+    const { controls, config, clean, rows } = preparedPair();
+    if (fail === 'loss') config.settle = () => { rows.pop(); return true; };
+    if (fail === 'view') config.settle = () => undefined;
+    if (fail === 'reload') config.reload = () => [1];
+    if (fail === 'drift') config.reload = () => { rows.pop(); return [0, 1]; };
+    await assert.rejects(checkRace(controls, config), /state|acknowledg|settle/i);
+    assert.deepEqual(clean.sort(), [0, 1]);
+  }
+});
+
+test('checkRace never submits after failed setup or retries an ambiguous press', async () => {
+  const x = preparedPair();
+  for (const patch of [{ target: undefined }, { maxGap: -1 }, { maxGap: Infinity }, { settle: null }, { reload: false }]) {
+    await assert.rejects(checkRace(x.controls, { ...x.config, ...patch }), TypeError);
+  }
+  await assert.rejects(checkRace([x.controls[0], x.controls[0]], x.config), TypeError);
+  await assert.rejects(checkRace(x.controls.slice(0, 1), x.config), TypeError);
+  assert.deepEqual(x.pressed, []);
+  x.controls[1].evaluateHandle = () => { throw Error('not prepared'); };
+  await assert.rejects(checkRace(x.controls, x.config), /not prepared/);
+  assert.deepEqual(x.pressed, []);
+  assert.deepEqual(x.clean, [0]);
+  const y = preparedPair();
+  y.controls[1].page().keyboard.press = async () => { y.pressed.push(1); throw Error('closed tab'); };
+  await assert.rejects(checkRace(y.controls, y.config), /closed tab/);
+  assert.deepEqual(y.pressed, [0, 1]);
+  assert.deepEqual(y.clean.sort(), [0, 1]);
+});
+
+test('checkRace rejects an identical baseline, a changed form or a missing effect before it can submit', async () => {
+  const { controls, config, pressed, clean } = preparedPair();
+  await assert.rejects(checkRace(controls, { ...config, target: [] }), /changed target/);
+  await assert.rejects(checkRace(controls, { ...config, read: () => undefined }), /changed target/);
+  assert.deepEqual(clean, []);
+  let reads = 0;
+  await assert.rejects(checkRace(controls, { ...config, read: () => ++reads === 1 ? [] : [2] }), /preparing/);
+  assert.deepEqual(pressed, []);
+  assert.deepEqual(clean.sort(), [0, 1]);
+});
+
+test('a missed dispatch is inconclusive, not a reported lost write', async () => {
+  const { controls, config, clean, pressed } = preparedPair([10, null]);
+  let reloads = 0;
+  await assert.rejects(checkRace(controls, { ...config, settle: () => false,
+    reload: () => { ++reloads; return []; } }), /timing|dispatch/i);
+  assert.deepEqual(pressed, [0, 1]);
+  assert.deepEqual(clean.sort(), [0, 1]);
+  assert.equal(reloads, 0);
+});
+
+test('checkRace stops before pressing a control if either page loses focus while arming', async () => {
+  const { controls, config, pressed, clean } = preparedPair();
+  let stale = false;
+  controls[1].evaluateHandle = async () => {
+    stale = true;
+    return {
+      evaluate: fn => fn({ ready: () => false, stop: () => null }),
+      dispose: () => clean.push(1),
+    };
+  };
+  await assert.rejects(checkRace(controls, config), /not ready|focus/i);
+  assert.equal(stale, true);
+  assert.deepEqual(pressed, []);
+  assert.deepEqual(clean.sort(), [0, 1]);
+});
+
+test('checkRace uses trusted click timestamps across page time origins', async () => {
+  async function race(stamps) {
+    const pair = preparedPair(), observed = [], released = [];
+    pair.controls.forEach((control, i) => {
+      const [timeOrigin, timeStamp] = stamps[i];
+      let listener;
+      const button = {
+        isConnected: true, matches: selector => selector === ':focus',
+        ownerDocument: { defaultView: { performance: { timeOrigin } } },
+        addEventListener(type, fn) { assert.equal(type, 'click'); listener = fn; },
+        removeEventListener(type, fn) {
+          assert.equal(type, 'click');
+          assert.equal(listener, fn);
+          released.push(i);
+        },
+      };
+      control.evaluateHandle = async attach => {
+        const observer = attach(button);
+        return { evaluate: fn => fn(observer), dispose: async () => {} };
+      };
+      const keyboard = control.page().keyboard;
+      const press = keyboard.press;
+      keyboard.press = async key => {
+        await press(key);
+        listener({ isTrusted: false, timeStamp: 1 });
+        listener({ isTrusted: true, timeStamp });
+        observed.push(i);
+      };
+    });
+    try {
+      return await checkRace(pair.controls, pair.config);
+    } finally {
+      assert.deepEqual(observed.sort(), [0, 1]);
+      assert.deepEqual(released.sort(), [0, 1]);
+    }
+  }
+  assert.equal(await race([[1000.25, 30.5], [1020.25, 10.5]]), true);
+  await assert.rejects(race([[1000, 30], [1020, 30]]), /gap was 20 ms/);
+  await assert.rejects(race([[1000, 30], [1000, NaN]]), /timing unconfirmed/);
+  await assert.rejects(race([[1000, 30], [NaN, 30]]), /timing unconfirmed/);
 });

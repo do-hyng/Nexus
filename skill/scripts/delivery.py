@@ -1,6 +1,7 @@
 """Check Markdown links, runnable paths and Nexus capture IDs without extraction.
 
-Usage: python delivery.py ROOT_OR_ZIP README.md [DOC ...] [--files FILE ...]
+Before drafting: python delivery.py ROOT --files FILE ...
+Final: python delivery.py ROOT_OR_ZIP README.md [DOC ...] [--files FILE ...]
 Scans ZIP members or only named docs, their scripts and extra files in a folder.
 Limits: 2 MiB per document, 32 MiB total. Positions start at 1. File numbers use
 archive order or first script mention then extra files. Line 0 means a name.
@@ -21,7 +22,7 @@ import zipfile
 _LIMIT = 2 * 1024 * 1024
 _ISSUE_LIMIT = 20
 _SCAN_LIMIT = 32 * 1024 * 1024
-_CAPTURE = re.compile(rb"\.nexus-captures-[a-f0-9]{32}(?![\w-])", re.I)
+_CAPTURE = re.compile(rb"\.nexus-captures-(?:[a-f0-9]{32}|[a-f0-9]{8})(?![\w-])", re.I)
 _LINK = re.compile(r'\]\(\s*(<[^>]+>|(?:[^\s()<>]|\([^()]*\))+)(?:\s+["\'][^"\']*["\'])?\s*\)')
 _CODE = re.compile(r"`([^`]+)`")
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})\s*(\S*)")
@@ -110,19 +111,24 @@ def member(root, name, directory=False):
     return None
 
 
-def capture_line(name, data):
-    """Ignore generic hashes and placeholders. Never return a matched value."""
+def capture_lines(name, data):
+    """One location per affected line. Never return a matched value."""
     if _CAPTURE.search(name.encode("utf-8")):
-        return 0
+        yield 0
     if data.startswith((b"\xff\xfe", b"\xfe\xff")):
         data = data.decode("utf-16", errors="replace").encode("utf-8")
-    match = _CAPTURE.search(data)
-    return data.count(b"\n", 0, match.start()) + 1 if match else None
+    pos = line = 0
+    for match in _CAPTURE.finditer(data):
+        breaks = data.count(b"\n", pos, match.start())
+        if not line or breaks:
+            line = (line or 1) + breaks
+            yield line
+        pos = match.end()
 
 
 def check(source, docs, files=()):
-    if not docs:
-        raise ValueError("No documents")
+    if not docs and not (files and source.is_dir()):
+        raise ValueError("No documents or explicit project files")
     checked, missing, issues = 0, 0, []
     remaining = _SCAN_LIMIT
 
@@ -143,7 +149,7 @@ def check(source, docs, files=()):
         if len(data) > limit:
             raise ValueError("Scan limit exceeded")
         remaining -= len(data)
-        if (line := capture_line(name, data)) is not None:
+        for line in capture_lines(name, data):
             issue("capture", line, **position)
         return data
 

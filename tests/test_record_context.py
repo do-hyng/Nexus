@@ -1990,6 +1990,12 @@ def test_large_auto_record_can_read_individual_files_without_trusting_fake_heade
     ("Example:\nTAP version 13\n# nexus-check scale 1 passed\n", None),
     ("TAP version 13\n```text\n# nexus-check scale 1 passed\n```", None),
     ("nexus-check scale 1 passed (not verified)", None),
+    ("nexus-check scale 1 passed (never executed)", None),
+    ("PASS [nexus:scale] no execution", None),
+    ("nexus-check scale 1 passed (미수행)", None),
+    ("PASS [nexus:scale] 실행 안 함", None),
+    ("PASS [nexus:scale] no overflow", "passed"),
+    ("PASS [nexus:scale] text never clips", "passed"),
     ("nexus-check scale 1 passed (1 failure)", None),
     ("nexus-check scale 1 passed (미확인)", None),
 ])
@@ -2082,7 +2088,70 @@ def test_only_linked_scenarios_inherit_the_test_subject(text, keep):
     assert ("tests/cart.test.mjs" not in omitted) is keep
 
 
+@pytest.mark.parametrize("line,observed", [
+    ("node --test tests/state.js: exit0, FINAL12/12.", True),
+    ("node --test: EXIT 0, final 3/3. Local2/2 plus regression. suite.log.", True),
+    ("$ python -m pytest -q — exit0, FINAL 4/4. Result.txt", True),
+    ("npm test: exit=0, 4/4 PASS", True),
+    ("go test ./...: exit0, 5/5 PASS", True),
+    ("pytest: exit0, FINAL1/1", True),
+    ("node --test: exit0", False),
+    ("node --test: exit0, 2/2", False),
+    ("node --test: exit0, FINAL4/4. Unit2/2 plus integration cases. tests/suite.log.", True),
+    ("pytest: exit0, FINAL4/4. Scope99/99. suite.log.", False),
+    ("pytest: exit0, FINAL4/4. Never executed. suite.log.", False),
+    ("pytest: exit0, FINAL4/4. Unit1/1 plus never run. suite.log.", False),
+    ("pytest: exit0, FINAL4/4. Unit1/1 plus no execution. suite.log.", False),
+    ("pytest: exit0, FINAL4/4. Simulation only. suite.log.", False),
+    ("pytest: exit0, FINAL4/4. 미수행. suite.log.", False),
+    ("pytest: exit0, FINAL4/4. 실행 안 함. suite.log.", False),
+    ("pytest: exit0, FINAL4/4. Unit1/1 and 1/2. suite.log.", False),
+    ("pytest: exit0, FINAL4/4. Unit1/1. No run. suite.log.", False),
+    ("pytest: exit0, FINAL4/4. Unit1/1 plus 2 errors. suite.log.", False),
+    ("pytest: exit0, FINAL4/4. Unit1/1 plus skipped integration. suite.log.", False),
+    ("pytest: exit0, FINAL4/4. Unit1/1 plus unverified tests. suite.log.", False),
+    ("pytest: exit0, FINAL4/4. Unit1/1 plus regressions. suite.log. More notes.", False),
+    ("node --test: exit0, FINAL1/2.", False),
+    ("node --test: exit0, FINAL2/1.", False),
+    ("node --test: exit0, FINAL0/0", False),
+    ("node --test: exit3, FINAL2/2.", False),
+    ("node --test: exit0, FINAL1/1. Native1/2. suite.log.", False),
+    ("node --test: exit0, FINAL1/1. Simulated only.", False),
+    ("node --test: exit0, FINAL1/1. Not run. suite.log.", False),
+    ("node --test: exit0, FINAL1/1. Skipped. suite.log", False),
+    ("node --test: exit0, FINAL1/1. false.md", False),
+    ("node --test: exit0, FINAL1/1. suite.log. No. 0 failed.", False),
+    ("node --test: exit0, FINAL1/1. suite.log. 미실행", False),
+    ("node --test: exit0, FINAL1/1. " + " " * 2048 + "suite.log", False),
+    ("node --test: exit=0, 0/2 passed", False),
+    ("node --test: exit0, FINAL2/3. 2 passed.", False),
+    ("Expected:\nnode --test: exit0, FINAL4/4.", False),
+    ("User note: exit0, FINAL4/4.", False),
+    ("echo pytest: exit0, FINAL1/1.", False),
+    ("node -e 'example: exit0, FINAL1/1.'", False),
+    ("node --help: exit0, FINAL10/10", False),
+])
+def test_compact_command_receipt_does_not_certify_scenarios(line, observed):
+    from autodispatch import review
+
+    files = [{"source_path": "checks.log", "data": line.encode()}]
+    assert rc.has_verification_log(files) is observed
+    assert review.evidence(["history", "sync"], files) == {"missing": ["history", "sync"]}
+
+
 @pytest.mark.parametrize("line,found", [
+    ("- node --test tests/store.test.cjs: EXIT 0, 12/12 tests passed. Raw log logs/test.log.", True),
+    ("python -m pytest: exit 0, 3/3 cases passed.", True),
+    ("npm test: exit 1, 1/3 tests failed. Log: tests.txt", True),
+    ("node tests/run.js: exit 0, 2/2 scenarios passed.", True),
+    ("Expected:\n- node --test: exit 0, 3/3 tests passed.", False),
+    ("- node --test: exit 0, 3/4 tests passed. Raw log test.log.", False),
+    ("- node --test: exit 3, 4/4 tests passed.", False),
+    ("- node --test: exit 0, 0/0 tests passed.", False),
+    ("- node --test: exit 0, 2/2 tests passed. Not actually executed.", False),
+    ("- node --test: exit 0, 1/1 tests passed. Raw log readme.md", False),
+    ("User notes: exit 0, 2/2 tests passed.", False),
+    ("- node --test: exit 0, 2/2 will pass.", False),
     ("1. $example — exit 0, 4/4 PASS", False),
     ("$this is prose — exit 0, 4/4 PASS", False),
     ('node -e "receipt — exit 0, 4/4 PASS, ..."', False),
@@ -2325,3 +2394,93 @@ def test_native_runner_totals_need_matching_observations_and_do_not_assert_cover
     src = [{"source_path": "run.log", "data": runner.encode()}]
     assert rc.has_verification_log(src) is found
     assert review.evidence(["scale", "history"], src) == {"missing": ["scale", "history"]}
+
+
+@pytest.mark.parametrize("intent", [False, True])
+def test_scratch_exclusion_is_not_an_order_to_send_unrelated_bodies(tmp_path, intent, monkeypatch):
+    git = rc.gitops.git
+    git(["init"], tmp_path)
+    git(["commit", "--allow-empty", "-m", "base"], tmp_path, identity=True)
+    changed = ["src/amount.py", "tests/test_amount.py", "theme.css"]
+    for i, name in enumerate(changed):
+        path = tmp_path / name
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(f"BODY_{i}\n".encode())
+    if intent:
+        git(["add", "-N", "--", *changed], tmp_path)
+    scratch = tmp_path / ".nexus-captures-d0c0ffee"
+    scratch.mkdir()
+    (scratch / "intermediate.txt").write_bytes(b"DO NOT ATTACH\n")
+    log = scratch / "evidence.log"
+    log.write_bytes(b"pytest\n4 passed\n")
+    sources = rc.load_sources([str(log)])
+    opened = set()
+    original = rc._read_untracked_text
+
+    def read(full, norm):
+        opened.add(norm)
+        return original(full, norm)
+
+    monkeypatch.setattr(rc, "_read_untracked_text", read)
+
+    def snap(*, include=("**",), exclude=(".nexus-captures-*/**",), proof=sources,
+             request="Document the implementation and attribute verification."):
+        return rc.build_git_diff_source(tmp_path, diff_paths=list(include), diff_excludes=list(exclude),
+                                        record_request=request, attachments=proof)["data"]
+
+    for include in [(), ("**",)]:
+        for exclusion in (".nexus-captures-*/**", scratch.name + "\\**", scratch.name):
+            data = snap(include=include, exclude=(exclusion,))
+            assert b"BODY_0" in data and b"DO NOT ATTACH" not in data
+            assert all(name.encode() in data for name in changed)
+            assert b"BODY_1" not in data and b"BODY_2" not in data
+    assert opened.isdisjoint(changed[1:])
+    assert b"BODY_1" in snap(request="Explain the test cases in detail.")
+    assert b"BODY_2" in snap(request="Document the CSS rules.")
+    assert all(b"BODY_1" in d and b"BODY_2" in d for d in [
+        snap(exclude=()), snap(proof=[]), snap(request=None), snap(request="Include the full diff."),
+        snap(exclude=("docs/**",)), snap(exclude=(".nexus-captures-*/**", "vendor/**")),
+    ])
+    assert b"BODY_2" in snap(include=("theme.css",))
+    assert b"BODY_1" in snap(include=("tests/**",))
+    assert b"BODY_1" not in snap(include=("tests/**",), exclude=("tests/**",))
+
+
+@pytest.mark.parametrize("ending", [b"\n", b"\r\n"])
+def test_attached_patch_uses_sections_without_replacing_the_original(tmp_path, ending):
+    from autodispatch import prompts
+    patch = tmp_path / "evidence.diff"
+    first = [b"diff --git a/lib/ui.css b/lib/ui.css", b"--- a/lib/ui.css", b"+++ b/lib/ui.css",
+             b"@@ -1 +1,2 @@", b"-a", b"+b", b"+diff --git a/no b/no"]
+    second = [b"diff --git a/main.py b/main.py", b"--- a/main.py", b"+++ b/main.py",
+              b"@@ -1 +1,900 @@", b"-x"] + [b"+" + b"x" * 80] * 900
+    raw = ending.join(first + second) + ending
+    patch.write_bytes(raw)
+    ctx, task = context(tmp_path)
+    sources = rc.load_sources([str(patch)])
+    saved = rc.stage_sources(ctx, task, sources, record=True)
+    view = prompts.thin_gemini_turn(task, saved, True, context_only=True, cwd="reader")
+    entry = json.loads(view.splitlines()[-1])["files"][0]
+    assert entry["sections"] == {"lib/ui.css": [1, len(first)], "main.py": [len(first) + 1, len(first + second)]}
+    assert "ranges" not in entry and len(entry["split_before"]) == 2
+    assert "Logs first" in view and "sections" in view and "test/style" in view
+    assert entry["source_path"] == str(patch) and "kind" not in entry
+    assert entry["sha256"] == sha256_bytes(raw) and Path(entry["path"]).read_bytes() == raw
+    assert "ranges" in json.loads(saved.splitlines()[-1])["files"][0]
+    assert "sections" not in rc.stage_sources(ctx, task, sources, record=False)
+    assert "sections" not in sources[0] and sources[0]["data"] == raw
+
+
+def test_attached_patch_does_not_guess_ambiguous_or_unsafe_paths(tmp_path):
+    ctx, task = context(tmp_path)
+    block = b"diff --git a/main.js b/main.js\n+++ b/main.js\n" + b"+x\n" * 11500
+    for body in [b"Note\n" + block, block + block, block + b"diff --git a/x b/y\n",
+                 block + b"diff --git a/../a b/../a\n", block + b"diff --git a/.env b/.env\n",
+                 block + b'diff --git "a/quoted" "b/quoted"\n', block + b"diff --git a/other b/other\n" * 300]:
+        patch = tmp_path / "draft.patch"
+        patch.write_bytes(body)
+        text = rc.stage_sources(ctx, task, rc.load_sources([str(patch)]), record=True)
+        assert "sections" not in text and '"ranges"' in text
+    plain = tmp_path / "notes.md"
+    plain.write_bytes(block + b"diff --git a/ui.js b/ui.js\n")
+    assert "sections" not in rc.stage_sources(ctx, task, rc.load_sources([str(plain)]), record=True)

@@ -11,7 +11,8 @@ Outcome status / gate
   COMPLETED  PASS | PASS_WITH_DENIALS          provider result success
   FAILED     FAIL_RESULT | FAIL_QUOTA          provider result reported failure
   OUTCOME_UNKNOWN  FAIL_EOF | FAIL_TIMEOUT | FAIL_MALFORMED | FAIL_WRITE |
-                   FAIL_MODEL | FAIL_INIT | FAIL_OVERAGE
+                   FAIL_MODEL | FAIL_INIT | FAIL_OVERAGE | FAIL_CORRELATION |
+                   FAIL_QUOTA | FAIL_RESULT (interrupted joined inputs)
              the turn was (or may have been) delivered and then interrupted:
              side effects are uncertain, so it must be reconciled explicitly
              and is never replayed automatically.
@@ -471,15 +472,15 @@ class PersistentWorker:
                 )
             self._abort(handle, gate, reason, result=r, usage=usage)
             return
-        if self.provider == "claude" and len(handle.message_uuids) > 1:
-            # A failed response may leave other delivered inputs in the native
-            # queue. Stop that writer; no result is proof they did not execute.
-            self._abort(handle, "FAIL_RESULT", "Claude failed while added messages were in flight; "
-                        "inspect partial changes before continuing", result=r,
-                        usage=usage)
-            return
         quota = r.error_kind == "quota" or turn_quota_rejected
-        self._finish(handle, "FAILED", "FAIL_QUOTA" if quota else "FAIL_RESULT", r, usage,
+        gate = "FAIL_QUOTA" if quota else "FAIL_RESULT"
+        if self.provider == "claude" and len(handle.message_uuids) > 1:
+            # A known failure cause does not prove which queued inputs executed.
+            cause = "Claude quota/rate limit reached" if quota else "Claude failed"
+            self._abort(handle, gate, f"{cause} while added messages were in flight; "
+                        "inspect partial changes before continuing", result=r, usage=usage)
+            return
+        self._finish(handle, "FAILED", gate, r, usage,
                      error=clip(r.text or r.detail or "provider reported failure", 500))
 
     # ----------------------------------------------------------------- readers

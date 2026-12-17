@@ -23,6 +23,24 @@ import re
 from functools import lru_cache
 from pathlib import Path, PurePosixPath
 
+# An exact per-run folder name, shared by the summary filter and the
+# early delivery check. A prefix or arbitrary working directory is not enough.
+RUN_CAPTURE = re.compile(r"\.nexus-captures-(?:[a-f0-9]{32}|[a-f0-9]{8})(?![\w-])", re.I | re.ASCII)
+_CAPTURE_LITERAL = re.compile(RUN_CAPTURE.pattern.encode(), re.I)
+
+
+def capture_reference(path: str, data: bytes) -> str | None:
+    """Locate one fixed scratch ID in already-hashed project text, never its value."""
+    if (len(data) > 1024 * 1024 or b"\0" in data or path.startswith(".")
+            or "/." in path or RUN_CAPTURE.search(path) or not re.fullmatch(r"\w[\w./-]{0,95}", path)):
+        return None
+    found = _CAPTURE_LITERAL.search(data)
+    if found:
+        line = 1 + data.count(b"\n", 0, found.start())
+        return f"{path}:{line}"
+    return None
+
+
 LIMITS_NOTE = (
     "Worktrees isolate git state, not the OS. Provider CLIs run as the current user; "
     "isolation relies on CLI flags (--restricted / scoped or deny settings) plus post-turn diff and "

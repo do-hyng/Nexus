@@ -65,12 +65,13 @@ def execute(msg):
             _, ready, go = command.split("|", 2)
             wait_file(ready, go)
 
-def result(messages, fail=False):
+def result(messages, fail=False, quota=False):
     global result_index
     result_index += 1
     emit({"type": "result", "uuid": str(uuid.uuid4()), "session_id": sid,
           "subtype": "error_during_execution" if fail else "success",
-          "is_error": fail, "result": "simulated failure" if fail else "completed inputs",
+          "api_error_status": 429 if quota else None,
+          "is_error": fail or quota, "result": "simulated failure" if fail else "completed inputs",
           "user_message_uuids": [message["uuid"] for message in messages],
           "result_index": result_index,
           "model_usage_since_last_result": {model: {"inputTokens": 11,
@@ -101,7 +102,12 @@ while True:
             emit({"type": "command_lifecycle", "uuid": str(uuid.uuid4()), "session_id": sid,
                   "state": "started", "command_uuid": addition["uuid"]})
         execute(addition)
-    result(additions if split else [root, *additions], "FAIL_RESULT" in commands(root))
+    quota = "FAIL_QUOTA" in commands(root)
+    if quota:
+        emit({"type": "rate_limit_event", "uuid": str(uuid.uuid4()), "session_id": sid,
+              "rate_limit_info": {"status": "rejected", "rateLimitType": "five_hour",
+                                  "isUsingOverage": False}})
+    result(additions if split else [root, *additions], "FAIL_RESULT" in commands(root), quota)
 '''
 
 
@@ -266,6 +272,110 @@ def test_record_inputs_and_audited_tasks_do_not_use_active_code_join(h):
     assert h.launches() == []
 
 
+def interrupted_group(h, reason):
+    h.start_controller()
+    task, root, go = blocked_root(h, extra="CMD:" + reason)
+    tid = task["task_id"]
+    first = thin.submit(h.ctx, tid, "code", "CMD:WRITE|one.py|ONE = True\\n")
+    last = thin.submit(h.ctx, tid, "code", "CMD:WRITE|two.py|TWO = True\\n")
+    wait_received(h, 3)
+    go.touch()
+    rows = [h.wait_turn(turn) for turn in (root, first, last)]
+    assert all(t["status"] == "OUTCOME_UNKNOWN" for t in rows)
+    h.wait_until(lambda: h.store.q1("SELECT state FROM workers WHERE worker_id=?",
+                                    (rows[0]["worker_id"],))["state"] == "DEAD")
+    assert len(h.launches()) == 1
+    return tid, root, first, last
+
+
+def test_joined_quota_pauses_with_unknown_outcomes_and_one_usage_record(h):
+    tid, root, first, last = interrupted_group(h, "FAIL_QUOTA")
+    assert h.store.task(tid)["status"] == "PAUSED"
+    for key in (root, first, last):
+        saved = row(h, key)
+        assert saved["gate"] == "FAIL_QUOTA" and saved["acked"] and not saved["reconciled_as"]
+        assert saved["retry_count"] == 0
+        view = thin.result_view(h.ctx, key)
+        assert not view["ok"] and "reconcile" in view["next"] and "resume" in view["next"]
+    assert [r["turn_id"] for r in h.store.q("SELECT turn_id FROM usage_events")] == [root]
+    assert tasks.resume(h.ctx, tid)["status"] == "RUNNING"
+    with pytest.raises(AutoDispatchError) as exc:
+        thin.submit(h.ctx, tid, "code", "must not replay on resume")
+    assert exc.value.code == "OUTCOME_UNKNOWN_PENDING"
+    assert len(h.launches()) == 1
+    assert len((h.root / "received.ndjson").read_text(encoding="utf-8").splitlines()) == 3
+
+
+@pytest.mark.parametrize("reason", ["FAIL_RESULT", "EXIT_BEFORE_RESULT"])
+def test_reconcile_joined_unknown_individually_without_unlocking_group(h, reason):
+    tid, root, first, last = interrupted_group(h, reason)
+    assert h.store.task(tid)["status"] == "RUNNING"
+    assert (h.repo / "app.py").read_text(encoding="utf-8") == "INITIAL\n"
+    if reason == "FAIL_RESULT":
+        assert row(h, first)["gate"] == "FAIL_RESULT"
+        assert (h.repo / "one.py").read_text(encoding="utf-8") == "ONE = True\n"
+        tasks.reconcile(h.ctx, first, "completed", "checked one.py against the shared baseline")
+        assert not row(h, root)["reconciled_as"] and not row(h, last)["reconciled_as"]
+        tasks.reconcile(h.ctx, root, "failed", "root work incomplete")
+    else:
+        tasks.reconcile(h.ctx, root, "failed", "provider exited")
+        assert not row(h, first)["reconciled_as"] and not row(h, last)["reconciled_as"]
+        tasks.reconcile(h.ctx, first, "abandoned", "no evidence of execution")
+    with pytest.raises(AutoDispatchError) as exc:
+        thin.submit(h.ctx, tid, "code", "cannot start until last input is reviewed")
+    assert exc.value.code == "OUTCOME_UNKNOWN_PENDING"
+    tasks.reconcile(h.ctx, last, "abandoned", "reviewed incomplete output")
+    assert tasks.workspace_writer_conflict(h.store, h.store.task(tid)) is None
+    assert len(h.launches()) == 1
+    assert all(row(h, k)["status"] == "OUTCOME_UNKNOWN" for k in (root, first, last))
+
+
+def test_joined_recovery_does_not_trust_planned_other_or_active_inputs(h):
+    tid, root, first, last = interrupted_group(h, "FAIL_RESULT")
+    child = row(h, last)
+    context = thin.turn_context(child)
+    # Only a recorded delivery to this exact root may share its baseline.
+    for mutation in (
+        {"context_json": canonical_json({"append_to": root})},
+        {"context_json": canonical_json(dict(context, joined_to=first))},
+        {"context_json": canonical_json(dict(context, delivery="queued"))},
+        {"context_json": "[]"},
+        {"result_path": None},
+        {"worker_id": None},
+        {"session_pk": None},
+        {"status": "SENT"},
+    ):
+        h.store.update("turns", {"turn_id": last}, mutation)
+        with pytest.raises(AutoDispatchError) as exc:
+            tasks.reconcile(h.ctx, root, "failed", "other unknown or active writer")
+        assert exc.value.code == ("WRITER_IN_FLIGHT" if "status" in mutation else "OUTCOME_UNKNOWN_PENDING")
+        assert not row(h, root)["reconciled_as"]
+        h.store.update("turns", {"turn_id": last}, {k: child[k] for k in mutation})
+    # A split decision still checks the original writer's protected-path policy.
+    gitops.git(["add", "one.py"], h.repo)
+    with pytest.raises(AutoDispatchError) as exc:
+        tasks.reconcile(h.ctx, first, "completed", "staged after the shared baseline")
+    assert exc.value.code == "POLICY_VIOLATION"
+    assert not row(h, first)["reconciled_as"]
+    assert tasks.workspace_writer_conflict(h.store, h.store.task(tid))["conflict"] == "OUTCOME_UNKNOWN_PENDING"
+
+
+def test_joined_recovery_without_result_file_still_requires_link_and_baseline(h):
+    tid, root, first, last = interrupted_group(h, "EXIT_BEFORE_RESULT")
+    for key in (root, first, last):
+        h.store.update("turns", {"turn_id": key}, {"result_path": None})
+    tasks.reconcile(h.ctx, root, "failed", "root incomplete")
+    tasks.reconcile(h.ctx, last, "abandoned", "last request did not run")
+    old = row(h, root)["context_json"]
+    h.store.update("turns", {"turn_id": root}, {"context_json": "{}"})
+    with pytest.raises(AutoDispatchError) as exc:
+        tasks.reconcile(h.ctx, first, "completed", "cannot certify without original baseline")
+    assert exc.value.code == "POLICY_VIOLATION"
+    h.store.update("turns", {"turn_id": root}, {"context_json": old})
+    tasks.reconcile(h.ctx, first, "failed", "inspected partial tree")
+    assert tasks.workspace_writer_conflict(h.store, h.store.task(tid)) is None
+
+
 @pytest.mark.parametrize("reason", ["provider_eof", "caller_exit", "explicit_cancel"])
 def test_joined_inputs_share_failure_and_never_replay(h, reason):
     h.start_controller()
@@ -290,3 +400,69 @@ def test_joined_inputs_share_failure_and_never_replay(h, reason):
         with pytest.raises(AutoDispatchError) as exc:
             thin.submit(h.ctx, task["task_id"], "code", "must not replay")
         assert exc.value.code == "OUTCOME_UNKNOWN_PENDING"
+
+
+def test_paused_after_quota_settlement_blocks_work_before_evidence_and_preflight(h, monkeypatch):
+    tid, root, first, last = interrupted_group(h, "FAIL_QUOTA")
+    launches = h.launches()
+    for key in (last, root, first):
+        decision = tasks.reconcile(h.ctx, key, "failed", "examined partial work")
+        assert decision["reconciled_as"] == "failed"
+        if key != first:
+            assert "next" not in decision
+    assert h.store.task(tid)["status"] == "PAUSED"
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("paused session reached evidence capture, preflight or controller startup")
+
+    monkeypatch.setattr("autodispatch.record_context.load_sources", forbidden)
+    monkeypatch.setattr("autodispatch.record_context.build_git_diff_source", forbidden)
+    monkeypatch.setattr("autodispatch.controller.ensure_controller", forbidden)
+    monkeypatch.setattr(thin, "ensure_preflight", forbidden)
+    for kind in ("code", "record", "research"):
+        options = {} if kind == "code" else {"context_files": ["missing"], "from_git_diff": True}
+        with pytest.raises(AutoDispatchError) as exc:
+            thin.delegate(h.ctx, kind, "new work", session=tid, **options)
+        assert exc.value.code == "BAD_TASK_STATE"
+        assert "PAUSED" in str(exc.value) and "resume" in str(exc.value)
+    assert "resume --task " + tid in decision["next"]
+    assert decision["status"] == "PAUSED"
+    assert h.store.task(tid)["status"] == "PAUSED"
+    assert len(h.launches()) == len(launches) == 1
+    assert len(h.store.q("SELECT * FROM turns")) == 3
+
+
+def test_pause_during_preflight_still_prevents_submission(h, monkeypatch):
+    tid = thin.create_session(h.ctx, str(h.repo), "test pause")["task_id"]
+
+    def pause(*args, **kwargs):
+        h.store.set_task_status(tid, "PAUSED", reason="test", remember_prev=True)
+
+    monkeypatch.setattr(thin, "ensure_preflight", pause)
+    monkeypatch.setattr("autodispatch.controller.ensure_controller", lambda *_: None)
+    with pytest.raises(AutoDispatchError) as exc:
+        thin.delegate(h.ctx, "code", "must stay local", session=tid)
+    assert exc.value.code == "BAD_TASK_STATE"
+    assert not h.store.q("SELECT * FROM turns")
+
+
+def test_quota_pause_does_not_direct_immediate_resume_or_leak_pause_reasons(h):
+    tid, root, first, last = interrupted_group(h, "FAIL_QUOTA")
+    for key in (first, root, last):
+        decision = tasks.reconcile(h.ctx, key, "failed", "reviewed saved changes")
+    assert decision["status"] == "PAUSED"
+    for kind in ("code", "record", "research"):
+        with pytest.raises(AutoDispatchError) as error:
+            thin.delegate(h.ctx, kind, "work", session=tid)
+        assert error.value.code == "BAD_TASK_STATE"
+        assert "FAIL_QUOTA" in str(error.value) and "capacity" in str(error.value)
+        assert "resume --task" not in str(error.value)
+        assert "resume" in str(error.value)
+    assert len(h.launches()) == 1 and h.store.task(tid)["status"] == "PAUSED"
+    assert tasks.resume(h.ctx, tid)["status"] == "RUNNING"
+    tasks.pause(h.ctx, tid, "confidential reason")
+    with pytest.raises(AutoDispatchError) as error:
+        thin.delegate(h.ctx, "code", "hold", session=tid)
+    assert "confidential" not in str(error.value)
+    assert "resume --task" in str(error.value) and "FAIL_QUOTA" not in str(error.value)
+    assert len(h.store.q("SELECT * FROM turns")) == 3

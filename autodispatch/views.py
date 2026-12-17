@@ -129,7 +129,15 @@ def turn_result(ctx: Ctx, turn_id: str, max_chars: int = 20000) -> dict:
 
 def status(ctx: Ctx, task_id: str | None) -> dict:
     if task_id:
-        view = task_view(ctx, task_id)
+        try:
+            view = task_view(ctx, task_id)
+        except AutoDispatchError as exc:
+            if exc.code == "UNKNOWN_TASK":
+                owner = ctx.store.q1("SELECT task_id FROM turns WHERE turn_id=?", (task_id,))
+                if owner:
+                    raise AutoDispatchError("UNKNOWN_TASK", "Got a turn ID. Use the session ID for --task.",
+                                            task_id=owner["task_id"], turn_id=task_id) from exc
+            raise
         view["active_turns"] = _active_turns(ctx, task_id)
         view["support_open"] = [_brief_support(s) for s in support.list_requests(ctx.store, task_id, open_only=True)]
         view["controller"] = controller_status(ctx.store)

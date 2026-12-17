@@ -926,6 +926,7 @@ def test_wait_suppresses_only_confirmed_join_heartbeats(h, monkeypatch, confirme
     assert waited == {"status": "COMPLETED", "worker_id": None}
     assert len(leases) == len(ticks) == 3
     assert output.getvalue().count(" SENT ") == (1 if confirmed else 3)
+    assert f"turn {turn} SENT " in output.getvalue()
 
 
 @pytest.mark.parametrize("status,gate", [("FAILED", "FAIL_POLICY"), ("COMPLETED", "PASS")])
@@ -2015,9 +2016,11 @@ def test_ui_review_covers_rapid_transitions_and_persisted_identity():
         assert "identity and count after reload" in guidance
         assert "clipping and overlap inside components" in guidance
         assert "keyboard focus" in guidance and "delayed events" in guidance
-        for term in ("digit splits", "lost acknowledgements", "before retry or rollback", "baseline",
-                     "corrupt records", "duplicate IDs", "invalid derived values"):
+        for term in ("digit splits", "corrupt records", "duplicate IDs"):
             assert term in guidance
+    for term in ("lost acknowledgements", "before retry or rollback", "baseline", "invalid derived values"):
+        assert term in browser
+    assert "uncertain readback" in prompts.THIN_CLAUDE_SYSTEM
     assert "revisions and confirmed targets before commit" in prompts.THIN_CLAUDE_SYSTEM
     assert "review_hint" in browser and "report gaps" in verification
 
@@ -2459,7 +2462,10 @@ def test_review_ranges_point_to_verified_changes_once_without_reopening_or_leaki
     root, _, proof = receipt_fixture(h, post=post)
     result = thin.result_view(h.ctx, root)
     assert result["review_ranges"] == spans and "ranges.py" in result["next"]
-    assert "[remaining]" in result["next"] and len(result["next"]) <= 235
+    assert "Skip full dumps" in result["next"] and "--once" in result["next"]
+    assert "checks.py --get" in result["next"] and "http.server" in result["next"]
+    assert "Use [remaining] args" in result["next"] and len(result["next"]) <= 235
+    assert "--remaining" not in result["next"]
     assert result["next"].index("--context-range") < result["next"].index("--from-git-diff")
     assert "checkUpdates" in result["review_hint"] and "checkBreakpoints" in result["review_hint"]
     saved = json.loads(proof.read_text(encoding="utf-8"))
@@ -2631,4 +2637,95 @@ def test_native_record_scopes_and_scratch_stay_local_at_handoff(h, tagged):
     outbound = prompts.thin_gemini_turn(task, saved, True, context_only=True, cwd="reader")
     assert "review_gaps" not in outbound and "peer edit" not in outbound and "temporary instruction" not in outbound
     assert folder.name not in outbound and "evidence.log" in outbound
+    assert not h.launches()
+
+
+def test_review_only_before_record_offline_and_retains_unresolved_results(h):
+    session = thin.create_session(h.ctx, str(h.repo), "local")["task_id"]
+    h.store.notice(session, "turn_finished", "example", status="COMPLETED", gate="PASS",
+                   role="claude", turn_kind="code", review_targets=["sync", "reopen"])
+    log = h.repo / "checks.log"
+    log.write_bytes(b"nexus-check sync 3 failed\nPASS [nexus:reopen] checked escape\n")
+    args = ["delegate", "record", "--session", session, "--review-only", "--context-file", str(log)]
+    rc, preview = h.run_cli(*args)
+    assert rc == 0 and preview["advisory"] is True
+    assert preview["review_gaps"] == {"failed": ["sync"], "missing": ["focus"]}
+    assert "escape" not in str(preview) and not h.launches()
+    assert h.store.q("SELECT * FROM turns WHERE task_id=?", (session,)) == []
+    h.start_controller()
+    rc, rec = delegate(h, "record", "CMD:DOCS|docs/story.md|Report\\n", session,
+                       context_only=True, context_files=[str(log)])
+    assert rc == 0 and rec["review_gaps"] == preview["review_gaps"]
+    log.write_bytes(b"nexus-check focus 2 passed\n")
+    rc, rec = delegate(h, "record", "CMD:DOCS|docs/story.md|Report\\n", session,
+                       context_only=True, context_files=[str(log)])
+    assert rc == 0 and rec["review_gaps"] == {"failed": ["sync"]}
+    log.write_bytes(b"nexus-check sync 1 passed\nnexus-check sync 1 failed\n")
+    assert h.run_cli(*args)[1]["review_gaps"] == {"failed": ["sync"]}
+    log.write_bytes(b"nexus-check sync 1 passed\n")
+    assert h.run_cli(*args)[1]["review_gaps"] == {}
+    # A preview never acknowledges a gap for a later invocation.
+    log.write_bytes(b"6 passed\n")
+    assert h.run_cli(*args)[1]["review_gaps"] == {"failed": ["sync"]}
+    assert len(h.launches()) == 1  # same persistent worker for both actual drafts
+    assert len(h.store.q("SELECT turn_id FROM turns WHERE task_id=? AND kind='record'", (session,))) == 2
+
+
+def test_review_only_rejects_writer_or_unsupported_modes(h):
+    session = thin.create_session(h.ctx, str(h.repo), "local")["task_id"]
+    log = h.repo / "checks.log"
+    log.write_bytes(b"2 passed\n")
+    args = ["--review-only", "--session", session, "--context-file", str(log)]
+    for kind, extra in [("code", []), ("research", []), ("record", ["--context-range", "a.js:1-5"]),
+                        ("record", ["--from-git-diff"])]:
+        assert h.run_cli("delegate", kind, *args, *extra)[0] != 0
+    thin.submit(h.ctx, session, "code", "do work")
+    rc, err = h.run_cli("delegate", "record", *args)
+    assert rc and "CONTEXT_IN_FLIGHT" in str(err)
+    assert not h.launches()
+
+
+def test_failed_named_conditions_require_the_same_assertion_before_clearing(h):
+    from autodispatch.record_context import load_sources
+    session = thin.create_session(h.ctx, str(h.repo), "separate checks")["task_id"]
+    h.store.notice(session, "turn_finished", "changed", status="COMPLETED", gate="PASS",
+                   role="claude", turn_kind="code", review_targets=["sync"])
+    source = h.repo / "assertions.log"
+    source.write_bytes(b"FAIL [nexus:sync] shared starting revision\n"
+                       b"not ok 3 - [nexus:sync] deleted peer returns\n")
+    turn = thin.submit(h.ctx, session, "record", "draft", context_sources=load_sources([str(source)]))
+    h.store.update("turns", {"turn_id": turn}, {"status": "COMPLETED", "gate": "PASS"})
+    h.store.notice(session, "turn_finished", turn, turn_kind="record")
+    stored = h.store.q1("SELECT context_json FROM turns WHERE turn_id=?", (turn,))["context_json"]
+    assert "shared starting revision" not in stored and "deleted peer" not in stored
+    assert json.loads(stored)["review_gaps"] == {"failed": ["sync"]}
+    for fragment in [b"PASS [nexus:sync] sequential updates\n", b"nexus-check sync 2 passed\n",
+                     b"PASS [nexus:sync] shared starting revision\n"]:
+        source.write_bytes(fragment)
+        result = thin.preview_review(h.ctx, session, [str(source)])
+        assert result["review_gaps"] == {"failed": ["sync"]}
+    verified = b"PASS [nexus:sync] shared starting revision\nok 6 - [nexus:sync] deleted peer returns\n"
+    source.write_bytes(b"other\n" + verified)
+    preview = thin.preview_review(h.ctx, session, [str(source)])
+    assert preview["review_gaps"] == {}
+    assert preview["observed"] == {"sync": {"file": 1, "line": 2, "result": "passed"}}
+    assert "deleted peer" not in str(preview) and "shared starting" not in str(preview)
+    source.write_bytes(verified + b"FAIL [nexus:sync] shared starting revision\n")
+    preview = thin.preview_review(h.ctx, session, [str(source)])
+    assert preview["review_gaps"] == {"failed": ["sync"]}
+    assert preview["observed"]["sync"] == {"file": 1, "line": 3, "result": "failed"}
+    assert not h.launches()
+
+
+def test_read_only_status_distinguishes_turn_id_from_session_without_redirect(h):
+    task = thin.create_session(h.ctx, str(h.repo), "status")
+    session = task["task_id"]
+    turn = h.inject_turn(session, "claude", "code", "SENT")
+    rc, fail = h.run_cli("status", "--task", turn)
+    assert rc and fail["error"] == "UNKNOWN_TASK"
+    assert fail["details"] == {"task_id": session, "turn_id": turn} and "--task" in fail["message"]
+    rc, good = h.run_cli("status", "--task", session)
+    assert not rc and good["active_turns"][0]["turn_id"] == turn
+    rc, absent = h.run_cli("status", "--task", "not-a-turn")
+    assert rc and absent["error"] == "UNKNOWN_TASK" and not absent.get("details")
     assert not h.launches()

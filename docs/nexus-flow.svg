@@ -80,7 +80,7 @@
   <path id="self-test" class="route" d="M551 640 V704"/>
   <g id="checks">
     <rect class="claude" x="386" y="706" width="330" height="82" rx="0" stroke-width="1.6"/>
-    <text class="main" x="551" y="739">Claude · test and fix</text>
+    <text class="main" x="551" y="739">Claude · test and refine</text>
     <text class="hint" x="551" y="767">Report changed files and tests</text>
   </g>
   <path id="findings" class="optional" d="M185 344 V704"/>
@@ -96,7 +96,7 @@
   <g id="result">
     <rect class="nexus" x="386" y="850" width="330" height="82" rx="0" stroke-width="1.6"/>
     <text class="main" x="551" y="883">Review results and risks</text>
-    <text class="code" x="551" y="911">thin.py · review.py</text>
+    <text class="code" x="551" y="911">review.py · review_web.py</text>
   </g>
   <path id="uncertain" class="optional" d="M716 891 H750"/>
   <g id="stopped">
@@ -115,7 +115,7 @@
   <g id="verify">
     <rect class="codex" x="386" y="996" width="330" height="82" rx="0" stroke-width="1.6"/>
     <text class="main" x="551" y="1029">Codex · verify changes</text>
-    <text class="hint" x="551" y="1057">Save, readback, focus and layout</text>
+    <text class="hint" x="551" y="1057">Races, readback, focus and layout</text>
   </g>
   <path id="fault" class="route" d="M386 1037 H352"/>
   <g id="repair">

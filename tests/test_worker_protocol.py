@@ -610,6 +610,41 @@ class TestClaudeActiveAdditions(unittest.TestCase):
                 self.assertEqual(len(h.outcome.usage), 1)
                 self.assertEqual(h.completed_message_uuids, {"input-1"})
 
+    def test_quota_during_join_preserves_failed_gate_and_partial_usage(self):
+        for signal in ("429", "rejected", "both"):
+            with self.subTest(signal=signal):
+                w, owned = _claude_worker()
+                h = w.send("original", "turn-1", msg_uuid="input-1")
+                w.append_message("addition", "turn-1", "input-2")
+                w.append_message("last", "turn-1", "input-3")
+                _feed(w, _claude_result(1, ["input-1"]))
+                if signal != "429":
+                    _feed(w, {"type": "rate_limit_event", "uuid": "quota", "session_id": "session-1",
+                              "rate_limit_info": {"status": "rejected", "isUsingOverage": False}})
+                    self.assertFalse(h.done.is_set())
+                _feed(w, _claude_result(2, ["input-2", "input-3"], is_error=True,
+                                        api_error_status=429 if signal != "rejected" else None))
+                self.assertEqual(h.outcome.status, "OUTCOME_UNKNOWN")
+                self.assertEqual(h.outcome.gate, "FAIL_QUOTA")
+                self.assertIn("quota", h.outcome.error.lower())
+                self.assertEqual(h.completed_message_uuids, {"input-1"})
+                self.assertEqual(len(h.outcome.usage), 2)
+                self.assertEqual(owned.terminated, 1)
+                self.assertEqual(len(owned.proc.stdin.writes), 3)
+
+    def test_quota_observation_does_not_cancel_success_or_leak_into_next_failure(self):
+        w, _ = _claude_worker()
+        h = w.send("original", "turn-1", msg_uuid="input-1")
+        w.append_message("addition", "turn-1", "input-2")
+        _feed(w, {"type": "rate_limit_event", "uuid": "quota", "session_id": "session-1",
+                  "rate_limit_info": {"status": "rejected"}})
+        _feed(w, _claude_result(1, ["input-1", "input-2"]))
+        self.assertEqual(h.outcome.gate, "PASS")
+        h = w.send("next", "turn-2", msg_uuid="input-3")
+        w.append_message("last", "turn-2", "input-4")
+        _feed(w, _claude_result(2, ["input-3"], is_error=True))
+        self.assertEqual(h.outcome.gate, "FAIL_RESULT")
+
     def test_error_with_another_queued_input_stops_writer(self):
         w, owned = _claude_worker()
         h = w.send("original", "turn-1", msg_uuid="input-1")

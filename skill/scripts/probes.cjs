@@ -1,14 +1,14 @@
-// Node 18+. checked('sync',fnOrArray) requires true per isolated case.
-// checkCommit(page,key,{act,read,view,reload,target}) first readback. For write rejection replace target with fail:'write'.
-// checkWrites(read,[a,b],(before,replies)=>target,reload,view). Web Locks queueWrites(tab,lock,[a,b]) or (tab,lock,[dispatch],leave).
-// failReadAfterWrite(page,key,n,act) nth, {first:2} or 'all'. blockReads(page,key,act). Await feedback.
-// checkRetry(read,peerOrNull,retry,reload,view,{pending:true}) or {queue:[tab,lock],expected:afterPeer}
+// checked(scope,assertions) requires true per case.
+// checkRace([btnA,btnB],{read,target,settle,reload,maxGap:0}) Playwright, trusted Enter clicks within ms. settle checks both replies for true.
+// checkWrites(read,[a,b],expected,reload,view). queueWrites(tab,lock,[dispatch],leave). Optional leave={reload:writer} on disposable loopback tabs.
+// checkCommit(page,key,{act,read,view,reload,target,fail}). failReadAfterWrite(page,key,n,act) nth, {first:2} or 'all'. blockReads(page,key,act).
+// checkRetry(read,peerOrNull,retry,reload,view,{pending:true}) or {queue:[tab,lock],expected:afterPeer}. view(now,phase,prior)
 // checkUpdates(read,[[act,target,{list,notice}]],snapshot,reload). checkStale(read,{begin,peer:[[edit,a],[revert,b]],confirm},reload,view).
-// checkKeys(page,['Tab',['Enter','Escape']],matchesStep). checkReturn(page,dismiss,locator). page.evaluate(checkFocus).
+// checkKeys(page,steps,matches). checkReturn(page,dismiss,locator). page.evaluate(checkFocus).
 // checkRecords(rows,keys,valid). checkHistory(steps,current,valid,{initial,start,end,distinct,keyOf}). checkIsolation(mixed,peers,roundTrip,{retained}).
-// checkBreakpoints(page,'auto',expand,{fit:true,after}) or [640]. Return locators per width. Review overlay/vertical.
-// locator.evaluateAll(textIssues) for labels, widthIssues for boxes. Select outer controls. viewport:false if scrollable.
-// withTestPage(ctx,run,{actionTimeout:3000}). withPreview({'index.html':html},runTests)
+// checkBreakpoints(page,'auto',expand,{fit:true,after,extraWidths}). Return locator. Review overlay/vertical/edge.
+// locator.evaluateAll(textIssues) for labels, widthIssues for boxes. Outer controls.
+// withTestPage(ctx,run,{actionTimeout:3000}). withPreview(files,runTests)
 'use strict';
 const { isDeepStrictEqual } = require('node:util');
 
@@ -54,6 +54,71 @@ async function checkWrites(read, actions, expected, reload, matchesView) {
   const target = structuredClone(await expected(before, results.map(r => r.value)));
   if (target === undefined) throw new Error('Missing expected state.');
   return verifyEffects(read, target, reload, matchesView);
+}
+
+// In a disposable browser test, arm two final submit controls before racing
+// them. A pair of successful sequential saves doesn't exercise this risk.
+// The click gap measures dispatch, not the duration of an internal transaction.
+async function checkRace(controls, { read, target, settle, reload, maxGap = 0 } = {}) {
+  if (!Array.isArray(controls) || controls.length !== 2 ||
+      ![read, settle, reload].every(fn => typeof fn === 'function') ||
+      !Number.isFinite(maxGap) || maxGap < 0 || target === undefined) {
+    throw new TypeError('Provide two submit controls, a target, read, settle, reload and a nonnegative gap.');
+  }
+  const pages = Array.from(controls, button => button?.page?.());
+  if (pages[0] === pages[1] || pages.some(p => typeof p?.keyboard?.press !== 'function')) {
+    throw new TypeError('Use controls on two distinct pages.');
+  }
+  const wanted = structuredClone(target);
+  const before = structuredClone(await read());
+  if (before === undefined || isDeepStrictEqual(before, wanted)) throw new Error('Expected a changed target.');
+  const observers = [];
+  let times;
+  async function both(action) {
+    const results = await Promise.allSettled(pages.map((page, i) => Promise.resolve().then(() => action(page, i))));
+    const error = results.find(r => r.status === 'rejected');
+    if (error) throw error.reason;
+    return results.map(r => r.value);
+  }
+  try {
+    await both(async (_, i) => {
+      await controls[i].focus();
+      observers[i] = await controls[i].evaluateHandle(el => {
+        const ready = () => el.isConnected && el.matches(':focus') && !el.matches(':disabled');
+        if (!ready()) throw Error('Submit control not ready.');
+        let time = null;
+        // A busy listener or a mocked wall clock must not change click timing.
+        const origin = el.ownerDocument.defaultView.performance.timeOrigin;
+        const stamp = event => {
+          if (!event.isTrusted || time !== null) return;
+          const t = event.timeStamp;
+          time = Number.isFinite(origin) && origin > 0 && Number.isFinite(t) && t > 0
+            ? Math.floor(origin + t) : NaN;
+        };
+        el.addEventListener('click', stamp, true);
+        return { ready, stop() { el.removeEventListener('click', stamp, true); return time; } };
+      });
+    });
+    if (!isDeepStrictEqual(await read(), before)) throw Error('State changed while preparing the race.');
+    const armed = await both((_, i) => observers[i].evaluate(observer => observer.ready()));
+    if (!armed.every(Boolean)) throw Error('Submit control lost focus or is not ready.');
+    await both(page => page.keyboard.press('Enter'));
+    times = await both((_, i) => observers[i].evaluate(observer => observer.stop()));
+  } finally {
+    await Promise.allSettled(observers.map(async handle => {
+      try {
+        if (!times) await handle.evaluate(observer => observer.stop());
+      } finally {
+        await handle.dispose();
+      }
+    }));
+  }
+  if (!times.every(Number.isFinite)) throw Error('Race timing unconfirmed. Missing trusted click.');
+  if (await settle() !== true) throw Error('Both actions must settle with checked feedback.');
+  await verifyEffects(read, wanted, reload);
+  const gap = Math.abs(times[0] - times[1]);
+  if (gap > maxGap) throw Error(`Race timing unconfirmed. Dispatch gap was ${gap} ms.`);
+  return true;
 }
 
 async function verifyEffects(read, target, reload, matchesView) {
@@ -169,14 +234,18 @@ async function checkRetry(read, intervene, retry, reload, matchesView, {
   const target = queue && structuredClone(expected);
   const committed = structuredClone(await read());
   if (committed === undefined) throw new Error('Missing committed state.');
+  // A later peer write can be durable while a success message credits it to this retry.
+  const view = matchesView?.length >= 3
+    ? (current, phase) => matchesView(current, phase, structuredClone(committed))
+    : matchesView;
   if (pending) {
-    if (await matchesView(structuredClone(committed), 'pending') !== true) throw new Error('Unexpected pending view.');
+    if (await view(structuredClone(committed), 'pending') !== true) throw new Error('Unexpected pending view.');
     if (!isDeepStrictEqual(await read(), committed)) throw new Error('Persisted state changed before retry.');
   }
   if (queue) {
     if (isDeepStrictEqual(target, committed)) throw new Error('Expected an intervening change.');
     await queueWrites(queue[0], queue[1], [intervene, retry]);
-    return verifyEffects(read, target, reload, matchesView);
+    return verifyEffects(read, target, reload, view);
   }
   let latest = committed;
   if (intervene) {
@@ -187,14 +256,64 @@ async function checkRetry(read, intervene, retry, reload, matchesView, {
     }
   }
   await retry();
-  return verifyEffects(read, latest, reload, matchesView);
+  return verifyEffects(read, latest, reload, view);
 }
 
 // Disposable, idle same-origin page. Each click must queue one exclusive Web
+// Opt in only on disposable pages. Without a guard this really reloads the writer.
+function pendingReload(holder, writer) {
+  const context = holder?.context?.();
+  const check = () => {
+    if (!context || holder === writer || writer?.context?.() !== context ||
+        !['evaluate', 'mainFrame', 'on', 'off', 'listenerCount'].every(key => typeof writer[key] === 'function')) {
+      throw new TypeError('Provide a distinct writer in the same disposable context.');
+    }
+    const url = new URL(holder.url());
+    if (!['http:', 'https:'].includes(url.protocol) || !['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname) ||
+        new URL(writer.url()).origin !== url.origin) throw new TypeError('Use the same loopback origin.');
+    if (writer.listenerCount('dialog') || context.listenerCount('dialog')) {
+      throw new TypeError('Use an isolated writer without dialog handlers.');
+    }
+    return url.origin;
+  };
+  const origin = check();
+  return async () => {
+    if (check() !== origin) throw new Error('Writer origin changed during dispatch.');
+    let dialog, navigation, timer;
+    const guarded = new Promise((resolve, reject) => {
+      dialog = prompt => prompt.dismiss().then(() => {
+        if (prompt.type() !== 'beforeunload') throw new Error('Expected a beforeunload dialog.');
+        resolve();
+      }).catch(reject);
+      navigation = frame => {
+        if (frame === writer.mainFrame()) reject(new Error('Unprotected reload during a queued save.'));
+      };
+      writer.on('dialog', dialog);
+      writer.on('framenavigated', navigation);
+      timer = setTimeout(() => reject(new Error('Could not verify pending reload.')), 2500);
+    });
+    try {
+      await Promise.all([guarded, writer.evaluate(expected => {
+        if (location.origin !== expected || !navigator.userActivation?.hasBeenActive) {
+          throw new Error('Check the origin and trigger save with user activation.');
+        }
+        setTimeout(() => location.reload(), 0);
+      }, origin)]);
+    } finally {
+      clearTimeout(timer);
+      writer.off('dialog', dialog);
+      writer.off('framenavigated', navigation);
+    }
+  };
+}
+
 // Lock request without waiting for its result. No writes here, no lock stealing.
 // Optionally switch views while a write is pending. Wait for feedback after release.
 async function queueWrites(page, lockName, actions, whileQueued) {
   const writers = Array.isArray(actions) ? Array.from(actions) : [];
+  const guard = writers.length === 1 && whileQueued !== null && typeof whileQueued === 'object' &&
+    Object.hasOwn(whileQueued, 'reload') && Object.keys(whileQueued).length === 1;
+  if (guard) whileQueued = pendingReload(page, whileQueued.reload);
   if (typeof page?.evaluateHandle !== 'function' || typeof lockName !== 'string' || !lockName.trim() ||
       (whileQueued !== undefined && typeof whileQueued !== 'function') ||
       writers.length < (whileQueued ? 1 : 2) || !writers.every(fn => typeof fn === 'function')) {
@@ -239,6 +358,8 @@ async function queueWrites(page, lockName, actions, whileQueued) {
       await gate.evaluate((wait, count) => wait(count), i + 1);
     }
     if (whileQueued) await whileQueued();
+    // Dismissing the warning must not cancel the queued save.
+    if (guard) await gate.evaluate(wait => wait(1));
   });
 }
 
@@ -600,20 +721,24 @@ function screenWidths() {
 // Paragraphs may wrap. Keep numeric labels intact by default, or pass
 // {allowWrap:false} for identifiers and other single-line controls.
 async function checkBreakpoints(page, widths, expand, {
-  allowWrap = true, keepNumbers = true, checkTargets = true, fit = false, viewport = fit, after,
+  allowWrap = true, keepNumbers = true, checkTargets = true, fit = false, viewport = fit, after, extraWidths = [],
 } = {}) {
   const original = page?.viewportSize?.();
   if (![allowWrap, keepNumbers, checkTargets, fit, viewport].every(v => typeof v === 'boolean')) throw new TypeError('Invalid measurement mode.');
   if (after !== undefined && typeof after !== 'function') throw new TypeError('Expected an after-action locator callback.');
   if (widths === 'auto') widths = await page.evaluate(screenWidths);
   if (!original || typeof page.setViewportSize !== 'function' || typeof expand !== 'function' ||
-      !Array.isArray(widths) || !widths.length ||
-      Array.from(widths).some(w => !Number.isInteger(w) || w < 2 || w >= 2147483647)) {
+      !Array.isArray(widths) || !widths.length || !Array.isArray(extraWidths) ||
+      [...widths, ...extraWidths].some(w => !Number.isInteger(w) || w < 2 || w >= 2147483647)) {
     throw new TypeError('Provide a resizable page, integer widths with valid neighbors and an expansion callback.');
   }
+  // Sample requested devices even when their sizes are far from a CSS
+  // transition. Only breakpoints need both neighbors. Never repeat actions.
+  const sizes = new Set(widths.flatMap(w => [w - 1, w, w + 1]));
+  for (const width of extraWidths) sizes.add(width);
   const issues = [];
   try {
-    for (const width of new Set(widths.flatMap(w => [w - 1, w, w + 1]))) {
+    for (const width of sizes) {
       await page.setViewportSize({ ...original, width });
       for (const phase of after ? ['before', 'after'] : ['before']) {
         const locator = await (phase === 'after' ? after : expand)(width);
@@ -759,10 +884,27 @@ function textIssues(nodes, { allowWrap = false, fit = false, keepNumbers = fit, 
     const x = rect.left + rect.width / 2, y = rect.top + rect.height / 2;
     const { innerWidth, innerHeight } = control.ownerDocument.defaultView;
     const visible = x >= 0 && x < innerWidth && y >= 0 && y < innerHeight;
-    controls.set(control, { index, rect, x, y, visible });
+    const item = { control, index, rect, x, y, visible };
+    controls.set(control, item);
     if (visible) {
       const hit = control.getRootNode().elementFromPoint?.(x, y);
       const other = hit?.closest(selector);
+      if (fit && hit && control.contains(hit)) {
+        item.reachable = true;
+        // A label or counter can cover just one side of an editable field.
+        if (['input', 'textarea', 'select'].includes(control.localName) &&
+            !['checkbox', 'radio', 'range', 'color', 'image'].includes(control.type)) {
+          for (const px of [x - rect.width * .35, x + rect.width * .35]) {
+            if (px < 0 || px >= innerWidth) continue;
+            const side = control.getRootNode().elementFromPoint?.(px, y);
+            if (side && !control.contains(side) && !side.closest?.(selector) &&
+                side.closest?.('label')?.control !== control) {
+              issues.push({ index, review: 'edge' });
+              break;
+            }
+          }
+        }
+      }
       if (other && !control.contains(other) && !other.contains(control)
           && other.closest('dialog[open]') === control.closest('dialog[open]')) {
         issues.push({ index, target: 'intercepted' });
@@ -770,6 +912,25 @@ function textIssues(nodes, { allowWrap = false, fit = false, keepNumbers = fit, 
         issues.push({ index, target: 'blocked' });
       }
     }
+  }
+  // A dense row can pass every centre check yet route taps on one edge to
+  // the adjacent action. Sample only substantial shared areas of live peers.
+  let edge;
+  function sharedEdge(a, b) {
+    if (!a.reachable || !b.reachable) return;
+    const l = Math.max(a.rect.left, b.rect.left), r = Math.min(a.rect.right, b.rect.right);
+    if (r - l <= 2) return;
+    const t = Math.max(a.rect.top, b.rect.top), d = Math.min(a.rect.bottom, b.rect.bottom);
+    if (d - t <= 2 || (r - l) * (d - t) * 8 < Math.min(a.rect.width * a.rect.height, b.rect.width * b.rect.height)) return;
+    if (a.control.contains(b.control) || b.control.contains(a.control)) return;
+    const root = a.control.getRootNode();
+    if (root !== b.control.getRootNode()) return;
+    const hit = root.elementFromPoint?.((l + r) / 2, (t + d) / 2);
+    if (!hit) return;
+    if (a.control.contains(hit)) [a, b] = [b, a];
+    if (!b.control.contains(hit)) return;
+    edge ??= { review: 'edge', index: a.index, peer: b.index, count: 0 };
+    edge.count++;
   }
   const active = new Set(), overlaps = new Set();
   function compare(a, { rect }) {
@@ -782,17 +943,21 @@ function textIssues(nodes, { allowWrap = false, fit = false, keepNumbers = fit, 
       if (b.rect.bottom <= a.rect.top) { active.delete(b); continue; }
       compare(a, b);
       compare(b, a);
+      if (fit) sharedEdge(a, b);
     }
     active.add(a);
   }
   for (const index of overlaps) issues.push({ index, target: 'overlap' });
+  if (edge) issues.push(edge);
   if (overhang) issues.push(overhang);
   if (!checked) throw new Error('No visible text was measured.');
   // The selected controls can fit while a sibling forces the whole page wider.
   // Keep the page result distinct from a defect attributed to a control.
   const extra = width && root.scrollWidth - width;
-  if (extra > tolerance && !issues.some(issue => issue.viewport)) {
-    issues.push({ page: true, index: null, overflow: extra, viewport: extra });
+  if (extra > tolerance) {
+    const spill = issues.find(issue => issue.viewport);
+    if (spill) spill.pageOverflow = extra;
+    else issues.push({ page: true, index: null, overflow: extra, viewport: extra });
   }
   return issues;
 }
@@ -889,4 +1054,4 @@ async function withPreview(files, run) {
   }
 }
 
-module.exports = { checked, checkIsolation, withTestPage, checkWrites, checkCommit, queueWrites, checkRetry, checkUpdates, checkStale, checkKeys, checkReturn, checkRecords, checkHistory, failReadAfterWrite, blockReads, checkFocus, textIssues, widthIssues, checkBreakpoints, withPreview };
+module.exports = { checked, checkIsolation, withTestPage, checkWrites, checkRace, checkCommit, queueWrites, checkRetry, checkUpdates, checkStale, checkKeys, checkReturn, checkRecords, checkHistory, failReadAfterWrite, blockReads, checkFocus, textIssues, widthIssues, checkBreakpoints, withPreview };

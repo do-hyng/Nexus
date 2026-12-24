@@ -1,0 +1,979 @@
+"""Adapters for the three official CLIs.
+
+Everything here uses the user's own installed, unmodified CLI and its saved
+subscription login. Nothing reads or stores credentials. API keys, endpoint
+overrides and cloud billing variables are removed from every child, and a
+provider whose login is not clearly a subscription login is refused.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import platform
+import re
+import sys
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from . import process
+from .config import EFFORT_NAME, EFFORTS as RANK
+from .textutil import clean, one_line, redact
+
+LABELS = {"codex": "Codex", "claude": "Claude", "agy": "Antigravity"}
+ALIASES = {
+    "codex": "codex", "코덱스": "codex", "gpt": "codex",
+    "claude": "claude", "클로드": "claude",
+    "agy": "agy", "antigravity": "agy", "반중력": "agy", "안티그래비티": "agy", "gemini": "agy",
+}
+_AGY_LEVEL = re.compile(r"(.+)-(" + "|".join(RANK) + r")$")
+CLAUDE_MODELS = ("opus", "sonnet", "haiku", "fable")
+CLAUDE_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+_CLAUDE_ID = re.compile(r"(?:claude-)?[a-z][a-z0-9.-]*(?:\[1m\])?")
+_CLAUDE_INIT = "nexus-model-list"
+INSTALL = {
+    "codex": "npm install -g @openai/codex",
+    "claude": "https://code.claude.com 의 공식 설치 안내",
+    "agy": "Antigravity 공식 CLI 설치 안내",
+}
+_LOGIN = {"codex": ["login"], "claude": ["auth", "login", "--claudeai"], "agy": ["login"]}
+
+_ENV_PREFIX = ("OPENAI_", "ANTHROPIC_", "GEMINI_", "GOOGLE_GENAI_", "GOOGLE_CLOUD_", "GOOGLE_VERTEX_",
+               "VERTEX", "CLAUDE_CODE_", "AZURE_OPENAI_", "NEXUS_TERMINAL_")
+_ENV_NAMES = {"CLAUDECODE", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN", "GOOGLE_API_KEY",
+              "GOOGLE_APPLICATION_CREDENTIALS", "GCLOUD_PROJECT", "AWS_BEARER_TOKEN_BEDROCK"}
+_ENV_KEEP = {"CLAUDE_CODE_GIT_BASH_PATH"}
+
+
+class CliMissing(Exception):
+    pass
+
+
+def child_env(environ=None) -> dict:
+    """The user's environment without anything that changes who pays or who receives data."""
+    out = {}
+    for key, value in (os.environ if environ is None else environ).items():
+        name = key.upper()
+        if name not in _ENV_KEEP and (name in _ENV_NAMES or name.startswith(_ENV_PREFIX)
+                                      or name.endswith(("_API_KEY", "_APIKEY"))):
+            continue
+        out[key] = value
+    return out
+
+
+def run_env(provider: str) -> dict:
+    env = child_env()
+    if os.name == "nt" and provider in LABELS and env.get("LOCALAPPDATA"):
+        # Child build/test tools (not this process or the system) must not
+        # inherit a public Documents folder as Python's preferred TMPDIR.
+        try:
+            local = Path(env["LOCALAPPDATA"])
+            if local.is_absolute() and not str(local).startswith("\\\\"):
+                scratch = local / "Temp" / "NexusWork" / provider
+                scratch.mkdir(parents=True, exist_ok=True)
+                if scratch.resolve(strict=True) == scratch:
+                    env.update(dict.fromkeys(("TEMP", "TMP", "TMPDIR"), str(scratch)))
+        except (OSError, RuntimeError, ValueError):
+            # Continue using the existing CLI environment on managed profiles.
+            pass
+    if provider == "codex" and os.name == "nt":
+        # Store pwsh execution aliases can fail to start inside the Windows
+        # sandbox. Only change this child's lookup path, never its permissions.
+        parts = env.get("PATH", "").split(os.pathsep)
+        def store_shell(part):
+            path = Path(part.strip('"'))
+            return "windowsapps" in {p.casefold() for p in path.parts} and (path / "pwsh.exe").is_file()
+        usable = [p for p in parts if not store_shell(p)]
+        if len(parts) != len(usable) and any(
+                os.path.isabs(p) and (Path(p) / "powershell.exe").is_file() for p in usable):
+            env["PATH"] = os.pathsep.join(usable)
+    return env
+
+
+# --- locating the CLI -------------------------------------------------------
+
+def _which(name: str) -> str | None:
+    """PATH lookup that never considers the current (project) folder implicitly."""
+    for folder in os.environ.get("PATH", "").split(os.pathsep):
+        folder = folder.strip('"')
+        if not os.path.isabs(folder):
+            continue
+        path = os.path.join(folder, name)
+        if os.path.isfile(path) and (os.name == "nt" or os.access(path, os.X_OK)):
+            return path
+    return None
+
+
+def _by_suffix(path: str) -> list[str]:
+    suffix = os.path.splitext(path)[1].lower()
+    if suffix == ".py":
+        return [sys.executable, path]
+    if suffix in (".js", ".mjs", ".cjs"):
+        node = _which("node.exe" if os.name == "nt" else "node")
+        if not node:
+            raise CliMissing("Node.js를 찾을 수 없습니다")
+        return [node, path]
+    if suffix in (".cmd", ".bat", ".ps1"):
+        raise CliMissing("셸 스크립트는 안전하게 실행할 수 없습니다. 실행 파일(.exe/.js) 경로가 필요합니다")
+    return [path]
+
+
+def _npm_target(provider: str, shim: str) -> list[str] | None:
+    """Resolve an npm .cmd shim to the program behind it, so cmd.exe is never involved."""
+    modules = Path(shim).parent / "node_modules"
+    if provider == "codex":
+        pkg = modules / "@openai" / "codex"
+        arch = "arm64" if platform.machine().lower() in ("arm64", "aarch64") else "x64"
+        triple = ("aarch64" if arch == "arm64" else "x86_64") + "-pc-windows-msvc"
+        native = Path("@openai") / f"codex-win32-{arch}" / "vendor" / triple / "bin" / "codex.exe"
+        candidates = [pkg / "node_modules" / native, modules / native, pkg / "bin" / "codex.js"]
+    elif provider == "claude":
+        pkg = modules / "@anthropic-ai" / "claude-code"
+        candidates = [pkg / "bin" / "claude.exe", pkg / "cli.js"]
+    else:
+        candidates = []
+    return next((_by_suffix(str(c)) for c in candidates if c.is_file()), None)
+
+
+def command(provider: str) -> list[str]:
+    """argv prefix for the installed CLI. NEXUS_TERMINAL_<NAME>_EXE overrides the lookup."""
+    override = os.environ.get(f"NEXUS_TERMINAL_{provider.upper()}_EXE")
+    if override:
+        if not (os.path.isabs(override) and os.path.isfile(override)):
+            raise CliMissing(f"지정한 {LABELS[provider]} 실행 파일이 없습니다")
+        return _by_suffix(override)
+    if os.name != "nt":
+        found = _which(provider)
+        if found:
+            return [found]
+    else:
+        found = _which(provider + ".exe")
+        if found:
+            return [found]
+        shim = _which(provider + ".cmd")
+        if shim:
+            target = _npm_target(provider, shim)
+            if target:
+                return target
+            raise CliMissing(f"{LABELS[provider]} 실행 파일을 찾을 수 없습니다 (.cmd만 있음)")
+    raise CliMissing(f"{LABELS[provider]} CLI가 설치되어 있지 않습니다. 설치: {INSTALL[provider]}")
+
+
+# --- login and catalog ------------------------------------------------------
+
+@dataclass
+class Status:
+    provider: str
+    state: str  # off | ready | missing | login | paid | unknown
+    detail: str
+    identity: str | None = field(default=None, repr=False, compare=False)
+
+    @property
+    def ready(self) -> bool:
+        return self.state == "ready"
+
+
+def probe(provider: str, cwd: str) -> Status:
+    """Ask the CLI itself whether a subscription login is active. Never returns account details."""
+    name = LABELS[provider]
+    try:
+        exe = command(provider)
+        args = {"codex": ["login", "status"], "claude": ["auth", "status", "--json"],
+                "agy": ["login", "--status"]}[provider]
+        code, text = process.capture(exe + args, cwd, child_env())
+    except CliMissing as exc:
+        return Status(provider, "missing", str(exc))
+    except OSError as exc:
+        return Status(provider, "missing", f"{name} CLI를 실행할 수 없습니다: {redact(str(exc))}")
+    if code is None:
+        return Status(provider, "unknown", "연결 상태 확인 시간이 초과되었습니다")
+    low = text.lower()
+    need = Status(provider, "login", f"로그인이 필요합니다 (login {provider})")
+    paid = Status(provider, "paid", "구독이 아닌 API 키/종량제 인증이라 사용하지 않습니다")
+    ready = Status(provider, "ready", "구독 계정 연결됨")
+    if provider == "claude":
+        try:
+            info = json.loads(text[text.index("{"): text.rindex("}") + 1])
+        except ValueError:
+            info = {}
+        if info.get("loggedIn") is False:
+            return need
+        if info.get("loggedIn") is True and code == 0:
+            if (info.get("authMethod") == "claude.ai" and not info.get("apiKeySource")
+                    and info.get("apiProvider", "firstParty") == "firstParty"):
+                if info.get("email"):
+                    key = str(info["email"]).casefold() + "\0" + str(info.get("orgId") or "")
+                    ready.identity = hashlib.sha256(key.encode()).hexdigest()
+                return ready
+            return paid
+    elif re.search(r"api[ _-]?key|vertex|service account|application default", low):
+        return paid
+    elif provider == "codex":
+        if code == 0 and "logged in using chatgpt" in low:
+            return ready
+        if "not logged in" in low:
+            return need
+    else:
+        if code == 0 and "google oauth" in low:
+            match = re.search(r"[\w.%+-]+@[\w.-]+\.[a-z]{2,}", low)
+            if match:
+                ready.identity = hashlib.sha256(match[0].encode()).hexdigest()
+            return ready
+        if code == 1:
+            return need
+    return Status(provider, "unknown", "구독 로그인 여부를 확인하지 못해 사용하지 않습니다")
+
+
+def login(provider: str, cwd: str) -> int:
+    return process.foreground(command(provider) + _LOGIN[provider], cwd, child_env())
+
+
+def open_ui(provider: str, cwd: str) -> int:
+    return process.foreground(command(provider), cwd, child_env())
+
+
+# --- updates ----------------------------------------------------------------
+
+def _version(exe: list[str], cwd: str) -> str | None:
+    hit = re.search(r"\d+(?:\.\d+)+", process.capture(exe + ["--version"], cwd, child_env())[1])
+    return hit[0] if hit else None
+
+
+def _number(version: str) -> tuple[int, ...]:
+    return tuple(int(n) for n in version.split("."))
+
+
+def _busy(path: str) -> bool:
+    """Windows refuses to open a running program for writing. Nothing is written here."""
+    if os.name != "nt":
+        return False
+    try:
+        with open(path, "r+b"):
+            return False
+    except OSError:
+        return True
+
+
+def update(provider: str, cwd: str) -> tuple[str, str]:
+    """Run the CLI's own official updater when needed. Returns (updated|current|busy|failed, message)."""
+    try:
+        exe = command(provider)
+        before = _version(exe, cwd)
+        if provider == "codex":  # its updater reinstalls every time, so ask first
+            text = process.capture(exe + ["doctor", "--json"], cwd, child_env(), merge=False)[1]
+            try:
+                latest = json.loads(text)["checks"]["updates.status"]["details"]["latest version"]
+                if before and _number(before) >= _number(latest):
+                    return "current", f"최신 버전입니다 ({before})"
+            except (ValueError, KeyError, TypeError, AttributeError):
+                return "failed", "최신 버전을 확인하지 못해 업데이트하지 않았습니다"
+        if _busy(exe[-1]):
+            return "busy", "다른 곳에서 실행 중이거나 수정 권한이 없어 건너뜁니다"
+        # Real console, not an owned tree: an updater may restart its own background service.
+        code = process.foreground(exe + ["update"], cwd, child_env())
+        after = _version(command(provider), cwd)
+    except (CliMissing, OSError) as exc:
+        return "failed", redact(str(exc))
+    if code != 0 or not after:
+        return "failed", f"공식 업데이트가 끝나지 않았습니다 (종료 코드 {code}, 현재 {after or '확인 불가'})"
+    return ("updated", f"{before} → {after}") if after != before else ("current", f"최신 버전입니다 ({after})")
+
+
+@dataclass
+class Model:
+    name: str
+    efforts: tuple[str, ...] = ()
+    note: str = ""
+    hidden: bool = False
+    family: str = ""
+    display: str = ""
+
+
+def ordered_efforts(values) -> tuple[str, ...]:
+    """Preserve new CLI levels for explicit choices without guessing their automatic rank."""
+    unique = dict.fromkeys(v for v in values if isinstance(v, str) and EFFORT_NAME.fullmatch(v))
+    return tuple(sorted(unique, key=lambda v: RANK.index(v) if v in RANK else len(RANK)))
+
+
+def parse_codex_catalog(text: str) -> list[Model]:
+    data = json.loads(text)
+    rows = data.get("models") if isinstance(data, dict) else data
+    if not isinstance(rows, list):
+        raise ValueError("no models")
+    out = []
+    for row in rows:
+        if not (isinstance(row, dict) and isinstance(row.get("slug"), str)):
+            continue
+        levels = row.get("supported_reasoning_levels")
+        efforts = ordered_efforts(e.get("effort") for e in levels if isinstance(e, dict)) \
+            if isinstance(levels, list) else ()
+        priority = row.get("priority")
+        out.append((priority if isinstance(priority, (int, float)) else 9999,
+                    Model(clean(row["slug"]), efforts, one_line(str(row.get("description") or "")),
+                          row.get("visibility", "list") != "list",
+                          display=one_line(str(row.get("display_name") or row["slug"])))))
+    return [m for _, m in sorted(out, key=lambda item: item[0])]
+
+
+def parse_agy_catalog(text: str) -> list[Model]:
+    out = []
+    for line in clean(text).splitlines():
+        parts = line.strip().split(None, 1)
+        if not parts or not re.fullmatch(r"[a-z0-9][a-z0-9._-]*-[a-z0-9._-]+", parts[0]):
+            continue
+        hit = _AGY_LEVEL.fullmatch(parts[0])
+        note = one_line(parts[1]) if len(parts) > 1 else ""
+        display = re.sub(rf"\s*\({hit[2]}\)$", "", note, flags=re.I) if hit else note
+        out.append(Model(parts[0], (hit[2],) if hit else (), note,
+                         family=hit[1] if hit else parts[0], display=display))
+    return out
+
+
+def claude_aliases() -> list[Model]:
+    return [Model(m, CLAUDE_EFFORTS, "공식 별칭 · 버전 미확인", family=m,
+                  display=f"{m.title()} (버전 미확인)") for m in CLAUDE_MODELS]
+
+
+def parse_claude_catalog(text: str) -> list[Model]:
+    """Read only model metadata from the response to our initialization request."""
+    for line in text.splitlines():
+        try:
+            event = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(event, dict) or event.get("type") != "control_response":
+            continue
+        reply = event.get("response")
+        if not isinstance(reply, dict) or reply.get("request_id") != _CLAUDE_INIT or reply.get("subtype") != "success":
+            continue
+        data = reply.get("response")
+        if not isinstance(data, dict) or not isinstance(data.get("models"), list):
+            return []
+        models = {}
+        for row in data["models"]:
+            if not isinstance(row, dict):
+                continue
+            alias = row.get("value")
+            if not isinstance(alias, str) or alias == "default" or not _CLAUDE_ID.fullmatch(alias):
+                continue
+            key = row.get("resolvedModel") or alias
+            if not isinstance(key, str) or not _CLAUDE_ID.fullmatch(key) or len(key) > 100:
+                continue
+            levels = row.get("supportedEffortLevels")
+            efforts = ordered_efforts(levels) if isinstance(levels, list) else ()
+            if row.get("supportsEffort") is False:
+                efforts = ()
+            display = one_line(str(row.get("displayName") or key), 80)
+            if key not in models or alias in CLAUDE_MODELS:
+                models[key] = Model(key, efforts, display, family=alias, display=display)
+        return list(models.values())
+    return []
+
+
+def catalog(provider: str, cwd: str) -> list[Model]:
+    """Models the installed CLI reports. Empty means: let the CLI use its own default."""
+    try:
+        if provider == "claude":
+            # A single control frame, no user message, tools, project hooks or saved conversation.
+            args = ["--print", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+                    "--safe-mode", "--setting-sources", "", "--no-session-persistence", "--strict-mcp-config",
+                    "--no-chrome", "--tools", "", "--permission-prompts", "none", "--disable-slash-commands"]
+            frame = {"type": "control_request", "request_id": _CLAUDE_INIT,
+                     "request": {"subtype": "initialize", "hooks": {}}}
+            code, text = process.capture(command(provider) + args, cwd, child_env(), timeout=10, merge=False,
+                                         payload=(json.dumps(frame) + "\n").encode())
+            if code == 0:
+                return parse_claude_catalog(text) or claude_aliases()
+            return claude_aliases()
+        args = ["debug", "models"] if provider == "codex" else ["models"]
+        code, text = process.capture(command(provider) + args, cwd, child_env(), merge=False)
+        if code == 0:
+            return parse_codex_catalog(text) if provider == "codex" else parse_agy_catalog(text)
+    except (CliMissing, OSError, ValueError):
+        pass
+    return claude_aliases() if provider == "claude" else []
+
+
+def nearest(effort: str, supported) -> str | None:
+    """Supported level closest to the wish, preferring the lower one."""
+    if effort in supported:
+        return effort
+    if effort not in RANK:
+        return None
+    want = RANK.index(effort)
+    return min((e for e in supported if e in RANK and e not in ("ultra", "persistent")),
+               key=lambda e: (abs(RANK.index(e) - want), RANK.index(e)), default=None)
+
+
+_OLD = re.compile(r"previous generation|legacy|deprecated", re.I)
+_SMALL = re.compile(r"affordable|easier|simpler|lightweight|cost|\bmini\b|flash|lite", re.I)
+_EVERYDAY = re.compile(r"everyday|balanced|go-to|efficient", re.I)
+
+
+TIERS = ("economy", "balanced", "quality")
+
+
+def grade(provider: str, models: list[Model], name: str) -> str:
+    """Which tier a hand-picked model belongs to. Unknown models are not called weak."""
+    if provider == "claude":
+        return "economy" if "haiku" in name else "balanced" if "sonnet" in name else "quality"
+    if provider == "agy":
+        return "economy" if re.search(r"flash|lite|\bmini\b", name) else "quality"
+    info = next((m for m in models if m.name == name), None)
+    if not info or name == pick_model(provider, models, "quality", "high")[0]:
+        return "quality"
+    return "economy" if _SMALL.search(info.note + " " + name) else "balanced"
+
+
+def _generation(family: str) -> tuple[int, ...]:
+    hit = re.match(r"gemini-(\d+(?:\.\d+)?)(?=-|$)", family)
+    return _number(hit[1]) if hit else ()
+
+
+def model_key(provider: str, model: Model) -> str:
+    """Selection key shared by the planner and UI. Only agy encodes effort in the ID."""
+    return (model.family or model.name) if provider == "agy" else model.name
+
+
+def can_pin(provider: str, name: str | None) -> bool:
+    return bool(name and (provider != "claude" or name.startswith("claude-")))
+
+
+def model_allowed(provider: str, name: str | None, allowed: list[str] | None) -> bool:
+    """Check a concrete dispatch ID, including a previously approved or resumed stage."""
+    if allowed is None:
+        return True
+    if not name or not can_pin(provider, name):
+        return False
+    match = _AGY_LEVEL.fullmatch(name) if provider == "agy" else None
+    key = match[1] if match else name
+    return key in allowed
+
+
+def permitted_models(provider: str, models: list[Model], allowed: list[str] | None) -> list[Model]:
+    if allowed is None:
+        return models
+    return [m for m in models if not m.hidden and model_allowed(provider, m.name, allowed)]
+
+
+def pick_model(provider: str, models: list[Model], tier: str, effort: str,
+               want_model: str | None = None, want_effort: str | None = None,
+               *, allowed: list[str] | None = None) -> tuple[str | None, str | None]:
+    if want_effort and not want_model:
+        models = [m for m in models if not m.hidden and want_effort in m.efforts]
+        if not models:
+            raise ValueError(f"{LABELS[provider]}에서 지정한 강도 {want_effort} 지원을 확인할 수 없습니다.")
+    if allowed is not None:
+        models = permitted_models(provider, models, allowed)
+        if not models:
+            raise ValueError(f"{LABELS[provider]}에서 사용을 허용한 모델을 찾지 못했습니다. 모델 목록과 허용 설정을 확인하세요.")
+        if provider == "claude" and want_model:
+            want_model = next((m.name for m in models if m.family == want_model), want_model)
+        if want_model and not any(want_model in (m.name, model_key(provider, m)) for m in models):
+            raise ValueError(f"{LABELS[provider]}에서 허용하지 않았거나 사용할 수 없는 모델입니다: {want_model}")
+        if not want_model and provider == "agy" and not any(_agy_auto(m) for m in models):
+            # Explicitly allowing only third-party or orchestrator models must still work.
+            want_model = model_key(provider, next((m for m in models if m.efforts), models[0]))
+    if provider == "claude" and not want_model and models and (allowed is not None or want_effort):
+        # Choose only from the checked versions, even if the CLI's latest alias has changed.
+        def distance(m):
+            rank = TIERS.index(grade(provider, models, m.name))
+            return abs(rank - TIERS.index(tier)), -rank
+        want_model = min(models, key=distance).name
+    name, resolved = _resolve_model(provider, models, tier, effort, want_model, want_effort)
+    if not model_allowed(provider, name, allowed):
+        raise ValueError(f"{LABELS[provider]}의 허용 목록에서 모델을 선택할 수 없습니다.")
+    if want_effort and resolved != want_effort:
+        raise ValueError(f"{LABELS[provider]} {name or '기본 모델'}에서 지정한 강도 {want_effort} 지원을 "
+                         "확인할 수 없습니다. 모델 목록에서 지원 강도를 확인하세요.")
+    return name, resolved
+
+
+def _agy_auto(model: Model) -> bool:
+    return bool(model.efforts and model.name.startswith("gemini") and "orchestrator" not in model.name)
+
+
+def _resolve_model(provider: str, models: list[Model], tier: str, effort: str,
+               want_model: str | None = None, want_effort: str | None = None) -> tuple[str | None, str | None]:
+    """Resolve (model, effort). ``tier`` is economy/balanced/quality. Raises ValueError on a bad manual choice."""
+    effort = want_effort or effort
+    if provider == "claude":
+        model = want_model or {"economy": "haiku", "balanced": "sonnet", "quality": "opus"}[tier]
+        if not _CLAUDE_ID.fullmatch(model):
+            raise ValueError(f"Claude 모델 이름이 올바르지 않습니다: {model}")
+        selected = next((m for m in models if model in (m.name, m.family)), None)
+        levels = selected.efforts if selected else CLAUDE_EFFORTS
+        return model, nearest(effort, levels) if levels else None
+    if not models:
+        if want_model:
+            raise ValueError(f"{LABELS[provider]} 모델 목록을 확인하지 못해 '{want_model}'을(를) 검증할 수 없습니다")
+        return None, None
+    if provider == "codex":
+        shown = [m for m in models if not m.hidden] or models
+        current = [m for m in shown if not _OLD.search(m.note)] or shown
+        if want_model:
+            chosen = next((m for m in models if m.name == want_model), None)
+            if not chosen:
+                raise ValueError(f"Codex 모델 목록에 없습니다: {want_model} (자동 선택으로 바꾸기: model codex auto)")
+        elif tier == "economy":
+            chosen = next((m for m in current if _SMALL.search(m.note + " " + m.name)), current[-1])
+        elif tier == "balanced":
+            chosen = next((m for m in current[1:] if _EVERYDAY.search(m.note) and not _SMALL.search(m.note)),
+                          current[0])
+        else:
+            chosen = current[0]
+        return chosen.name, nearest(effort, chosen.efforts) if chosen.efforts else None
+    # agy: the effort is part of the model name, so choose a family and then its level.
+    if want_model:
+        exact = next((m for m in models if m.name == want_model), None)
+        if exact:
+            if want_effort and exact.efforts and want_effort not in exact.efforts:
+                raise ValueError(f"'{want_model}'은(는) 강도 {want_effort}와 맞지 않습니다")
+            return exact.name, exact.efforts[0] if exact.efforts else None
+        family = [m for m in models if m.family == want_model]
+        if not family:
+            raise ValueError(f"Antigravity 모델 목록에 없습니다: {want_model} (자동 선택으로 바꾸기: model agy auto)")
+    else:
+        own = [m for m in models if _agy_auto(m)]
+        if not own:
+            return None, None
+        small = [m for m in own if re.search(r"flash|lite|\bmini\b", m.family)]
+        large = [m for m in own if m not in small]
+        pool = (small or large) if tier == "economy" else (large or small)
+        # Follow the CLI's own order, but move up when it also lists a newer generation.
+        best = pool[0].family
+        if _generation(best):
+            best = max(pool, key=lambda m: _generation(m.family)).family
+        family = [m for m in pool if m.family == best]
+    levels = {m.efforts[0]: m.name for m in family if m.efforts}
+    level = nearest(effort, tuple(levels))
+    if not level:
+        raise ValueError("해당 Antigravity 모델의 추론 강도를 직접 선택하세요.")
+    return levels[level], level
+
+
+# --- running one stage ------------------------------------------------------
+
+_OTHER_CLIS = ("codex", "claude", "agy", "nexus", "nexus-terminal")
+
+
+def in_git(cwd: str) -> bool:
+    return any((p / ".git").exists() for p in (Path(cwd), *Path(cwd).parents))
+
+
+def build(provider: str, exe: list[str], *, model: str | None, effort: str | None, write: bool, web: bool,
+          cwd: str, prompt: str) -> tuple[list[str], bytes, bool]:
+    """Return (argv, stdin payload, keep stdin open). The prompt never appears in argv."""
+    if provider == "codex":
+        # User config is skipped so that custom endpoints and extra servers cannot
+        # receive data; the saved login still applies.
+        argv = exe + ["exec", "--json", "--color", "never", "--ephemeral", "--ignore-user-config",
+                      "-C", cwd, "-s", "workspace-write" if write else "read-only",
+                      "--web-search", "live" if web else "disabled", "-c", 'model_provider="openai"']
+        if os.name == "nt":  # without this Codex downgrades every run to read-only
+            argv += ["-c", 'windows.sandbox="unelevated"']
+        if not in_git(cwd):
+            argv.append("--skip-git-repo-check")
+        if model:
+            argv += ["-m", model]
+        if effort:
+            argv += ["--effort", effort]
+        return argv + ["-"], prompt.encode("utf-8"), False
+    if provider == "claude":
+        tools = ["Read", "Glob", "Grep"] + (["Edit", "Write", "Bash", "PowerShell"] if write else []) \
+            + (["WebSearch", "WebFetch"] if web else [])
+        blocked = [f"{shell}({name} *)" for shell in ("Bash", "PowerShell") for name in _OTHER_CLIS]
+        settings = {
+            "fallbackModel": [], "switchModelsOnFlag": False, "apiKeyHelper": "",
+            "env": {"ANTHROPIC_API_KEY": "", "ANTHROPIC_AUTH_TOKEN": "",
+                    "ANTHROPIC_BASE_URL": "https://api.anthropic.com", "CLAUDE_CODE_USE_BEDROCK": "0",
+                    "CLAUDE_CODE_USE_VERTEX": "0", "CLAUDE_CODE_USE_FOUNDRY": "0"},
+        }
+        argv = exe + ["-p", "--output-format", "stream-json", "--verbose", "--no-session-persistence",
+                      "--permission-mode", "acceptEdits" if write else "manual",
+                      "--permission-prompts", "none", "--disable-slash-commands", "--strict-mcp-config",
+                      "--tools", ",".join(tools), "--disallowedTools", ",".join(blocked)]
+        if web:
+            argv += ["--allowedTools", "WebSearch,WebFetch"]
+        argv += ["--settings", json.dumps(settings)]
+        if model:
+            argv += ["--model", model]
+        if effort:
+            argv += ["--effort", effort]
+        return argv, prompt.encode("utf-8"), False
+    root = Path(cwd).as_posix().rstrip("/") + "/**"
+    secret = (".git/**", "**/.git/**", ".env", ".env.*", "**/.env", "**/.env.*", "**/*.pem", "**/*.key")
+    allow = [f"read_file({root})"] + ([f"write_file({root})"] if write else []) + (["read_url(*)"] if web else [])
+    deny = ["command(*)", "execute_url(*)", "mcp(*)"] + ([] if write else ["write_file(*)"]) \
+        + ([] if web else ["read_url(*)"]) + [f"{op}_file({s})" for s in secret for op in ("read", "write")]
+    settings = {"useG1Credits": False, "modelProvider": "", "toolPermission": "request-review",
+                "allowNonWorkspaceAccess": False, "permissions": {"allow": allow, "deny": deny}}
+    argv = exe + ["--input-format", "stream-json", "--output-format", "stream-json",
+                  "--settings", json.dumps(settings, ensure_ascii=False)]
+    if write:
+        argv += ["--mode", "accept-edits"]
+    if model:
+        argv += ["--model", model]
+    if effort:
+        argv += ["--effort", effort]
+    line = json.dumps({"event": "user", "message": {"content": prompt}}) + "\n"
+    return argv, line.encode("utf-8"), True
+
+
+_KINDS = (
+    ("quota", r"\b429\b|quota|usage limit|rate[ _-]?limit|resource[ _]?exhausted|hit your limit|too many requests"),
+    ("auth", r"\b401\b|unauthori[sz]ed|not (?:logged|signed) in|(?:log|sign) ?in again|please (?:log|sign) ?in|"
+             r"/login|authentication|token (?:has )?expired|refresh token"),
+    ("model", r"model.{0,60}(?:not (?:found|supported|available|exist)|does not exist|no access|invalid)|"
+              r"(?:unknown|invalid|unsupported) model"),
+    ("permission", r"permission denied|not permitted|\b403\b|requires? approval"),
+    ("network", r"network|enotfound|econn|dns|timed? ?out|connection|\b50[0-4]\b|overloaded"),
+)
+ADVICE = {
+    "quota": "사용 한도에 도달했습니다. 초기화 뒤 다시 시도하거나, 직접 다른 서비스를 선택하세요",
+    "auth": "로그인이 만료되었거나 필요합니다. login 으로 다시 연결하세요",
+    "model": "이 계정에서 선택한 모델을 쓸 수 없습니다. 모델을 바꿔 주세요",
+    "permission": "권한이 차단되었습니다. 필요하면 open 으로 공식 CLI를 열어 직접 승인하세요",
+    "network": "네트워크 또는 서비스 연결 문제입니다",
+    "paid": "유료 결제 또는 API 키 사용이 감지되어 중단했습니다",
+    "switched": "선택하지 않은 모델로 바뀌어 중단했습니다",
+    "timeout": "제한 시간을 넘겨 중단했습니다",
+    "cancel": "사용자가 취소했습니다",
+    "missing": "공식 CLI를 실행할 수 없습니다",
+    "unfinished": "완료 신호 없이 끝나 결과를 확정할 수 없습니다",
+    "session": "세션을 확인할 수 없어 중단했습니다. 기존 연결을 확인하거나 /새대화 로 시작하세요",
+    "error": "공식 CLI가 오류를 보고했습니다",
+}
+
+
+def classify_error(text: str) -> str:
+    return next((kind for kind, rx in _KINDS if re.search(rx, text, re.I)), "error")
+
+
+def token_counts(provider: str, event: dict) -> dict:
+    """Read the native counters. Persistent workers subtract prior totals when needed."""
+    u = event.get("usage")
+    if not isinstance(u, dict):
+        return {}
+    names = {"input": "input_tokens", "output": "output_tokens",
+             "cached": {"codex": "cached_input_tokens", "claude": "cache_read_input_tokens",
+                        "agy": "cache_read_tokens"}[provider],
+             "write": "cache_creation_input_tokens" if provider == "claude" else "cache_write_tokens"}
+    return {key: u[field] for key, field in names.items()
+            if type(u.get(field)) is int and u[field] >= 0}
+
+
+def cache_stats(provider, usage):
+    """Normalize *per-turn* CLI counters. This is an input share, not a discount."""
+    if "cached" not in usage or "input" not in usage:
+        return None
+    cached = usage["cached"]
+    total = usage["input"]
+    if provider != "codex":
+        if provider == "claude" and "write" not in usage:
+            return None
+        total += cached + usage.get("write", 0)
+    if not total or not 0 <= cached <= total:
+        return None
+    return {"cached": cached, "total": total, "fresh": total - cached,
+            "percent": round(cached / total * 100, 2)}
+
+
+@dataclass
+class Collector:
+    """Turns one CLI's event stream into progress lines and a verdict."""
+    provider: str
+    model: str | None = None
+    progress: object = None
+    done: bool = False
+    success: bool = False
+    text: str = ""
+    error: str = ""
+    fatal: tuple[str, str] | None = None
+    denials: list[str] = field(default_factory=list)
+    files: list[str] = field(default_factory=list)
+    actual_model: str | None = None
+    usage: dict = field(default_factory=dict)
+    limits: dict = field(default_factory=dict, repr=False)
+    on_message: Callable[[str, str], None] | None = field(default=None, repr=False)
+    on_activity: Callable[[str, str], None] | None = field(default=None, repr=False)
+    _responses: dict[int, str] = field(default_factory=dict, init=False, repr=False)
+    _activity: str = field(default="", init=False, repr=False)
+
+    def message(self, text: object) -> None:
+        """Only user-facing assistant text goes here. Diagnostics stay on the progress channel."""
+        if self.on_message and not self.fatal and isinstance(text, str) and text.strip():
+            self.on_message(self.provider, text)
+
+    def activity(self, tool: object) -> None:
+        """An action category, never its arguments, output, or free-form name."""
+        if not self.on_activity or self.fatal or not isinstance(tool, str):
+            return
+        name = tool.lower()
+        if name in ("read", "view_file", "list_dir", "glob", "grep", "search", "grep_search"):
+            category = "read"
+        elif name in ("write", "edit", "move", "multiedit", "write_to_file", "file_change", "replace_file_content"):
+            category = "write"
+        elif name in ("bash", "powershell", "command_execution", "execute", "run_command"):
+            category = "command"
+        elif name in ("web_search", "websearch", "webfetch", "fetch", "search_web"):
+            category = "web"
+        else:
+            return
+        if category != self._activity:
+            self._activity = category
+            self.on_activity(self.provider, category)
+
+    def say(self, text: str) -> None:
+        if self.progress and text.strip():
+            self.progress(one_line(redact(text)))  # type: ignore[operator]
+
+    def deny(self, what: object) -> None:
+        what = one_line(redact(str(what or "도구")), 100)
+        if what not in self.denials:
+            self.denials.append(what)
+            self.say(f"권한 차단: {what}")
+
+    def touch(self, path: object) -> None:
+        if isinstance(path, str) and path and path not in self.files:
+            self.files.append(path)
+
+    def feed(self, line: str) -> None:
+        try:
+            event = json.loads(line)
+        except (ValueError, RecursionError):
+            return
+        if isinstance(event, dict):
+            try:
+                getattr(self, "_" + self.provider)(event)
+            except (AttributeError, TypeError, KeyError, ValueError):
+                self.say("알 수 없는 형식의 진행 정보를 건너뜀")
+
+    def check_model(self, seen: object) -> None:
+        if not isinstance(seen, str) or not seen or seen.startswith("<"):
+            return
+        self.actual_model = one_line(seen, 80)
+        if not self.model:
+            return
+        want = self.model.replace("[1m]", "")
+        if self.provider == "claude" and not want.startswith("claude-") and want not in CLAUDE_MODELS:
+            return  # an alias newer than this app: only the CLI knows which model it means
+        same = want in seen.split("-") if self.provider == "claude" and want in CLAUDE_MODELS \
+            else seen.replace("[1m]", "") == want or re.fullmatch(re.escape(want) + r"-\d{8}", seen)
+        if not same:
+            self.fatal = ("switched", f"{self.model} → {self.actual_model}")
+
+    # Codex: thread.* / turn.* / item.* JSONL
+    def _codex(self, ev: dict) -> None:
+        kind = ev.get("type")
+        if kind in ("item.started", "item.completed"):
+            item = ev["item"]
+            what = item.get("type") or item.get("item_type")
+            finished = kind == "item.completed"
+            if not finished:
+                self.activity(what)
+            if what in ("agent_message", "assistant_message") and finished:
+                phase = item.get("phase")
+                if phase in (None, "final_answer"):
+                    self.text = item.get("text") or self.text
+                if phase in (None, "commentary"):
+                    self.message(item.get("text"))
+            elif what == "command_execution":
+                if not finished:
+                    self.say(f"명령 실행: {item.get('command', '')}")
+                elif item.get("status") == "declined" or (item.get("exit_code") not in (None, 0)
+                        and re.search(r"access (?:is )?denied|permission denied|액세스가? 거부|os error 5\b",
+                                      str(item.get("aggregated_output", "")), re.I)):
+                    self.deny(item.get("command"))
+            elif what == "file_change" and finished:
+                if item.get("status") in ("failed", "declined"):
+                    self.deny("파일 변경")
+                    return
+                for change in item.get("changes") or []:
+                    self.touch(change.get("path"))
+                    self.say(f"파일 변경: {change.get('path')}")
+            elif what == "web_search" and not finished:
+                self.say(f"웹 검색: {item.get('query', '')}")
+            elif what == "error" and finished:
+                self.say(f"알림: {item.get('message', '')}")
+        elif kind == "turn.completed":
+            self.usage = token_counts("codex", ev)
+            self.done = self.success = True
+        elif kind == "turn.failed":
+            self.done = True
+            self.error = str((ev.get("error") or {}).get("message") or "turn failed")
+        elif kind == "error":  # may be a reconnect notice; turn.* decides the result
+            self.error = str(ev.get("message") or "")
+            self.say(f"알림: {self.error}")
+
+    # Claude: system/assistant/user/result stream-json
+    def _claude(self, ev: dict) -> None:
+        kind = ev.get("type")
+        if kind == "system" and ev.get("subtype") == "init":
+            if ev.get("apiKeySource") not in (None, "none"):
+                self.fatal = ("paid", "API 키 인증")
+                return
+            self.check_model(ev.get("model"))
+        elif kind == "assistant":
+            msg = ev["message"]
+            if not ev.get("parent_tool_use_id"):
+                self.check_model(msg.get("model"))
+                if (not ev.get("isReplay") and not ev.get("error") and not ev.get("isSidechain")
+                        and msg.get("role", "assistant") == "assistant"):
+                    self.message("\n\n".join(
+                        b["text"] for b in msg.get("content") or []
+                        if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str)))
+            for block in msg.get("content") or []:
+                if block.get("type") == "tool_use":
+                    if not ev.get("parent_tool_use_id") and not ev.get("isReplay") and not ev.get("isSidechain"):
+                        self.activity(block.get("name"))
+                    args = block.get("input") or {}
+                    target = next((args[k] for k in ("file_path", "path", "pattern", "command", "query", "url")
+                                   if isinstance(args.get(k), str)), "")
+                    if block.get("name") in ("Edit", "Write"):
+                        self.touch(args.get("file_path"))
+                    self.say(f"{block.get('name')}: {target}")
+        elif kind == "rate_limit_event":
+            info = ev.get("rate_limit_info") or {}
+            if not isinstance(info, dict):
+                return
+            period = info.get("rateLimitType", info.get("rate_limit_type"))
+            fraction = info.get("utilization")
+            reset = info.get("resetsAt", info.get("resets_at"))
+            if (period in ("five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet")
+                    and type(fraction) in (float, int) and 0 <= fraction <= 1):
+                self.limits[period] = (fraction, reset if type(reset) in (float, int) else None)
+            if info.get("isUsingOverage") is True:
+                self.fatal = ("paid", "구독 한도를 넘는 추가 사용")
+            elif str(info.get("status")).lower() in ("rejected", "blocked", "exhausted"):
+                self.fatal = ("quota", "")
+        elif kind == "result":
+            self.usage = token_counts("claude", ev)
+            self.done = True
+            self.success = ev.get("subtype") == "success" and ev.get("is_error") is not True
+            text = ev.get("result") if isinstance(ev.get("result"), str) else ""
+            for denied in ev.get("permission_denials") or []:
+                args = denied.get("tool_input") or {}
+                target = args.get("file_path") or args.get("command") or args.get("url") or ""
+                if args.get("file_path") in self.files:
+                    self.files.remove(args["file_path"])
+                self.deny(f"{denied.get('tool_name')} {target}")
+            if self.success:
+                self.text = text
+            else:
+                self.error = " ".join([str(ev.get("subtype") or ""), text, *map(str, ev.get("errors") or [])])
+
+    # agy: init / step_update / result, payload nested under the event name
+    def _agy(self, ev: dict) -> None:
+        kind = ev.get("event") or ev.get("type")
+        body = ev[kind] if isinstance(ev.get(kind), dict) else ev
+        if kind == "init":
+            self.check_model(body.get("model"))
+        elif kind == "step_update":
+            if (self.on_message and body.get("step_type") == "agent_response"
+                    and not body.get("subagent_info") and not body.get("tool_info")):
+                index = body.get("step_index")
+                if type(index) is int and (index in self._responses or len(self._responses) < 8):
+                    # Only complete public text. A thought, tool result or a step
+                    # from a different index must never enter this buffer.
+                    delta = body.get("text_delta")
+                    before = self._responses.get(index, "")
+                    if isinstance(delta, str) and len(before) <= 6000:
+                        self._responses[index] = before + delta[:6001-len(before)]
+                    if body.get("state") == "DONE":
+                        self.message(self._responses.pop(index, ""))
+                return
+            info = body.get("tool_info") if isinstance(body.get("tool_info"), dict) else {}
+            tool = info.get("name") or info.get("tool_name") or body.get("tool_name")
+            if not tool:
+                return
+            state = str(body.get("state") or "").upper()
+            if state == "ACTIVE" and not body.get("subagent_info"):
+                self.activity(tool)
+            err = info.get("error") or body.get("error")
+            err = json.dumps(err, ensure_ascii=False) if isinstance(err, (dict, list)) else str(err or "")
+            if (body.get("denied") is True or info.get("denied") is True or "DENIED" in state or "REJECT" in state
+                    or re.search(r"denied|not (?:allowed|permitted)|rejected|requires? (?:user )?(?:approval|permission)",
+                                 err, re.I)):
+                self.deny(tool)
+            elif state == "DONE" and not err:
+                if re.search(r"write|edit|replace|create", str(tool), re.I):
+                    # Version-dependent events can include the written path or
+                    # just the tool name. Keep the placeholder for the latter.
+                    args = info.get("arguments") or info.get("input") or info.get("args")
+                    fields = (args, info, body)
+                    filename = next((source[key] for source in fields if isinstance(source, dict)
+                                     for key in ("file_path", "target_file", "TargetFile", "path")
+                                     if isinstance(source.get(key), str) and source[key].strip()), None)
+                    self.touch(filename or f"({tool})")
+                self.say(f"도구 완료: {tool}")
+        elif kind == "result":
+            self.usage = token_counts("agy", body) or token_counts("agy", ev)
+            self.done = True
+            err = body.get("error") or ev.get("error")
+            self.success = str(body.get("status")).upper() == "SUCCESS" and not err
+            text = body.get("response") if isinstance(body.get("response"), str) else ""
+            if self.success:
+                self.text = text
+            else:
+                self.error = f"{body.get('status') or ''} {err or ''} {text}"
+        elif kind == "error":
+            self.error = str(ev.get("error") or ev.get("message") or "")
+            self.say(f"알림: {self.error}")
+
+
+@dataclass
+class Result:
+    ok: bool
+    kind: str = "ok"
+    text: str = ""
+    detail: str = ""
+    denials: list[str] = field(default_factory=list)
+    files: list[str] = field(default_factory=list)
+    model: str | None = None
+    started: bool = False
+    usage: dict = field(default_factory=dict)
+    limits: dict = field(default_factory=dict, repr=False)
+
+
+def run(provider: str, *, model: str | None, effort: str | None, write: bool, web: bool, cwd: str, prompt: str,
+        progress=None, timeout: float = 3600) -> Result:
+    """Run exactly one turn. Never retries and never changes provider or model."""
+    col = Collector(provider, model, progress)
+    try:
+        argv, payload, keep = build(provider, command(provider), model=model, effort=effort, write=write,
+                                    web=web, cwd=cwd, prompt=prompt)
+        out = process.stream(argv, cwd, run_env(provider), payload, col, keep_stdin=keep, timeout=timeout,
+                             heartbeat=(lambda s: progress(f"작업 중… {s}초")) if progress else None)
+    except (CliMissing, OSError, ValueError) as exc:
+        return Result(False, "missing", detail=redact(str(exc)))
+    return assessed(col, out, write)
+
+
+def assessed(col: Collector, out: process.Outcome, write: bool) -> Result:
+    res = Result(False, denials=col.denials, files=col.files, model=col.actual_model, started=True,
+                 usage=col.usage, limits=col.limits)
+    err = one_line(redact(f"{col.error} {out.stderr if not col.success else ''}"), 400)
+    if col.fatal:
+        res.kind, res.detail = col.fatal
+    elif out.stopped in ("cancel", "timeout"):
+        res.kind = out.stopped
+    elif col.done and not col.success:
+        res.kind, res.detail = classify_error(err), err
+    elif not col.done:
+        res.kind = classify_error(err) if err else "unfinished"
+        res.detail = err or f"종료 코드 {out.returncode}"
+    elif out.returncode != 0 and out.stopped != "linger":
+        res.kind, res.detail = "unfinished", f"종료 코드 {out.returncode}"
+    elif write and col.denials and not col.files:
+        res.kind, res.detail, res.text = "permission", ", ".join(col.denials[:3]), clean(col.text).strip()
+    elif not clean(col.text).strip():
+        res.kind, res.detail = "unfinished", "답변이 비어 있습니다"
+    else:
+        res.ok, res.kind, res.text = True, "ok", clean(col.text).strip()
+    return res
+
+
+def resolve_name(text: str) -> str | None:
+    return ALIASES.get(text.strip().lower())

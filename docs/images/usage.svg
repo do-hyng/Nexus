@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="159" height="20" viewBox="0 0 159 20">
+  <title>license · Install &amp; use only</title>
+  <clipPath id="edge"><rect width="159" height="20" rx="4"/></clipPath>
+  <g clip-path="url(#edge)">
+    <rect width="159" height="20" fill="#48505a"/>
+    <rect x="52" width="107" height="20" fill="#5966aa"/>
+  </g>
+  <g font-family="Verdana, Arial, sans-serif" font-size="11" fill="#fff" text-anchor="middle">
+    <text x="26" y="14">license</text>
+    <text x="105.5" y="14">Install &amp; use only</text>
+  </g>
+</svg>

@@ -1,0 +1,70 @@
+"""Start Nexus from source or the Windows launcher."""
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+
+from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
+
+from nexus_desktop.locales.interface import activate, ui
+from nexus_desktop import __version__
+from nexus_desktop.engine import preferences, save_folder, starting_folder, ui_error
+from nexus_desktop.visuals import apply_style, brand_icon
+from nexus_desktop.window import Window
+from nexus_terminal.config import ConfigError, ConfigStore
+
+
+def choose_project(store, explicit=None):
+    """An explicit project lasts for one launch. Never silently use an entire home directory."""
+    data = store.load()
+    if explicit is not None:
+        return starting_folder(data, explicit)
+    if preferences(data)["remember_folder"]:
+        try:
+            return starting_folder(data)
+        except ConfigError:
+            pass
+    chosen = QFileDialog.getExistingDirectory(None, ui("Nexus · 작업할 프로젝트 폴더 선택"))
+    if not chosen:
+        return None
+    project = starting_folder(data, chosen)
+    if preferences(data)["remember_folder"] and not store.warnings:
+        store.update(lambda cfg: save_folder(cfg, project))
+    return project
+
+
+def main(argv=None):
+    arg = argparse.ArgumentParser(description="Nexus")
+    arg.add_argument("--config", help=ui("대체 설정 파일"))
+    arg.add_argument("--project", help=ui("시작할 작업 폴더"))
+    args = arg.parse_args(argv)
+    if os.name == "nt":
+        import ctypes
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Nexus.Desktop")
+    qt = QApplication([sys.argv[0]])
+    qt.setApplicationName("Nexus")
+    qt.setApplicationDisplayName("Nexus")
+    qt.setApplicationVersion(__version__)
+    qt.setWindowIcon(brand_icon())
+    if getattr(sys, "frozen", False) and os.name == "nt":
+        # External CLIs must resolve their own runtime dependencies.
+        ctypes.windll.kernel32.SetDllDirectoryW(None)
+    try:
+        store = ConfigStore(args.config)
+        opts = preferences(store.load())
+        activate(opts["language"])
+        apply_style(qt, opts["theme"])
+        project = choose_project(store, args.project)
+        if project is None:
+            return 0
+        window = Window(args.config, project)
+    except Exception as exc:
+        QMessageBox.critical(None, ui("Nexus 시작 오류"), ui_error(exc))
+        return 1
+    window.show()
+    return qt.exec()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

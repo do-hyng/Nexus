@@ -1,0 +1,115 @@
+name: Windows CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, edited, ready_for_review]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: windows-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
+
+env:
+  PYTHONUTF8: "1"
+  PYTHONDONTWRITEBYTECODE: "1"
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+
+jobs:
+  policy:
+    runs-on: windows-2025
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - name: Check documentation, PR details and changed lines
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          $argsList = @('scripts/check_repository.py', '--pr-event', $env:GITHUB_EVENT_PATH)
+          if ($env:BASE -match '^[a-f0-9]{40}$' -and $env:BASE -ne ('0'*40)) { $argsList += @('--diff-base', $env:BASE) }
+          python @argsList
+      - name: Inspect the complete commit history without exposing matches
+        shell: bash
+        run: |
+          head=$(git rev-parse HEAD)
+          printf 'HEAD %s refs/heads/review %040d\n' "$head" 0 | python -I -B scripts/pre_push_check.py origin "https://github.com/$GITHUB_REPOSITORY.git"
+      - run: python scripts/run_tests.py release
+      - name: Verify the final subject and linked pull request
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python scripts/publish.py
+
+  tests:
+    name: Offline ${{ matrix.suite }}
+    runs-on: windows-2025
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [desktop, terminal]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - if: matrix.suite == 'desktop'
+        run: python -m pip install --only-binary ":all:" --require-hashes -r requirements.txt
+      - run: python scripts/run_tests.py ${{ matrix.suite }}
+
+  package:
+    runs-on: windows-2025
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - name: Install the locked build environment
+        run: python -m pip install --only-binary ":all:" --require-hashes -r requirements-build.txt
+      - name: Build the installer and portable package
+        run: python packaging/windows/build.py --out build
+      - name: Verify portable launch on Windows PowerShell 5.1
+        shell: powershell
+        run: .\packaging\windows\test_installer.ps1 -Downloads .\build\public
+      - name: Verify portable launch, MSI lifecycle and saved data on PowerShell 7
+        env:
+          NEXUS_RUNNER: ${{ runner.environment }}
+        run: .\packaging\windows\test_installer.ps1 -Downloads .\build\public -InstallOnHostedRunner
+      - name: Keep only the verified main build for release
+        if: github.event_name == 'push'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-${{ github.sha }}-${{ github.run_attempt }}
+          path: build/public/
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+
+  check:
+    if: always()
+    needs: [policy, tests, package]
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Require every job
+        env:
+          POLICY: ${{ needs.policy.result }}
+          TESTS: ${{ needs.tests.result }}
+          PACKAGE: ${{ needs.package.result }}
+        run: test "$POLICY" = success && test "$TESTS" = success && test "$PACKAGE" = success

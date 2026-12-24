@@ -1,0 +1,331 @@
+"""Project-local logical sessions, durable handoffs and a small transactional inbox.
+
+Only the process with the per-session OS lease can advance a checkpoint. An
+external 'add' writes an inbox entry, never the checkpoint or a worker's pipe.
+"""
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import tempfile
+import time
+import uuid
+from pathlib import Path
+
+from . import workspace
+from .config import ConfigError, EFFORT_NAME, MODEL_NAME, PROVIDERS, base_dir, file_lock
+from .planner import KINDS, LEVELS, MAX_REQUEST, STRATEGY_LABELS, Plan, Stage, add_requests
+
+LIMIT = 24
+NAMES = {"ready": "대기", "running": "진행 중", "paused": "중단", "done": "완료",
+         "uncertain": "결과 확인 필요", "issues": "검토 미통과"}
+
+
+def digest(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def path_key(path) -> str:
+    return os.path.normcase(os.path.realpath(path))
+
+
+def workspace_lock(path) -> Path:
+    """The terminal writer and desktop output cleanup share this exact lease."""
+    return Path(tempfile.gettempdir()) / "nexus-terminal-locks" / (digest(path_key(path))[:24] + ".lock")
+
+
+def _dpapi(data: bytes, encrypt: bool) -> bytes:
+    """Windows user-bound encryption. No plaintext fallback on failure."""
+    import ctypes as c
+    from ctypes import wintypes as w
+
+    class Blob(c.Structure):
+        _fields_ = [("length", w.DWORD), ("ptr", c.c_void_p)]
+
+    raw = c.create_string_buffer(data)
+    src, dst = Blob(len(data), c.addressof(raw)), Blob()
+    dll = c.WinDLL("crypt32", use_last_error=True)
+    fn = dll.CryptProtectData if encrypt else dll.CryptUnprotectData
+    if not fn(c.byref(src), None, None, None, None, 1, c.byref(dst)):
+        raise ConfigError("Windows 사용자 키로 세션을 저장하거나 열 수 없습니다.")
+    try:
+        return c.string_at(dst.ptr, dst.length)
+    finally:
+        c.windll.kernel32.LocalFree(c.c_void_p(dst.ptr))
+
+
+def seal(value) -> bytes:
+    raw = json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
+    return b"W" + _dpapi(raw, True) if os.name == "nt" else b"J" + raw
+
+
+def unseal(blob: bytes):
+    try:
+        if os.name == "nt" and blob[:1] == b"W":
+            return json.loads(_dpapi(blob[1:], False))
+        if os.name != "nt" and blob[:1] == b"J":
+            return json.loads(blob[1:])
+    except (ValueError, TypeError, RecursionError):
+        pass
+    raise ConfigError("세션 기록을 읽을 수 없습니다. 기존 기록은 그대로 두었습니다.")
+
+
+def unpack(data: dict):
+    """Decode data, never a command line, executable, or Python object."""
+    try:
+        if not isinstance(data, dict) or data["v"] not in (1, 2):
+            raise ValueError
+        if data["v"] == 2:
+            workspace.validated_layout(data["output"])
+        elif data.get("output") is not None:
+            raise ValueError
+        previous = data["history"]
+        if (not isinstance(previous, list) or len(previous) > 4
+                or not all(isinstance(x, list) and len(x) == 2 and all(isinstance(y, str) for y in x)
+                           for x in previous)):
+            raise ValueError
+        if (not isinstance(data["links"], dict) or not isinstance(data["accounts"], dict)
+                or type(data["rounds"]) is not int or data["rounds"] < 0 or not isinstance(data["options"], dict)
+                or not data["options"].keys() <= {"provider", "model", "kind", "assign", "difficulty",
+                                                 "strategy", "effort"}):
+            raise ValueError
+        if any(not isinstance(v, dict) or not valid_id(v.get("id")) or type(v.get("round")) is not int
+               or not isinstance(v.get("total"), dict) or any(type(n) is not int or n < 0 for n in v["total"].values())
+               for v in data["links"].values()):
+            raise ValueError
+        job = data.get("job")
+        if not job:
+            return None
+        raw = job["plan"]
+        plan = Plan(**{**raw, "stages": [Stage(**st) for st in raw["stages"]]})
+        index = job["index"]
+        if (not isinstance(plan.request, str) or not isinstance(index, int)
+                or not 0 <= index < len(plan.stages) <= 128 or not isinstance(job["results"], list)
+                or plan.difficulty not in LEVELS or plan.strategy not in STRATEGY_LABELS
+                or any(k not in KINDS for k in plan.kind.split("+")) or not isinstance(plan.notes, list)):
+            raise ValueError
+        for s in plan.stages:
+            if (s.provider not in PROVIDERS or s.kind not in KINDS or not isinstance(s.role, str)
+                    or not isinstance(s.addition, str)
+                    or not all(type(b) is bool for b in (s.write, s.web, s.only_if_issues, s.assigned))
+                    or (s.write and s.kind not in ("code", "docs"))
+                    or (s.model is not None and not MODEL_NAME.fullmatch(s.model))
+                    or (s.effort is not None and not EFFORT_NAME.fullmatch(s.effort))):
+                raise ValueError
+        for r in job["results"]:
+            if (r["provider"] not in PROVIDERS or not isinstance(r["text"], str) or not isinstance(r["role"], str)
+                    or not all(isinstance(r[k], list) and all(isinstance(x, str) for x in r[k])
+                               for k in ("files", "denials"))):
+                raise ValueError
+        return plan, index, job["results"]
+    except (AttributeError, TypeError, IndexError, KeyError, ValueError):
+        raise ConfigError("지원하지 않거나 손상된 세션입니다. 기존 기록은 변경하지 않았습니다.") from None
+
+
+def valid_id(value) -> bool:
+    return isinstance(value, str) and bool(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{5,127}", value))
+
+
+def _alive(path: Path) -> bool:
+    try:
+        with file_lock(path, 0):
+            return False
+    except TimeoutError:
+        return True
+
+
+class Journal:
+    def __init__(self, config: Path, project: str):
+        self.project = Path(project)
+        self.output = None
+        self.can_choose = True
+        self.last_writer = ""
+        self.scope = digest(path_key(config) + "\0" + path_key(project))
+        self.directory = base_dir() / "sessions" / self.scope
+        self.db = self.directory / "sessions.db"
+        self.sid: str | None = None
+        self.rev = 0
+        self.state = "ready"
+        self.active = False
+        self.links: dict = {}
+        self.accounts: dict = {}
+        self.rounds = 0
+        self.recovered_seq = 0
+
+    @contextlib.contextmanager
+    def connect(self, transaction=False):
+        try:
+            self.directory.mkdir(mode=0o700, exist_ok=True, parents=True)
+            with contextlib.closing(sqlite3.connect(self.db, timeout=4, isolation_level=None)) as conn:
+                conn.row_factory = sqlite3.Row
+                if conn.execute("PRAGMA user_version").fetchone()[0] not in (0, 1):
+                    raise ConfigError("더 최신 버전의 세션입니다. 변경하지 않았습니다.")
+                conn.execute("PRAGMA synchronous=FULL")
+                if transaction:
+                    conn.execute("BEGIN IMMEDIATE")
+                with conn:
+                    if not conn.execute("PRAGMA user_version").fetchone()[0]:
+                        conn.execute("""CREATE TABLE IF NOT EXISTS sessions (
+                            id TEXT PRIMARY KEY, rev INTEGER NOT NULL, state TEXT NOT NULL,
+                            updated REAL NOT NULL, route TEXT, data BLOB NOT NULL)""")
+                        conn.execute("""CREATE TABLE IF NOT EXISTS inbox (
+                            seq INTEGER PRIMARY KEY AUTOINCREMENT, sid TEXT NOT NULL,
+                            body BLOB NOT NULL, n INTEGER NOT NULL)""")
+                        conn.execute("PRAGMA user_version=1")
+                    yield conn
+        except (OSError, sqlite3.Error) as e:
+            raise ConfigError(f"세션 저장소 오류({type(e).__name__}). 작업을 다시 보내지 않았습니다.") from e
+
+    def _lock(self, sid):
+        if not isinstance(sid, str) or not re.fullmatch(r"[0-9a-f]{12}", sid):
+            raise ConfigError("세션 번호를 확인하세요.")
+        return self.directory / (sid + ".lock")
+
+    def sessions(self):
+        if not self.db.exists():
+            return []
+        with self.connect() as c:
+            records = c.execute("SELECT id, state, updated, route FROM sessions ORDER BY updated DESC").fetchall()
+        out = []
+        for row in records:
+            sid = row["id"]
+            status = row["state"]
+            if status not in NAMES:
+                raise ConfigError("저장된 세션 상태를 읽을 수 없습니다.")
+            if status == "running" and not _alive(self._lock(sid)):
+                status = "uncertain"
+            out.append({"id": sid, "state": status, "updated": row["updated"],
+                        "role": row["route"] if status == "running" else None})
+        return out
+
+    def load(self, sid="last"):
+        if not self.db.exists():
+            raise ConfigError("이 폴더에서 복구할 세션이 없습니다.")
+        with self.connect() as c:
+            row = (c.execute("SELECT * FROM sessions ORDER BY updated DESC LIMIT 1") if sid == "last"
+                   else c.execute("SELECT * FROM sessions WHERE id=?", (sid,))).fetchone()
+            if not row:
+                raise ConfigError("이 폴더에서 해당 세션을 찾을 수 없습니다. /세션 목록을 확인하세요.")
+            if row["state"] not in NAMES:
+                raise ConfigError("지원하지 않는 세션 상태입니다.")
+            if _alive(self._lock(row["id"])):
+                raise ConfigError("다른 창에서 진행 중입니다. 기존 창이나 add 명령을 사용하세요.")
+            data = unseal(row["data"])
+            pending = unpack(data)
+            if data.get("scope") != self.scope or data.get("id") != row["id"]:
+                raise ConfigError("선택한 작업 폴더와 세션 기록이 다릅니다.")
+            last = 0
+            if pending:
+                batch = []
+                for q in c.execute("SELECT seq,body FROM inbox WHERE sid=? ORDER BY seq", (row["id"],)):
+                    batch.append(unseal(q["body"]))
+                    last = q["seq"]
+                if batch:
+                    add_requests(pending[0], pending[1], batch)
+        self.sid, self.rev = row["id"], row["rev"]
+        self.output = data.get("output")
+        # Earlier releases always worked directly in the selected project.
+        self.can_choose = self.output is None and data.get("can_choose") is True
+        self.last_writer = data.get("last_writer", "")
+        if self.last_writer not in ("code", "docs"):
+            self.last_writer = ""
+        if "last_writer" not in data and self.output:
+            # Old conversations may include a failed read-only reply after the
+            # actual task. Only user text in a known file workspace can supply a hint.
+            from .planner import classify
+            for question, _ in reversed(data["history"]):
+                kinds, _ = classify(question)
+                if "code" in kinds or "docs" in kinds:
+                    self.last_writer = "code" if "code" in kinds else "docs"
+                    break
+        self.recovered_seq = last
+        self.links, self.accounts, self.rounds = data["links"], data["accounts"], data.get("rounds", 0)
+        self.state = "uncertain" if row["state"] == "running" else row["state"]
+        return [tuple(p) for p in data["history"]], pending, data.get("options", {})
+
+    @contextlib.contextmanager
+    def own(self):
+        sid = self.sid or uuid.uuid4().hex[:12]
+        try:
+            with file_lock(self._lock(sid), 0):
+                if self.rev:
+                    with self.connect() as c:
+                        row = c.execute("SELECT rev FROM sessions WHERE id=?", (sid,)).fetchone()
+                        if not row or row["rev"] != self.rev:
+                            raise ConfigError("다른 창에서 세션이 변경됐습니다. /복구로 다시 여세요.")
+                self.sid, self.active = sid, True
+                try:
+                    yield
+                finally:
+                    self.active = False
+        except TimeoutError:
+            raise ConfigError("다른 창이 이 세션을 사용 중입니다.") from None
+
+    def save(self, state, history, pending, options, *, route=None, consume=0):
+        if not self.active:
+            raise ConfigError("세션의 실행 권한을 잃었습니다.")
+        job = None
+        if pending:
+            plan, i, results = pending
+            job = {"plan": plan.to_dict(), "index": i, "results": results}
+        # An older client must refuse a nested session instead of running in its parent.
+        body = seal({"v": 2 if self.output else 1, "output": self.output, "can_choose": self.can_choose,
+                     "last_writer": self.last_writer,
+                     "scope": self.scope, "id": self.sid, "history": history, "job": job,
+                     "links": self.links, "accounts": self.accounts, "rounds": self.rounds,
+                     "options": options if pending else {}})
+        with self.connect(True) as c:
+            if not self.rev:
+                c.execute("INSERT INTO sessions VALUES (?,1,?,?,?,?)",
+                          (self.sid, state, time.time(), route, body))
+            elif not c.execute("""UPDATE sessions SET rev=rev+1,state=?,updated=?,route=?,data=?
+                                  WHERE id=? AND rev=?""",
+                               (state, time.time(), route, body, self.sid, self.rev)).rowcount:
+                raise ConfigError("세션이 변경되어 중단했습니다. /복구로 다시 여세요.")
+            if consume or self.recovered_seq:
+                c.execute("DELETE FROM inbox WHERE sid=? AND seq<=?", (self.sid, max(consume, self.recovered_seq)))
+        self.recovered_seq = 0
+        self.state = state
+        self.rev += 1
+
+    def enqueue(self, text: str, sid=None):
+        if not text.strip() or len(text) > MAX_REQUEST:
+            raise ConfigError(f"추가 요청은 1~{MAX_REQUEST}자로 입력하세요.")
+        if not self.db.exists():
+            raise ConfigError("이 폴더에 진행 중인 작업이 없습니다.")
+        with self.connect(True) as c:
+            rows = c.execute("SELECT id,route FROM sessions WHERE route IS NOT NULL").fetchall()
+            rows = [r for r in rows if (sid is None or r["id"] == sid)
+                    and (self.active and self.sid == r["id"] or _alive(self._lock(r["id"])))]
+            if len(rows) > 1:
+                raise ConfigError("여러 세션이 진행 중입니다. --session 으로 대상을 지정하세요.")
+            if not rows:
+                raise ConfigError("진행 중인 단계가 없어 전송하지 않았습니다.")
+            row = rows[0]
+            record = c.execute("SELECT data FROM sessions WHERE id=?", (row["id"],)).fetchone()
+            job = unseal(record["data"])["job"]
+            if not job or len(job["plan"]["stages"]) >= 128:
+                raise ConfigError("이 작업에 더 추가할 수 없습니다. 완료 후 새 요청으로 보내세요.")
+            n, size = c.execute("SELECT COUNT(*), COALESCE(SUM(n),0) FROM inbox WHERE sid=?",
+                                (row["id"],)).fetchone()
+            if n >= LIMIT:
+                raise ConfigError("추가 입력 대기열이 가득 찼습니다. 잠시 후 확인하세요.")
+            if len(job["plan"]["request"]) + size + len(text) + 2 * n + 20 > MAX_REQUEST:
+                raise ConfigError(f"원문과 추가 요청을 합쳐 {MAX_REQUEST}자까지 가능합니다.")
+            seq = c.execute("INSERT INTO inbox(sid,body,n) VALUES (?,?,?)",
+                            (row["id"], seal(text), len(text))).lastrowid
+        return row["id"], seq, row["route"]
+
+    def incoming(self, close=False):
+        # Close and drain in one transaction: no entry can slip through handoff.
+        if not self.active:
+            raise ConfigError("실행 중인 세션이 아닙니다.")
+        with self.connect(close) as c:
+            if close:
+                c.execute("UPDATE sessions SET route=NULL WHERE id=?", (self.sid,))
+            return [(r["seq"], unseal(r["body"])) for r in c.execute(
+                "SELECT seq, body FROM inbox WHERE sid=? ORDER BY seq", (self.sid,))]

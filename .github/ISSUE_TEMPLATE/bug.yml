@@ -1,0 +1,29 @@
+name: Bug report
+description: Report unexpected behavior with a minimal, anonymized example.
+title: "[Bug] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        For security or privacy concerns use the private route in SECURITY.md.
+        보안·개인정보 문제는 SECURITY.md의 비공개 경로로 제보하세요.
+  - type: input
+    id: version
+    attributes:
+      label: Nexus version and Windows version
+      placeholder: "0.1.0, Windows 11 x64, portable"
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Use synthetic projects. Omit usernames, credentials, model transcripts and home paths.
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Expected and actual behavior
+    validations:
+      required: true

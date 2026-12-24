@@ -1,0 +1,17 @@
+name: Feature request
+description: Describe a user problem or a workflow that Nexus could improve.
+title: "[Feature] "
+body:
+  - type: textarea
+    id: usecase
+    attributes:
+      label: What are you trying to do?
+      description: Describe your workflow without including private project content.
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: How would you know it worked?
+    validations:
+      required: true

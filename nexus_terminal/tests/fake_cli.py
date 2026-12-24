@@ -317,7 +317,9 @@ def run_live():
                 fh.write(str(child.pid))
         if MODE in ("hang", "tree"):
             time.sleep(60)
-        until = time.monotonic() + STATE.get("delay", 0)
+        # For live steering, synchronize with input instead of racing a fixed sleep on busy runners.
+        await_addition = MODE == "await_addition" and count == 1
+        until = time.monotonic() + (10 if await_addition else STATE.get("delay", 0))
         if NAME == "agy" or MODE == "queued":
             time.sleep(max(0, until - time.monotonic()))
         while time.monotonic() < until:
@@ -336,6 +338,8 @@ def run_live():
                 emit({"type": "user", "uuid": ids[-1], "isReplay": True, "session_id": sid})
                 detail = extra["message"]["content"]
             log(addition=detail, pid=os.getpid(), sid=sid)
+            if await_addition:
+                break
         text = response(prompt)
         if NAME == "codex":
             emit({"method": "item/completed", "params": {**context, "item": {"type": "agentMessage", "text": text}}})

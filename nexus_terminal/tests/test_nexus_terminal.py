@@ -13,18 +13,31 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from nexus_terminal import app, config, planner, providers, textutil
+from nexus_terminal import app, config, planner, process, providers, textutil
 from nexus_terminal.config import ConfigError, ConfigStore, file_lock
 
 ROOT = Path(__file__).resolve().parents[2]
 FAKE = Path(__file__).with_name("fake_cli.py")
 
 
+def cleanup_test_folder(tmp):
+    """Windows can briefly retain a terminated process's working-directory handle."""
+    deadline = time.monotonic() + 2
+    while True:
+        try:
+            tmp.cleanup()
+            return
+        except PermissionError as exc:
+            if getattr(exc, "winerror", None) not in (5, 32) or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.05)
+
+
 class Base(unittest.TestCase):
     def setUp(self):
         from scripts.nexus_scratch import scratch_root
         tmp = tempfile.TemporaryDirectory(prefix="nexus 터미널 ", dir=scratch_root())
-        self.addCleanup(tmp.cleanup)
+        self.addCleanup(cleanup_test_folder, tmp)
         temp_override = mock.patch("tempfile.tempdir", tmp.name)
         temp_override.start()
         self.addCleanup(temp_override.stop)
@@ -623,7 +636,16 @@ class EndToEndTests(Base):
         def progress(text):
             if "started" in text:
                 raise KeyboardInterrupt
-        with mock.patch.dict(os.environ, self.env):
+
+        spawned = []
+        child_type = process.Child
+
+        def track_child(*args, **kwargs):
+            child = child_type(*args, **kwargs)
+            spawned.append(child.proc)
+            return child
+
+        with mock.patch.dict(os.environ, self.env), mock.patch.object(process, "Child", track_child):
             start = time.monotonic()
             res = providers.run("codex", model=None, effort=None, write=False, web=False, cwd=str(self.project),
                                 prompt="x", progress=progress)
@@ -638,6 +660,11 @@ class EndToEndTests(Base):
                                 prompt="x", timeout=1)
             self.assertEqual(res.kind, "timeout")
             self.assertLess(time.monotonic() - start, 30)
+            self.assertEqual(len(spawned), 2)
+            for proc in spawned:
+                self.assertIsNotNone(proc.poll())
+                for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                    self.assertTrue(pipe.closed)
 
     @staticmethod
     def alive(pid):

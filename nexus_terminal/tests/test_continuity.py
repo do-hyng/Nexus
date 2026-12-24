@@ -89,8 +89,11 @@ class Continuity(baseline.Base):
     def test_interactive_two_additions_in_same_window(self):
         for name in ("claude", "codex", "agy"):
             with self.subTest(name=name):
-                self.cli("enable", name)
-                self.state(**{name: {"delay": 0.25}})
+                # Do not carry enabled providers or session history into the next subtest.
+                self.config = self.tmp / name / "config.json"
+                self.assertEqual(self.cli("enable", name)[0], 0)
+                behavior = {"delay": 0.25} if name == "agy" else {"mode": "await_addition"}
+                self.state(**{name: behavior})
                 code, out, err = self.cli(stdin="첫 질문\ny\n/추가 첫 변경\n/add 둘째 변경\n/종료\n")
                 self.assertEqual(code, 0, err)
                 rows = self.calls(name)
@@ -98,6 +101,8 @@ class Continuity(baseline.Base):
                 if name == "agy":
                     self.assertEqual(len(self.turns(name)), 2, out)
                     changes = [self.turns(name)[-1]["prompt"]]
+                else:
+                    self.assertEqual(len(self.turns(name)), 1, out)
                 self.assertEqual(len(changes), 1, out)
                 self.assertIn("첫 변경", changes[0])
                 self.assertIn("둘째 변경", changes[0])
@@ -106,7 +111,6 @@ class Continuity(baseline.Base):
                 self.assertIsNone(pending)
                 self.assertEqual(history[-1][0].count("첫 변경"), 1)
                 self.assertEqual(history[-1][0].count("둘째 변경"), 1)
-                self.cli("disable", name)
 
     def test_queued_claude_results_are_joined_before_review(self):
         self.cli("enable", "claude", "codex")

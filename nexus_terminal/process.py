@@ -180,7 +180,7 @@ def stream(argv: list[str], cwd: str, env: dict, payload: bytes, collector, *, k
     lines: queue.Queue = queue.Queue()
 
     def read(name, pipe):
-        with contextlib.suppress(OSError, ValueError):
+        with contextlib.suppress(OSError, ValueError), pipe:
             for raw in iter(pipe.readline, b""):
                 lines.put((name, raw.decode("utf-8", "replace")))
         lines.put((name, None))
@@ -193,8 +193,11 @@ def stream(argv: list[str], cwd: str, env: dict, payload: bytes, collector, *, k
             with contextlib.suppress(OSError, ValueError):
                 proc.stdin.close()
 
+    threads = []
     for target, args in ((read, ("out", proc.stdout)), (read, ("err", proc.stderr)), (write, ())):
-        threading.Thread(target=target, args=args, daemon=True).start()
+        thread = threading.Thread(target=target, args=args, daemon=True)
+        thread.start()
+        threads.append(thread)
     start = last = time.monotonic()
     done_at = exited_at = None
     open_pipes, errors = 2, []
@@ -240,6 +243,12 @@ def stream(argv: list[str], cwd: str, env: dict, payload: bytes, collector, *, k
         if proc.poll() is None:
             child.kill()
         child.close()
+        # Reap the pipe readers after the process tree releases its handles.
+        for thread in threads:
+            thread.join(0.4)
+        if keep_stdin and not threads[-1].is_alive():
+            with contextlib.suppress(OSError, ValueError):
+                proc.stdin.close()
     out.returncode = proc.returncode
     out.stderr = "".join(errors)
     return out

@@ -120,8 +120,7 @@ def recolor(w, color=None):
 
 
 def symbol_icon(w):
-    fallback = {"primary": "on_primary", "send": "on_primary", "danger": "#ffffff",
-                "fullAccess": "bad"}.get(w.objectName())
+    fallback = {"primary": "on_primary", "send": "on_primary", "danger": "#ffffff"}.get(w.objectName())
     return icon(w.property("symbol"), w.iconSize().width(), w.property("symbolColor") or fallback)
 
 
@@ -440,10 +439,13 @@ class Combo(QComboBox):
         popup(self.view().window())
         self.set_items(items, selected)
 
+    def display_text(self):
+        return self.currentText()
+
     def sizeHint(self):
         if not self.compact:
             return super().sizeHint()
-        width = ceil(QFontMetricsF(self.font(), self).horizontalAdvance(self.currentText()))
+        width = ceil(QFontMetricsF(self.font(), self).horizontalAdvance(self.display_text()))
         return QSize(width + self.RESERVED, self.minimumHeight())
 
     def fit_label(self, limit):
@@ -494,11 +496,14 @@ class Combo(QComboBox):
             group.adjust(12, 0, -12, 0)
         active = opt.state & (QStyle.StateFlag.State_MouseOver | QStyle.StateFlag.State_On)
         color = C.sub if self.compact and not active else C.text
-        p.setPen(QColor(color if self.isEnabled() else C.muted))
+        full = self.property("fullAccess")
+        if full:
+            color = C.bad
+        p.setPen(QColor(color if self.isEnabled() or full else C.muted))
         p.drawText(QPointF(group.left() - ink.left(), group.center().y() - ink.center().y()), text)
         arrow = QRectF(0, 0, 14, 14)
         arrow.moveCenter(QPointF(group.right() - self.ARROW / 2, group.center().y()))
-        p.drawPixmap(arrow.topLeft(), art("down", 14, C.sub if self.isEnabled() else C.edge))
+        p.drawPixmap(arrow.topLeft(), art("down", 14, C.bad if full else C.sub if self.isEnabled() else C.edge))
 
 
 class Spin(QSpinBox):

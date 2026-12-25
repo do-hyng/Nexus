@@ -415,22 +415,23 @@ class ExportPrompt(InlinePrompt):
 
 
 class FullWarning(Dialog):
-    def __init__(self, owner):
+    def __init__(self, owner, *, persistent=False):
         super().__init__(owner)
+        self.confirmed = False
         self.setWindowTitle(ui("전체 허용 경고"))
-        self.setMinimumSize(494, 355)
-        self.resize(555, min(433, owner.screen().availableGeometry().height() - 65))
+        self.setMinimumSize(464, 314)
+        self.resize(555, min(426, owner.screen().availableGeometry().height() - 65))
         body = box(self, (26, 22, 26, 20), 14)
         title = row(spacing=10)
         title.addWidget(pic("shield", 22, "bad"))
-        title.addWidget(label(ui("전체 허용을 켤까요?"), "title"))
-        title.addStretch()
+        heading = ui("전체 허용을 기본값으로 설정할까요?" if persistent else "이 세션에서 전체 허용을 켤까요?")
+        title.addWidget(label(heading, "title", True), 1)
         body.addLayout(title)
         content = Page()
         details = box(content, (0, 1, 6, 2), 13)
         details.addWidget(
             label(
-                ui("이 프로젝트에서 파일을 변경하는 AI는 추가 확인 없이 다음 작업을 할 수 있습니다."),
+                ui("파일을 변경하는 AI는 추가 확인 없이 다음 작업을 할 수 있습니다."),
                 "strong",
                 True,
             )
@@ -444,40 +445,38 @@ class FullWarning(Dialog):
         ):
             risks.addWidget(label("•  " + warning, "bad", True))
         details.addWidget(panel)
-        details.addWidget(label(ui("적용 프로젝트   ") + owner.session.cwd, "desc", True))
+        details.addWidget(label(ui("작업 폴더") + "   " + owner.session.cwd, "desc", True))
         details.addWidget(
             label(
-                ui("다음에 이 프로젝트를 열어도 유지됩니다. 전송하면 바로 실행되며 검토는 읽기 전용입니다. Windows와 서비스의 제한도 그대로 적용됩니다."),
+                ui("이 프로젝트에서 새로 시작하거나 다시 여는 대화에도 적용됩니다. 설정에서 변경할 때까지 유지됩니다."
+                   if persistent else "현재 세션에서만 적용됩니다. 대화를 전환하거나 앱을 닫으면 프로젝트 기본값으로 돌아갑니다."),
                 "desc",
                 True,
             )
         )
+        details.addWidget(label(ui("검토는 읽기 전용이며 Windows와 서비스의 제한은 유지됩니다."), "desc", True))
         details.addStretch()
         body.addWidget(scroll(content), 1)
-        confirmation = row(spacing=8)
-        self.check = Check()
-        self.check.setAccessibleName(ui("위험을 이해했습니다"))
-        confirmation.addWidget(self.check)
-        confirm_label = label(ui("파일 손실과 정보 노출 위험을 이해했습니다."), "strong", True)
-        confirm_label.mouseReleaseEvent = lambda event: (
-            self.check.click() if event.button() == Qt.MouseButton.LeftButton else None
-        )
-        confirmation.addWidget(confirm_label, 1)
-        body.addLayout(confirmation)
         buttons = row(spacing=9)
-        buttons.addStretch()
-        no = button(ui("취소"), "outline")
-        no.setDefault(True)
-        no.clicked.connect(self.reject)
-        buttons.addWidget(no)
-        self.allow = button(ui("전체 허용 켜기"), "danger")
-        self.allow.setEnabled(False)
-        self.check.toggled.connect(self.allow.setEnabled)
-        self.allow.clicked.connect(self.accept)
+        buttons.addWidget(label(ui("Enter로 허용 · Esc로 취소"), "muted", True), 1)
+        self.cancel = button(ui("취소"), "outline")
+        self.cancel.clicked.connect(self.reject)
+        buttons.addWidget(self.cancel)
+        self.allow = button(ui("기본값으로 설정" if persistent else "전체 허용 켜기"), "danger")
+        self.allow.clicked.connect(self.confirm)
         buttons.addWidget(self.allow)
         body.addLayout(buttons)
-        no.setFocus()
+        self.allow.setFocus()
 
-    def accept(self):
-        if self.check.isChecked():
-            super().accept()
+    def confirm(self):
+        self.confirmed = True
+        self.accept()
+
+    def keyPressEvent(self, event):
+        # Holding Enter to select Full access must not also approve the warning.
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            event.accept()
+            if not event.isAutoRepeat() and not (event.modifiers() & ~Qt.KeyboardModifier.KeypadModifier):
+                (self.cancel if self.focusWidget() is self.cancel else self.allow).click()
+            return
+        super().keyPressEvent(event)

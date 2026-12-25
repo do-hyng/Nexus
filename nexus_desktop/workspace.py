@@ -19,7 +19,7 @@ from .locales.notifications import notice
 from . import exports
 from .visuals import (box, button, frame, icon, label, line, pic, popup, recolor, row, scroll, set_role,
                       tint_titlebar, tone, wipe)
-from .engine import preferences, strings
+from .engine import permission_switches, preferences, strings
 from .recent import RecentList
 from .widgets import Activity, Composer, Request, message, update_message
 from .usage_panel import UsagePanel
@@ -178,6 +178,8 @@ class Workspace(QMainWindow):
         self.composer = Composer()
         self.composer.setMaximumWidth(730)
         self.composer.submitted.connect(self.submit)
+        self.composer.access.activated.connect(self.select_session_access)
+        self.composer.commands.requested.connect(self.run_command)
         self.composer.stopped.connect(self.stop)
         self.composer.choose.connect(self.attach)
         self.composer.provider.opening.connect(self.refresh_catalogs)
@@ -291,10 +293,6 @@ class Workspace(QMainWindow):
         self.down.clicked.connect(self.project_menu)
         h.addWidget(self.down)
         h.addStretch()
-        self.access_badge=button(ui("권한"), "flat", "shield", ui("권한 설정 열기"), 15)
-        self.access_badge.clicked.connect(lambda:self.open_settings(7))
-        h.addWidget(self.access_badge)
-        self.refresh_access()
         self.usage_button = button(ui(" 사용량"), "flat", "gauge", ui("사용량과 남은 한도 보기"), 16)
         self.usage_button.clicked.connect(lambda: self.usage.open_usage())
         h.addWidget(self.usage_button)
@@ -306,15 +304,8 @@ class Workspace(QMainWindow):
         h.addWidget(self.status_button)
         layout.addWidget(header)
 
-
     def refresh_access(self):
-        mode=exports.mode_for(self)
-        self.access_badge.setText(" " + ui(exports.ACCESS_NAMES[mode]))
-        self.access_badge.setVisible(mode!="ask")
-        set_role(self.access_badge,"fullAccess" if mode=="full" else "flat")
-        if hasattr(self, "status_button") and hasattr(self, "composer"):
-            self.arrange()
-        self.access_badge.setToolTip(ui("전체 허용 중 · 파일 삭제와 명령 실행이 가능합니다. 눌러서 권한 변경") if mode=="full" else ui("권한 설정 열기"))
+        self.composer.access.populate(exports.mode_for(self), exports.default_for(self), permission_switches(self.cfg))
 
     def update_project(self):
         self.refresh_access()
@@ -424,7 +415,7 @@ class Workspace(QMainWindow):
         small = self.width() - (self.nav.width() if not self.nav.isHidden() else 0) - (self.activity.width() if not self.activity.isHidden() else 0) < 715
         self.composer.options.setText(ui(" 옵션 적용됨") if self.overrides else ui(" 요청 옵션"))
         self.roles_button.setText(ui(" 역할 배정") if not small else "")
-        self.status_button.setText("" if small and not self.access_badge.isHidden() else ui(" 작업 현황"))
+        self.status_button.setText(ui(" 작업 현황"))
         self.fit_header()
 
     def fit_header(self):
@@ -614,10 +605,11 @@ class Workspace(QMainWindow):
 
     def refresh_controls(self):
         allow = self.can_navigate()
-        for ctrl in (self.settings_button, self.models_button, self.roles_button, self.access_badge,
+        for ctrl in (self.settings_button, self.models_button, self.roles_button,
                      self.fresh, self.project, self.down, self.recents, self.create_group):
             ctrl.setEnabled(allow)
         self.composer.enable_run(self.state, self.accept and not self.adding and self.prompt is None)
+        self.composer.access.setEnabled(allow and self.prompt is None and not self.session.pending)
         if self.state == "idle" and self.session.pending:
             self.composer.send.setEnabled(False)
             self.composer.editor.setPlaceholderText(ui("이어서 실행하거나 여기서 종료한 뒤 새 메시지를 보내세요"))

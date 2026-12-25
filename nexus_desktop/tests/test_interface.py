@@ -169,7 +169,7 @@ class Interface(td.DesktopFixture):
                     w.resize(width, height)
                     w.panel(panel)
                     self.settle()
-                    self.assertReachable(c.add, c.provider, c.effort, c.options, c.send, w.usage_button, w.project,
+                    self.assertReachable(c.add, c.provider, c.effort, c.access, c.options, c.send, w.usage_button, w.project,
                                          w.roles_button, w.status_button)
                     if not w.nav.isHidden():
                         self.assertReachable(w.fresh, w.search, w.create_group, w.models_button, w.settings_button)
@@ -185,8 +185,9 @@ class Interface(td.DesktopFixture):
                     self.assertLess(self.region(c.surface).bottom(), self.region(c.controls).top())
                     self.assertLess(self.region(c.options).right(), self.region(c.provider).left())
                     self.assertLess(self.region(c.provider).right(), self.region(c.effort).left())
+                    self.assertLess(self.region(c.effort).right(), self.region(c.access).left())
                     self.assertLessEqual(self.region(c.options).left() - self.region(c).left(), 12)
-                    self.assertLessEqual(self.region(c).right() - self.region(c.effort).right(), 12)
+                    self.assertLessEqual(self.region(c).right() - self.region(c.access).right(), 12)
 
     def test_compact_composer_expands_and_collapses_in_both_chat_states(self):
         w = self.launch()
@@ -441,17 +442,19 @@ class Interface(td.DesktopFixture):
             with mock.patch.object(exports, "mode_for", return_value="full"):
                 w.refresh_access()
             self.settle()
-            self.assertEqual(w.access_badge.objectName(), "fullAccess")
-            self.assertReachable(w.access_badge, w.project, w.roles_button, w.status_button)
-            self.assertGreaterEqual(w.access_badge.width(), w.access_badge.minimumSizeHint().width())
-            self.assertIn("전체 허용", w.access_badge.text())
-            image = w.access_badge.grab().toImage()
+            access = w.composer.access
+            self.assertTrue(access.property("fullAccess"))
+            self.assertReachable(access, w.composer.provider, w.composer.effort, w.usage_button)
+            self.assertGreaterEqual(access.width(), access.sizeHint().width())
+            self.assertIn("전체 허용", access.display_text())
+            image = access.grab().toImage()
             x = image.width() // 2
             self.assertEqual(image.pixelColor(x, 0).name(), QColor(C.bad).name())
             self.assertEqual(image.pixelColor(x, round(3 * image.devicePixelRatio())).name(), QColor(C.bad_bg).name())
             self.assertGreater(contrast(C.bad, C.bad_bg), 4.5)
         w.refresh_access()
-        self.assertFalse(w.access_badge.isVisible())
+        self.assertFalse(w.composer.access.property("fullAccess"))
+        self.assertTrue(w.composer.access.isVisible())
 
     def test_settings_pages_fit_and_reopen(self):
         w = self.launch("codex")

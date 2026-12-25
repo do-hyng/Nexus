@@ -75,6 +75,7 @@ def sheet():
     QLabel#accent {{font-size:13px;font-weight:600;}}
     QLabel#ok {{font-size:12px;color:{C.good};}}
     QLabel#bad {{color:{C.bad};font-size:13px;}}
+    QPushButton#permissionOption QLabel#bad {{font-size:14px;font-weight:600;}}
     QLabel#alertText {{color:{C.warn};font-size:13px;}}
     QLabel#noticeText {{color:{C.sub};font-size:13px;}}
     QLabel#warning {{background:{C.warn_bg};color:{C.warn};font-size:13px;border-radius:10px;padding:10px 12px;}}
@@ -103,7 +104,6 @@ def sheet():
     QPushButton#deny:hover {{background:#C0352B;color:white;}}
     QPushButton#deny:pressed {{background:#A32A21;color:white;}}
     QPushButton#deny:disabled {{background:{C.alt};color:{C.muted};}}
-    QPushButton#fullAccess {{border:1px solid {C.bad};background:{C.bad_bg};color:{C.bad};font-size:13px;font-weight:600;padding:4px 10px;}}
     QPushButton#flat {{font-size:13px;padding:5px 8px;}}
     QPushButton#active {{background:{C.pick};color:{C.text};font-size:13px;padding:5px 8px;}}
     QPushButton#link {{color:{C.sub};padding:4px 8px;font-size:13px;}}
@@ -113,6 +113,8 @@ def sheet():
     QPushButton#settingsItem {{padding:0 11px;text-align:left;color:{C.sub};font-size:14px;}}
     QPushButton#nav:hover,QPushButton#navIcon:hover,QPushButton#settingsItem:hover {{background:{C.pick};color:{C.text};}}
     QPushButton#settingsItem:checked {{background:{C.pick};color:{C.text};font-weight:600;}}
+    QPushButton#command:checked,QPushButton#permissionOption:checked {{background:{C.alt};}}
+    QPushButton#command:hover,QPushButton#permissionOption:hover {{background:{C.pick};}}
     QPushButton:focus,QPushButton#outline:focus {{border-color:{C.focus};}}
     QPushButton:disabled {{background:transparent;color:{C.muted};}}
     QPushButton#primary:disabled,QPushButton#send:disabled,QPushButton#danger:disabled {{background:{C.pick};color:{C.muted};}}
@@ -131,6 +133,8 @@ def sheet():
     QSpinBox::up-arrow,QSpinBox::down-arrow {{image:none;width:0;height:0;}}
     QComboBox:disabled,QSpinBox:disabled {{color:{C.muted};border-color:{C.line};}}
     QComboBox#compact:disabled {{color:{C.muted};border-color:transparent;}}
+    QComboBox#compact[fullAccess="true"],QComboBox#compact[fullAccess="true"]:disabled {{border-color:{C.bad};background:{C.bad_bg};color:{C.bad};font-weight:600;}}
+    QComboBox#compact[fullAccess="true"]:hover {{border-color:{C.bad};background:{C.bad_bg};}}
     QComboBox QAbstractItemView {{border:1px solid {C.edge};border-radius:10px;background:{C.panel};
       selection-background-color:{C.pick};selection-color:{C.text};outline:none;padding:0;}}
     QComboBox QAbstractItemView::item {{min-height:30px;padding:0 8px;margin:2px 3px;border:0;border-radius:7px;}}

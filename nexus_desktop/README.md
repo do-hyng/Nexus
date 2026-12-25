@@ -1,4 +1,4 @@
-# Nexus v0.1.0
+# Nexus v0.1.1
 
 Use Codex, Claude Code and Antigravity in one workspace. Start with one service or let Nexus choose among the ones you’ve connected.
 
@@ -7,7 +7,7 @@ Use Codex, Claude Code and Antigravity in one workspace. Start with one service 
 1. Open Nexus and choose a project folder. You can switch folders from the top of the window or press **Ctrl+O**.
 2. Open **Settings → Connections** and turn on a service. Sign in through its official command-line app if prompted. Nexus uses your existing subscription. The installer doesn’t include the services or their command-line apps.
 3. Start a **New chat** and describe what you want to do. Select **+** to add a reference to a file in your project. Press **Shift+Enter** for a new line.
-4. Send your message. Nexus starts work right away with the project’s current permissions. If it needs more access, you’ll see a request in the chat.
+4. Send your message. Nexus starts work right away with the current session’s permissions. If it needs more access, you’ll see a request in the chat.
 5. Open **Activity** with **Ctrl+J** to follow the work. Choose **Details** below a reply for elapsed time, reported token usage, file changes and any blocked tools.
 
 **Language** — Nexus starts in English. Go to **Settings → Display and input → App language** to choose English, 한국어 or **Use system language**. The interface, permission requests and this guide change together. Messages, filenames and the original text supplied by a service stay as written. Press **Ctrl+,** to open settings and **F1** to return to this guide.
@@ -33,7 +33,11 @@ Nexus reuses compatible sessions. If a task is interrupted unexpectedly, check y
 
 ## Review access requests
 
-**Ask when needed** is the default. For file tasks, Nexus uses the service’s own automatic review when available. Each service decides which actions can run, which to block and when to ask you. An action such as deleting a file may run without a separate prompt. Your client, account and organization settings can affect these decisions.
+Use **Settings → Permissions → Project default** to set a default for Codex, Claude and Antigravity in this project. Before your first message or between tasks, select **Permissions** next to **Effort** below the message box. You can also type `/` and choose **`/permissions`**. Both controls change the same session setting and offer the same five modes as Settings. A check mark shows the active mode in the slash menu. **Default** marks what you’ll get when you start a new chat or reopen one.
+
+In the slash menu, pick a mode with the mouse, the arrow keys and Enter, or a number from 1 to 5. Esc closes the menu. Nexus handles the command locally. Switching chats or closing Nexus clears your session choice, even if you reopen the same conversation.
+
+**Ask for approval** lets you decide in chat when an agent needs extra access. **Approve for me** is the default. For file tasks, each service reviews actions automatically when available. It may allow actions such as deleting a file without a separate prompt. Your client, account and organization settings can affect these decisions.
 
 If a service asks you to decide, check the action and the files it may affect. Open **Details** to see the original request. You can draft your next message while deciding.
 
@@ -41,7 +45,7 @@ If a service asks you to decide, check the action and the files it may affect. O
 - **Always allow in this chat**, when available, covers matching requests from the same service in the same folder. A repeated command can have different effects if files change. Select **Revoke** to stop allowing it. Changing models or leaving the chat also clears the approval.
 - In **Settings → Permissions**, choose **Read-only** to prevent edits and exports. **Deny extra access** blocks requests for more access. Actions already allowed by the client can still run.
 - Turning off any access category disables automatic review for file tasks. Nexus denies extra requests in that category and shows the others in chat. The client’s existing permissions still apply.
-- **Full access** can allow commands and changes outside the workspace, including file deletion. Use it only for work you trust.
+- **Full access** can allow commands and changes outside the workspace, including file deletion. Check whether the warning says **this session** or **the default**. Click the confirmation button or press Enter to allow full access. Choose Cancel or press Esc to keep your current permissions. To remove a saved full-access default, change it in Settings. Reviews stay read-only.
 
 ## Find and save files
 

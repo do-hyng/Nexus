@@ -170,13 +170,39 @@ class Languages(td.DesktopFixture):
                         left = x - (w.nav.width() if w.nav.isVisible() else 0)
                         right = w.width() - x - c.width() - (w.activity.width() if chat else 0)
                         self.assertLessEqual(abs(left - right), 1)
-                        controls = (c.options, c.provider, c.effort)
+                        controls = (c.options, c.provider, c.effort, c.access)
                         self.assertEqual(len({(b.y(), b.height()) for b in controls}), 1)
                         for first, second in zip(controls, controls[1:]):
                             self.assertLess(first.geometry().right(), second.x())
                         for picker in controls[1:]:
-                            advance = QFontMetricsF(picker.font(), picker).horizontalAdvance(picker.currentText())
+                            advance = QFontMetricsF(picker.font(), picker).horizontalAdvance(picker.display_text())
                             self.assertAlmostEqual(picker.width() - advance, picker.RESERVED, delta=1)
+        self.assertFalse(self.turns())
+
+    def test_long_model_leaves_space_for_effort_and_session_permissions(self):
+        w = self.launch("codex", "claude", "agy")
+        c = w.composer
+        w.show_chat(True)
+        w.want_nav = True
+        w.panel(True)
+        for code in ("ko", "en"):
+            w.save(lambda cfg: edit_preferences(cfg, language=code))
+            c.provider.select_choice(("codex", "gpt-top"))
+            c.provider.setItemText(c.provider.currentIndex(), "Codex · A long model name with a version")
+            c.provider.describe()
+            c.effort.pick("persistent")
+            self.assertEqual(c.effort.currentData(), "persistent")
+            c.access.pick("block")
+            c.access.activated.emit(c.access.currentIndex())
+            for width in (935, 1170, 1920):
+                w.resize(width, 680)
+                QTest.qWait(25)
+                self.assertEqual(w.width(), width)
+                for picker in (c.effort, c.access):
+                    self.assertGreaterEqual(picker.width(), picker.sizeHint().width())
+                self.assertLess(c.provider.geometry().right(), c.effort.x())
+                self.assertLess(c.effort.geometry().right(), c.access.x())
+                self.assertLess(c.access.geometry().right(), c.controls.width())
         self.assertFalse(self.turns())
 
     def test_failed_switch_keeps_active_language(self):

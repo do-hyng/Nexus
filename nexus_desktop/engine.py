@@ -37,14 +37,16 @@ def strings(data):
     return Strings(preferences(data)["language"])
 
 
-def _worker_access(config, folder, scope):
-    mode = exports.access_mode(config, folder, scope)
+def permission_switches(config):
     # A native reviewer can decide before Nexus sees an approval request.
     # With any category disabled, keep the host in charge of extra access.
     stored = config.get("desktop", {})
-    switches = tuple(isinstance(stored, dict) and stored.get("ask_" + key, True) is True
-                     for key in exports.PROMPTS)
-    return mode, switches
+    return tuple(isinstance(stored, dict) and stored.get("ask_" + key, True) is True
+                 for key in exports.PROMPTS)
+
+
+def session_access(config, folder, access):
+    return access.mode(config, folder), permission_switches(config)
 
 
 def preferences(data):
@@ -246,6 +248,9 @@ class DesktopSession(app.Session):
         self._clear_outputs()
 
     def _clear_outputs(self):
+        self.access = exports.SessionAccess(self.journal.scope)
+        self.pool.approval = self.pool.validate_access = None
+        self.pool.full_access = self.pool.native_review = False
         self.manual_stop = False
         self.updates = []
         self.original_request = ""
@@ -266,9 +271,10 @@ class DesktopSession(app.Session):
     def confirm(self, request):
         def allowed():
             cfg=self.config()
-            opts=preferences(cfg)
-            return (exports.access_mode(cfg,self.cwd,self.journal.scope)=="ask"
-                    and request.categories and all(opts.get("ask_"+p) for p in request.categories))
+            mode, switches = session_access(cfg, self.cwd, self.access)
+            enabled = dict(zip(exports.PROMPTS, switches))
+            return (mode in exports.PROMPT_MODES and request.categories
+                    and all(enabled.get(p) for p in request.categories))
         if not allowed():
             self.send_event("progress",{"text":"설정에 따라 추가 권한을 거부했습니다."})
             return False
@@ -500,14 +506,15 @@ class DesktopSession(app.Session):
                     new_output=None, local_only=False, confirm_export=False):
         cfg=self.config()
         prefs = preferences(cfg)
-        mode, switches = _worker_access(cfg, self.cwd, self.journal.scope)
+        access = self.access
+        mode, switches = session_access(cfg, self.cwd, access)
         if plan.writes and (mode!=approved_mode or mode=="read"):
             raise ConfigError("현재 권한으로 변경 작업을 실행할 수 없습니다. 설정 → 권한을 확인하세요.")
-        self.pool.approval = self.confirm if mode == "ask" else None
+        self.pool.approval = self.confirm if mode in exports.PROMPT_MODES else None
         self.pool.native_review = mode == "ask" and all(switches)
         self.pool.full_access = mode == "full" and plan.writes
-        self.pool.validate_access = lambda: _worker_access(
-            self.config(), self.cwd, self.journal.scope) == (mode, switches)
+        self.pool.validate_access = lambda: self.access is access and session_access(
+            self.config(), self.cwd, access) == (mode, switches)
         self.export_disabled = prefs["export_mode"]=="block" or local_only
         self.confirm_export = confirm_export
         self.export_to = destination if plan.writes and not self.export_disabled else ""

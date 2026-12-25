@@ -50,14 +50,15 @@ class Permissions(td.DesktopFixture):
         dlg.tool_mode.activated.emit(dlg.tool_mode.currentIndex())
         self.idle()
 
-    def test_full_warning_requires_check_local_proof_and_can_be_revoked(self):
+    def test_full_warning_requires_explicit_approval_local_proof_and_can_be_revoked(self):
         w = self.launch()
         dlg = Settings(w, 7)
         self.assertEqual(exports.mode_for(w), "ask")
-        self.assertFalse(w.access_badge.isVisible())
+        self.assertEqual(w.composer.access.currentData(), "ask")
 
         def cancel(box):
-            self.assertFalse(box.allow.isEnabled())
+            self.assertTrue(box.allow.isEnabled())
+            self.assertFalse(hasattr(box, "check"))
             box.accept()
             return box.result()
 
@@ -67,16 +68,15 @@ class Permissions(td.DesktopFixture):
         self.assertEqual(dlg.tool_mode.currentData(), "ask")
 
         def confirm(box):
-            box.check.click()
             self.assertTrue(box.allow.isEnabled())
-            box.allow.click()
+            QTest.keyClick(box.allow, Qt.Key.Key_Return)
             return box.result()
 
         with intercept(FullWarning, confirm, "settings"):
             self.change(dlg, "full")
         self.assertEqual(exports.mode_for(w), "full")
-        self.assertTrue(w.access_badge.isVisible())
-        self.assertIn("전체 허용", w.access_badge.text())
+        self.assertTrue(w.composer.access.isVisible())
+        self.assertIn("전체 허용", w.composer.access.display_text())
         stored = ConfigStore(self.config).load()
         self.assertEqual(exports.access_mode(stored, self.project, self.scope), "full")
         self.assertEqual(exports.access_mode(stored, self.dest, self.scope), "ask")
@@ -86,7 +86,7 @@ class Permissions(td.DesktopFixture):
         with self.assertRaises(ConfigError):
             exports.set_access(stored, self.project, self.scope, "full")
         self.change(dlg, "ask")
-        self.assertFalse(w.access_badge.isVisible())
+        self.assertEqual(w.composer.access.currentData(), "ask")
         self.assertEqual(exports.mode_for(w), "ask")
         self.assertFalse(self.calls())
         dlg.close()
@@ -438,7 +438,6 @@ class Permissions(td.DesktopFixture):
         self.assertTrue(first.interactive)
 
         def yes(box):
-            box.check.click()
             box.allow.click()
             return box.result()
 

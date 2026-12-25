@@ -75,6 +75,42 @@ def select(items, value, width=148):
     return combo
 
 
+def change_access_mode(owner, mode, *, save_default=None):
+    """The composer and slash picker only change live state. Settings explicitly supplies its save callback."""
+    folder, scope = owner.session.cwd, owner.session.journal.scope
+    access = owner.session.access
+    persistent = save_default is not None
+    if not owner.can_navigate() or mode not in exports.ACCESS_NAMES:
+        return False
+    previous = exports.default_for(owner) if persistent else exports.mode_for(owner)
+    if previous == mode and (persistent or access.override is not None):
+        return True
+    confirmed = False
+    identity = None
+    try:
+        if mode == "full":
+            identity = exports.folder_info(folder)
+            dlg = FullWarning(owner, persistent=persistent)
+            confirmed = dlg.exec() == QDialog.DialogCode.Accepted and dlg.confirmed
+            dlg.deleteLater()
+            if not confirmed:
+                return False
+        if (not owner.can_navigate() or owner.session.access is not access
+                or (folder, scope) != (owner.session.cwd, owner.session.journal.scope)):
+            return False
+        if persistent:
+            return save_default(lambda data: exports.set_access(
+                data, folder, scope, mode, confirmed=confirmed, expected=identity))
+        access.select(mode, folder, confirmed=confirmed, expected=identity)
+    except ConfigError as exc:
+        QMessageBox.warning(owner, ui("설정을 저장하지 못했습니다"), notice(str(exc)))
+        return False
+    if previous != mode:
+        owner.access_changed()
+    owner.refresh_access()
+    return True
+
+
 class Settings(Dialog):
     def __init__(self, owner, page=0, provider=None):
         super().__init__(owner)
@@ -525,7 +561,7 @@ class Settings(Dialog):
     def permission_page(self, layout):
         prefs = preferences(self.owner.cfg)
         self.allow_scope=self.owner.session.journal.scope
-        self.tool_mode=select(choices(exports.ACCESS_NAMES.items()),exports.mode_for(self.owner),172)
+        self.tool_mode=select(choices(exports.ACCESS_NAMES.items()),exports.default_for(self.owner),172)
         self.file_mode=select([("ask",ui("필요할 때 묻기")),("trusted",ui("허용한 폴더만")),("block",ui("작업 폴더만"))],prefs["export_mode"],161)
         def apply(key,combo):
             if not self.setting(key,combo.currentData()):
@@ -533,7 +569,10 @@ class Settings(Dialog):
             self.draw_grants()
         self.tool_mode.activated.connect(self.change_access)
         self.file_mode.activated.connect(lambda:apply("export_mode",self.file_mode))
-        layout.addWidget(detail_row(ui("프로젝트 권한"), PathText(self.owner.session.cwd), self.tool_mode))
+        layout.addWidget(detail_row(ui("프로젝트 기본 권한"), PathText(self.owner.session.cwd), self.tool_mode))
+        layout.addWidget(caption(ui("새 대화와 다시 여는 대화에 적용됩니다. 입력창 아래 권한이나 /permissions에서 선택한 값은 현재 세션에서 우선합니다."), "desc"))
+        if self.owner.session.access.override is not None:
+            layout.addWidget(caption(ui("현재 세션 · {mode}", mode=ui(exports.ACCESS_NAMES[exports.mode_for(self.owner)])), "strong"))
         self.access_info=caption("")
         layout.addWidget(self.access_info)
         self.ask_panel=frame()
@@ -579,34 +618,23 @@ class Settings(Dialog):
         self.draw_grants()
 
     def change_access(self):
-        mode=self.tool_mode.currentData()
-        current=exports.mode_for(self.owner)
-        if current==mode:
-            return
-        confirmed=False
-        if mode=="full":
-            dlg=FullWarning(self.owner)
-            confirmed=dlg.exec()==QDialog.DialogCode.Accepted and dlg.check.isChecked()
-            dlg.deleteLater()
-            if not confirmed:
-                self.tool_mode.pick(current)
-                return
-        if not self.save(lambda data:exports.set_access(data,self.owner.session.cwd,self.allow_scope,mode,confirmed=confirmed)):
-            self.tool_mode.pick(current)
+        if not change_access_mode(self.owner, self.tool_mode.currentData(), save_default=self.save):
+            self.tool_mode.pick(exports.default_for(self.owner))
         self.show_access()
         self.draw_grants()
 
     def show_access(self):
         mode=self.tool_mode.currentData()
-        self.ask_panel.setVisible(mode=="ask")
+        self.ask_panel.setVisible(mode in exports.PROMPT_MODES)
         self.access_info.setText({
+            "manual":ui("프로젝트 기본 권한을 넘어서는 요청은 자동 검토 없이 대화에서 직접 승인하거나 거부합니다."),
             "ask":ui("파일 작업 시 각 서비스가 지원하는 자동 권한 검토를 사용합니다. 직접 확인해야 하는 요청은 대화에 표시합니다."),
             "block":ui("기본 권한 안에서 바로 작업합니다. 추가 권한 요청은 자동으로 거부합니다."),
             "read":ui("질문과 자료 검토만 가능합니다. 파일 변경과 외부 저장을 실행하지 않습니다."),
-            "full":ui("전체 허용 중 · AI가 작업 폴더 밖 파일을 읽고 지우거나 명령을 실행할 수 있습니다. 아래 저장 옵션은 앱의 사본 저장 기능만 제어합니다."),
+            "full":ui("전체 허용을 기본값으로 사용하면 AI가 작업 폴더 밖 파일을 읽고 지우거나 명령을 실행할 수 있습니다. 아래 저장 옵션은 앱의 사본 저장 기능만 제어합니다."),
         }[mode])
         set_role(self.access_info,"bad" if mode=="full" else "desc")
-        self.file_mode.setEnabled(mode!="read")
+        self.file_mode.setEnabled(exports.mode_for(self.owner)!="read")
 
     def add_grant(self,path):
         if not path:
@@ -631,7 +659,7 @@ class Settings(Dialog):
         wipe(self.permission_rows)
         allowed=exports.grants(self.owner.cfg,self.allow_scope)
         desk=exports.places().get("바탕화면")
-        active=self.file_mode.currentData()!="block" and self.tool_mode.currentData()!="read"
+        active=self.file_mode.currentData()!="block" and exports.mode_for(self.owner)!="read"
         present=desk and exports.trusted(self.owner.cfg,self.allow_scope,desk)
         self.desktop_allow.setText(ui(" 바탕화면 허용됨") if present else ui(" 바탕화면 허용"))
         self.desktop_allow.setEnabled(bool(desk and not present and active))

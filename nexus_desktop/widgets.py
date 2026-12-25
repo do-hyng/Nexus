@@ -13,6 +13,7 @@ from nexus_terminal import providers, planner
 from nexus_terminal.app import ROLE_TITLES
 from .engine import effort_routes, model_options, model_title, selected_key, preferences, strings
 from . import exports
+from .commands import CommandMenu, permission_description
 from .permission_ui import Location
 from .details import Details
 from nexus_terminal.providers import LABELS
@@ -258,6 +259,8 @@ class ChatEffort(Combo):
 
     def __init__(self):
         super().__init__([(None, strings({})("autoEffortLabel"))], None, True)
+        # Keep short effort names legible. Long model names already elide in the middle.
+        self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.t = strings({})
         self.routes = {}
         self.currentIndexChanged.connect(self.describe)
@@ -299,6 +302,48 @@ class ChatEffort(Combo):
         super().showPopup()
 
 
+class ChatPermissions(Combo):
+    """The compact selector and slash menu operate on the same live session."""
+
+    def __init__(self):
+        super().__init__([], None, True)
+
+    def display_text(self):
+        mode = self.currentData()
+        if mode is None:
+            return ""
+        short = {"ask": "자동", "manual": "수동"}.get(mode, exports.ACCESS_NAMES[mode])
+        return ui("권한 · {mode}", mode=ui(short))
+
+    def initStyleOption(self, option):
+        super().initStyleOption(option)
+        option.currentText = self.display_text()
+
+    def populate(self, mode, default, switches):
+        rows = [(key, ui("{mode} · 기본값", mode=ui(name)) if key == default else ui(name))
+                for key, name in exports.ACCESS_NAMES.items()]
+        self.set_items(rows, mode)
+        self.setAccessibleName(ui("세션 권한"))
+        for index, key in enumerate(exports.ACCESS_NAMES):
+            self.setItemData(index, permission_description(key, switches), Qt.ItemDataRole.ToolTipRole)
+        self.setToolTip(ui("현재 세션 · {mode}", mode=ui(exports.ACCESS_NAMES[mode])) + "\n"
+                        + permission_description(mode, switches))
+        if self.property("fullAccess") != (mode == "full"):
+            self.setProperty("fullAccess", mode == "full")
+            restyle(self)
+        self.ensurePolished()
+        self.setFixedWidth(self.sizeHint().width())
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key.Key_Up, Qt.Key.Key_Down, Qt.Key.Key_Space,
+                           Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_F4):
+            if not event.isAutoRepeat():
+                self.showPopup()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+
 class Composer(QFrame):
     submitted = Signal()
     stopped = Signal()
@@ -321,6 +366,8 @@ class Composer(QFrame):
         self.add.clicked.connect(self.choose)
         self.grid.addWidget(self.add, 1, 0)
         self.editor = Editor()
+        self.commands = CommandMenu(self.editor)
+        layout.insertWidget(0, self.commands)
         self.surface.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         self.surface.setFocusProxy(self.editor)
         self.editor.submitted.connect(self.submitted)
@@ -353,6 +400,8 @@ class Composer(QFrame):
         tools.addWidget(self.provider)
         self.effort = ChatEffort()
         tools.addWidget(self.effort)
+        self.access = ChatPermissions()
+        tools.addWidget(self.access)
 
         # Reflow after Qt lays out wrapping and IME preedit text, without changing focus.
         self.reflow = QTimer(self)
@@ -395,7 +444,7 @@ class Composer(QFrame):
 
     def enable_run(self, state, accept):
         busy = state != "idle"
-        for ctrl in (self.provider, self.effort, self.options):
+        for ctrl in (self.provider, self.effort, self.access, self.options):
             ctrl.setEnabled(not busy)
         self.stop.setVisible(state in ("running", "stopping", "planning"))
         self.stop.setEnabled(state not in ("stopping",))

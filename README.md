@@ -8,19 +8,19 @@
 
 **Coordinate Codex, Claude Code and Antigravity in one Windows app.**
 
-<a href="https://github.com/do-hyng/Nexus/releases/download/v0.1.0/Nexus-v0.1.0-Setup.msi"><img src="docs/images/windows.svg" height="50" alt="Windows installer" /></a> &nbsp; <a href="https://github.com/do-hyng/Nexus/releases/download/v0.1.0/Nexus-v0.1.0-portable-x64.zip"><img src="docs/images/portable.svg" height="50" alt="Portable ZIP" /></a>
+<a href="https://github.com/do-hyng/Nexus/releases/download/v0.1.1/Nexus-v0.1.1-Setup.msi"><img src="docs/images/windows.svg" height="50" alt="Windows installer" /></a> &nbsp; <a href="https://github.com/do-hyng/Nexus/releases/download/v0.1.1/Nexus-v0.1.1-portable-x64.zip"><img src="docs/images/portable.svg" height="50" alt="Portable ZIP" /></a>
 
-Windows x64 &nbsp;·&nbsp; English and Korean &nbsp;·&nbsp; Unsigned downloads &nbsp;·&nbsp; [SHA-256](https://github.com/do-hyng/Nexus/releases/download/v0.1.0/SHA256SUMS.txt)
+Windows x64 &nbsp;·&nbsp; English and Korean &nbsp;·&nbsp; Unsigned downloads &nbsp;·&nbsp; [SHA-256](https://github.com/do-hyng/Nexus/releases/download/v0.1.1/SHA256SUMS.txt)
 
-[![Nexus v0.1.0](docs/images/version.svg)](https://github.com/do-hyng/Nexus/releases/latest) [![Windows CI](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml) [![Installation and use only](docs/images/usage.svg)](LICENSE.md)
+[![Nexus v0.1.1](docs/images/version.svg)](https://github.com/do-hyng/Nexus/releases/latest) [![Windows CI](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml) [![Installation and use only](docs/images/usage.svg)](LICENSE.md)
 
-**[Quick start](#quick-start) · [How it works](#how-it-works) · [Controls](#controls) · [User guide](nexus_desktop/README.md) · [Release notes](docs/releases/v0.1.0.md)**
+**[Quick start](#quick-start) · [How it works](#how-it-works) · [Controls](#controls) · [User guide](nexus_desktop/README.md) · [Release notes](docs/releases/v0.1.1.md)**
 
 </div>
 
 Nexus keeps your task, files and progress in one conversation. Ask Claude Code to build a feature, let Codex review the changes and have Antigravity write the documentation. You can also use just one service.
 
-![The Nexus workspace showing a calendar request, pinned chat, model picker and reasoning controls](docs/images/workspace.png)
+![The Nexus workspace showing a calendar request, a pinned chat and the model, effort and permission menus](docs/images/workspace.png)
 
 *English interface with sample chats and simulated connections. Switch to Korean in **Settings → Display and input → App language**.*
 
@@ -65,7 +65,7 @@ While the app is being built, send **“Add a Today button.”** Nexus passes th
 | --- | --- |
 | Pick who does the work | **Roles** to assign each step. **Model** and **Effort** below the message box to change the conversation settings. |
 | Limit which models can run | **Settings → Models and effort**. Automatic selection respects your list and the levels each model supports. |
-| Review access | **Settings → Permissions**. For file tasks, compatible clients can review actions automatically. Requests that need your decision appear in chat. Full access is off by default. |
+| Permissions | Choose a project default in **Settings → Permissions**. Use **Permissions** below the message box or type `/permissions` to change the current session. All five modes are available in both places. Full access requires confirmation. |
 | Find your results | The folder menu. New work gets a chat folder by default. Existing projects can be edited in place. Use **Task options** to change the location or save a copy. |
 | Check remaining limits | **Usage** shows reported balances and local reset times. If limits are unavailable, it shows reported token counts when available. |
 

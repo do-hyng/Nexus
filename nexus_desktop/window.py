@@ -20,7 +20,8 @@ from .engine import (
     Archive, DesktopSession, Dispatch, available_models, effort_routes, model_title, preferences, save_folder,
     starting_folder, strings, ui_error,
 )
-from .settings import Settings
+from .commands import PermissionPicker
+from .settings import Settings, change_access_mode
 from . import exports
 from .permission_ui import ToolPrompt, ExportPrompt, RetryPrompt, DestinationDialog
 from .library import Library, SidebarState
@@ -107,11 +108,10 @@ class Window(Workspace):
             self.describe_options()
             self.refresh_efforts()
         if (was != exports.mode_for(self)
-                or any(old[k] != current[k] for k in old if k.startswith("ask_"))
-                or previous["providers"] != self.cfg["providers"]):
+                or any(old[k] != current[k] for k in old if k.startswith("ask_"))):
+            self.access_changed()
+        elif previous["providers"] != self.cfg["providers"]:
             self.clear_permissions()
-        if was!=exports.mode_for(self):
-            self.bus.submit(self.session.pool.close, lambda value,error: self.tell(error) if error else None)
         self.refresh_access()
         self.composer.editor.key = current["send_key"]
         if old["theme"] != current["theme"]:
@@ -122,6 +122,10 @@ class Window(Workspace):
         self.adjust_hint()
         self.refresh_services()
         return True
+
+    def access_changed(self):
+        self.clear_permissions()
+        self.bus.submit(self.session.pool.close, lambda value, error: self.tell(error) if error else None)
 
     def open_settings(self, page=0, provider=None):
         if not self.can_navigate():
@@ -319,7 +323,10 @@ class Window(Workspace):
             rows, self.organization = result
             self.entries = rows
             self.draw_list()
-            if auto and self.can_navigate() and not self.active_id and not self.composer.editor.toPlainText():
+            # A late startup lookup must not replace a new chat the user has already configured.
+            if (auto and self.can_navigate() and not self.active_id and not self.composer.editor.toPlainText()
+                    and self.session.access.override is None
+                    and not QApplication.activeModalWidget() and not QApplication.activePopupWidget()):
                 if rows and rows[0]["state"] != "running":
                     self.restore(rows[0]["id"])
 
@@ -417,7 +424,8 @@ class Window(Workspace):
             self.update_library(lambda lib, v: lib.thread(key, version=v, pinned=pinned),
                         ui("대화를 상단에 고정했습니다.") if pinned else ui("대화 고정을 해제했습니다."))
         elif action == "export":
-            if preferences(self.cfg)["export_mode"]=="block" or exports.mode_for(self)=="read":
+            mode = exports.mode_for(self) if key == self.active_id else exports.default_for(self)
+            if preferences(self.cfg)["export_mode"]=="block" or mode=="read":
                 self.tell(ui("설정 → 권한에서 외부 폴더 저장을 켜 주세요."))
                 return
             dialog=DestinationDialog(self)
@@ -436,6 +444,7 @@ class Window(Workspace):
             return
         config=self.store.path
         source=self.session.cwd
+        access = self.session.access if sid == self.active_id else None
         t = strings(self.cfg)
         self.set_state("organizing", t("checkingCopy"))
 
@@ -472,7 +481,8 @@ class Window(Workspace):
                 self.tell(ui_error(exc), sid=sid)
                 return
             mode=preferences(current)["export_mode"]
-            if (exports.access_mode(current,source,prepared.plan.scope)=="read" or mode=="block"
+            active_mode = access.mode(current, source) if access else exports.access_mode(current, source, prepared.plan.scope)
+            if (active_mode=="read" or mode=="block"
                     or mode=="trusted" and not exports.trusted(current,prepared.plan.scope,prepared.destination)):
                 self.set_state("idle")
                 self.tell(ui("현재 권한으로는 여기에 저장할 수 없습니다. 설정 → 권한을 확인하세요."), sid=sid)
@@ -504,7 +514,7 @@ class Window(Workspace):
             self.phase.setText(t("saving"))
 
             def publish():
-                saved = exports.publish(config, source, prepared, selected, automatic=automatic)
+                saved = exports.publish(config, source, prepared, selected, automatic=automatic, access=access)
                 if user_text and self.session.journal.sid == sid:
                     try:
                         if preferences(self.store.load())["history"]:
@@ -716,8 +726,46 @@ class Window(Workspace):
             labels.append(f"{ui(planner.KINDS[kind])} · {LABELS.get(client, ui('자동'))}")
         self.composer.options.setToolTip(" / ".join(labels) or ui("요청 옵션"))
 
+    def run_command(self, name):
+        if self.prompt is not None or self.composer.editor.composing:
+            return
+        if not self.can_navigate() or self.session.pending:
+            self.tell(ui("진행 중인 작업이 끝나면 설정을 변경할 수 있습니다."))
+            return
+        if name != "/permissions":
+            return
+        self.composer.editor.clear()
+        self.open_permissions()
+
+    def select_session_access(self, index):
+        mode = self.composer.access.itemData(index)
+        # Qt selects the row before emitting activated. Keep the old label until confirmed.
+        if mode == "full":
+            self.composer.access.pick(exports.mode_for(self))
+        if self.prompt is not None or self.session.pending or not change_access_mode(self, mode):
+            self.refresh_access()
+        self.composer.editor.setFocus()
+
+    def open_permissions(self):
+        if not self.can_navigate() or self.prompt is not None:
+            return
+        access = self.session.access
+        picker = PermissionPicker(self)
+        accepted = picker.exec() == QDialog.DialogCode.Accepted
+        choice = picker.mode
+        picker.deleteLater()
+        if accepted and access is self.session.access:
+            if choice == "settings":
+                self.open_settings(7)
+            else:
+                change_access_mode(self, choice)
+        self.composer.editor.setFocus()
+
     def submit(self):
         if self.prompt is not None:
+            return
+        if command := self.composer.commands.current():
+            self.run_command(command)
             return
         text = self.composer.editor.toPlainText().strip()
         if not text:
@@ -846,7 +894,7 @@ class Window(Workspace):
                 return
             mode = exports.mode_for(self)
             if mode == "read" and plan.writes:
-                abort(ui("읽기 전용입니다. 파일을 변경하려면 설정 → 권한에서 모드를 바꿔 주세요."))
+                abort(ui("읽기 전용입니다. 파일을 변경하려면 입력창 아래에서 권한을 바꿔 주세요."))
                 return
             if unknown:
                 self.present(RetryPrompt(self, plan.stages[first]),

@@ -362,7 +362,7 @@ def _publish(source, item, target, expected):
                     pass
 
 
-def publish(config, source, prepared, selected, *, automatic=False):
+def publish(config, source, prepared, selected, *, automatic=False, access=None):
     from nexus_terminal.config import ConfigStore
 
     operation = Removal(config, source)
@@ -384,7 +384,10 @@ def publish(config, source, prepared, selected, *, automatic=False):
             if actual != root / plan.output_root or any(not (root / name).is_relative_to(actual) for name in selected):
                 raise ConfigError("작업 폴더가 변경되었습니다. 원본 파일을 다시 선택하세요.")
             data = ConfigStore(config).load()
-            if access_mode(data, source, j.scope) == "read":
+            if access is not None and access.scope != j.scope:
+                raise ConfigError("선택한 대화와 저장 대상을 확인하세요.")
+            active_mode = access.mode(data, source) if access else access_mode(data, source, j.scope)
+            if active_mode == "read":
                 raise ConfigError("읽기 전용 모드에서는 외부에 파일을 저장할 수 없습니다.")
             policy = data.get("desktop", {})
             mode = policy.get("export_mode", "ask") if isinstance(policy, dict) else "ask"
@@ -430,18 +433,26 @@ def publish(config, source, prepared, selected, *, automatic=False):
     return saved
 
 
-ACCESS_NAMES = {"ask": "필요할 때 묻기", "read": "읽기 전용", "block": "추가 권한 차단", "full": "전체 허용"}
+# Keep the existing "ask" value for the default service-managed approval path.
+ACCESS_NAMES = {
+    "manual": "직접 승인",
+    "ask": "자동 검토",
+    "full": "전체 허용",
+    "read": "읽기 전용",
+    "block": "추가 권한 차단",
+}
+PROMPT_MODES = ("manual", "ask")
 PROMPTS = {"read": "파일 읽기", "write": "파일 생성·수정", "command": "명령 실행", "network": "네트워크"}
 
 
 def access_mode(config, folder, scope):
-    """Never trust a naked 'full' setting or an authorization for a replaced folder."""
+    """A project default of Full access requires a sealed grant for this exact folder."""
     entry = config.get("desktop", {})
     modes = entry.get("workspace_access", {}) if isinstance(entry, dict) else {}
     value = modes.get(scope, "ask") if isinstance(modes, dict) else "ask"
     if not isinstance(value, str):
         return "ask"
-    if value in ("read", "block", "ask"):
+    if value in ("read", "block", *PROMPT_MODES):
         return value
     if not value.startswith("full."):
         return "ask"
@@ -455,9 +466,18 @@ def access_mode(config, folder, scope):
     return "ask"
 
 
-def set_access(config, folder, scope, mode, *, confirmed=False):
+def _validate_mode(mode, folder, confirmed, expected):
     if mode not in ACCESS_NAMES or (mode == "full" and confirmed is not True):
         raise ConfigError("전체 허용을 사용하려면 위험 안내를 확인하세요.")
+    if mode == "full":
+        identity = folder_info(folder)
+        if expected is not None and identity != expected:
+            raise ConfigError("승인할 폴더가 바뀌었습니다. 다시 확인하세요.")
+        return identity
+
+
+def set_access(config, folder, scope, mode, *, confirmed=False, expected=None):
+    identity = _validate_mode(mode, folder, confirmed, expected)
     if not isinstance(config.get("desktop"), dict):
         config["desktop"] = {}
     data = config["desktop"]
@@ -465,11 +485,41 @@ def set_access(config, folder, scope, mode, *, confirmed=False):
         data["workspace_access"] = {}
     value = mode
     if mode == "full":
-        path, stamp = folder_info(folder)
+        path, stamp = identity
         payload = seal({"scope": scope, "mode": "full", "folder": str(path), "stamp": stamp})
         value = "full." + base64.b64encode(payload).decode("ascii")
     data["workspace_access"][scope] = value
 
 
-def mode_for(window):
+def default_for(window):
     return access_mode(window.cfg, window.session.cwd, window.session.journal.scope)
+
+
+class SessionAccess:
+    """Live window state only. Never serialize this into a config or conversation."""
+
+    def __init__(self, scope):
+        self.scope = scope
+        self.override = None
+        self._full_folder = None
+
+    def select(self, mode, folder, *, confirmed=False, expected=None):
+        self._full_folder = _validate_mode(mode, folder, confirmed, expected)
+        self.override = mode
+
+    def mode(self, config, folder):
+        if self.override is None:
+            return access_mode(config, folder, self.scope)
+        if self.override == "full":
+            try:
+                if self._full_folder == folder_info(folder):
+                    return "full"
+            except ConfigError:
+                pass
+            # A replaced workspace must never recover an earlier full-access grant.
+            self.override, self._full_folder = "read", None
+        return self.override
+
+
+def mode_for(window):
+    return window.session.access.mode(window.cfg, window.session.cwd)

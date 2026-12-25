@@ -2,6 +2,17 @@
 
 [Releases and downloads](https://github.com/do-hyng/Nexus/releases) · [Release procedure](docs/RELEASING.md)
 
+## [v0.1.1](docs/releases/v0.1.1.md) · 2026-12-25
+
+- Use **Settings → Permissions** to save a project default, or use **Permissions** below the message box or `/permissions` to change the current session. All five modes are available in each menu. Click the confirmation button or press Enter to enable full access. Press Esc to cancel.
+
+<details>
+<summary>한국어</summary>
+
+설정에서는 프로젝트 기본 권한을, 입력창 아래 **권한**과 `/permissions`에서는 현재 세션 권한을 선택합니다. 모두 같은 5가지 모드를 제공합니다. 전체 허용 경고창에서 확인 버튼이나 Enter로 승인하고 Esc로 취소합니다.
+
+</details>
+
 ## [v0.1.0](docs/releases/v0.1.0.md) · 2026-12-25
 
 First Windows release of Nexus in this repository.

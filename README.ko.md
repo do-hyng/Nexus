@@ -8,19 +8,19 @@
 
 **Windows 앱 하나에서 Codex, Claude Code, Antigravity를 함께 사용하세요.**
 
-<a href="https://github.com/do-hyng/Nexus/releases/download/v0.1.0/Nexus-v0.1.0-Setup.msi"><img src="docs/images/windows.ko.svg" height="50" alt="Windows 설치판" /></a> &nbsp; <a href="https://github.com/do-hyng/Nexus/releases/download/v0.1.0/Nexus-v0.1.0-portable-x64.zip"><img src="docs/images/portable.ko.svg" height="50" alt="무설치 ZIP" /></a>
+<a href="https://github.com/do-hyng/Nexus/releases/download/v0.1.1/Nexus-v0.1.1-Setup.msi"><img src="docs/images/windows.ko.svg" height="50" alt="Windows 설치판" /></a> &nbsp; <a href="https://github.com/do-hyng/Nexus/releases/download/v0.1.1/Nexus-v0.1.1-portable-x64.zip"><img src="docs/images/portable.ko.svg" height="50" alt="무설치 ZIP" /></a>
 
-Windows x64 · 영어·한국어 지원 · 코드 서명 없음 · [SHA-256](https://github.com/do-hyng/Nexus/releases/download/v0.1.0/SHA256SUMS.txt)
+Windows x64 · 영어·한국어 지원 · 코드 서명 없음 · [SHA-256](https://github.com/do-hyng/Nexus/releases/download/v0.1.1/SHA256SUMS.txt)
 
-[![Nexus v0.1.0](docs/images/version.svg)](https://github.com/do-hyng/Nexus/releases/latest) [![Windows CI](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml) [![설치와 사용만 허용](docs/images/usage.svg)](LICENSE.md)
+[![Nexus v0.1.1](docs/images/version.svg)](https://github.com/do-hyng/Nexus/releases/latest) [![Windows CI](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml) [![설치와 사용만 허용](docs/images/usage.svg)](LICENSE.md)
 
-**[처음 시작하기](#처음-시작하기) · [작동 원리](#작동-원리) · [주요 기능](#주요-기능) · [사용 가이드](nexus_desktop/README.ko.md) · [출시 안내](docs/releases/v0.1.0.md)**
+**[처음 시작하기](#처음-시작하기) · [작동 원리](#작동-원리) · [주요 기능](#주요-기능) · [사용 가이드](nexus_desktop/README.ko.md) · [출시 안내](docs/releases/v0.1.1.md)**
 
 </div>
 
 Nexus에서는 한 대화 안에서 여러 AI에게 일을 나눠 맡길 수 있습니다. Claude Code가 기능을 만들고, Codex가 변경 사항을 검토하고, Antigravity가 문서를 작성합니다. 원하는 서비스 하나만 연결해도 됩니다.
 
-![캘린더 앱 요청과 고정 대화, 모델 및 추론 강도 선택 메뉴가 보이는 Nexus 화면](docs/images/workspace.ko.png)
+![캘린더 앱 요청과 고정 대화, 모델·추론·권한 선택 메뉴가 보이는 Nexus 화면](docs/images/workspace.ko.png)
 
 *예시 대화와 모의 연결을 사용한 화면입니다. 기본 언어는 영어입니다. **Settings → Display and input → App language**에서 **한국어**를 선택하세요.*
 
@@ -65,7 +65,7 @@ flowchart TD
 | --- | --- |
 | 담당 AI 선택 | **역할 배정**에서 단계별 담당을 고릅니다. 입력창 아래에서 대화에 쓸 **모델**과 **추론** 강도를 바꿀 수 있습니다. |
 | 사용할 모델 제한 | **설정 → 모델과 추론 강도**에서 허용할 모델을 선택합니다. 자동 선택에도 허용 목록과 모델별 지원 강도가 적용됩니다. |
-| 권한 확인 | **설정 → 권한**에서 관리합니다. 파일 작업 시 각 서비스가 지원하는 자동 검토를 사용하고 직접 판단해야 하는 요청은 대화에 표시합니다. 전체 허용은 기본으로 꺼져 있습니다. |
+| 권한 | **설정 → 권한**에서 프로젝트 기본값을 고릅니다. 입력창 아래 **권한**이나 `/permissions`에서 같은 5가지 모드 중 하나를 현재 세션에만 적용할 수 있습니다. 전체 허용은 별도 확인이 필요합니다. |
 | 결과물 찾기 | 상단 폴더 메뉴에서 엽니다. 새 작업은 대화별 폴더에서, 기존 프로젝트는 원래 위치에서 작업할 수 있습니다. **요청 옵션**에서 작업 위치와 사본 저장 위치를 고릅니다. |
 | 잔여 한도 확인 | **사용량**에서 남은 비율과 PC 기준 초기화 시각을 확인합니다. 한도를 제공하지 않는 서비스는 보고된 토큰 수가 있으면 그 값을 표시합니다. |
 

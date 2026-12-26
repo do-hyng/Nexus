@@ -2,6 +2,19 @@
 
 [Releases and downloads](https://github.com/do-hyng/Nexus/releases) · [Release procedure](docs/RELEASING.md)
 
+## [v0.2.3](docs/releases/v0.2.3.md) · 2026-12-26
+
+- You can switch between Codex, Claude Code and Antigravity in one chat without losing the thread. The next AI gets every turn it missed, including how far a stopped or failed task came. Before, it got at most four short summaries and nothing about unfinished work.
+- The main AI gives each new chat a short title.
+- A role you change during a chat now also applies to a Codex chat that is already open. Before, Codex kept the setting it started with.
+
+<details>
+<summary>한국어</summary>
+
+한 대화에서 Codex, Claude Code, Antigravity를 바꿔 가며 작업해도 내용이 이어집니다. 다음 AI가 못 본 대화를 모두 요약으로 받고, 중단되거나 실패한 작업은 어디까지 했는지도 받습니다. 전에는 짧은 요약을 최대 4개만 받았고 끝나지 않은 작업의 내용은 빠졌습니다. 새 대화의 제목은 메인 AI가 짧게 정합니다. 대화 중에 역할 설정을 바꾸면 이미 열려 있던 Codex 대화에도 적용됩니다. 전에는 Codex가 시작할 때의 설정을 계속 썼습니다.
+
+</details>
+
 ## [v0.2.2](docs/releases/v0.2.2.md) · 2026-12-26
 
 - For a role on **Auto**, the main AI now picks the service, the size of the model and the effort for each part. Before, the service followed a fixed order. Choices you made yourself stay as they are.

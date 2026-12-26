@@ -1,0 +1,80 @@
+"""The main AI names a new chat with the first line of its first message."""
+import unittest
+
+from nexus_desktop.tests.test_desktop import DesktopFixture
+from nexus_terminal import lead, providers
+from nexus_terminal.config import PROVIDERS
+
+
+class Reading(unittest.TestCase):
+    def collect(self, on_title=True):
+        self.titles, self.shown, self.drafts = [], [], []
+        col = providers.Collector("codex", on_message=lambda p, t: self.shown.append(t) or True,
+                                  on_draft=lambda p, t: self.drafts.append(t),
+                                  on_title=self.titles.append if on_title else None)
+        return col
+
+    def test_the_line_never_shows_while_it_is_written(self):
+        col = self.collect()
+        text = "<title>달력 앱 만들기</title>\n먼저 구조를 살펴보겠습니다. 그리고"
+        for end in range(1, len(text) + 1):
+            col._drafted = 0
+            col.draft(text[:end], fresh=True)
+        self.assertFalse([d for d in self.drafts if "<" in d or "달력" in d])
+        self.assertTrue(self.drafts[-1].startswith("먼저"))
+        col.message(text)
+        self.assertEqual((self.titles, self.shown), (["달력 앱 만들기"], ["먼저 구조를 살펴보겠습니다. 그리고"]))
+
+    def test_other_text_is_left_alone(self):
+        col = self.collect()
+        for text in ("HTML의 <title>제목</title> 태그를 고쳤습니다.", "<title>\n", "```html\n<title>x</title>\n```"):
+            self.assertEqual(col.named(text), text)
+        self.assertEqual(self.titles, [])
+        self.assertEqual(self.collect(on_title=False).named("<title>a</title>b"), "<title>a</title>b")  # a helper's report
+
+
+class Naming(DesktopFixture):
+    def name(self, sid):
+        return next(e["title"] for e in self.win.entries if e["id"] == sid)
+
+    def test_each_main_client_can_name_the_chat(self):
+        w = self.launch(*PROVIDERS)
+        for who in PROVIDERS:
+            with self.subTest(who):
+                self.state(**{who: {"update": "<title>할 일 앱 만들기</title>\n시작할게요.", "text": "완성했습니다."}})
+                w.new()
+                self.idle()
+                self.send("음 그 있잖아 할 일 적는 페이지 하나만 만들어줘", provider=who)
+                self.idle()
+                sid = w.active_id
+                self.wait(lambda: self.name(sid) == "할 일 앱 만들기")
+                self.assertEqual(w.chat.caption, "할 일 앱 만들기")
+                turns, _ = w.session.open_saved(sid)
+                self.assertNotIn("<title>", str(turns))
+                self.assertIn("시작할게요.", str(turns))
+                self.send("다음 질문", provider=who)
+                self.idle()
+                self.assertEqual(self.turns(who)[-1]["prompt"], "다음 질문")
+        self.assertIn(lead.TITLE, self.connections()[0]["rules"])
+        self.assertTrue(self.turns("agy")[0]["prompt"].startswith("음 그 있잖아 할 일 적는 페이지 하나만 만들어줘\n\n[Nexus]\n"))
+
+    def test_the_first_name_and_the_users_name_stay(self):
+        self.state(codex={"text": "<title>첫 이름</title>\n네."}, claude={"text": "<title>둘째 이름</title>\n네."})
+        w = self.launch("codex", "claude")
+        self.send("안녕", provider="codex")
+        self.idle()
+        sid = w.active_id
+        self.assertEqual(w.activity.answers[-1]["text"], "네.")
+        self.send("이제 네가 해줘", provider="claude")
+        self.idle()
+        self.wait(lambda: self.name(sid) == "첫 이름")
+        w.update_library(lambda lib, v: lib.thread(sid, version=v, title="내가 정한 이름"), "")
+        self.wait(lambda: self.name(sid) == "내가 정한 이름")
+        w.update_library(lambda lib, v: lib.thread(sid, version=v, title=None), "")
+        self.wait(lambda: self.name(sid) == "첫 이름")  # an empty name brings the automatic one back
+
+    def test_without_a_name_the_request_stays_the_title(self):
+        w = self.launch("codex")
+        self.send("보고서 정리")
+        self.idle()
+        self.wait(lambda: self.name(w.active_id) == "보고서 정리")

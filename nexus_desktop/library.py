@@ -56,8 +56,8 @@ class SidebarState:
     def decorate(self, rows):
         for row in rows:
             prefs = self.threads.get(row["id"], {})
-            if prefs.get("title"):
-                row["title"] = prefs["title"]
+            if name := prefs.get("title") or prefs.get("auto"):
+                row["title"] = name
             row["group"] = prefs.get("group") if prefs.get("group") in self.groups else None
             row["pinned"] = prefs.get("pinned", 0)
         # Preserve chronological order for startup restore, even when pins are older.
@@ -88,6 +88,8 @@ class Library:
                     label.pop("title", None)
                 else:
                     label["title"] = title_of(changes["title"])
+            if "auto" in changes:  # from the main AI. A name the user typed stays in front of it.
+                label["auto"] = title_of(changes["auto"])
             if "pinned" in changes:
                 if changes["pinned"]:
                     label["pinned"] = time.time_ns()

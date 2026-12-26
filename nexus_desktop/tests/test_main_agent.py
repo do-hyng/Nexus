@@ -309,6 +309,43 @@ class Delegation(DesktopFixture):
             self.assertEqual(set(w.session.journal.links), {lead.key_for(main)})
             w.close()
 
+    def test_a_changed_assignment_reaches_a_codex_conversation_that_continues(self):
+        def told():
+            return [c["injected"] for c in self.calls("codex") if "injected" in c]
+        w = self.launch("codex", "claude")
+        self.send("페이지 만들어줘")
+        self.idle()
+        self.send("계속")
+        self.idle()
+        self.assertEqual(told(), [])  # nothing changed, so nothing is added
+        w.save(lambda d: team.set_helper(d, "code", provider="claude", policy="always"))
+        self.send("다시 계속해줘")
+        self.idle()
+        self.assertEqual(self.connections()[-1]["connect"], "thread/resume")
+        (role, text), = told()[0]
+        self.assertEqual(role, "developer")
+        self.assertIn("assign this work to a helper: code.", text)
+        self.send("이어서 해줘")
+        self.idle()
+        self.assertEqual(len(told()), 1)  # once is enough
+        w.save(lambda d: team.set_helper(d, "code", provider="claude", policy="auto"))
+        self.send("이제 직접 해도 돼")
+        self.idle()
+        self.assertEqual(len(told()), 2)
+        self.assertIn("No work is assigned", told()[1][0][1])
+        self.assertEqual(len({t["sid"] for t in self.turns("codex")}), 1)
+
+    def test_a_conversation_from_an_earlier_version_learns_the_assignment(self):
+        w = self.launch("codex", "claude")
+        self.send("페이지 만들어줘")
+        self.idle()
+        link = w.session.journal.links[lead.key_for("codex")]
+        del link["rules"]
+        w.save(lambda d: team.set_helper(d, "code", provider="claude", policy="always"))
+        self.send("다시 계속해줘")
+        self.idle()
+        self.assertEqual(len([c for c in self.calls("codex") if "injected" in c]), 1)
+
     def test_helper_line_survives_reopening(self):
         self.state(codex={"handoffs": [CODE]})
         w = self.launch("codex", "claude")

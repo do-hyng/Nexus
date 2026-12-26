@@ -51,6 +51,7 @@ class Plan:
     dialog: list[dict] = field(default_factory=list)
     stop_reason: str = ""
     spent: list[dict] = field(default_factory=list)  # tokens of attempts that did not finish
+    progress: str = ""  # how far an attempt came that did not finish, for another main AI
 
     @property
     def waiting(self):
@@ -64,7 +65,7 @@ class Plan:
 
     def to_dict(self) -> dict:
         data = asdict(self)
-        for optional in ("dialog", "stop_reason", "spent"):
+        for optional in ("dialog", "stop_reason", "spent", "progress"):
             if not data[optional]:
                 data.pop(optional)
         return data

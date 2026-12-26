@@ -1,0 +1,186 @@
+"""One chat, three main AIs: whoever takes over has to know what happened."""
+from pathlib import Path
+import tempfile
+import unittest
+
+from PySide6.QtCore import Qt
+from PySide6.QtTest import QTest
+
+from nexus_desktop import handover
+from nexus_desktop.engine import edit_preferences
+from nexus_desktop.tests.test_desktop import DesktopFixture
+from nexus_desktop.tests.test_helpers import CODE
+from nexus_terminal import app
+from nexus_terminal.config import PROVIDERS
+
+
+class Recap(unittest.TestCase):
+    def test_the_newest_turns_keep_their_detail_and_the_size_is_bounded(self):
+        turns = [{"request": f"요청 {n} " + "가" * 5000, "answers": [{"provider": "codex", "text": f"답 {n} " + "나" * 9000}]}
+                 for n in range(60)]
+        text = handover.recap(turns, 80)
+        self.assertLess(len(text), handover.BUDGET + 9000)
+        self.assertIn("요청 59 ", text)
+        self.assertLess(text.index("요청 55 "), text.index("요청 59 "))
+        kept = text.count("사용자: ")
+        self.assertGreater(kept, 8)
+        self.assertIn(f"더 오래된 대화 {80 - kept}개 생략", text)
+        self.assertEqual(handover.recap([], 0), "")
+
+    def test_a_cut_off_turn_says_how_far_it_came(self):
+        plan = {"id": "p", "kind": "plan", "items": [["done", "구조 잡기"], ["active", "화면 만들기"], ["pending", "테스트"]]}
+        turn = {"request": "페이지 만들어줘", "answers": [], "stopped": True, "provider": "codex", "stop_reason": "사용량 한도",
+                "files": ["index.html"], "events": [
+                    (0, "codex", "구조를 잡았습니다."), (0, "", "색은 파란색으로"), (0, "step", {"helper": "", "step": plan}),
+                    (0, "helper", {"provider": "claude", "role": "코드 작성", "ok": True, "changed": ["app.js"], "task": "버튼"}),
+                    (0, "helper", {"provider": "agy", "role": "문서 작성", "waiting": True, "task": "설명서"})]}
+        text = handover.recap([turn], 1)
+        for part in ("페이지 만들어줘", "색은 파란색으로", "Codex 작업이 끝나기 전에 중단됨 (사용량 한도)", "구조를 잡았습니다.",
+                     "- [완료] 구조 잡기", "- [진행 중] 화면 만들기", "- [남음] 테스트", "index.html, app.js",
+                     "Claude · 코드 작성: 완료 · 버튼", "Antigravity · 문서 작성: 시작하지 않음 · 설명서"):
+            self.assertIn(part, text)
+
+    def test_records_from_other_versions_do_not_break_it(self):
+        text = handover.recap([{"request": "x", "stopped": True, "events": [(0, "helper", "?"), (0, "step", {"step": {"a": 1}}), (1,)],
+                                "answers": [{"role": "저장된 요약", "text": "요약"}, "?"]}], 1)
+        self.assertIn("AI 답변: 요약", text)
+
+
+class Switching(DesktopFixture):
+    def setUp(self):
+        # Full access refuses AppData, where the default fixture lives.
+        area = tempfile.TemporaryDirectory(prefix=".nexus-permission-test-", dir=Path(__file__).resolve().parents[2])
+        self.addCleanup(area.cleanup)
+        super().setUp()
+        self.project = Path(area.name) / "내 프로젝트"
+        self.project.mkdir()
+
+    def last(self, name):
+        return self.turns(name)[-1]["prompt"]
+
+    def test_all_three_can_take_over_from_each_other_in_one_chat(self):
+        w = self.launch(*PROVIDERS)
+        order = ("codex", "claude", "agy", "codex", "agy", "claude", "codex")
+        seen = {p: 0 for p in PROVIDERS}
+        self.state(**{p: {"text": f"{p}의 결과"} for p in PROVIDERS})
+        for n, who in enumerate(order):
+            self.send(f"요청 {n}번", provider=who)
+            self.idle()
+            prompt = self.last(who)
+            self.assertTrue(prompt.endswith(f"요청 {n}번"), prompt)
+            for old in range(n):
+                self.assertEqual(f"요청 {old}번" in prompt, old >= seen[who], (n, who, old))
+            for other in PROVIDERS:
+                self.assertEqual(prompt.count(f"{other}의 결과"), order[seen[who]:n].count(other), (n, who, other))
+            seen[who] = n + 1
+        self.assertEqual([len({t["sid"] for t in self.turns(p)}) for p in PROVIDERS], [1, 1, 1])
+        self.assertEqual(w.session.journal.rounds, len(order))
+
+    def test_a_late_switch_still_brings_the_early_turns(self):
+        self.launch("codex", "claude")
+        for n in range(7):
+            self.send(f"요청 {n}번", provider="codex")
+            self.idle()
+        self.send("이제 네가 해줘", provider="claude")
+        self.idle()
+        self.assertTrue(all(f"요청 {n}번" in self.last("claude") for n in range(7)))
+
+    def stopped(self, w):
+        self.state(codex={"delay": 30, "handoffs": [CODE], "update": "화면 구조를 잡았습니다."})
+        self.send("페이지 만들어줘", provider="codex")
+        self.wait(lambda: w.session.helper_usage and w.session.updates)
+        w.stop()
+        self.idle()
+
+    def test_a_stopped_task_moves_on_with_its_progress(self):
+        for keep in (True, False):
+            with self.subTest(keep=keep):
+                w = self.launch(*PROVIDERS)
+                w.save(lambda d, k=keep: edit_preferences(d, history=k))
+                self.stopped(w)
+                self.assertIn(app.STOPPED_TURN, w.session.history[-1][1])
+                self.state()
+                for who in ("claude", "agy"):
+                    self.send("제목을 더 크게 바꿔줘", provider=who)
+                    self.idle()
+                    prompt = self.last(who)
+                    for part in ("페이지 만들어줘", "끝나기 전에 중단됨", "화면 구조를 잡았습니다.", "바뀐 파일: ", "코드 작성: 완료"):
+                        self.assertIn(part, prompt)
+                    self.assertTrue(prompt.endswith("\n제목을 더 크게 바꿔줘"))
+                w.close()
+
+    def access(self, mode):
+        w = self.win
+        w.session.access.select(mode, w.session.cwd, confirmed=mode == "full")
+        w.refresh_access()
+
+    def used(self, who):
+        """The permission the client was really started with, for its latest turn."""
+        if who == "codex":
+            return {"read-only": "read", "danger-full-access": "full"}.get(self.connections()[-1]["scope"])
+        args = self.turns(who)[-1]["args"]
+        if who == "claude":
+            return {"plan": "read", "bypassPermissions": "full"}.get(args[args.index("--permission-mode") + 1])
+        return "full" if "--dangerously-skip-permissions" in args else "read" if "acp" not in args else None
+
+    def test_add_a_message_press_escape_then_change_model_and_permission(self):
+        # Whatever the user says next goes out as it is. No wording is special.
+        said = ("버튼은 오른쪽으로 옮겨줘", "그거 말고 로그인 화면부터 만들어줘", "왜 멈춘 거야?", "계속해", "README도 써줘")
+        models = {"codex": "gpt-mini", "claude": "claude-opus-9-9", "agy": "gemini-9-pro"}
+        w = self.launch(*PROVIDERS)
+        for n, (first, then) in enumerate((a, b) for a in PROVIDERS for b in PROVIDERS):
+            before, after = ("read", "full") if n % 2 else ("full", "read")
+            with self.subTest(first=first, then=then, after=after):
+                w.new()
+                self.idle()
+                self.access(before)
+                self.state(**{first: {"mode": "await_addition", "hold_after_addition": True, "delay": 30}})
+                turns = len(self.turns(first))
+                self.send("페이지 만들어줘", provider=first)
+                self.wait(lambda: len(self.turns(first)) > turns and w.accept)
+                self.assertEqual(self.used(first), before)
+                self.send("색은 파란색으로")
+                self.wait(lambda: w.composer.editor.toPlainText() == "" and not w.adding)
+                if first != "agy":
+                    self.wait(lambda: any(c.get("addition") for c in self.calls(first)[-3:]))
+                QTest.keyClick(w, Qt.Key.Key_Escape)
+                self.idle()
+                self.assertFalse(w.session.pending)
+                self.access(after)
+                self.state()
+                message = said[n % len(said)]
+                self.send(message, provider=then, model=models[then], effort="low")
+                self.idle()
+                turn = self.turns(then)[-1]
+                self.assertTrue(turn["prompt"].endswith("\n" + message) or turn["prompt"] == message, turn["prompt"])
+                self.assertEqual(self.used(then), after)
+                if then == "codex":
+                    self.assertEqual(turn["effort"], "low")
+                elif then == "claude":
+                    self.assertEqual(turn["args"][turn["args"].index("--effort") + 1], "low")
+                self.assertEqual(w.activity.answers[-1]["effort"], "low")
+                self.assertTrue(w.activity.answers[-1]["model"].startswith(models[then]))
+                if first == then and first != "agy":
+                    self.assertEqual(turn["prompt"], message)  # it remembers the rest itself
+                    self.assertEqual(turn["sid"], self.turns(first)[-2]["sid"])
+                else:
+                    for part in ("페이지 만들어줘", "색은 파란색으로", "끝나기 전에 중단됨"):
+                        self.assertEqual(turn["prompt"].count(part), 1, turn["prompt"])
+
+    def test_a_task_that_failed_moves_on_after_reopening(self):
+        w = self.launch("codex", "claude")
+        self.state(codex={"handoffs": [CODE], "update": "화면 구조를 잡았습니다.", "mode": "quota"})
+        self.send("페이지 만들어줘", provider="codex")
+        self.idle()
+        self.assertTrue(w.session.pending, w.notice_label.text())
+        sid = w.active_id
+        w.close()
+        self.state()
+        w = self.launch("codex", "claude")
+        w.restore(sid)
+        self.idle()
+        self.send("계속해", provider="claude")
+        self.idle()
+        prompt = self.last("claude")
+        for part in ("페이지 만들어줘", "끝나기 전에 중단됨", "화면 구조를 잡았습니다.", "코드 작성: 완료"):
+            self.assertIn(part, prompt)

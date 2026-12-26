@@ -1,4 +1,4 @@
-# Nexus v0.2.2
+# Nexus v0.2.3
 
 Use Codex, Claude Code and Antigravity in one workspace. One of them is your main AI and works the way it does in its own app. It can hand parts of a task to the others.
 
@@ -52,10 +52,13 @@ How each part is chosen, in order:
 1. **Main AI:** your choice below the message box, then **Settings → Main AI and helpers**. If both are on Auto, Nexus picks a standard model at medium effort.
 2. **Helpers:** the model and effort saved for the role. On Auto, the main AI decides for each part. It asks for a small, standard or top model and an effort, and Nexus uses the matching model of that service. If it doesn’t say, Nexus uses a standard model at medium effort. A Codex chat started before v0.2.2 keeps the earlier choice of light, normal or hard until you start a new chat.
 
+- If you change who handles a role during a chat, it applies from your next message, also in a Codex chat that is already open.
 - **Effort** only offers levels available for your selection. If a saved choice becomes unavailable, pick another level or switch to Auto.
 - **Settings → Main AI and helpers → Available models** limits which models Nexus may use for each service. Auto and helpers follow this list too. If no allowed model is available, Nexus stops before sending a request. **Allow all models, including new ones** also covers future releases.
 - A Claude model listed under **Antigravity** runs through your Google account. A Claude model under **Claude Code** uses your Claude account. Google manages how Antigravity assigns work inside its own agent.
-- If you switch the main AI in the middle of a chat, the new one gets a short summary of the messages it missed.
+- You can switch the main AI in the middle of a chat as often as you like. Each one remembers its own part. Nexus tells it what it missed: your requests, the answers, the files that changed and what helpers did. Recent messages come in more detail than older ones, and very old ones may be left out.
+- This also works after **Stop** or when a service reaches its limit. The next AI gets the last progress updates, the to-do list and the unfinished parts, so your next message can be anything you would say to the same AI: carry on, change something or do something else. It doesn’t get the other AI’s thoughts or the contents of files it read, and reads what it needs again.
+- A new model, effort or main AI applies from your next message. The menus are locked while a task runs.
 
 ## Work in several chats
 
@@ -108,7 +111,7 @@ The three services have different rules, so the same mode isn’t identical ever
 
 In every mode, Nexus tells Antigravity not to open `.git`, `.env` files or `.pem` and `.key` files in your folder. The list is made when a task starts and may miss files in a very large folder. A command can still reach them.
 
-If you change the mode during a task, it applies from your next message. The conversation continues with what the AI already knows. A new choice never approves a request that is already open. The mode you pick here applies even if your own CLI is set up differently.
+If you change the mode during a task, it applies from the next message you send after that task. Messages you add while it runs keep its permissions. To change a running task, stop it, pick the mode and continue. The conversation continues with what the AI already knows. A new choice never approves a request that is already open. The mode you pick here applies even if your own CLI is set up differently.
 
 When a request appears, check the action and the files it may affect. Open **Details** to see the original request. You can draft your next message while deciding.
 
@@ -131,7 +134,7 @@ When available, Claude Code’s built-in usage command supplies a local reading.
 
 ## Chats and storage
 
-Use **Ctrl+K** to search and **Ctrl+N** for a new chat. The folder button creates a group. Point at a chat to see **⋯** in place of its colored dot. A long title slides to the left so you can read the rest. Use **⋯** to rename, pin, move or delete a chat. Choose what reopens at startup under **Settings → Workspace and history**.
+Use **Ctrl+K** to search and **Ctrl+N** for a new chat. The folder button creates a group. Point at a chat to see **⋯** in place of its colored dot. A long title slides to the left so you can read the rest. The main AI gives each new chat a short title in its first reply. Until then, the list shows your message. Use **⋯** to rename, pin, move or delete a chat. Your own name always wins, and clearing it brings the automatic title back. Choose what reopens at startup under **Settings → Workspace and history**.
 
 ### Records Nexus creates
 

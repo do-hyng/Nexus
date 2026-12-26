@@ -178,7 +178,7 @@ class Conversation(ConversationView):
             except planner.PlanError:
                 original.stages[0].write = self.session.planned_mode != "read"
                 return original
-            plan.dialog, plan.spent = original.dialog, original.spent
+            plan.dialog, plan.spent, plan.progress = original.dialog, original.spent, original.progress
             plan.stages[0].addition = original.stages[0].addition
             return plan
 
@@ -424,6 +424,10 @@ class Conversation(ConversationView):
         elif event == "progress":
             who = LABELS[data["provider"]] + " · " if data.get("provider") else ""
             pane.logs.appendPlainText(who + notice(redact(data["text"])))
+        elif event == "titled":
+            if data["sid"] == self.active_id or not self.active_id:
+                self.caption = data["title"]
+            self.host.reload_list()
         elif event == "warning":
             self.tell(notice(data["text"]))
         elif event == "ended" and data["sid"] == self.active_id:

@@ -217,7 +217,7 @@ class Delivery(DesktopFixture):
         self.idle()
         self.send("둘")
         self.idle()
-        self.assertFalse(any(c.get("tools") or c.get("rules") for c in self.connections()))
+        self.assertFalse(any(c.get("tools") or c.get("rules") != lead.TITLE for c in self.connections()))
         self.assertIn("도우미는 새 대화부터", w.activity.logs.toPlainText() + w.notice_label.text())
 
     def test_a_codex_chat_says_when_a_new_role_needs_a_new_chat(self):

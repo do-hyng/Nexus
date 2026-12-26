@@ -6,7 +6,9 @@ import re
 
 from nexus_terminal import planner
 from nexus_terminal.agy_acp import DECLINED, DECLINED_SHOWN
-from nexus_terminal.textutil import clip_middle
+from nexus_terminal.config import PROVIDERS
+from nexus_terminal.providers import LABELS
+from nexus_terminal.textutil import clip_middle, one_line
 from .locales.interface import ui
 
 # Fixed marks inside saved text and what the window shows instead. Versions before 0.2.5 saved the Korean ones.
@@ -49,10 +51,29 @@ def transcript(plan, results):
     return answers, events
 
 
-def readable(text):
-    """Saved text as the window shows it. The AIs get the original."""
-    text = _MARK.sub(lambda m: ui(_MARKS.get(m[0], m[0])), text)
+def readable(text, *, request=False):
+    """Saved text as the window shows it. The AIs get the original. In a request the other marks are the user's own words."""
+    shown = lambda m: m[0] if request and m[0] not in (planner.ADDED, _MARKS[planner.ADDED]) else ui(_MARKS.get(m[0], m[0]))  # noqa: E731
+    text = _MARK.sub(shown, text)
     return _LEFT_OUT.sub(lambda m: ui("…[가운데 {count}자 생략]…", count=m[1] or m[2]), text)
+
+
+def unanswered(turn):
+    """The AI finished properly but said nothing at all. It may still have changed files, so nothing is repeated."""
+    answers = [a for a in turn.get("answers") or () if isinstance(a, dict)]
+    return bool(answers and not turn.get("stopped") and not str(answers[-1].get("text") or "").strip()
+                and not answers[-1].get("denials")
+                and not any(len(e) == 3 and e[1] in PROVIDERS for e in turn.get("events") or ()))
+
+
+def settled(dialog):
+    """Answers the user gave to an AI's questions, for a record that keeps no conversation."""
+    return "\n".join(f'{who_asked(d)} asked: {one_line(d["question"]["text"], 300)}\nThe user answered: {one_line(d["answer"], 300)}'
+                     for d in dialog if d["answer"])
+
+
+def who_asked(item):
+    return LABELS.get(item["question"].get("provider"), "AI")
 
 
 def original_request(plan):

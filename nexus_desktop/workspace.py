@@ -31,6 +31,37 @@ from .role_panel import RolePanel
 
 CENTER = Qt.AlignmentFlag.AlignHCenter
 SAVE_AGAIN = 5_000  # ms until a choice that could not be stored is written once more
+UNKNOWN = object()  # nothing is known to be stored
+
+
+class ChoiceWriter:
+    """Stores what was picked for a chat. A failed write is repeated, also when the user has moved on to another chat."""
+    def __init__(self, host):
+        self.host, self.latest, self.failed = host, {}, {}
+
+    def write(self, archive, sid, choices, picked):
+        """``picked`` holds what was just changed and the value stored before. The next message brings failed ones along."""
+        failed = {name: value for name, value in self.failed.pop(sid, {}).items() if name not in picked}
+        if picked or failed:
+            self.latest[sid] = choices
+            self.submit(archive, sid, choices, picked, failed)
+
+    def submit(self, archive, sid, choices, picked, failed, again=True):
+        def done(_, error):
+            if not error:
+                return
+            # A newer pick of the same kind has its own write.
+            left = {name: value for name, value in {**failed, **picked}.items() if self.latest[sid][name] == choices[name]}
+            self.failed[sid] = {**left, **self.failed.get(sid, {})}
+            self.host.show_error(_, error)
+            if again:
+                QTimer.singleShot(SAVE_AGAIN, self.host, lambda: self.repeat(archive, sid))
+
+        self.host.bus.submit(lambda: archive.keep_choices(sid, choices, {*picked, *failed}, failed), done)
+
+    def repeat(self, archive, sid):
+        if failed := self.failed.pop(sid, None):
+            self.submit(archive, sid, self.latest[sid], {}, failed, again=False)
 
 
 class DeletionNotice(QFrame):
@@ -167,7 +198,6 @@ class ConversationView(QWidget):
         self.prompt = None
         self.stage_updates = []
         self.kept = self.sent_choice = self.seen_choice = self.waiting = None
-        self.unsaved = set()  # choices whose last write failed
         self.handing_over = False
         self.followups = {}
         self.received = set()
@@ -291,11 +321,14 @@ class ConversationView(QWidget):
         self.app_line(text)
 
     def reserves(self):
-        """Another model was picked during the task, so the next message is for that one."""
+        """Another model or permission was picked during the task, so the next message must not join that task."""
         if self.state != "running":
             return False
         # Once a message waits, later ones follow it, also when the user goes back to the first model.
-        return self.waiting is not None or self.sent_choice not in (None, self.model_choice())
+        return self.waiting is not None or self.other_model() or self.session.next_access is not None
+
+    def other_model(self):
+        return self.sent_choice not in (None, self.model_choice())
 
     def next_client(self):
         return LABELS.get(self.composer.provider.service(), "AI")
@@ -321,7 +354,11 @@ class ConversationView(QWidget):
 
     def show_waiting(self):
         if self.waiting:
-            self.waiting.set_delivery(ui("{client} 차례 대기 중 · Ctrl+Enter 지금 넘기기 · ↑ 되돌리기", client=self.next_client()))
+            access = self.session.next_access
+            self.waiting.set_delivery(
+                ui("{mode} 권한으로 대기 중 · Ctrl+Enter 지금 시작 · ↑ 되돌리기", mode=ui(modes.ACCESS_NAMES[access.override]))
+                if access and access.override and not self.other_model() else
+                ui("{client} 차례 대기 중 · Ctrl+Enter 지금 넘기기 · ↑ 되돌리기", client=self.next_client()))
 
     def release(self):
         """Take the waiting message out of the chat and return its text."""
@@ -352,38 +389,32 @@ class ConversationView(QWidget):
         self.handing_over = True
         self.stop()
 
-    def keep_choices(self, again=True):
+    def picked_choices(self):
+        model, effort = self.model_choice()
+        return {"model": list(model), "effort": effort, "access": (self.session.next_access or self.session.access).override}
+
+    def opened(self):
+        """What the chat was opened with is what is stored. Only a later pick is written."""
+        self.kept = self.session.journal.sid, self.picked_choices()
+        if self.session.access_lost:
+            self.kept[1].pop("access")  # the strict permission replaces the one that can't be used
+
+    def keep_choices(self):
         """Reopening a chat brings back its model, effort and permission, also when no message followed."""
         session = self.session
         sid = session.journal.sid
         if not self.active_id or self.active_id != sid or self.state == "loading":
             return
-        access = session.next_access or session.access
-        model, effort = self.model_choice()
-        picked = {"model": list(model), "effort": effort, "access": access.override}
-        if not self.kept or self.kept[0] != sid:
-            stored = session.choices
-            if str(stored.get("access")).startswith("full."):
-                stored = {**stored, "access": "full"}
-            self.kept, self.unsaved = (sid, stored), set()
-        changed = self.unsaved | {name for name, value in picked.items() if self.kept[1].get(name, self) != value}
-        if not changed:
-            return
-        self.kept, self.unsaved = (sid, picked), set()
-        archive = Archive(self.host.store.path, session.cwd)
-        choices = {**picked, "access": access.stored()}
-
-        def done(_, error):
-            if error and self.kept[0] == sid:
-                self.unsaved |= changed  # the next change or message writes them again
-                self.host.show_error(_, error)
-                if again:
-                    QTimer.singleShot(SAVE_AGAIN, self, lambda: self.keep_choices(again=False))
-
-        self.host.bus.submit(lambda: archive.keep_choices(sid, choices, changed), done)
+        picked = self.picked_choices()
+        known = self.kept[1] if self.kept and self.kept[0] == sid else {}
+        changed = {name: known.get(name, UNKNOWN) for name, value in picked.items() if known.get(name, UNKNOWN) != value}
+        self.kept = sid, picked
+        self.host.choice_writer.write(Archive(self.host.store.path, session.cwd), sid,
+                                      {**picked, "access": (session.next_access or session.access).stored()}, changed)
 
     def refresh_access(self):
         self.composer.access.populate(modes.mode_for(self), modes.default_for(self))
+        self.show_waiting()
         self.adjust_hint()
 
     def can_choose_access(self):
@@ -639,12 +670,15 @@ class ConversationView(QWidget):
         if received:
             self.received.add(number)
         if self.state == "idle":
-            item.set_delivery(ui("전송 중지됨"))
+            item.set_delivery(ui("다음 메시지에 함께 전달"))
         else:
             item.set_delivery(ui("추가 요청 접수") if received else ui("전달 대기 중"))
 
     def stopped_marker(self, reason=""):
         self.app_line(ui("작업 중단") if reason else ui("응답 중지됨"), reason)
+
+    def unanswered_marker(self):
+        self.app_line(ui("답변 없이 끝남"), ui("AI가 답을 남기지 않고 마쳤습니다. 바뀐 파일이 있을 수 있으니 확인한 뒤 다시 물어보세요."))
 
     def app_line(self, text, detail=""):
         """A line from Nexus itself, not from an AI."""
@@ -785,7 +819,11 @@ class ConversationView(QWidget):
     def adjust_hint(self):
         key = "Enter" if preferences(self.cfg)["send_key"] == "enter" else "Ctrl + Enter"
         upcoming = self.session.next_access
-        if self.reserves() and not self.inquiry and self.prompt is None:
+        if self.reserves() and upcoming and upcoming.override and not self.other_model() and not self.inquiry and self.prompt is None:
+            mode = ui(modes.ACCESS_NAMES[upcoming.override])
+            tip = (ui("다음 메시지는 {mode} 권한으로 이어서 시작해요 · Ctrl+Enter로 지금 시작", mode=mode) if key == "Enter" else
+                   ui("다음 메시지는 {mode} 권한으로 이어서 시작해요 · 한 번 더 누르면 지금 시작", mode=mode))
+        elif self.reserves() and not self.inquiry and self.prompt is None:
             tip = (ui("Enter로 {client} 차례에 예약 · Ctrl+Enter로 지금 넘기기", client=self.next_client())
                    if key == "Enter" else
                    ui("Ctrl+Enter로 {client} 차례에 예약 · 한 번 더 누르면 지금 넘기기", client=self.next_client()))

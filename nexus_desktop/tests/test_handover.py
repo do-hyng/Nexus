@@ -2,16 +2,18 @@
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QLabel
 
 from nexus_desktop import handover
-from nexus_desktop.engine import edit_preferences
+from nexus_desktop.engine import Archive, edit_preferences
 from nexus_desktop.tests.test_desktop import DesktopFixture
 from nexus_desktop.tests.test_helpers import CODE
 from nexus_terminal import app
-from nexus_terminal.config import PROVIDERS
+from nexus_terminal.config import PROVIDERS, ConfigError
 
 
 class Recap(unittest.TestCase):
@@ -187,6 +189,82 @@ class Switching(DesktopFixture):
                 else:
                     for part in ("페이지 만들어줘", "색은 파란색으로", "cut off before the end"):
                         self.assertEqual(turn["prompt"].count(part), 1, turn["prompt"])
+
+    def test_a_failed_attempt_stays_in_the_record(self):
+        w = self.launch("codex", "claude")
+        self.state(codex={"update": "화면 구조를 잡았습니다.", "mode": "quota"})
+        self.send("페이지 만들어줘", provider="codex")
+        self.idle()
+        self.state()
+        self.send("이어서 해줘", provider="claude")
+        self.idle()
+        self.assertEqual(self.last("claude").count("화면 구조를 잡았습니다."), 1)
+        first = Archive.read(w.session)[0][0]
+        self.assertIn("화면 구조를 잡았습니다.", [e[2] for e in first["events"] if e[1] == "codex"])
+
+    def test_a_long_answer_survives_a_failed_record(self):
+        answer = "가나다라 " * 600
+        self.state(codex={"text": answer})
+        w = self.launch("codex", "claude")
+        with patch.object(Archive, "record", side_effect=ConfigError("x")):
+            self.send("첫 질문", provider="codex")
+            self.idle()
+        self.state()
+        self.send("이어서", provider="claude")
+        self.idle()
+        for n in range(4):
+            self.send(f"질문 {n}")
+            self.idle()
+        turns, missing = Archive.read(w.session)
+        self.assertEqual((len(turns), missing), (6, False))
+        self.assertEqual(turns[0]["answers"][0]["text"].strip(), answer.strip())
+        Archive.record(w.session.journal, {"answers": []}, "deleted chat", 1)  # leaves nothing behind
+        with w.session.journal.connect() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM desktop_turns WHERE sid='deleted chat'").fetchone()[0], 0)
+
+    def test_answers_to_questions_go_along_without_a_full_record(self):
+        for keep in (True, False):
+            with self.subTest(keep=keep):
+                self.state(codex={"mode": "native_question"})
+                w = self.launch("codex", "claude")
+                w.save(lambda d, k=keep: edit_preferences(d, history=k))
+                self.idle()
+                self.send("디자인 해줘", provider="codex")
+                self.wait(lambda: w.chat.inquiry is not None)
+                QTest.keyClick(w.composer.editor, Qt.Key.Key_Down)
+                QTest.keyClick(w.composer.editor, Qt.Key.Key_Return)
+                self.wait(lambda: w.chat.inquiry and w.chat.inquiry.current == 2)
+                w.stop()
+                self.idle()
+                self.send("이어서 해", provider="claude")
+                self.idle()
+                self.assertIn("The user answered: Bold", self.last("claude"))
+                w.close()
+
+    def test_no_answer_is_neither_success_nor_failure(self):
+        w = self.launch("codex", "claude")
+        for state, shown in (({"text": ""}, "답변 없이 끝남"), ({"text": "", "update": "고쳤습니다."}, "작업 완료"),
+                             ({"mode": "quota"}, "작업 중단"), ({"text": "네"}, "작업 완료")):
+            with self.subTest(state):
+                self.state(codex=state)
+                w.new()
+                self.idle()
+                before = len(self.turns("codex"))
+                self.send("질문", provider="codex")
+                self.idle()
+                self.assertTrue(w.activity.phase.text().startswith(shown), w.activity.phase.text())
+                self.assertEqual(len(self.turns("codex")), before + 1)  # never repeated by itself
+                self.assertEqual(bool(w.session.pending), "mode" in state)
+                if shown == "답변 없이 끝남":
+                    sid = w.active_id
+                    self.send("이어서", provider="claude")
+                    self.idle()
+                    self.assertIn("Status: Codex finished without an answer", self.last("claude"))
+                    w.close()
+                    w = self.launch()
+                    w.restore(sid)
+                    self.idle()
+                    self.assertIn(shown, [lab.text() for lab in w.thread_view.findChildren(QLabel)])
 
     def test_a_task_that_failed_moves_on_after_reopening(self):
         w = self.launch("codex", "claude")

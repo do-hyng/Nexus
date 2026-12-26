@@ -1,4 +1,4 @@
-# Nexus v0.2.5
+# Nexus v0.2.6
 
 Use Codex, Claude Code and Antigravity in one workspace. One of them is your main AI and works the way it does in its own app. It can hand parts of a task to the others.
 
@@ -58,7 +58,7 @@ How each part is chosen, in order:
 - A Claude model listed under **Antigravity** runs through your Google account. A Claude model under **Claude Code** uses your Claude account. Google manages how Antigravity assigns work inside its own agent.
 - You can switch the main AI in the middle of a chat as often as you like. Each one remembers its own part. Nexus tells it what it missed: your requests, the answers, the files that changed and what helpers did. Recent messages come in more detail than older ones, and very old ones may be left out.
 - This also works after **Stop** or when a service reaches its limit. The next AI gets the last progress updates, the to-do list and the unfinished parts, so your next message can be anything you would say to the same AI: carry on, change something or do something else. It doesn’t get the other AI’s thoughts or the contents of files it read, and reads what it needs again.
-- You can pick a new model, effort or main AI at any time, also while a task runs. The running task keeps its model. If you send a message after picking another one, it waits in the chat and starts by itself when the task ends, also if the task fails. The next AI knows what was done until then. Messages you send without changing the model still go to the AI that is working.
+- You can pick a new model, effort, main AI or permission at any time, also while a task runs. The running task keeps what it started with. If you send a message after picking another one, it waits in the chat and starts by itself when the task ends, also if the task fails. The next AI knows what was done until then. Messages you send without changing anything still go to the AI that is working.
 - To skip the wait, press **Ctrl+Enter**. Nexus stops the running task and hands your message over right away. For a message that already waits, press it with an empty input box. If you send with Ctrl+Enter, the first press queues the message and a second one hands it over.
 - **↑** in an empty input box brings a waiting message back so you can edit or drop it. **Esc** stops the task and brings the message back too, so nothing starts. A waiting message is lost if you close Nexus.
 - While the AI asks a question or needs an approval, the input box is for that answer: **Ctrl+Enter** doesn’t hand anything over then. Once a message waits, the next one joins it, even if you go back to the first model.
@@ -87,9 +87,9 @@ Select a line to see its steps, and a step to see the full command and output. A
 
 Press **Enter** to send a follow-up while work continues. **Shift+Enter** starts a new line. If you changed the send shortcut, use that shortcut instead. It appears in the chat as soon as Nexus queues it. The receipt means Nexus has the message. The service may still be working on your previous request. Codex and Claude Code can accept changes during a turn. Antigravity handles follow-ups in the next turn of the same chat.
 
-The **Send** arrow changes to a **Stop** square while the task runs, even when you type. Click the square or press **Esc** to end the task. You can send another message in the same chat. Changes already made to your files stay in place. Nexus won’t automatically send any remaining follow-ups. If a permission request is open, **Esc** declines it. Use **Stop** to end the whole task.
+The **Send** arrow changes to a **Stop** square while the task runs, even when you type. Click the square or press **Esc** to end the task. You can send another message in the same chat. Changes already made to your files stay in place. Follow-ups the AI hasn’t received yet are marked **Goes along with your next message**. Nothing is sent before that. If a permission request is open, **Esc** declines it. Use **Stop** to end the whole task.
 
-A stop leaves a note in the chat. If a service disconnects, you can send a new message straight away. To repeat the interrupted step, check your files and choose **Activity → Retry interrupted step**. If Codex reports that a session is archived before it starts the turn, Nexus leaves it archived and opens a new session with the relevant context.
+A stop leaves a note in the chat. If an AI ends its work without a word, the chat says **Finished without an answer**. Files may have changed, so nothing is repeated on its own. If a service disconnects, you can send a new message straight away. To repeat the interrupted step, check your files and choose **Activity → Retry interrupted step**. If Codex reports that a session is archived before it starts the turn, Nexus leaves it archived and opens a new session with the relevant context.
 
 ### Answer a question
 
@@ -114,19 +114,19 @@ The three services have different rules, so the same mode isn’t identical ever
 | --- | --- | --- | --- |
 | **Auto** | Works freely in the folder. Its automatic review decides on anything outside it or on the network. | Uses its own auto mode, which checks commands and network requests for risk. | Edits in the folder. Commands go through a sandbox and an automatic check. |
 | **Ask for approval** | Works freely in the folder. Asks you about anything outside it or on the network. | Asks before file edits and most commands. | Edits in the folder. Asks before each command. |
-| **Read-only** | Read-only sandbox. | Plan mode. | Reads files and searches the web. |
+| **Read-only** | Read-only sandbox. | Plan mode, but answers directly instead of asking you to approve a plan. | Reads files and searches the web. |
 | **Full access** | No sandbox, no questions. | Skips permission checks. Claude can still ask about a few actions. | Approves everything except direct access to files such as `.git` and `.env`. |
 
 In every mode, Nexus tells Antigravity not to open `.git`, `.env` files or `.pem` and `.key` files in your folder. The list is made when a task starts and may miss files in a very large folder. A command can still reach them.
 
-If you change the mode during a task, it applies from the next message you send after that task. Messages you add while it runs keep its permissions. To change a running task, stop it, pick the mode and continue. The conversation continues with what the AI already knows. A new choice never approves a request that is already open. The mode you pick here applies even if your own CLI is set up differently.
+If you change the mode during a task, it applies from your next message. That message waits until the task ends, because the running task keeps its permissions. To apply it right away, press **Ctrl+Enter**: Nexus stops the task and starts your message. The conversation continues with what the AI already knows. A new choice never approves a request that is already open. The mode you pick here applies even if your own CLI is set up differently.
 
 When a request appears, check the action and the files it may affect. Open **Details** to see the original request. You can draft your next message while deciding.
 
 - Choose **Allow once** or **Allow this turn** for the scope shown. Choose **Deny** or press **Esc** to decline.
 - **Always allow in this chat**, when available, covers matching requests from the same service in the same folder. A repeated command can have different effects if files change. Select **Revoke** to stop allowing it. Changing models or ending the session clears the approval.
 - When Claude Code is your main AI and it asks before editing files, Nexus also asks before a helper that can write starts. **Details** shows the helper’s instructions.
-- **Full access** can read, change and delete files outside your folder. Check whether the warning says **this chat** or **the default**, then confirm with the button or Enter. Esc keeps your current permissions. Full access for a chat stays with it, also after a restart, until you pick another mode. If the folder has been replaced since, the chat goes back to the default. To remove a full-access default, change it in Settings. A red warning triangle next to Permissions means full access is on. Windows and service restrictions still apply, and Claude can still ask about a single action.
+- **Full access** can read, change and delete files outside your folder. Check whether the warning says **this chat** or **the default**, then confirm with the button or Enter. Esc keeps your current permissions. Full access for a chat stays with it, also after a restart, until you pick another mode. If the folder has been replaced since, the chat opens as read-only and says so. To remove a full-access default, change it in Settings. A red warning triangle next to Permissions means full access is on. Windows and service restrictions still apply, and Claude can still ask about a single action.
 
 ## Find your files
 

@@ -258,6 +258,70 @@ class Waiting(DesktopFixture):
         self.assertEqual(page.session.access.override, "read")
         self.assertEqual(modes.mode_for(w), "auto")
 
+    def access(self, mode):
+        self.win.composer.access.pick(mode)
+        self.win.composer.access.activated.emit(self.win.composer.access.currentIndex())
+
+    def test_a_stricter_permission_never_joins_the_running_task(self):
+        for now in (False, True):
+            with self.subTest(now=now):
+                self.state(codex={"text": "결과", "delay": 30 if now else 1.5})
+                w = self.launch("codex")
+                before = len(self.connections())
+                self.send("첫 작업")
+                self.wait(lambda: w.accept and len(self.connections()) > before)
+                self.access("read")
+                self.assertIn("다음 메시지는 읽기 전용 권한으로", w.hint.text())
+                self.type("읽고 알려줘")
+                self.assertEqual(w.chat.waiting.delivery.text(), "읽기 전용 권한으로 대기 중 · Ctrl+Enter 지금 시작 · ↑ 되돌리기")
+                self.assertFalse(w.followups)
+                if now:
+                    self.state(codex={"text": "결과"})
+                    self.type("", modifier=CTRL)
+                self.wait(lambda: len(self.connections()) == before + 2)
+                self.idle()
+                self.assertEqual([c["scope"] for c in self.connections()[before:]], ["workspace-write", "read-only"])
+                self.assertEqual((w.session.journal.rounds, w.chat.waiting), (2, None))
+                w.close()
+
+    def test_the_same_permission_again_lets_messages_join(self):
+        self.state(codex={"text": "결과", "delay": 2})
+        w = self.launch("codex")
+        self.send("첫 작업")
+        self.wait(lambda: w.accept and self.turns("codex"))
+        self.access("read")
+        self.access("auto")
+        self.type("이것도")
+        self.assertIsNone(w.chat.waiting)
+        self.idle()
+        self.assertEqual(w.session.journal.rounds, 1)
+
+    def test_a_message_the_stopped_task_never_got_goes_along_with_the_next(self):
+        for history in (True, False):
+            for who in ("codex", "claude"):
+                with self.subTest(history=history, who=who):
+                    self.state(codex={"text": "a", "delay": 30}, claude={"text": "b"})
+                    w = self.launch("codex", "claude")
+                    w.save(lambda d, h=history: edit_preferences(d, history=h))
+                    self.idle()
+                    before = len(self.turns("codex"))
+                    self.send("첫 작업", provider="codex")
+                    self.wait(lambda: w.accept and len(self.turns("codex")) > before)
+                    with patch.object(DesktopSession, "_take", lambda *_, **__: []):
+                        self.type("색은 파란색으로")
+                        self.wait(lambda: w.followups)
+                        item = next(iter(w.followups.values()))
+                        w.stop()
+                        self.idle()
+                    self.assertEqual(item.delivery.text(), "다음 메시지에 함께 전달")
+                    self.state(codex={"text": "a"}, claude={"text": "b"})
+                    self.send("이어서", provider=who)
+                    self.idle()
+                    prompt = self.turns(who)[-1]["prompt"]
+                    self.assertEqual(prompt.count("색은 파란색으로"), 1, prompt)
+                    self.assertTrue(prompt.endswith("이어서"))
+                    w.close()
+
     def test_a_model_that_is_gone_leaves_the_words_with_the_user(self):
         w = self.start(1.5)
         self.type("네가 해줘")

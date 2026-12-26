@@ -7,6 +7,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QDialog, QLabel
 
 from nexus_desktop import modes
@@ -177,7 +178,7 @@ class ChatChoices(ChoiceFixture):
                 mode = "read" if by_itself else "manual"
                 with patch.object(Archive, "keep_choices", side_effect=ConfigError("x")):
                     self.pick((None, None), None, mode)
-                    self.wait(lambda: w.chat.unsaved)
+                    self.wait(lambda: w.choice_writer.failed)
                     self.assertNotEqual(self.stored(sid)["access"], mode)
                 if not by_itself:
                     self.chat("다음 메시지")
@@ -197,11 +198,110 @@ class ChatChoices(ChoiceFixture):
         self.chat("둘")
         self.assertEqual(self.stored(sid)["access"], "read")
 
+    def other_window(self, sid, changed=("access",), **choices):
+        Archive(self.win.store.path, self.win.session.cwd).keep_choices(
+            sid, {"model": [None, None], "effort": None, "access": None, **choices}, set(changed))
+
+    def access(self, mode):
+        self.win.composer.access.pick(mode)
+        self.win.composer.access.activated.emit(self.win.composer.access.currentIndex())
+
+    def test_a_pick_counts_after_another_window_changed_the_same_setting(self):
+        w = self.launch("codex")
+        sid = self.chat("하나")
+        self.access("read")
+        w.new()
+        self.idle()
+        self.other_window(sid, access="manual")
+        w.restore(sid)
+        self.idle()
+        self.assertEqual(modes.mode_for(w), "manual")
+        self.access("read")
+        self.idle()
+        self.assertEqual(self.stored(sid)["access"], "read")
+        self.restart().restore(sid)
+        self.idle()
+        self.assertEqual(modes.mode_for(self.win), "read")
+
+    def test_an_older_chat_only_stores_what_was_changed(self):
+        self.launch("codex")
+        sid = self.chat("하나")
+        self.idle()
+        with self.win.session.journal.connect(True) as db:
+            db.execute("DELETE FROM desktop_choices")
+        w = self.restart()
+        w.restore(sid)
+        self.idle()
+        self.other_window(sid, ("model", "effort", "access"), access="read")
+        w.composer.provider.select_choice(("codex", "gpt-top"))
+        self.idle()
+        self.assertEqual(self.stored(sid), {"model": ["codex", "gpt-top"], "effort": None, "access": "read"})
+
+    def failing(self):
+        return patch.object(Archive, "keep_choices", side_effect=ConfigError("x"))
+
+    def test_a_failed_write_is_done_again_after_moving_on(self):
+        w = self.launch("codex")
+        sid = self.chat("하나")
+        with patch("nexus_desktop.workspace.SAVE_AGAIN", 300):
+            with self.failing():
+                self.access("read")
+                self.wait(lambda: w.choice_writer.failed)
+            w.new()
+            self.wait(lambda: self.stored(sid)["access"] == "read")
+        self.idle()
+        self.assertFalse(w.choice_writer.failed)
+        w.restore(sid)
+        self.idle()
+        self.assertEqual(modes.mode_for(w), "read")
+
+    def test_a_repeated_write_keeps_what_was_picked_since(self):
+        w = self.launch("codex")
+        sid = self.chat("하나")
+        self.access("manual")
+        self.idle()
+        with patch("nexus_desktop.workspace.SAVE_AGAIN", 300):
+            for here in (False, True):
+                with self.subTest(here=here):
+                    with self.failing():
+                        self.access("auto")
+                        w.composer.provider.select_choice(("codex", "gpt-top") if here else (None, None))
+                        self.wait(lambda: w.choice_writer.failed)
+                    if here:
+                        self.access("read")
+                    else:
+                        self.other_window(sid, access="read")
+                    self.wait(lambda: not w.choice_writer.failed and not w.bus.callbacks)
+                    self.assertEqual(self.stored(sid)["access"], "read")
+                    self.assertEqual(self.stored(sid)["model"], ["codex", "gpt-top"] if here else [None, None])
+        # Back to the first value: the failed one in between must not return.
+        with patch("nexus_desktop.workspace.SAVE_AGAIN", 300):
+            with self.failing():
+                self.access("manual")
+            self.access("read")
+            self.wait(lambda: not w.bus.callbacks)
+            QTest.qWait(500)
+            self.idle()
+        self.assertEqual(self.stored(sid)["access"], "read")
+
+    def test_closing_while_a_long_chat_opens(self):
+        self.launch("codex")
+        sid = self.chat("하나")
+        self.chat("둘")
+        w = self.restart()
+        with patch("nexus_desktop.window.SLICE", 0):
+            w.restore(sid)
+            self.wait(lambda: w.thread_area.isVisible())
+            self.assertEqual(w.state, "loading")
+            w.close()
+            self.wait(lambda: w.bus.closed, 5)
+
     def test_a_damaged_record_opens_as_read_only(self):
         self.launch("codex")
         self.pick(("codex", "gpt-top"), "high", "manual")
         sid = self.chat("하나")
-        for damage in (b"broken", seal(["other"]), seal({"model": [None, None], "effort": None, "access": "full.x"})):
+        for damage in (b"broken", seal(["other"]), seal({"model": [None, None], "effort": None, "access": "full.x"}),
+                       seal({"model": [None, None], "effort": None})):
             with self.subTest(damage[:6]):
                 self.wait(lambda: not self.win.bus.callbacks)
                 with self.win.session.journal.connect(True) as db:
@@ -210,7 +310,7 @@ class ChatChoices(ChoiceFixture):
                 w.restore(sid)
                 self.idle()
                 self.assertEqual(modes.mode_for(w), "read")
-                self.assertEqual("model" not in w.session.choices, "읽기 전용으로 열었습니다" in w.notice_label.text())
+                self.assertIn("읽기 전용으로 열었습니다", w.notice_label.text())
                 self.chat("이어서")
                 self.assertEqual(self.connections()[-1]["scope"], "read-only")
                 self.wait(lambda: self.stored(sid)["access"] == "read")

@@ -12,10 +12,10 @@ from nexus_desktop.engine import preferences
 from nexus_desktop.organize import DeleteDialog
 from nexus_desktop.permission_ui import ToolPrompt
 from nexus_desktop.settings import AGENTS, Settings
-from nexus_terminal import config, lead, leftovers, planner, providers, team
+from nexus_terminal import codex_rpc, config, lead, leftovers, planner, providers, team
 from nexus_terminal.config import ConfigStore
 from nexus_terminal.sessions import Journal
-from nexus_terminal.transport import Interrupted
+from nexus_terminal.transport import Interrupted, Refused
 
 from nexus_desktop.tests.test_desktop import DesktopFixture
 from nexus_desktop.tests.test_recent import intercept
@@ -356,6 +356,26 @@ class Delegation(DesktopFixture):
         told = [c["injected"] for c in self.calls("codex") if "injected" in c]
         self.assertEqual(len(told), 2)
         self.assertIn("No work is assigned", told[1][0][1])
+
+    def test_an_older_codex_that_cannot_be_told_still_goes_on(self):
+        w = self.launch("codex")
+        self.send("하나")
+        self.idle()
+        del w.session.journal.links[lead.key_for("codex")]["rules"]
+        w.session.pool.close("codex")
+        call, asked = codex_rpc.Codex.call, []
+
+        def refuse(rpc, clock, method, params):
+            if method == "thread/inject_items":
+                asked.append(method)
+                raise Refused("unfinished", "unknown method")
+            return call(rpc, clock, method, params)
+
+        with mock.patch.object(codex_rpc.Codex, "call", refuse):
+            self.send("둘")
+            self.idle()
+        self.assertEqual((len(asked), w.session.pending, w.session.journal.rounds), (1, None, 2))
+        self.assertEqual(self.turns("codex")[-1]["prompt"], "둘")
 
     def test_helper_line_survives_reopening(self):
         self.state(codex={"handoffs": [CODE]})

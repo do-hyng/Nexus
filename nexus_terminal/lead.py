@@ -5,6 +5,7 @@ and host-served tools for handing work to a configured helper and collecting it.
 """
 from __future__ import annotations
 
+from contextlib import suppress
 from dataclasses import dataclass
 import json
 import time
@@ -12,7 +13,7 @@ import uuid
 
 from . import __version__, approvals, codex_rpc, leftovers, providers, team
 from .sessions import digest
-from .transport import Interrupted, Pipe
+from .transport import Interrupted, Pipe, Refused
 from .workers import Worker, check_claude
 
 SERVER = "nexus"
@@ -20,6 +21,9 @@ SERVER = "nexus"
 TITLE = ("Nexus shows this conversation in a list. Begin your very first message of the conversation with one line "
          "<title>…</title>: what it is about, in the user's language, at most 6 words. Nexus takes that line out. "
          "Do this once, never again and never in a file.")
+# Claude's read-only mode is made for planning. Without this it may write a plan file and ask for approval instead of answering.
+READ_ONLY = ("This chat is read-only. Answer in the chat itself, also when you are asked for a plan. "
+             "Do not write a plan file or ask for a plan to be approved.")
 EDITS = {"matcher": "Edit|MultiEdit|Write|NotebookEdit", "hookCallbackIds": ["nexus-files"]}
 ACCESS = ("auto", "manual", "read", "full")
 CODEX_ACCESS = {
@@ -138,8 +142,9 @@ class NativeCodex(codex_rpc.Codex):
         elif lead.rules != w.told_rules:
             # Codex reads developerInstructions when a conversation starts and ignores new ones when it continues.
             # What a conversation from before 0.2.3 was told is unknown, so it hears the current rules once.
-            self.call(clock, "thread/inject_items", {"threadId": w.remote, "items": [{"type": "message", "role": "developer",
-                      "content": [{"type": "input_text", "text": team.changed_rules(lead.rules)}]}]})
+            with suppress(Refused):  # an older Codex can't be told. The conversation still goes on.
+                self.call(clock, "thread/inject_items", {"threadId": w.remote, "items": [{"type": "message", "role": "developer",
+                          "content": [{"type": "input_text", "text": team.changed_rules(lead.rules)}]}]})
         w.told_rules = lead.rules
         w.initialized = True
 
@@ -190,7 +195,10 @@ class LeadWorker(Worker):
         if lead.tools:
             argv += ["--mcp-config", json.dumps({"mcpServers": {SERVER: {"type": "sdk", "name": SERVER}}}),
                      "--allowedTools", ",".join(f"mcp__{SERVER}__{tool['name']}" for tool in lead.tools)]
-        argv += ["--append-system-prompt", "\n\n".join(filter(None, (TITLE, lead.rules)))]
+        if lead.access == "read":
+            argv += ["--disallowedTools", "ExitPlanMode"]
+        argv += ["--append-system-prompt",
+                 "\n\n".join(filter(None, (TITLE, READ_ONLY if lead.access == "read" else "", lead.rules)))]
         if st.model:
             argv += ["--model", st.model]
         if st.effort:

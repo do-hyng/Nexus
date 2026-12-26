@@ -99,6 +99,32 @@ class Naming(DesktopFixture):
         w.update_library(lambda lib, v: lib.thread(sid, version=v, title=None), "")
         self.wait(lambda: self.name(sid) == "첫 이름")  # an empty name brings the automatic one back
 
+    def test_a_name_may_hold_angle_brackets(self):
+        self.state(codex={"text": "<title>vector<int> 오류</title>\n고쳤습니다."})
+        w = self.launch("codex")
+        self.send("하나")
+        self.idle()
+        self.wait(lambda: self.name(w.active_id) == "vector<int> 오류")
+        self.assertEqual(w.activity.answers[-1]["text"], "고쳤습니다.")
+
+    def test_an_opened_chat_keeps_its_name_and_a_page_its_title(self):
+        page = "<title>Home</title>\n<body>"
+        self.state(codex={"text": "답"}, claude={"text": "<title>새 이름</title>\n답"}, agy={"text": page})
+        w = self.launch(*PROVIDERS)
+        self.send("처음 요청", provider="codex")
+        self.idle()
+        sid = w.active_id
+        w.close()
+        w = self.launch()
+        w.restore(sid)
+        self.idle()
+        self.send("이어서", provider="claude")
+        self.idle()
+        self.assertEqual((self.name(sid), w.activity.answers[-1]["text"]), ("처음 요청", "답"))
+        self.send("페이지 줘", provider="agy")  # it was not asked for a title, so the line is part of the answer
+        self.idle()
+        self.assertEqual(w.activity.answers[-1]["text"], page)
+
     def test_without_a_name_the_request_stays_the_title(self):
         w = self.launch("codex")
         self.send("보고서 정리")

@@ -400,7 +400,9 @@ class Pool:
                 worker = (main.LeadWorker(stage, cwd, exe, link, lead, journal) if lead else
                           Worker(stage, cwd, exe, link, interactive, full, journal, native=native,
                                  questions=self.on_input is not None))
-                worker.untitled = stage.kind == "chat" and (not link or link.get("untitled") is True)
+                # Antigravity is asked for a title only with the first request of a chat.
+                worker.untitled = (stage.kind == "chat" and (not link or link.get("untitled") is True)
+                                   and (name != "agy" or not journal.rounds))
                 self.hot[name] = worker
             if name != "codex":
                 worker.check_account(journal, status.identity)

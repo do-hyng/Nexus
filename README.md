@@ -8,13 +8,13 @@
 
 **Codex, Claude Code and Antigravity in one Windows app, with one main AI you choose.**
 
-<a href="https://github.com/do-hyng/Nexus/releases/download/v0.2.1/Nexus-v0.2.1-Setup.msi"><img src="docs/images/windows.svg" height="50" alt="Windows installer" /></a> &nbsp; <a href="https://github.com/do-hyng/Nexus/releases/download/v0.2.1/Nexus-v0.2.1-portable-x64.zip"><img src="docs/images/portable.svg" height="50" alt="Portable ZIP" /></a>
+<a href="https://github.com/do-hyng/Nexus/releases/download/v0.2.2/Nexus-v0.2.2-Setup.msi"><img src="docs/images/windows.svg" height="50" alt="Windows installer" /></a> &nbsp; <a href="https://github.com/do-hyng/Nexus/releases/download/v0.2.2/Nexus-v0.2.2-portable-x64.zip"><img src="docs/images/portable.svg" height="50" alt="Portable ZIP" /></a>
 
-Windows x64 &nbsp;·&nbsp; English and Korean &nbsp;·&nbsp; Unsigned downloads &nbsp;·&nbsp; [SHA-256](https://github.com/do-hyng/Nexus/releases/download/v0.2.1/SHA256SUMS.txt)
+Windows x64 &nbsp;·&nbsp; English and Korean &nbsp;·&nbsp; Unsigned downloads &nbsp;·&nbsp; [SHA-256](https://github.com/do-hyng/Nexus/releases/download/v0.2.2/SHA256SUMS.txt)
 
-[![Nexus v0.2.1](docs/images/version.svg)](https://github.com/do-hyng/Nexus/releases/latest) [![Windows CI](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml) [![Installation and use only](docs/images/usage.svg)](LICENSE.md)
+[![Nexus v0.2.2](docs/images/version.svg)](https://github.com/do-hyng/Nexus/releases/latest) [![Windows CI](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml) [![Installation and use only](docs/images/usage.svg)](LICENSE.md)
 
-**[Quick start](#quick-start) · [How it works](#how-it-works) · [Controls](#controls) · [User guide](nexus_desktop/README.md) · [Release notes](docs/releases/v0.2.1.md)**
+**[Quick start](#quick-start) · [How it works](#how-it-works) · [Controls](#controls) · [User guide](nexus_desktop/README.md) · [Release notes](docs/releases/v0.2.2.md)**
 
 </div>
 
@@ -59,7 +59,7 @@ flowchart TD
     B --> M
 ```
 
-Independent parts can run side by side: the main AI keeps working while a helper writes code or looks something up. A broad search handed to a helper keeps those files out of the main AI’s conversation. Splitting small tasks costs more, because every helper reads files for itself, so the main AI is told to do those itself. Short tasks normally stay with the main AI. For helpers left on Auto, Nexus picks a small, standard or top model to match how hard the main AI says the part is. For hard work, choose the model and effort yourself.
+Independent parts can run side by side: the main AI keeps working while a helper writes code or looks something up, and helpers can change different files at the same time. A broad search handed to a helper keeps those files out of the main AI’s conversation. Splitting small tasks costs more, because every helper reads files for itself, so the main AI is told to do those itself. Short tasks normally stay with the main AI. For a role left on **Auto**, the main AI picks the service, the size of the model and the effort for each part. A review on **Auto** goes to an AI that didn’t write those files. Whatever you choose yourself stays as you set it.
 
 While the app is being built, send **“Add a Today button.”** Codex and Claude Code can take it in during the turn. Press **Enter** for a follow-up. **Stop** ends the task and keeps your files. You can send another message in the same chat, and the AI still knows what it was doing.
 

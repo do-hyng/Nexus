@@ -12,7 +12,7 @@ from nexus_desktop.engine import preferences
 from nexus_desktop.organize import DeleteDialog
 from nexus_desktop.permission_ui import ToolPrompt
 from nexus_desktop.settings import AGENTS, Settings
-from nexus_terminal import config, lead, leftovers, planner, team
+from nexus_terminal import config, lead, leftovers, planner, providers, team
 from nexus_terminal.config import ConfigStore
 from nexus_terminal.sessions import Journal
 from nexus_terminal.transport import Interrupted
@@ -36,8 +36,8 @@ class Choices(DesktopFixture):
         enabled = list(config.PROVIDERS)
         self.assertEqual(team.main_provider(cfg, enabled), "codex")
         self.assertEqual(team.available(cfg, enabled, "codex"),
-                         {"code": ("claude", "auto"), "docs": ("agy", "auto"),
-                          "research": ("agy", "auto"), "review": ("claude", "auto")})
+                         {"code": (("claude",), "auto"), "docs": (("agy",), "auto"),
+                          "research": (("agy",), "auto"), "review": (("claude", "agy", "codex"), "auto")})
         self.assertEqual(team.rules(cfg, enabled, "codex"), "")
         self.assertEqual(team.tools(cfg, enabled, "agy"), ())
 
@@ -64,12 +64,59 @@ class Choices(DesktopFixture):
 
     def test_malformed_calls_are_refused(self):
         for bad in (None, {}, {"role": "admin", "task": "x"}, {"role": "code", "task": " "},
-                    {**CODE, "files": "a.py"}, {**CODE, "level": "max"}, {**CODE, "background": "yes"},
+                    {**CODE, "files": "a.py"}, {**CODE, "level": "max"}, {**CODE, "model": "gpt-top"}, {**CODE, "effort": "max"},
+                    {**CODE, "service": "gemini"}, {**CODE, "background": "yes"},
                     {"parts": []}, {"parts": CODE}, {"parts": [CODE, None]}, {"parts": [CODE] * 5}):
             with self.assertRaises(planner.PlanError):
                 team.arguments(bad)
-        self.assertEqual(team.arguments({"parts": [CODE, CODE], "background": True}), ([CODE, CODE], True))
-        self.assertEqual(team.arguments(CODE), ([CODE], False))  # a conversation from before "parts"
+        read = {k: CODE[k] for k in ("role", "task", "files")} | {"model": "standard"}
+        self.assertEqual(team.arguments({"parts": [CODE, CODE], "background": True}), ([read, read], True))
+        self.assertEqual(team.arguments(CODE), ([read], False))  # a conversation from before "parts"
+
+    def stage(self, cfg, role, *, main="codex", authors=None, **call):
+        catalogs = {"claude": providers.claude_aliases(), "codex": [], "agy": [
+            providers.Model(f"gemini-9-{size}-{e}", efforts=(e,), family=f"gemini-9-{size}")
+            for size in ("pro", "flash") for e in ("low", "medium", "high")]}
+        stage = team.helper_stage(cfg, {"role": role, **call}, list(config.PROVIDERS), catalogs.get, main=main, write=True,
+                                  authors=authors)
+        return stage
+
+    def test_the_main_agent_picks_what_is_on_automatic(self):
+        cfg = self.configured()
+        for role in ("research", "code"):
+            team.set_helper(cfg, role, provider=None)
+        tool = team.tools(cfg, list(config.PROVIDERS), "codex")[0]
+        fields = tool["inputSchema"]["properties"]["parts"]["items"]["properties"]
+        self.assertEqual(fields["service"]["enum"], ["codex", "claude", "agy"])
+        self.assertEqual((fields["model"]["enum"], "level" in fields), (["small", "standard", "top"], False))
+        self.assertIn("agy (Antigravity)", tool["description"])
+        self.assertEqual(self.stage(cfg, "research").provider, "agy")
+        picked = self.stage(cfg, "research", service="claude", model="top", effort="low")
+        self.assertEqual((picked.provider, picked.model, picked.effort), ("claude", "opus", "low"))
+        self.assertEqual(self.stage(cfg, "research", service="agy", model="small", effort="high").model, "gemini-9-flash-high")
+        self.assertEqual(self.stage(cfg, "code", service="codex").provider, "claude")  # never the main agent's own service
+
+    def test_a_saved_choice_wins_over_the_main_agent(self):
+        cfg = self.configured()
+        team.set_helper(cfg, "code", provider="claude", model="sonnet", effort="high")
+        stage = self.stage(cfg, "code", service="agy", model="top", effort="low")
+        self.assertEqual((stage.provider, stage.model, stage.effort), ("claude", "sonnet", "high"))
+        for role in team.HELPERS:
+            team.set_helper(cfg, role, provider="claude", model="sonnet", effort="high")
+        fields = team.tools(cfg, list(config.PROVIDERS), "codex")[0]["inputSchema"]["properties"]["parts"]["items"]["properties"]
+        self.assertEqual(set(fields), {"role", "task", "files"})  # nothing left to decide costs nothing
+        self.assertEqual(self.stage(cfg, "review", authors={"claude": 2}).provider, "claude")
+
+    def test_an_automatic_review_goes_to_someone_who_did_not_write(self):
+        cfg = self.configured()
+        for authors, wanted, expected in ((None, None, "claude"), (None, "codex", "claude"), ({"claude": 1}, None, "agy"),
+                                          ({"claude": 1}, "claude", "agy"), ({"claude": 1}, "codex", "codex"),
+                                          ({"claude": 1, "agy": 1}, None, "codex"), ({"codex": 3}, "agy", "agy")):
+            with self.subTest(authors=authors, wanted=wanted):
+                stage = self.stage(cfg, "review", authors=authors, **({"service": wanted} if wanted else {}))
+                self.assertEqual((stage.provider, stage.role, stage.write), (expected, "검토", False))
+        everyone = self.stage(cfg, "review", authors={"claude": 5, "agy": 1, "codex": 1}, service="claude")
+        self.assertEqual((everyone.provider, everyone.role), ("agy", team.OWN_WORK))
 
 
 class MainAgent(DesktopFixture):

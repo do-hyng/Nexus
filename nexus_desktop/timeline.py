@@ -504,9 +504,13 @@ class Notes(QFrame):
 class HelperWork(Work):
     """A helper beside the main agent: one line that follows it, and its own steps inside."""
 
-    def __init__(self, provider, role):
+    def __init__(self, provider, role, using=""):
         super().__init__(provider, folded=True)
         self.inner.setContentsMargins(21, 0, 0, 0)  # inside its line, like the steps of a group
+        if using:  # the main AI may have picked it, so say what works here
+            self.using = label(using, "small", True)
+            self.using.setContentsMargins(6, 2, 6, 4)
+            self.inner.addWidget(self.using)
         self.since = self.waiting = self.outcome = None
         self.ring = ActivityRing()
         self.ring.set_service(provider)
@@ -515,7 +519,7 @@ class HelperWork(Work):
         line.insertWidget(0, self.ring, 0, Qt.AlignmentFlag.AlignVCenter)
         line.insertWidget(2, self.who, 0, Qt.AlignmentFlag.AlignVCenter)
         self.head.symbol.hide()
-        self.head.can_open = lambda: bool(self.steps)
+        self.head.can_open = lambda: bool(self.steps or using)
         self.show_state("queued")
 
     def show_state(self, state):

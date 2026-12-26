@@ -10,7 +10,7 @@ from PySide6.QtWidgets import (QApplication, QFrame, QGraphicsDropShadowEffect, 
                                QSizePolicy, QTextBrowser, QMessageBox, QProgressBar)
 from nexus_desktop.locales.interface import bind, joined, ui
 from nexus_terminal import providers
-from .engine import effort_label, effort_routes, main_choice, model_options, model_title, strings
+from .engine import effort_label, effort_routes, main_choice, model_options, model_title, model_used, strings
 from . import modes
 from .commands import CommandMenu, permission_description
 from .details import Details
@@ -825,7 +825,7 @@ class Activity(QFrame):
         self.open[key] = state
         r.addWidget(state)
         self.steps.insertLayout(self.steps.count()-1, r)
-        self.logs.appendPlainText(f"• {title}")
+        self.logs.appendPlainText(" · ".join(filter(None, (f"• {title}", model_used(stage.model, stage.effort)))))
 
     def finish_step(self, text, style="ok", key="main"):
         state = self.open.pop(key, None)

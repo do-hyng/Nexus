@@ -155,6 +155,7 @@ class Interface(td.DesktopFixture):
         for text in ("메인 AI", "Claude", "코드 작성", "Codex", "항상 맡기기", "문서 작성", "Antigravity", "필요할 때만",
                      "메인 AI가 직접 처리", "동시에 작업 · 켜짐"):
             self.assertIn(text, shown)
+        self.assertEqual(shown.count("자동 · 메인 AI가 선택"), 1)  # the review, which was never set
         w.composer.provider.populate(w.cfg, w.catalogs, ("agy", "gemini-9-pro"))
         w.duties.prepare()
         self.assertIn("Antigravity가 메인 AI일 때는 혼자 처리합니다.", texts())

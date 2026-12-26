@@ -17,7 +17,11 @@ FIRST = {"code": "claude", "docs": "agy", "research": "agy", "review": None}
 # Tried in this order when a role has no service of its own. Only enabled ones count.
 PREFERENCE = {"code": ("claude", "codex", "agy"), "docs": ("agy", "claude", "codex"),
               "research": ("agy", "codex", "claude"), "review": ("codex", "claude", "agy")}
-LEVELS = {"light": ("economy", "low"), "normal": ("balanced", "medium"), "strong": ("quality", "high")}
+# The main agent names a size, not a model: names change, and a list of them would travel with every step.
+SIZES = {"small": ("economy", "low"), "standard": ("balanced", "medium"), "top": ("quality", "high")}
+EFFORTS = ("low", "medium", "high", "xhigh")
+LEVELS = {"light": "small", "normal": "standard", "strong": "top"}  # Codex conversations from before 0.2.2 send these
+OWN_WORK = "검토 · 작성에도 참여"
 TOOL, COLLECT = TOOLS = ("delegate", "collect")
 REPORT_LIMIT = 8_000
 MAX_PARTS = 4
@@ -120,41 +124,67 @@ def make_plan(request, cfg, enabled, catalogs, *, access="auto", provider=None, 
     return Plan(request, "question", "normal", "auto", [stage])
 
 
-def helper_stage(cfg, role, level, enabled, catalogs, *, main, write) -> Stage:
+def candidates(cfg, role, enabled, main) -> tuple:
+    """Who may take a role, the default first. A review may also go to the main agent's service, in a new conversation."""
+    chosen = helper_choice(cfg, role)["provider"]
+    if chosen:
+        return (chosen,) if chosen in enabled else ()
+    others = tuple(p for p in PREFERENCE[role] if p in enabled and p != main)
+    return (*others, main) if others and role == "review" and main in enabled else others
+
+
+def _assign(role, order, main, wanted, authors):
+    """The service for an automatic role, and whether it reviews work of its own."""
+    own = False
+    if role == "review":
+        # Without a record of who wrote the files, it was most likely the main agent.
+        free = [p for p in order if p not in (authors or (main,))]
+        own = not free
+        # Everyone took part: the one that wrote the least, in a new conversation.
+        order = free or sorted((p for p in order if p != main), key=lambda p: authors[p])[:1]
+    return (wanted if wanted in order else order[0]), own
+
+
+def helper_stage(cfg, call, enabled, catalogs, *, main, write, authors=None) -> Stage:
+    """A saved choice always wins. What is on automatic follows the main agent's call.
+
+    ``authors`` counts the files each service changed among those to review.
+    """
+    role = call["role"]
     choice = helper_choice(cfg, role)
     if role not in HELPERS or choice["policy"] == "off":
         raise PlanError("이 역할은 메인 AI가 직접 하도록 설정되어 있습니다.")
     who = choice["provider"]
     if who and who not in enabled:
         raise PlanError(f"이 역할을 맡은 {LABELS[who]}이(가) 꺼져 있습니다.")
+    own = False
     if not who:
-        order = [p for p in PREFERENCE[role] if p in enabled]
-        who = next((p for p in order if p != main), None)
-        if not who:
+        order = candidates(cfg, role, enabled, main)
+        if not order:
             raise PlanError("이 역할을 맡을 다른 서비스가 없습니다.")
-    tier, effort = LEVELS.get(level, LEVELS["normal"])
-    name, strength = _resolve(cfg, who, catalogs, tier, effort, choice["model"], choice["effort"])
-    return Stage(HELPERS[role], role, who, name, strength, write=write and role not in READ_ONLY,
+        who, own = _assign(role, order, main, call.get("service"), authors or {})
+    tier, effort = SIZES[call.get("model") or "standard"]
+    name, strength = _resolve(cfg, who, catalogs, tier, call.get("effort") or effort, choice["model"], choice["effort"])
+    return Stage(OWN_WORK if own else HELPERS[role], role, who, name, strength, write=write and role not in READ_ONLY,
                  web=role == "research", assigned=bool(choice["provider"]))
 
 
 def available(cfg, enabled, main) -> dict:
-    """Roles that can run right now, with the client that would take each one."""
+    """Roles that can run right now, with the clients that may take each one."""
     out = {}
     for role in HELPERS:
-        choice = helper_choice(cfg, role)
-        who = choice["provider"]
-        if choice["policy"] == "off" or who and who not in enabled:
-            continue
-        who = who or next((p for p in PREFERENCE[role] if p in enabled and p != main), None)
-        if who:
-            out[role] = who, choice["policy"]
+        policy = helper_choice(cfg, role)["policy"]
+        order = candidates(cfg, role, enabled, main)
+        if policy != "off" and order:
+            out[role] = order, policy
     return out
 
 
 _USE = {"code": "a separable piece of implementation", "docs": "sizeable documents and other prose",
         "research": "a read-only lookup across many files or web sources, returned as a short brief",
-        "review": "one read-only check of a large or risky change, or when the user asks for it"}
+        "review": "one read-only check of a large or risky change, or when the user asks for it. Name the files to check"}
+_GOOD_AT = {"codex": "tracing, running and checking code", "claude": "intricate code, careful reasoning and polished text",
+            "agy": "web lookups, broad reading and documents. It reads files but cannot search the folder, so name the likely ones"}
 
 
 def tools(cfg, enabled, main) -> tuple:
@@ -163,9 +193,26 @@ def tools(cfg, enabled, main) -> tuple:
     if not roles:
         return ()
     side = parallel(cfg)
-    lines = [f"- {role}: {_USE[role]} ({LABELS[who]})"
-             + (". It reads files but cannot search them: name the likely ones" if (role, who) == ("research", "agy") else "")
+    lines = [f"- {role}: {_USE[role]} ({' or '.join(who) if len(who) > 1 else LABELS[who[0]]})"
+             + (". It reads files but cannot search them: name the likely ones" if (role, who) == ("research", ("agy",)) else "")
              for role, (who, _) in roles.items()]
+    choices = [helper_choice(cfg, role) for role in roles]
+    several = [p for p in PROVIDERS if any(len(who) > 1 and p in who for who, _ in roles.values())]
+    if several:
+        lines.append("Where a role lists several services, set `service` to the one that suits the part, or leave it out for the "
+                     "first. " + "; ".join(f"{p} ({LABELS[p]}): {_GOOD_AT[p]}" for p in several) + "."
+                     + (" A review goes to a service that did not write those files."
+                        if len(roles.get("review", ((), ""))[0]) > 1 else ""))
+    pick = {}
+    if several:
+        pick["service"] = {"type": "string", "enum": several}
+    if any(not c["model"] for c in choices):
+        pick["model"] = {"type": "string", "enum": list(SIZES),
+                         "description": "The smallest that does this part well: small for routine work, standard by default, "
+                                        "top only for hard problems."}
+    if any(not c["effort"] for c in choices):
+        pick["effort"] = {"type": "string", "enum": list(EFFORTS),
+                          "description": "How much thinking it needs. Default: low, medium or high with the model."}
     hand_off = {
         "name": TOOL,
         "description": (
@@ -188,9 +235,8 @@ def tools(cfg, enabled, main) -> tuple:
                     "task": {"type": "string",
                              "description": "Goal, constraints, known facts and paths, and what done means."},
                     "files": {"type": "array", "items": {"type": "string"},
-                              "description": "Paths to start from, or the ones to change."},
-                    "level": {"type": "string", "enum": list(LEVELS),
-                              "description": "light for routine work, normal by default, strong only for hard problems."},
+                              "description": "Paths to change, to build on or to start from."},
+                    **pick,
                 }}}}}}
     if not side:
         return (hand_off,)
@@ -205,7 +251,8 @@ def tools(cfg, enabled, main) -> tuple:
 
 
 _SIDE = (f" Use background only if you have other work meanwhile, then call {COLLECT}. A background part that changes files "
-         "needs `files`; leave those alone until its report. One part changes files at a time.")
+         "needs `files`; leave those alone until its report. Parts that change files run together only if their `files` don't "
+         "overlap. Name what a part changes and what it builds on, and it waits for the earlier part.")
 
 
 def offered(tools) -> list:
@@ -249,10 +296,17 @@ def _part(raw) -> dict:
     files = raw.get("files") or []
     if not isinstance(files, list) or len(files) > 200 or not all(isinstance(f, str) and len(f) < 1000 for f in files):
         raise PlanError("files must be a list of paths.")
-    level = raw.get("level") or "normal"
-    if not isinstance(level, str) or level not in LEVELS:
-        raise PlanError("level must be one of: " + ", ".join(LEVELS))
-    return {"role": raw["role"], "task": task.strip(), "files": files, "level": level}
+    out = {"role": raw["role"], "task": task.strip(), "files": files}
+    for key, known in (("service", PROVIDERS), ("model", SIZES), ("effort", EFFORTS), ("level", LEVELS)):
+        value = raw.get(key)
+        if value and (not isinstance(value, str) or value not in known):
+            raise PlanError(f"{key} must be one of: " + ", ".join(known))
+        if value:
+            out[key] = value
+    level = out.pop("level", None)
+    if level:
+        out.setdefault("model", LEVELS[level])
+    return out
 
 
 _DUTY = {"code": "맡은 부분을 실제로 동작하게 구현하고 관련 테스트로 확인한다.",
@@ -279,10 +333,11 @@ def _listing(folder) -> str:
 
 
 def helper_prompt(stage, call, folder) -> str:
-    bound = "작업 폴더 안에서 맡은 일과 관련된 파일만 바꾼다." if stage.write else "읽기 전용이다. 파일을 바꾸지 않는다."
+    bound = ("작업 폴더 안에서 맡은 일과 관련된 파일만 바꾼다. 관련 파일이 정해져 있으면 그 밖의 파일은 다른 도우미가 바꾸는 중일 수 있으니 "
+             "꼭 필요할 때만 바꾸고 보고에 적는다.") if stage.write else "읽기 전용이다. 파일을 바꾸지 않는다."
     files = "\n\n[관련 파일]\n" + "\n".join(call["files"]) if call["files"] else ""
-    lookup = stage.kind == "research" and stage.provider == "agy"
-    wide, listing = (_WIDE, _listing(folder)) if lookup else ("", "")
+    blind = stage.provider == "agy" and not stage.write
+    wide, listing = _WIDE if blind and stage.kind == "research" else "", _listing(folder) if blind else ""
     return (f"다른 AI가 진행 중인 작업에서 한 부분을 맡았다. {_DUTY[stage.kind]} {bound} {wide}"
             "같은 폴더에서 다른 작업이 함께 진행될 수 있으니 맡지 않은 변경은 되돌리거나 고치지 않는다. "
             "다른 AI 서비스를 부르거나 커밋·푸시·배포를 하지 않는다. 권한이 막히면 우회하지 않는다. "
@@ -297,6 +352,8 @@ def report(stage, result, elapsed) -> str:
     lines = [f"[{head}]"]
     if result.files:
         lines.append("Changed files: " + ", ".join(result.files[:50]))
+    if stage.role == OWN_WORK:
+        lines.append("Every other service was unavailable or took part as well, so this reviewer had also changed some of these files.")
     if result.denials:
         lines.append("Blocked by permissions: " + ", ".join(result.denials[:10]))
     return "\n".join(lines) + "\n\n" + clip_middle(result.text, REPORT_LIMIT)

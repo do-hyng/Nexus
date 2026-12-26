@@ -51,13 +51,23 @@ class RolePanel(HoverPanel):
             return
         helpers, policies = team.available(cfg, enabled, who), dict(POLICIES)
         for at, (role, title) in enumerate(team.HELPERS.items(), 3):
-            helper, policy = helpers.get(role, (None, None))
+            services, policy = helpers.get(role, ((), None))
             choice = team.helper_choice(cfg, role)
-            self.fill(at, ui(title), helper, choice["model"], choice["effort"], policy and ui(policies[policy]))
+            tag = policy and ui(policies[policy])
+            if len(services) > 1:
+                self.open_role(at, ui(title), tag)
+            else:
+                self.fill(at, ui(title), services[0] if services else None, choice["model"], choice["effort"], tag)
         if helpers:
             side = label(ui("동시에 작업 · 켜짐") if team.parallel(cfg) else ui("동시에 작업 · 꺼짐"), "small")
             side.setContentsMargins(4, 0, 4, 0)
             self.body.addWidget(side)
+
+    def open_role(self, at, title, policy):
+        """Nobody holds this role yet. The main AI decides for each part."""
+        self.grid.addWidget(label(title, "medium"), at, 0, MIDDLE)
+        self.grid.addWidget(label(ui("자동 · 메인 AI가 선택"), "normal"), at, 1, 1, 3, MIDDLE)
+        self.grid.addWidget(label(policy, "tag"), at, 4, Qt.AlignmentFlag.AlignRight | MIDDLE)
 
     def fill(self, at, title, provider, model, effort, policy=None):
         """One role per line. Without a helper the main AI keeps the work."""

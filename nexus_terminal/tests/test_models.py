@@ -75,8 +75,8 @@ class ModelPolicy(Base):
             stages = [team.make_plan("질문", cfg, list(allowed), catalogs.__getitem__, provider=p).stages[0]]
             for role in team.HELPERS:
                 team.set_helper(cfg, role, provider=p)
-                stages += [team.helper_stage(cfg, role, level, list(allowed), catalogs.__getitem__, main="codex", write=True)
-                           for level in team.LEVELS]
+                stages += [team.helper_stage(cfg, {"role": role, "model": size}, list(allowed), catalogs.__getitem__, main="codex", write=True)
+                           for size in team.SIZES]
             for stage in stages:
                 self.assertEqual(stage.provider, p)
                 self.assertTrue(providers.model_allowed(p, stage.model, [allowed[p]]))

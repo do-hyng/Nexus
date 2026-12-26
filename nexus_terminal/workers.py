@@ -439,7 +439,7 @@ class Pool:
                          or isinstance(worker.rpc, agy_acp.Antigravity))
                 result = providers.assessed(col, out, stage.write and not lead and not asked)
                 named()  # without an earlier message, the answer itself carried the title
-                if lead and col.success and result.kind == "unfinished" and not col.fatal:
+                if (lead or stage.kind == "chat") and col.success and result.kind == "unfinished" and not col.fatal:
                     # The client may finish its work without a closing remark.
                     result.ok, result.kind, result.detail = True, "ok", ""
                 limits.update(result.limits)

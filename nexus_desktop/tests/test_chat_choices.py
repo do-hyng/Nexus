@@ -284,6 +284,62 @@ class ChatChoices(ChoiceFixture):
             self.idle()
         self.assertEqual(self.stored(sid)["access"], "read")
 
+    def test_the_last_pick_is_stored_whatever_fails(self):
+        for fails in (1, 2):
+            for then in ("stay", "leave", "reopen", "reopen and pick a model", "restart", "other window"):
+                with self.subTest(fails=fails, then=then), patch("nexus_desktop.workspace.SAVE_AGAIN", 700):
+                    w = self.launch("codex")
+                    sid = self.chat("하나")
+                    self.access("manual")
+                    self.idle()
+                    with self.failing():
+                        for mode in ("auto", "read")[-fails:]:
+                            self.access(mode)
+                            self.wait(lambda: not w.bus.callbacks)
+                    self.assertEqual(self.stored(sid)["access"], "manual")
+                    last = "read"
+                    if then in ("leave", "reopen", "reopen and pick a model"):
+                        w.new()
+                        self.idle()
+                    if then.startswith("reopen"):
+                        w.restore(sid)
+                        self.idle()
+                        self.assertEqual(modes.mode_for(w), "read")
+                    if then.endswith("model"):
+                        w.composer.provider.select_choice(("codex", "gpt-top"))
+                    if then == "other window":
+                        self.other_window(sid, access="auto")
+                        last = "auto"
+                    if then == "restart":
+                        w = self.restart()
+                    else:
+                        self.wait(lambda: not w.choice_writer.wanted)
+                    self.wait(lambda: self.stored(sid)["access"] == last)
+                    if then.endswith("model"):
+                        self.assertEqual(self.stored(sid)["model"], ["codex", "gpt-top"])
+                    if then in ("leave", "restart"):
+                        w.restore(sid)
+                        self.idle()
+                    if then != "other window":
+                        self.assertEqual(modes.mode_for(w), last)
+                    self.assertFalse(w.choice_writer.failed)
+                    w.close()
+
+    def test_a_pick_replaces_a_permission_that_cannot_be_used(self):
+        w = self.launch("codex")
+        sid = self.chat("하나")
+        w.new()
+        self.idle()
+        self.other_window(sid, access="full.gone")
+        w.restore(sid)
+        self.idle()
+        self.assertEqual(modes.mode_for(w), "read")
+        with patch("nexus_desktop.workspace.SAVE_AGAIN", 50):
+            with self.failing():
+                self.access("manual")
+                self.wait(lambda: w.choice_writer.failed)
+            self.wait(lambda: self.stored(sid)["access"] == "manual")
+
     def test_closing_while_a_long_chat_opens(self):
         self.launch("codex")
         sid = self.chat("하나")
@@ -294,7 +350,8 @@ class ChatChoices(ChoiceFixture):
             self.wait(lambda: w.thread_area.isVisible())
             self.assertEqual(w.state, "loading")
             w.close()
-            self.wait(lambda: w.bus.closed, 5)
+            with patch.object(w.chat, "append_message", side_effect=AssertionError("still drawing")):
+                self.wait(lambda: w.bus.closed, 5)
 
     def test_a_damaged_record_opens_as_read_only(self):
         self.launch("codex")

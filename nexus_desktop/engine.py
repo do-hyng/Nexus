@@ -129,9 +129,9 @@ def turn_record(stage, result, elapsed):
 UNRECORDED = "전체 기록을 저장하지 못했습니다. 복구용 세션은 저장됐습니다."
 
 
-def plain_choice(name, value):
-    """A stored choice the way the window holds it. Full access is stored together with its folder."""
-    return "full" if name == "access" and str(value).startswith("full.") else value
+def same_choice(name, one, other):
+    """Compare two stored choices. A missing one is the default."""
+    return (one or None) == (other or None) or name == "model" and list(one or (None, None)) == list(other or (None, None))
 
 
 class Archive:
@@ -169,8 +169,8 @@ class Archive:
         """The model, effort and permission picked for a chat.
 
         With ``changed`` only those replace what is stored: another window may have set the rest.
-        ``seen`` holds what was stored before a write that failed. When it is done again, a value
-        that another window has stored meanwhile stays. Both happen in one transaction.
+        ``seen`` holds what this window last saw stored, for choices whose write failed. A value that
+        another window has stored meanwhile stays. Both happen in one transaction. Returns what is stored now.
         """
         with self.journal.connect(True) as db:
             db.execute("CREATE TABLE IF NOT EXISTS desktop_choices (sid TEXT PRIMARY KEY, body BLOB NOT NULL)")
@@ -181,9 +181,10 @@ class Archive:
                 except ConfigError:
                     stored = None
                 if isinstance(stored, dict):
-                    ours = [n for n in changed if n not in (seen or {}) or plain_choice(n, stored.get(n)) == seen[n]]
+                    ours = [n for n in changed if n not in (seen or {}) or same_choice(n, stored.get(n), seen[n])]
                     choices = {**choices, **stored, **{name: choices[name] for name in ours}}
             db.execute("INSERT OR REPLACE INTO desktop_choices SELECT id, ? FROM sessions WHERE id=?", (seal(choices), sid))
+        return choices
 
     @staticmethod
     def choices(session):
@@ -249,7 +250,7 @@ class Archive:
                     for row in db.execute("""SELECT round,body FROM desktop_turns WHERE sid=? AND round<=? AND round>?
                                           ORDER BY round DESC LIMIT ?""", (journal.sid, journal.rounds, since, limit)):
                         body = unseal(row[1])
-                        if isinstance(body, dict) and isinstance(body.get("answers"), list):
+                        if isinstance(body, dict) and isinstance(body.get("answers"), list) and not body.get("open"):
                             turns[row[0]] = body
         except ConfigError:
             missing = True
@@ -263,6 +264,17 @@ class Archive:
         return turns, missing
 
     @staticmethod
+    def attempt(session):
+        """What a failed attempt at the open turn left on screen. The job itself only keeps a summary for the next AI."""
+        with contextlib.suppress(ConfigError), session.journal.connect() as db:
+            row = (db.execute("SELECT body FROM desktop_turns WHERE sid=? AND round=?",
+                              (session.journal.sid, session.journal.rounds + 1)).fetchone() if Archive.exists(db) else None)
+            body = unseal(row[0]) if row else None
+            if isinstance(body, dict) and body.get("open") and isinstance(body.get("events"), list):
+                return body["events"]
+        return []
+
+    @staticmethod
     def read(session):
         journal = session.journal
         turns, missing = Archive.turns(session)
@@ -270,6 +282,7 @@ class Archive:
         if session.pending:
             plan, _, results = session.pending
             answers, events = questions.transcript(plan, results)
+            events = Archive.attempt(session) or events
             turns[journal.rounds + 1] = {"request": questions.original_request(plan), "events": events, "helpers": plan.spent,
                                          "answers": [display_answer(r) for r in answers]}
         return [turns[n] for n in sorted(turns)], missing
@@ -315,6 +328,8 @@ class DesktopSession(app.Session):
     def __init__(self, store, folder, emit):
         self.crew, self.written, self.has_title = None, {}, False
         self.unrecorded = []  # full records whose write failed
+        self.unsaved = None  # how the last turn ended, if that could not be saved
+        self.read_choices = Archive.choices
         self._asking = threading.Lock()
         super().__init__(store, folder)
         self.send_event = emit
@@ -345,6 +360,11 @@ class DesktopSession(app.Session):
             self.access, self.next_access = picked
 
     def close(self):
+        if self.unsaved:
+            # The work is done. Without this the chat would open as interrupted, and without its answer.
+            with contextlib.suppress(ConfigError), self.journal.own():
+                self.journal.save(self.unsaved, self.history, None, {})
+            self.unsaved = None
         super().close()
         self.stop_helpers()
         self.record_turns()
@@ -360,6 +380,47 @@ class DesktopSession(app.Session):
             except ConfigError:
                 self.unrecorded.append(entry)
         return not self.unrecorded
+
+    def _save_job(self, state, *, route=None, consume=0):
+        ended = self.pending is None and state in ("done", "paused")
+        try:
+            super()._save_job(state, route=route, consume=consume)
+        except ConfigError:
+            if ended:
+                self.unsaved = state
+                if self.preserve:
+                    self.unrecorded.append((self.journal, self.journal.sid, self.journal.rounds, self.turn_body(state == "paused")))
+            raise
+        self.unsaved = None
+
+    def turn_body(self, ended):
+        """The full record of a turn. ``ended``: it was cut off."""
+        return {"request": self.original_request, "answers": self.capture,
+                "events": self.chat_events, "attempt": self.attempt, "stopped": ended,
+                "picked": self.turn_picks,
+                "helpers": self.helper_usage,
+                "stop_reason": self.stopped_reason if ended else "",
+                "by_user": ended and self.by_user,
+                **({"provider": self.worked, "progress": self.progress_note} if ended else {}),
+                "chat_model": self.chat_model,
+                "chat_effort": self.chat_effort,
+                "output_root": Path(self.workdir).relative_to(self.cwd).as_posix(),
+                "outputs_version": 1}
+
+    def keep_attempt(self):
+        """A failed attempt stays visible after a restart. The finished turn replaces this record."""
+        if self.unfinished and self.pending and self.preserve:
+            with contextlib.suppress(ConfigError):
+                Archive.record(self.journal, {"open": True, "answers": [], "events": self.lasting_events(), "outputs_version": 1},
+                               number=self.journal.rounds + 1)
+
+    def lasting_events(self):
+        """Messages sent during a failed attempt are part of the request by now."""
+        return [e for e in self.chat_events if not any(e is j for j in self.joined)]
+
+    def last_words(self):
+        """Some turns end with a progress update instead of an answer."""
+        return "\n".join([e[2] for e in self.chat_events[self.attempt:] if e[1] in PROVIDERS][-3:])
 
     def stop_helpers(self):
         if self.crew:
@@ -380,6 +441,7 @@ class DesktopSession(app.Session):
         self.turn_files, self.unstarted = [], []
         self.chat_events = []
         self.unfinished, self.attempt = False, 0  # a failed attempt whose events are still here, and where the current one began
+        self.joined = []  # follow-ups that the open request already holds
         self._earlier_turn = None
         self.helper_files, self.unsure_files, self.helper_usage = [], [], []
         self.step_log = {}
@@ -694,8 +756,8 @@ class DesktopSession(app.Session):
 
     def _restore_transcript(self, plan, results):
         answers, events = questions.transcript(plan, results)
-        if not self.unfinished:
-            self.chat_events = events
+        self.chat_events = self.lasting_events() if self.unfinished else events
+        self.joined = []
         self.unfinished, self.attempt = False, len(self.chat_events)
         self.capture = [display_answer(r) for r in answers]
         self.helper_usage = list(plan.spent)
@@ -748,7 +810,8 @@ class DesktopSession(app.Session):
         elif event == "checkpoint" and data["state"] == "ready" and self.unrecorded:
             self.record_turns()  # before the next AI reads what happened
         if event == "accepted":
-            self.chat_events.extend((len(self.capture), "", text) for text in data["messages"])
+            self.joined.extend((len(self.capture), "", text) for text in data["messages"])
+            self.chat_events.extend(self.joined[-len(data["messages"]):])
         if event == "stage":
             self.updates = []
             self.step_log = {}
@@ -785,17 +848,7 @@ class DesktopSession(app.Session):
                 self.pending[0].spent = list(self.helper_usage)
         ended = event == "checkpoint" and data["state"] == "paused" and self.pending is None
         if event == "checkpoint" and (data["state"] == "done" or ended) and self.preserve:
-            if not self.record_turns({"request": self.original_request, "answers": self.capture,
-                                      "events": self.chat_events, "stopped": ended,
-                                      "picked": self.turn_picks,
-                                      "helpers": self.helper_usage,
-                                      "stop_reason": self.stopped_reason if ended else "",
-                                      "by_user": ended and self.by_user,
-                                      **({"provider": self.worked, "progress": self.progress_note} if ended else {}),
-                                      "chat_model": self.chat_model,
-                                      "chat_effort": self.chat_effort,
-                                      "output_root": Path(self.workdir).relative_to(self.cwd).as_posix(),
-                                      "outputs_version": 1}):
+            if not self.record_turns(self.turn_body(ended)):
                 self.send_event("warning", {"text": UNRECORDED})
         self.send_event(event, data)
 
@@ -856,16 +909,19 @@ class DesktopSession(app.Session):
             return self.execute(plan, index, results, confirm_unknown=confirmed)
         finally:
             self.stop_helpers()
+            self.keep_attempt()
 
     def open_saved(self, sid):
         self.restore(sid)
-        self.choices = Archive.choices(self)
+        self.choices = self.read_choices(self)
         self.access.recall(self.choices.get("access"), self.cwd)
         # A permission was picked, but it can't be read or no longer fits. It may have been a strict one.
         lost = "model" not in self.choices or self.choices.get("access", self) is not None and self.access.override is None
         self.access_lost = bool(self.choices) and lost
         if self.access_lost:
             self.access.select("read", self.cwd)
+        if self.pending and (events := Archive.attempt(self)):
+            self.chat_events, self.unfinished = events, True
         turns, missing = Archive.read(self)
         for turn in turns:
             made = [a for a in turn["answers"] if isinstance(a, dict)]

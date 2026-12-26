@@ -35,6 +35,8 @@ _FORMATS = (
     (r"세션 저장소 오류\((\w+)\)\. 작업을 다시 보내지 않았습니다\.", "Session storage error ({0}). Nexus didn’t resend your request."),
     (r"요청이 너무 깁니다 \((\d+)자, 최대 (\d+)자\)\. 파일로 저장한 뒤 경로를 알려 주세요\.",
      "Your request is too long ({0} characters, at most {1}). Save it as a file and send its path."),
+    (r"(.+) 기본 모델에서 지정한 강도 (\S+) 지원을 확인할 수 없습니다\. 모델 목록에서 지원 강도를 확인하세요\.",
+     "Couldn’t verify that the default {0} model supports {1} reasoning effort. Check the model list."),
     (r"(.+) (\S+)에서 지정한 강도 (\S+) 지원을 확인할 수 없습니다\. 모델 목록에서 지원 강도를 확인하세요\.",
      "Couldn’t verify that {0} {1} supports {2} reasoning effort. Check the model list."),
     (r"Antigravity ACP (.+) 요청에 실패했습니다\. \((.+)\)", "The Antigravity ACP request {0} failed. ({1})"),

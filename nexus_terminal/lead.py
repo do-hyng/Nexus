@@ -134,8 +134,10 @@ class NativeCodex(codex_rpc.Codex):
         w.reviewed = reviewed
         if w.remote != previous:
             w.has_tools = team.offered(lead.tools)
-        elif lead.rules != (w.told_rules or ""):
+            w.untitled = True
+        elif lead.rules != w.told_rules:
             # Codex reads developerInstructions when a conversation starts and ignores new ones when it continues.
+            # What a conversation from before 0.2.3 was told is unknown, so it hears the current rules once.
             self.call(clock, "thread/inject_items", {"threadId": w.remote, "items": [{"type": "message", "role": "developer",
                       "content": [{"type": "input_text", "text": team.changed_rules(lead.rules)}]}]})
         w.told_rules = lead.rules

@@ -71,10 +71,14 @@ class Plan:
         return data
 
 
+# Marks inside a saved request or summary. The window shows them in the user's language.
+ADDED, REPLIED, RESULT = "[Added during the task]", "[The user's answers]", "[Result]"
+
+
 def add_requests(plan: Plan, index: int, messages: list[str], *, unsent=False) -> None:
     """Extend the request. ``unsent`` text also goes out first when the client continues the turn."""
     addition = "\n\n".join(messages)
-    plan.request += "\n\n[작업 중 추가 요청]\n" + addition
+    plan.request += f"\n\n{ADDED}\n{addition}"
     if unsent:
         stage = plan.stages[index]
         stage.addition = "\n\n".join(filter(None, (stage.addition, addition)))
@@ -96,5 +100,5 @@ def remember_turn(history, plan, answer):
     # Keep the user's original request separate from model-suggested text.
     if plan.dialog:
         replies = "\n".join(d["answer"] for d in plan.dialog if d["answer"])
-        answer = "[사용자 답변]\n" + clip_middle(replies, 700) + "\n[결과]\n" + answer
+        answer = f"{REPLIED}\n{clip_middle(replies, 700)}\n{RESULT}\n{answer}"
     return remember(history, plan.request, answer)

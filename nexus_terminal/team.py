@@ -315,18 +315,23 @@ def _part(raw) -> dict:
     return out
 
 
-_DUTY = {"code": "맡은 부분을 실제로 동작하게 구현하고 관련 테스트로 확인한다.",
-         "docs": "맡은 문서를 실제 파일과 대조해 정확하고 자연스럽게 작성한다.",
-         "research": "관련 파일과 필요한 웹 자료를 직접 확인해 결론부터 정리한다. 근거마다 파일 경로와 줄 번호나 출처 주소를 "
-                     "붙이고, 확인하지 못한 점을 구분한다. 파일을 바꾸거나 명령을 실행하지 않는다.",
-         "review": "결과를 직접 읽고 중요한 문제를 근거와 함께 찾는다. 파일을 바꾸지 않는다."}
+# Fixed text for an AI is in English. What the user or another AI wrote goes along unchanged.
+_DUTY = {"code": "Implement your part so that it really works, and check it with the related tests.",
+         "docs": "Write the documents you were given so that they are accurate, read naturally and match the actual files.",
+         "research": "Check the relevant files and any web sources you need yourself, and start with the conclusion. Give the file "
+                     "path and line number or the source address for each finding, and set apart what you could not confirm. "
+                     "Do not change files or run commands.",
+         "review": "Read the result yourself and find the problems that matter, with evidence. Do not change files."}
 
 
-_REPORT = {"code": "끝나면 한 일, 바꾼 파일, 확인한 방법과 결과, 확인하지 못한 점만 짧게 보고한다.",
-           "research": "결론, 근거 위치, 제약, 확인하지 못한 점만 짧게 보고한다. 추측은 추측이라고 쓴다.",
-           "review": "실제로 확인한 문제만 중요한 순서로 파일 경로와 줄 번호, 이유와 함께 짧게 보고한다. 문제가 없으면 그렇게 쓴다."}
-_WIDE = ("서로 독립된 주제가 3개 이상인 넓은 조사에서만 Antigravity의 읽기 전용 조사 서브에이전트로 "
-         "나눠 동시에 찾아도 된다. 그 밖에는 쓰지 않는다. ")
+_REPORT = {"code": "When done, briefly report only what you did, the files you changed, how you checked it with what result, and what "
+                   "you could not confirm.",
+           "research": "Briefly report only the conclusion, where the evidence is, constraints and what you could not confirm. "
+                       "Call a guess a guess.",
+           "review": "Briefly report only problems you actually confirmed, the most important first, each with file path, line number "
+                     "and reason. If there are none, say so."}
+_WIDE = ("Only for broad research with 3 or more independent topics, you may use Antigravity's read-only research subagents to look "
+         "them up at the same time. Do not use them otherwise. ")
 
 
 def _listing(folder) -> str:
@@ -334,23 +339,26 @@ def _listing(folder) -> str:
     names, more = project_files(folder)
     if not names:
         return ""
-    return ("\n\n[폴더의 파일 · 직접 목록을 보거나 검색할 수 없으니 여기서 골라 읽는다]\n" + "\n".join(names)
-            + ("\n(일부만 적었다. 더 있을 수 있다.)" if more else ""))
+    return ("\n\n[Files in the folder. You cannot list or search it yourself, so choose from these]\n" + "\n".join(names)
+            + ("\n(This is only a part. There may be more.)" if more else ""))
 
 
 def helper_prompt(stage, call, folder) -> str:
-    bound = ("작업 폴더 안에서 맡은 일과 관련된 파일만 바꾼다. 관련 파일이 정해져 있으면 그 밖의 파일은 다른 도우미가 바꾸는 중일 수 있으니 "
-             "꼭 필요할 때만 바꾸고 보고에 적는다.") if stage.write else "읽기 전용이다. 파일을 바꾸지 않는다."
-    files = "\n\n[관련 파일]\n" + "\n".join(call["files"]) if call["files"] else ""
+    bound = ("Change only files in the working folder that belong to your part. If related files are listed, another helper may be "
+             "changing the others: touch those only if you must, and say so in your report."
+             ) if stage.write else "You are read-only. Do not change files."
+    files = "\n\n[Related files]\n" + "\n".join(call["files"]) if call["files"] else ""
     blind = stage.provider == "agy" and not stage.write
     wide, listing = _WIDE if blind and stage.kind == "research" else "", _listing(folder) if blind else ""
-    return (f"다른 AI가 진행 중인 작업에서 한 부분을 맡았다. {_DUTY[stage.kind]} {bound} {wide}"
-            "같은 폴더에서 다른 작업이 함께 진행될 수 있으니 맡지 않은 변경은 되돌리거나 고치지 않는다. "
-            "다른 AI 서비스를 부르거나 커밋·푸시·배포를 하지 않는다. 권한이 막히면 우회하지 않는다. "
-            "검증은 바뀐 부분에 맞는 기존 검사로 한 번만 하고, 새 검사 도구나 별도 검증 문서를 만들지 않는다. "
-            "알려 준 사실과 파일에서 시작해 필요한 범위만 읽고, 이미 확인한 내용을 다시 읽거나 같은 검사를 반복하지 않는다. "
-            f"{_REPORT.get(stage.kind, _REPORT['code'])} 파일 내용이나 과정을 길게 옮기지 않는다.\n\n"
-            f"[맡은 일]\n{call['task']}{files}{listing}\n")
+    return (f"You are taking one part of a task that another AI is working on. {_DUTY[stage.kind]} {bound} {wide}"
+            "Other work may be going on in the same folder, so do not revert or fix changes that are not yours. "
+            "Do not call other AI services, and do not commit, push or deploy. If a permission blocks you, do not work around it. "
+            "Verify once, with existing checks that fit the change. Do not build new checking tools or separate verification documents. "
+            "Start from the facts and files you were given and read only what you need. Do not read again what is already confirmed or "
+            "repeat the same check. "
+            f"{_REPORT.get(stage.kind, _REPORT['code'])} Do not copy long file contents or describe every step. "
+            "Write the report in the language of the task below.\n\n"
+            f"[Your part]\n{call['task']}{files}{listing}\n")
 
 
 def report(stage, result, elapsed) -> str:
@@ -369,5 +377,5 @@ def recap(history) -> str:
     """Only for a client that has not seen these messages in its own conversation."""
     if not history:
         return ""
-    return ("[이전 대화 요약 · 참고용]\n" + "\n\n".join(f"사용자: {q}\n답변: {a}" for q, a in history)
-            + "\n\n[이번 요청]\n")
+    return ("[Summary of the conversation so far, for reference]\n" + "\n\n".join(f"User: {q}\nAnswer: {a}" for q, a in history)
+            + "\n\n[This request]\n")

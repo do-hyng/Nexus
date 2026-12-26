@@ -30,6 +30,7 @@ from .usage_panel import UsagePanel
 from .role_panel import RolePanel
 
 CENTER = Qt.AlignmentFlag.AlignHCenter
+SAVE_AGAIN = 5_000  # ms until a choice that could not be stored is written once more
 
 
 class DeletionNotice(QFrame):
@@ -166,6 +167,7 @@ class ConversationView(QWidget):
         self.prompt = None
         self.stage_updates = []
         self.kept = self.sent_choice = self.seen_choice = self.waiting = None
+        self.unsaved = set()  # choices whose last write failed
         self.handing_over = False
         self.followups = {}
         self.received = set()
@@ -290,7 +292,10 @@ class ConversationView(QWidget):
 
     def reserves(self):
         """Another model was picked during the task, so the next message is for that one."""
-        return self.state == "running" and self.sent_choice not in (None, self.model_choice())
+        if self.state != "running":
+            return False
+        # Once a message waits, later ones follow it, also when the user goes back to the first model.
+        return self.waiting is not None or self.sent_choice not in (None, self.model_choice())
 
     def next_client(self):
         return LABELS.get(self.composer.provider.service(), "AI")
@@ -330,6 +335,8 @@ class ConversationView(QWidget):
         return item.text
 
     def take_back(self):
+        if self.inquiry or self.prompt is not None:
+            return  # the input is for the answer now
         self.give_back(self.release())
         self.adjust_hint()
 
@@ -345,20 +352,35 @@ class ConversationView(QWidget):
         self.handing_over = True
         self.stop()
 
-    def keep_choices(self):
+    def keep_choices(self, again=True):
         """Reopening a chat brings back its model, effort and permission, also when no message followed."""
         session = self.session
         sid = session.journal.sid
         if not self.active_id or self.active_id != sid or self.state == "loading":
             return
         access = session.next_access or session.access
-        picked = (sid, *self.model_choice(), access.override)
-        if picked == self.kept:
+        model, effort = self.model_choice()
+        picked = {"model": list(model), "effort": effort, "access": access.override}
+        if not self.kept or self.kept[0] != sid:
+            stored = session.choices
+            if str(stored.get("access")).startswith("full."):
+                stored = {**stored, "access": "full"}
+            self.kept, self.unsaved = (sid, stored), set()
+        changed = self.unsaved | {name for name, value in picked.items() if self.kept[1].get(name, self) != value}
+        if not changed:
             return
-        self.kept = picked
+        self.kept, self.unsaved = (sid, picked), set()
         archive = Archive(self.host.store.path, session.cwd)
-        choices = {"model": list(picked[1]), "effort": picked[2], "access": access.stored()}
-        self.host.bus.submit(lambda: archive.keep_choices(sid, choices), self.host.show_error)
+        choices = {**picked, "access": access.stored()}
+
+        def done(_, error):
+            if error and self.kept[0] == sid:
+                self.unsaved |= changed  # the next change or message writes them again
+                self.host.show_error(_, error)
+                if again:
+                    QTimer.singleShot(SAVE_AGAIN, self, lambda: self.keep_choices(again=False))
+
+        self.host.bus.submit(lambda: archive.keep_choices(sid, choices, changed), done)
 
     def refresh_access(self):
         self.composer.access.populate(modes.mode_for(self), modes.default_for(self))
@@ -654,7 +676,7 @@ class ConversationView(QWidget):
     def undo_submission(self, band, draft):
         """Failed local checks must leave the original request editable and unsent."""
         self.remove_panel(band)
-        self.composer.editor.setPlainText(draft)
+        self.give_back(draft)
 
     def remove_panel(self, band):
         self.thread_body.removeItem(band)

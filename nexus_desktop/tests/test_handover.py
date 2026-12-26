@@ -22,9 +22,9 @@ class Recap(unittest.TestCase):
         self.assertLess(len(text), handover.BUDGET + 9000)
         self.assertIn("요청 59 ", text)
         self.assertLess(text.index("요청 55 "), text.index("요청 59 "))
-        kept = text.count("사용자: ")
+        kept = text.count("User: ")
         self.assertGreater(kept, 8)
-        self.assertIn(f"더 오래된 대화 {80 - kept}개 생략", text)
+        self.assertIn(f"{80 - kept} older turns left out", text)
         self.assertEqual(handover.recap([], 0), "")
 
     def test_a_cut_off_turn_says_how_far_it_came(self):
@@ -35,15 +35,36 @@ class Recap(unittest.TestCase):
                     (0, "helper", {"provider": "claude", "role": "코드 작성", "ok": True, "changed": ["app.js"], "task": "버튼"}),
                     (0, "helper", {"provider": "agy", "role": "문서 작성", "waiting": True, "task": "설명서"})]}
         text = handover.recap([turn], 1)
-        for part in ("페이지 만들어줘", "색은 파란색으로", "Codex 작업이 끝나기 전에 중단됨 (사용량 한도)", "구조를 잡았습니다.",
-                     "- [완료] 구조 잡기", "- [진행 중] 화면 만들기", "- [남음] 테스트", "index.html, app.js",
-                     "Claude · 코드 작성: 완료 · 버튼", "Antigravity · 문서 작성: 시작하지 않음 · 설명서"):
+        for part in ("페이지 만들어줘", "색은 파란색으로", "Codex was cut off before the end (사용량 한도)", "구조를 잡았습니다.",
+                     "- [done] 구조 잡기", "- [in progress] 화면 만들기", "- [open] 테스트", "index.html, app.js",
+                     "Claude · code: done · 버튼", "Antigravity · docs: not started · 설명서"):
             self.assertIn(part, text)
+
+    def test_a_reply_follows_its_question_and_long_messages_fit(self):
+        turn = {"request": "디자인", "provider": "claude", "stopped": True, "by_user": True, "stop_reason": "", "answers": [
+                    {"text": "Which style?", "asked": True}, {"text": "Which pages?", "asked": True}],
+                "events": [(0, "", "먼저 추가"), (1, "", "Bold"), (1, "", "나중 추가")]}
+        self.assertEqual(handover.recap([turn], 1).split(handover.HEAD)[1].split("\n\n[This request]")[0].strip(), "\n".join((
+            "User: 디자인", "Added during the task: 먼저 추가", "Claude asked: Which style?", "The user answered: Bold",
+            "Added during the task: 나중 추가", "Claude asked: Which pages?",
+            "Status: Claude was cut off before the end (stopped by the user)")))
+        for count in (10, 30, 200):
+            turn = {"request": "가" * 9000, "answers": [{"text": "질문" * 900, "asked": True}, {"text": "나" * 9000}],
+                    "progress": "다" * 9000, "events": [(0, "", f"{n}번 " + "라" * 3000) for n in range(count)]}
+            text = handover.recap([turn], 1)
+            self.assertLess(len(text), handover.BUDGET)
+            self.assertIn(f"{count - 1}번 ", text)
+            self.assertEqual("earlier messages left out" in text, count > handover.FOLLOW_UPS)
+        whole = handover.recap([{"request": "a", "answers": [{"text": "나" * 3500}]}], 1)
+        self.assertIn("나" * 3500, whole)  # a single answer keeps all of its room
+        # A follow-up during ordinary work comes before the answer to all of it.
+        text = handover.recap([{"request": "a", "answers": [{"text": "끝"}], "events": [(0, "", "하나 더")]}], 1)
+        self.assertLess(text.index("Added during the task: 하나 더"), text.index("AI answered: 끝"))
 
     def test_records_from_other_versions_do_not_break_it(self):
         text = handover.recap([{"request": "x", "stopped": True, "events": [(0, "helper", "?"), (0, "step", {"step": {"a": 1}}), (1,)],
                                 "answers": [{"role": "저장된 요약", "text": "요약"}, "?"]}], 1)
-        self.assertIn("AI 답변: 요약", text)
+        self.assertIn("AI answered: 요약", text)
 
 
 class Switching(DesktopFixture):
@@ -104,7 +125,7 @@ class Switching(DesktopFixture):
                     self.send("제목을 더 크게 바꿔줘", provider=who)
                     self.idle()
                     prompt = self.last(who)
-                    for part in ("페이지 만들어줘", "끝나기 전에 중단됨", "화면 구조를 잡았습니다.", "바뀐 파일: ", "코드 작성: 완료"):
+                    for part in ("페이지 만들어줘", "cut off before the end", "화면 구조를 잡았습니다.", "Changed files: ", "code: done"):
                         self.assertIn(part, prompt)
                     self.assertTrue(prompt.endswith("\n제목을 더 크게 바꿔줘"))
                 w.close()
@@ -164,7 +185,7 @@ class Switching(DesktopFixture):
                     self.assertEqual(turn["prompt"], message)  # it remembers the rest itself
                     self.assertEqual(turn["sid"], self.turns(first)[-2]["sid"])
                 else:
-                    for part in ("페이지 만들어줘", "색은 파란색으로", "끝나기 전에 중단됨"):
+                    for part in ("페이지 만들어줘", "색은 파란색으로", "cut off before the end"):
                         self.assertEqual(turn["prompt"].count(part), 1, turn["prompt"])
 
     def test_a_task_that_failed_moves_on_after_reopening(self):
@@ -182,5 +203,5 @@ class Switching(DesktopFixture):
         self.send("계속해", provider="claude")
         self.idle()
         prompt = self.last("claude")
-        for part in ("페이지 만들어줘", "끝나기 전에 중단됨", "화면 구조를 잡았습니다.", "코드 작성: 완료"):
+        for part in ("페이지 만들어줘", "cut off before the end", "화면 구조를 잡았습니다.", "code: done"):
             self.assertIn(part, prompt)

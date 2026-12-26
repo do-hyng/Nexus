@@ -274,7 +274,7 @@ class SideBySide(DesktopFixture):
                     self.assertNotIn("--dangerously-skip-permissions", args)
                     self.assertTrue({"command(*)", "write_file(*)", "mcp(*)", "execute_url(*)"} <= set(rules["deny"]))
                     self.assertIn("read_url(*)", rules["allow"])
-                    self.assertIn("서브에이전트", turn["prompt"])
+                    self.assertIn("subagents", turn["prompt"])
                     self.assertIn("\n목록 확인.txt\n", turn["prompt"])  # it cannot list a folder by itself
                     self.assertNotIn(".env", turn["prompt"])
                 elif who == "claude":

@@ -54,8 +54,10 @@ def _local(path):
     return path[1:] if isinstance(path, str) and re.match(r"/[A-Za-z]:/", path) else path
 
 
-# The client ends its turn without a word once a request is declined.
-DECLINED = "승인하지 않은 요청이 있어 여기서 멈췄습니다. 이어서 할 일을 알려 주세요."
+# The client ends its turn without a word once a request is declined. The other AIs read the first line,
+# the user the second one in the language of the window.
+DECLINED = "Antigravity stopped here without an answer because the user did not approve a request."
+DECLINED_SHOWN = "승인하지 않은 요청이 있어 여기서 멈췄습니다. 이어서 할 일을 알려 주세요."
 
 
 def _outcome(option=None):

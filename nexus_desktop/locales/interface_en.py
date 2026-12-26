@@ -710,4 +710,9 @@ TEXT = {
     "이 Codex 대화는 시작할 때의 도우미 구성을 그대로 씁니다. 새로 켠 역할이나 동시 작업은 새 대화부터 사용할 수 있습니다.": "This Codex chat keeps the helpers it started with. Start a new chat to use a role or side-by-side work you turned on later.",
     "거부 1개": "1 denied",
     "거부 {num}개": "{num} denied",
+    "이 대화의 권한 기록을 읽을 수 없어 읽기 전용으로 열었습니다.": "Couldn’t read this chat’s permission, so it opened as read-only.",
+    "[작업 중 추가 요청]": "[Added during the task]",
+    "[사용자 답변]": "[Your answers]",
+    "[결과]": "[Result]",
+    "…[가운데 {count}자 생략]…": "…[{count} characters left out]…",
 }

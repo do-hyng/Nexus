@@ -16,8 +16,12 @@ from .workers import Pool
 OK, FAILED, DECLINED, CANCELLED = 0, 1, 5, 130
 CATALOG_TTL = 600
 UPDATE_EVERY = 24 * 3600
-STOPPED_TURN = "[Nexus] 사용자가 중단한 요청입니다. 명시적으로 요청하기 전에는 재개하지 마세요."
-CONTINUE = "중단된 작업을 이어서 진행해 주세요. 이미 끝낸 부분은 반복하지 말고 현재 상태를 먼저 확인하세요."
+STOPPED_TURN = "[Nexus] The user stopped this request. Do not resume it unless they ask for it."
+# Chats saved before 0.2.5 hold the first one.
+STOPPED_TURNS = ("[Nexus] 사용자가 중단한 요청입니다. 명시적으로 요청하기 전에는 재개하지 마세요.", STOPPED_TURN)
+# On a retry the client gets only this, so it has to say which language to answer in.
+CONTINUE = ("Continue the interrupted task. Check the current state first and do not repeat what is already done. "
+            "Answer in the language the user has been writing in.")
 
 
 class Session:
@@ -60,6 +64,10 @@ class Session:
         self.history, self.pending = [], None
         self.last_request, self.last_options = "", {}
         self._catalogs.clear()
+
+    def drop(self):
+        """Let go of a chat whose record failed."""
+        self.reset()
 
     def restore(self, sid="last"):
         """Open a saved conversation. Nothing runs until the user asks."""
@@ -170,7 +178,7 @@ class Session:
                 except ConfigError:
                     self.pool.close(force=True)
                     # A failed store must be reopened from its last durable checkpoint.
-                    self.reset()
+                    self.drop()
                     raise
                 if code == OK:
                     self.journal.rounds += 1

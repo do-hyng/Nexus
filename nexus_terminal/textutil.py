@@ -32,4 +32,4 @@ def clip_middle(text: str, limit: int) -> str:
         return text
     head = limit * 2 // 3
     tail = limit - head
-    return f"{text[:head]}\n…[가운데 {len(text) - limit}자 생략]…\n{text[-tail:]}"
+    return f"{text[:head]}\n…[{len(text) - limit} characters left out]…\n{text[-tail:]}"

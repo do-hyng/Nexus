@@ -30,6 +30,15 @@ class Reading(unittest.TestCase):
         for text in ("HTML의 <title>제목</title> 태그를 고쳤습니다.", "<title>\n", "```html\n<title>x</title>\n```"):
             self.assertEqual(col.named(text), text)
         self.assertEqual(self.titles, [])
+        col = self.collect()
+        col.message("<title>이름</title>\n시작합니다.")
+        second = "<title>Home</title>\n이 줄을 넣으세요."
+        col.message(second)
+        col._drafted = 0
+        col.draft(second + " ", fresh=True)
+        self.assertEqual((self.titles, self.shown), (["이름"], ["시작합니다.", second]))
+        self.assertTrue(self.drafts[-1].startswith("<title>Home</title>"))
+        self.assertEqual(col.named("<title>이름</title>\n시작합니다."), "시작합니다.")  # the final text repeats the first message
         self.assertEqual(self.collect(on_title=False).named("<title>a</title>b"), "<title>a</title>b")  # a helper's report
 
 
@@ -57,6 +66,23 @@ class Naming(DesktopFixture):
                 self.assertEqual(self.turns(who)[-1]["prompt"], "다음 질문")
         self.assertIn(lead.TITLE, self.connections()[0]["rules"])
         self.assertTrue(self.turns("agy")[0]["prompt"].startswith("음 그 있잖아 할 일 적는 페이지 하나만 만들어줘\n\n[Nexus]\n"))
+
+    def test_only_the_first_message_of_a_conversation_loses_the_line(self):
+        for who in PROVIDERS:
+            with self.subTest(who):
+                self.state(**{who: {"text": "<title>이름</title>\n첫 답"}})
+                w = self.launch(*PROVIDERS)
+                self.send("하나", provider=who)
+                self.idle()
+                self.assertEqual(w.activity.answers[-1]["text"], "첫 답")
+                code = "<title>Home</title>\n이 줄을 넣으세요."
+                self.state(**{who: {"text": code}})
+                w.session.pool.close(who)  # the double reads its lines when it starts
+                self.send("HTML 첫 줄은?", provider=who)
+                self.idle()
+                self.assertEqual(w.activity.answers[-1]["text"], code)
+                self.assertFalse(any("untitled" in link for link in w.session.journal.links.values()))
+                w.close()
 
     def test_the_first_name_and_the_users_name_stay(self):
         self.state(codex={"text": "<title>첫 이름</title>\n네."}, claude={"text": "<title>둘째 이름</title>\n네."})

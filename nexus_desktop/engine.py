@@ -13,7 +13,7 @@ from pathlib import Path
 from PySide6.QtCore import QObject, Signal, Slot, Qt
 
 from nexus_terminal import app, planner, providers, team, workspace
-from nexus_terminal.agy_acp import DECLINED
+from nexus_terminal.agy_acp import DECLINED, DECLINED_SHOWN
 from nexus_terminal.approvals import ToolRequest
 from nexus_terminal.config import ConfigError, ConfigStore, PROVIDERS
 from nexus_terminal.steps import COMMAND, EDIT, READ, compact
@@ -25,7 +25,7 @@ from nexus_terminal.crew import Crew
 from .library import Library, SidebarState, exists as exists_table
 from .locales import CATALOGS, DEFAULT, Strings
 from .locales.interface import ui
-from .locales.notifications import notice
+from .locales.notifications import english, notice
 from .outputs import Capture, Ineligible
 from . import handover, modes, questions
 
@@ -123,7 +123,7 @@ def turn_record(stage, result, elapsed):
     return display_answer({"role": stage.role, "provider": stage.provider, "model": result.model or stage.model,
             "effort": stage.effort, "usage": dict(result.usage), "files": list(result.files),
             "denials": list(result.denials), "elapsed": round(elapsed, 2),
-            "text": str(ui(DECLINED)) if result.text == DECLINED else clean(result.text), "ok": result.ok})
+            "text": str(ui(DECLINED_SHOWN)) if result.text == DECLINED else clean(result.text), "ok": result.ok})
 
 
 class Archive:
@@ -157,10 +157,21 @@ class Archive:
             elif exists_table(db, "desktop_unread"):
                 db.execute("DELETE FROM desktop_unread WHERE sid=? AND rev<=?", (sid, revision))
 
-    def keep_choices(self, sid, choices):
-        """The model, effort and permission picked for a chat."""
+    def keep_choices(self, sid, choices, changed=None):
+        """The model, effort and permission picked for a chat.
+
+        With ``changed`` only those replace what is stored: another window may have set the rest.
+        """
         with self.journal.connect(True) as db:
             db.execute("CREATE TABLE IF NOT EXISTS desktop_choices (sid TEXT PRIMARY KEY, body BLOB NOT NULL)")
+            row = db.execute("SELECT body FROM desktop_choices WHERE sid=?", (sid,)).fetchone()
+            if row and changed is not None:
+                try:
+                    stored = unseal(row[0])
+                except ConfigError:
+                    stored = None
+                if isinstance(stored, dict):
+                    choices = {**choices, **stored, **{name: choices[name] for name in changed}}
             db.execute("INSERT OR REPLACE INTO desktop_choices SELECT id, ? FROM sessions WHERE id=?", (seal(choices), sid))
 
     @staticmethod
@@ -169,10 +180,11 @@ class Archive:
             with session.journal.connect() as db:
                 row = (db.execute("SELECT body FROM desktop_choices WHERE sid=?", (session.journal.sid,)).fetchone()
                        if exists_table(db, "desktop_choices") else None)
-            choices = unseal(row[0]) if row else None
+            choices = unseal(row[0]) if row else {}
         except ConfigError:
-            choices = None  # the last message still says which model it used
-        return choices if isinstance(choices, dict) else {}
+            choices = None
+        # The last message still says which model it used. The permission is lost, and it may have been a strict one.
+        return choices if isinstance(choices, dict) else {"access": "read"}
 
     def index(self):
         sessions = self.journal.sessions()
@@ -234,7 +246,8 @@ class Archive:
         for index, (q, a) in enumerate(session.history, start):
             if index not in turns and index > since:
                 turns[index] = ({"request": q, "answers": [], "stopped": True,
-                                 "progress": a.removeprefix(app.STOPPED_TURN).strip()} if a.startswith(app.STOPPED_TURN) else
+                                 "progress": next(a.removeprefix(s) for s in app.STOPPED_TURNS if a.startswith(s)).strip()}
+                                if a.startswith(app.STOPPED_TURNS) else
                                 {"request": q, "answers": [{"role": "저장된 요약", "text": a}]})
         return turns, missing
 
@@ -269,7 +282,7 @@ class InputTicket:
         self.request = question
         self.question = {"role": stage.role, "provider": stage.provider, "model": stage.model,
                          "effort": stage.effort, "text": question.display(), "ok": True,
-                         "files": [], "denials": []}
+                         "files": [], "denials": [], "asked": True}
         self.current, self.count = n, count
         self.event = threading.Event()
         self.answer = None
@@ -310,6 +323,13 @@ class DesktopSession(app.Session):
         self.written = {}  # (service, file) for every change in this chat, so that nobody reviews their own work
         self._clear_turn()
 
+    def drop(self):
+        with self._access_lock:
+            picked = self.access, self.next_access
+        super().drop()
+        with self._access_lock:  # what follows must not run with more than the user picked
+            self.access, self.next_access = picked
+
     def close(self):
         super().close()
         self.stop_helpers()
@@ -329,6 +349,7 @@ class DesktopSession(app.Session):
         self.updates = []
         self.original_request = ""
         self.stopped_reason = self.progress_note = self.worked = ""
+        self.by_user = False
         self.turn_files, self.unstarted = [], []
         self.chat_events = []
         self._earlier_turn = None
@@ -336,7 +357,8 @@ class DesktopSession(app.Session):
         self.step_log = {}
         self.planned_mode = None
         self.choices = {}
-        self.picks, self.turn_picks = [], []  # what the user changed since the last request, and before this one
+        # What the user changed since the last request, before this one, and while this one waited for the folder.
+        self.picks, self.turn_picks, self.queued_picks = [], [], []
         self.told_tools = False
         self.chat_model = None
         self.chat_effort = None
@@ -483,7 +505,7 @@ class DesktopSession(app.Session):
                                           write=lead.write and worker.can_write,
                                           authors=self.crew.authors(call["files"], parts) if call["role"] == "review" else None)
             except planner.PlanError as exc:
-                raise planner.PlanError(f"{call['role']}: {exc}\nNothing was started. Do this part yourself.") from exc
+                raise planner.PlanError(f"{call['role']}: {english(str(exc))}\nNothing was started. Do this part yourself.") from exc
             call["ask"] = stage.write and worker.asks_edits
             call["reviewed"] = worker.reviewed
             parts.append((stage, call))
@@ -496,7 +518,7 @@ class DesktopSession(app.Session):
         folder = str(workspace.check(Path(self.cwd), self.journal.output))
         status = providers.probe(stage.provider, folder)
         if not status.ready:
-            return job.finish(False, f"{providers.LABELS[stage.provider]}: {status.detail}\nDo this part yourself.")
+            return job.finish(False, f"{providers.LABELS[stage.provider]}: {english(status.detail)}\nDo this part yourself.")
 
         def approve(request, pool=None):
             """The wait is the user's. Say so in the window and, if it takes long, to the main agent."""
@@ -539,7 +561,7 @@ class DesktopSession(app.Session):
         advice = providers.ADVICE.get(result.kind, "")
         # Without a cause of its own the general explanation is all there is to show.
         answer["reason"] = redact(result.detail if result.kind == "unfinished" and result.detail else advice)[:300]
-        reason = f"{advice} {result.detail}".strip()
+        reason = f"{english(advice)} {english(result.detail)}".strip()
         warning = ("\nSome files may already have changed. Check them before deciding what is left, and do not send the "
                    "same work again." if result.started and stage.write else "")
         job.finish(False, f"{providers.LABELS[stage.provider]} did not finish: {reason}{warning}", answer["files"])
@@ -637,6 +659,7 @@ class DesktopSession(app.Session):
             return super()._stopped(plan, index, reason, uncertain)
         self.stop_helpers()
         plan.progress = self.left_behind(plan)
+        self.by_user = True
         self.end_turn(plan, index)
         return app.CANCELLED
 
@@ -734,6 +757,7 @@ class DesktopSession(app.Session):
                                               "picked": self.turn_picks,
                                               "helpers": self.helper_usage,
                                               "stop_reason": self.stopped_reason if ended else "",
+                                              "by_user": ended and self.by_user,
                                               **({"provider": self.worked, "progress": self.progress_note} if ended else {}),
                                               "chat_model": self.chat_model,
                                               "chat_effort": self.chat_effort,
@@ -788,11 +812,14 @@ class DesktopSession(app.Session):
         self.last_request = plan.request
         self.original_request = questions.original_request(plan)
         plan.stop_reason = ""
+        self.by_user = False
         if retry != bool(self.pending):
             raise ConfigError("이어갈 단계가 없습니다." if retry else
                               "이어갈 단계가 있습니다. 먼저 이어서 실행하거나 새 대화를 열어 주세요.")
         index, results = self.pending[1:] if retry else (0, [])
         self._restore_transcript(plan, results)
+        self.chat_events.extend((len(self.capture), "picked", picked) for picked in self.queued_picks)
+        self.queued_picks = []
         try:
             return self.execute(plan, index, results, confirm_unknown=confirmed)
         finally:
@@ -802,6 +829,8 @@ class DesktopSession(app.Session):
         self.restore(sid)
         self.choices = Archive.choices(self)
         self.access.recall(self.choices.get("access"), self.cwd)
+        if self.access.override is None and self.choices.get("access") is not None:
+            self.access.select("read", self.cwd)  # a permission was picked, but it can't be read or no longer fits
         turns, missing = Archive.read(self)
         for turn in turns:
             made = [a for a in turn["answers"] if isinstance(a, dict)]

@@ -6,18 +6,26 @@ The files themselves are in the folder, so only their names travel.
 """
 from __future__ import annotations
 
+from nexus_terminal.agy_acp import DECLINED, DECLINED_SHOWN
 from nexus_terminal.config import PROVIDERS
 from nexus_terminal.providers import LABELS
 from nexus_terminal.steps import PLAN, restored
+from nexus_terminal.team import HELPERS, OWN_WORK
 from nexus_terminal.textutil import clip_middle, one_line
+from .locales.notifications import english
 
-BUDGET = 16_000  # characters for all missed turns together
+BUDGET = 16_500  # characters for all missed turns together
 SIZES = ((2_000, 3_500), *((800, 1_500),) * 3)  # request and answer, newest first
 OLDER = (250, 350)
+FOLLOW_UPS = 30  # the newest messages sent during one task
 FILES = 40
-HEAD = ("[이전 대화 요약 · 참고용]\n이 대화에서 다른 AI가 진행한 내용이다. 처음부터 네가 함께한 대화처럼 이어받는다. 이번 요청은 남은 작업을 잇는 것일 수도, "
-        "수정이나 방향 변경, 질문, 전혀 다른 일일 수도 있으니 이 내용에 비추어 뜻을 판단한다. 끝난 일은 반복하지 않고, 필요한 파일은 지금 상태를 다시 읽는다.")
-_STATES = {"done": "완료", "active": "진행 중", "failed": "실패"}
+HEAD = ("[Summary of the conversation so far, for reference]\nOther AIs did this work in the same conversation. Take it over as if you "
+        "had been there from the start. This request may continue the remaining work, correct or redirect it, ask a question or be "
+        "about something else entirely: judge what it means in this light. Do not repeat what is done, and read the files you need "
+        "again as they are now. Answer in the language of this request, or of the user's earlier messages if it has none.")
+_STATES = {"done": "done", "active": "in progress", "failed": "failed"}
+# Records name a role in Korean, the way the window does.
+_ROLES = {**{name: kind for kind, name in HELPERS.items()}, OWN_WORK: "review (also wrote some of it)"}
 
 
 def _events(turn, kind):
@@ -27,14 +35,20 @@ def _events(turn, kind):
             yield event[2]
 
 
+def _said(answer):
+    """An answer in the AI's own words. The one Nexus writes itself was stored in the language of the window."""
+    text = str(answer["text"])
+    return DECLINED if text in (DECLINED_SHOWN, english(DECLINED_SHOWN)) else text
+
+
 def _names(files):
     files = list(dict.fromkeys(f for f in files if isinstance(f, str)))
-    return ", ".join(files[:FILES]) + (f" 외 {len(files) - FILES}개" if len(files) > FILES else "")
+    return ", ".join(files[:FILES]) + (f" and {len(files) - FILES} more" if len(files) > FILES else "")
 
 
 def _helper(data):
-    who = f"{LABELS.get(data.get('provider'), '')} · {data.get('role', '')}"
-    state = "완료" if data.get("ok") else "시작하지 않음" if data.get("waiting") else "끝내지 못함"
+    who = f"{LABELS.get(data.get('provider'), '')} · {_ROLES.get(data.get('role'), data.get('role', ''))}"
+    state = "done" if data.get("ok") else "not started" if data.get("waiting") else "not finished"
     task = one_line(str(data.get("task") or ""), 200)
     return f"- {who}: {state}" + (f" · {task}" if task else "")
 
@@ -48,30 +62,42 @@ def progress(turn, size=1_800):
     if turn.get("stopped"):
         said = [e[2] for e in turn.get("events") or () if len(e) == 3 and e[1] in PROVIDERS and isinstance(e[2], str)]
         if said:
-            lines.append("마지막 진행 상황:\n" + clip_middle("\n".join(said[-3:]), size))
+            lines.append("Last progress:\n" + clip_middle("\n".join(said[-3:]), size))
         plans = [s for d in _events(turn, "step") if isinstance(d, dict) and not d.get("helper")
                  and (s := restored(d.get("step"))) and s["kind"] == PLAN and s["items"]]
         if plans:
-            lines.append("할 일 목록:\n" + "\n".join(f"- [{_STATES.get(state, '남음')}] {one_line(text, 160)}"
-                                                 for state, text in plans[-1]["items"][:20]))
+            lines.append("To-do list:\n" + "\n".join(f"- [{_STATES.get(state, 'open')}] {one_line(text, 160)}"
+                                                    for state, text in plans[-1]["items"][:20]))
     if files:
-        lines.append("바뀐 파일: " + _names(files))
+        lines.append("Changed files: " + _names(files))
     if helpers:
-        lines.append("도우미:\n" + "\n".join(_helper(h) for h in helpers[-8:]))
+        lines.append("Helpers:\n" + "\n".join(_helper(h) for h in helpers[-8:]))
     return "\n".join(lines)
 
 
 def _turn(turn, sizes):
     ask, reply = sizes
-    lines = ["사용자: " + clip_middle(str(turn.get("request", "")), ask)]
-    lines += ["작업 중 추가 요청: " + clip_middle(text, ask // 2) for text in _events(turn, "") if isinstance(text, str)]
-    answers = [a for a in turn.get("answers") or () if isinstance(a, dict) and a.get("text")]
+    answers = [a if isinstance(a, dict) else {} for a in turn.get("answers") or ()]
     who = next((LABELS[p] for p in (turn.get("provider"), *(a.get("provider") for a in reversed(answers))) if p in LABELS), "")
-    if answers:
-        lines.append(f"{who or 'AI'} 답변: " + clip_middle("\n\n".join(str(a["text"]) for a in answers), reply))
+    said = [(e[0] if e[0] in range(len(answers)) else len(answers), e[2])
+            for e in turn.get("events") or () if len(e) == 3 and e[1] == "" and isinstance(e[2], str)]
+    lines = ["User: " + clip_middle(str(turn.get("request", "")), ask)]
+    if len(said) > FOLLOW_UPS:
+        lines.append(f"({len(said) - FOLLOW_UPS} earlier messages left out)")
+        said = said[-FOLLOW_UPS:]
+    each = min(ask // 2, ask * 2 // max(1, len(said)))
+    # A question from the AI is an answer that the user replied to. The words that follow it are the reply.
+    asked = [bool(a.get("asked")) or any(place == at + 1 for place, _ in said) for at, a in enumerate(answers)]
+    short = reply // 3 // max(1, len(answers) - 1)
+    for at in range(len(answers) + 1):
+        for n, text in enumerate(text for place, text in said if place == at):
+            lines.append(("The user answered: " if at and asked[at - 1] and not n else "Added during the task: ") + clip_middle(text, each))
+        if at < len(answers) and answers[at].get("text"):
+            lines.append(f"{who or 'AI'} {'asked' if asked[at] else 'answered'}: "
+                         + clip_middle(_said(answers[at]), reply - short * (len(answers) - 1) if at == len(answers) - 1 else short))
     if turn.get("stopped"):
-        reason = one_line(str(turn.get("stop_reason") or ""), 200)
-        lines.append(f"상태: {who + ' 작업이 ' if who else ''}끝나기 전에 중단됨" + (f" ({reason})" if reason else ""))
+        reason = "stopped by the user" if turn.get("by_user") else one_line(english(str(turn.get("stop_reason") or "")), 200)
+        lines.append(f"Status: {who + ' was' if who else 'the task was'} cut off before the end" + (f" ({reason})" if reason else ""))
     lines.append(clip_middle(turn.get("progress") or progress(turn, reply // 2), reply))
     return "\n".join(filter(None, lines))
 
@@ -88,4 +114,4 @@ def recap(turns, missed):
     if not parts:
         return ""
     gone = missed - len(parts)
-    return "\n\n".join([HEAD, *([f"(더 오래된 대화 {gone}개 생략)"] if gone else []), *reversed(parts), "[이번 요청]\n"])
+    return "\n\n".join([HEAD, *([f"({gone} older turns left out)"] if gone else []), *reversed(parts), "[This request]\n"])

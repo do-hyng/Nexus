@@ -17,15 +17,26 @@ READABLE = frozenset("""
     .pdf .txt .md .log .csv .tsv .json .xml .yaml .yml .toml .css .html .htm
     .png .jpg .jpeg .gif .webp .bmp .svg .mp3 .wav .m4a .mp4 .mov .mkv .webm
     .docx .xlsx .pptx .hwp .hwpx .odt .ods .odp .zip""".split())
+_AFTER = re.compile(r"(?:[.,;:!?*_]|(?<!/)~)+$")  # what follows an address in a sentence. A page may be named ~
 HERE = ("localhost", "127.0.0.1", "::1")
 
 
+def trimmed(address):
+    return _AFTER.sub("", address)
+
+
+def width(text):
+    """Qt counts a character such as an emoji as two."""
+    return len(text.encode("utf-16-le", "surrogatepass")) // 2
+
+
 def addresses(text):
-    """Start and end of every web address in a line, without the punctuation after it."""
+    """Every web address in a line, without the punctuation after it, and where Qt finds it."""
     for found in ADDRESS.finditer(text):
-        address = found.group().rstrip(".,;:!?*_~")
+        address = trimmed(found.group())
         if len(address) > len("https://"):
-            yield found.start(), found.start() + len(address)
+            start = width(text[:found.start()])
+            yield start, start + width(address), address
 
 
 def _fixed(path):

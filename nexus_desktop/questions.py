@@ -2,8 +2,18 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import re
 
+from nexus_terminal import planner
+from nexus_terminal.agy_acp import DECLINED, DECLINED_SHOWN
 from nexus_terminal.textutil import clip_middle
+from .locales.interface import ui
+
+# Fixed marks inside saved text and what the window shows instead. Versions before 0.2.5 saved the Korean ones.
+_MARKS = {planner.ADDED: "[작업 중 추가 요청]", planner.REPLIED: "[사용자 답변]", planner.RESULT: "[결과]",
+          DECLINED: DECLINED_SHOWN}
+_MARK = re.compile("^(?:" + "|".join(map(re.escape, (*_MARKS, *_MARKS.values()))) + ")$", re.M)
+_LEFT_OUT = re.compile(r"^…\[(?:가운데 (\d+)자 생략|(\d+) characters left out)\]…$", re.M)
 
 
 @dataclass(frozen=True)
@@ -39,11 +49,17 @@ def transcript(plan, results):
     return answers, events
 
 
+def readable(text):
+    """Saved text as the window shows it. The AIs get the original."""
+    text = _MARK.sub(lambda m: ui(_MARKS.get(m[0], m[0])), text)
+    return _LEFT_OUT.sub(lambda m: ui("…[가운데 {count}자 생략]…", count=m[1] or m[2]), text)
+
+
 def original_request(plan):
     return next((d["display_request"] for d in reversed(plan.dialog) if d.get("display_request")), plan.request)
 
 
 def context(dialog):
     """Restate answers given before an interruption, for a client that may not have saved them."""
-    exchanges = [f'질문: {d["question"]["text"]}\n사용자 답변: {d["answer"]}' for d in dialog if d["answer"]]
-    return "\n\n[진행 중 확인한 내용]\n" + clip_middle("\n\n".join(exchanges), 8000) + "\n"
+    exchanges = [f'Question: {d["question"]["text"]}\nThe user answered: {d["answer"]}' for d in dialog if d["answer"]]
+    return "\n\n[Settled during the task]\n" + clip_middle("\n\n".join(exchanges), 8000) + "\n"

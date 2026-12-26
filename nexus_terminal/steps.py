@@ -73,7 +73,7 @@ _AGY_TOOLS = ((r"web|url", "fetch"), (r"grep|search|find|list", "search"), (r"re
               (r"write|edit|replace", "edit"), (r"command|bash|shell", "execute"))
 # How the clients word a tool that was never run because somebody or a rule said no.
 _REFUSED = re.compile(r"(?is)\A(?:permission (?:to use|for this) .{0,200}denied|claude requested permissions|permission check failed|this command requires approval"
-                      r"|the user doesn.t want|사용자가 이 작업을 승인하지)")
+                      r"|the user doesn.t want|the user did not approve this action|사용자가 이 작업을 승인하지)")
 _HUNK = re.compile(r"@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 
 

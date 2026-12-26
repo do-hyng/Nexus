@@ -21,7 +21,7 @@ from nexus_desktop.organize import DeleteDialog
 from nexus_desktop.outputs import Capture, Removal, MISSING, MODIFIED
 from nexus_desktop.permission_ui import ToolPrompt
 from nexus_desktop.settings import ACCESS, Settings, FullWarning
-from nexus_terminal import planner, approvals
+from nexus_terminal import planner, approvals, team
 from nexus_terminal.workers import Worker, key_for
 from nexus_terminal.config import ConfigError, ConfigStore
 
@@ -164,6 +164,9 @@ class Permissions(td.DesktopFixture):
         answer = self.win.activity.answers[-1]
         self.assertTrue(answer["ok"])  # the user's own decision is not a failure
         self.assertIn("승인하지 않은 요청이 있어", answer["text"])
+        for told in (self.win.session.recap(1), team.recap(self.win.session.history)):  # what the next AI reads
+            self.assertIn("because the user did not approve a request", told)
+            self.assertNotIn("승인하지", told)
         self.assertEqual(self.win.session.journal.state, "done")
         self.send("이어서 해줘")
         self.inline(ToolPrompt).yes.click()

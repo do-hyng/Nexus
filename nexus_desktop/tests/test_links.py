@@ -39,6 +39,13 @@ class Links(DesktopFixture):
         self.assertEqual(self.anchors(f"```\n{site}\n```\n\nhttp:// `app.py`"), [])
         self.assertEqual(self.anchors(site, user=True), [])
 
+    def test_an_emoji_before_an_address_does_not_move_the_link(self):
+        site = "http://localhost:5173/a"
+        for text in (f"🎉🎉 여기 {site} 🎉", f"🎉 {site}.", f"🎉 <{site}>"):
+            self.assertEqual(self.anchors(text), [(site, site)], text)
+        for text, address in (("http://localhost:80/~ 입니다", "http://localhost:80/~"), ("http://localhost:80/b~!", "http://localhost:80/b")):
+            self.assertEqual(self.anchors(text), [(address, address)])
+
     def test_a_file_link_shows_the_file_in_its_folder(self):
         w = self.launch("codex")
         folder = Path(w.session.cwd)

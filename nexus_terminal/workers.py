@@ -50,6 +50,7 @@ def check_claude(mode, chosen):
 class Worker:
     launch = claude_mode = None
     open_tools = bound = brief = False
+    untitled = False  # the main agent has not written its first message, which may name the chat
 
     def __init__(self, stage, cwd, exe, link, interactive=False, full=False, journal=None, *, native=False, questions=False):
         self.full = planner.uses_full(stage, full)
@@ -136,11 +137,12 @@ class Worker:
 
     def link(self, journal):
         """What the next turn needs to continue this conversation."""
-        return {"id": self.remote, "round": journal.rounds + 1, "model": self.model, "total": self.total}
+        return {"id": self.remote, "round": journal.rounds + 1, "model": self.model, "total": self.total,
+                **({"untitled": True} if self.untitled else {})}
 
     def follow(self, texts):
-        return ("[작업 중 받은 추가 요청]\n기존 역할과 권한을 유지한다. 이전 작업을 반복하지 말고 "
-                "다음 변경 사항을 반영하고 결과를 알려 준다.\n" + "\n\n".join(texts))
+        return ("[Request added during the task]\nKeep your role and permissions. Do not repeat earlier work. "
+                "Apply the following and report the result.\n" + "\n\n".join(texts))
 
     def control(self, ev, clock):
         return approvals.claude_reply(ev, self, clock)
@@ -361,6 +363,13 @@ class Pool:
                 if first or had and not sent:
                     checkpoint()
 
+        def named():
+            """The first message is there. A later one that starts with a title means it."""
+            if col.opening is not None:
+                worker.untitled = False
+                if journal.links.get(key, {}).get("id") == worker.remote:
+                    journal.links[key].pop("untitled", None)
+
         clock.watch, clock.confirmed = accepted, confirmed
 
         def broken(kind, detail=""):
@@ -391,6 +400,7 @@ class Pool:
                 worker = (main.LeadWorker(stage, cwd, exe, link, lead, journal) if lead else
                           Worker(stage, cwd, exe, link, interactive, full, journal, native=native,
                                  questions=self.on_input is not None))
+                worker.untitled = stage.kind == "chat" and (not link or link.get("untitled") is True)
                 self.hot[name] = worker
             if name != "codex":
                 worker.check_account(journal, status.identity)
@@ -409,12 +419,13 @@ class Pool:
                 col = providers.Collector(name, stage.model, progress, on_message=self.on_message,
                                           on_activity=self.on_activity, on_step=self.on_step, on_draft=self.on_draft,
                                           on_touch=lead.crew.touched if lead and lead.crew else None,
-                                          on_title=self.on_title if stage.kind == "chat" else None)
+                                          on_title=self.on_title if worker.untitled else None)
                 worker.bound = False
                 try:
                     late = worker.turn(prompt, clock, col)
                 finally:
                     col.steps.close(col.success)
+                    named()
                     accepted()
                 clock.received(waiting)
                 clock.check_cancel()
@@ -425,6 +436,7 @@ class Pool:
                 asked = (stage.kind == "chat" and self.approval is not None
                          or isinstance(worker.rpc, agy_acp.Antigravity))
                 result = providers.assessed(col, out, stage.write and not lead and not asked)
+                named()  # without an earlier message, the answer itself carried the title
                 if lead and col.success and result.kind == "unfinished" and not col.fatal:
                     # The client may finish its work without a closing remark.
                     result.ok, result.kind, result.detail = True, "ok", ""

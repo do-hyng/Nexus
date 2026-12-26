@@ -1,0 +1,125 @@
+"""Fixed text for an AI is in English. The user's own words go along unchanged."""
+import re
+import unittest
+from types import SimpleNamespace
+
+from nexus_desktop import handover, questions
+from nexus_desktop.engine import Archive
+from nexus_desktop.locales.interface import activate, ui
+from nexus_desktop.tests.test_desktop import DesktopFixture
+from nexus_terminal import agy_acp, app, approvals, inquiries, lead, planner, steps, team, textutil
+from nexus_terminal.config import PROVIDERS, defaults
+from nexus_terminal.planner import Stage
+from nexus_terminal.providers import Result
+from nexus_terminal.workers import Worker
+
+HANGUL = re.compile("[ㄱ-ㆎ가-힣]")
+
+
+class Wording(unittest.TestCase):
+    def english(self, text):
+        self.assertTrue(text)
+        self.assertIsNone(HANGUL.search(text), text)
+
+    def test_standing_instructions(self):
+        cfg = defaults()
+        for name in PROVIDERS:
+            cfg["providers"][name]["enabled"] = True
+        for text in (lead.TITLE, app.CONTINUE, app.STOPPED_TURN, approvals.DECLINED, inquiries.ASK_IN_TEXT, team.changed_rules(""),
+                     Worker.follow(None, ["x"]), str(team.tools(cfg, PROVIDERS, "claude")), str(team.tools(cfg, PROVIDERS, "codex"))):
+            self.english(text)
+        for role in team.HELPERS:
+            team.set_helper(cfg, role, policy="always")
+        self.english(team.rules(cfg, PROVIDERS, "claude"))
+
+    def test_the_answer_stays_in_the_users_language(self):
+        for text in (lead.TITLE, app.CONTINUE, handover.HEAD, team.helper_prompt(
+                Stage("조사", "research", "claude", "m", "low"), {"task": "한글 과제", "files": []}, ".")):
+            self.assertRegex(text, "(?i)language")
+
+    def test_what_a_helper_is_told(self):
+        for role, name in team.HELPERS.items():
+            for who in PROVIDERS:
+                for write in (True, False):
+                    stage = Stage(name, role, who, "m", "low", write=write)
+                    text = team.helper_prompt(stage, {"task": "Do it", "files": ["a.py"]}, ".")
+                    self.english(re.sub(r"\[Files in.*", "", text, flags=re.S))
+                    self.assertIn("[Your part]\nDo it\n\n[Related files]\na.py", text)
+                    self.assertIn("in the language of the task", text)
+                    self.assertEqual("[Files in the folder" in text, who == "agy" and not write)
+        text = team.helper_prompt(Stage("조사", "research", "agy", "m", "low"), {"task": "한글 과제", "files": []}, ".")
+        self.assertIn("[Your part]\n한글 과제\n", text)
+
+    def test_what_the_next_ai_reads(self):
+        plan = {"id": "p", "kind": "plan", "items": [["done", "a"], ["active", "b"], ["pending", "c"], ["failed", "d"]]}
+        turn = {"request": "x" * 9000, "answers": [{"text": "Which?", "asked": True}], "stopped": True, "provider": "codex",
+                "stop_reason": "사용 한도에 도달했습니다. 초기화 뒤 다시 시도하거나, 직접 다른 서비스를 선택하세요\n  내용: limit",
+                "files": [f"{n}.py" for n in range(60)], "events": [
+                    (0, "codex", "said"), (0, "", "more"), (1, "", "that"), (0, "step", {"helper": "", "step": plan}),
+                    *((0, "helper", {"provider": "agy", "role": role, "ok": n == 0, "waiting": n == 1, "task": "t"})
+                      for n, role in enumerate((*team.HELPERS.values(), team.OWN_WORK)))]}
+        text = handover.recap([turn], 5)
+        self.english(text)
+        self.assertIn("limit", text)
+        self.english(handover.recap([{**turn, "by_user": True}], 1))
+        self.english(team.recap([("a", "b")]))
+        self.english(questions.context([{"question": {"text": "Which?"}, "answer": "that"}]))
+        made = planner.Plan("a", "question", "normal", "auto", [Stage("대화", "chat", "codex", "m", "low")])
+        planner.add_requests(made, 0, ["b"], unsent=True)
+        self.english(made.request)
+        made.dialog = [{"answer": "yes"}]
+        self.english(str(planner.remember_turn([], made, "done")))
+        self.english(textutil.clip_middle("x" * 50, 10))
+
+    def test_antigravity_stopping_without_a_word(self):
+        self.addCleanup(activate, "ko")
+        for language in ("ko", "en"):
+            activate(language)
+            shown = str(ui(agy_acp.DECLINED_SHOWN))
+            self.assertEqual(bool(HANGUL.search(shown)), language == "ko")
+            self.assertEqual(questions.readable(agy_acp.DECLINED), shown)
+            text = handover.recap([{"request": "a", "answers": [{"text": shown, "provider": "agy"}]}], 1)
+            self.assertIn("Antigravity answered: " + agy_acp.DECLINED, text)
+            self.english(text)
+        result = Result(True, "ok", text=agy_acp.DECLINED)
+        self.english(team.report(Stage("코드 작성", "code", "agy", "m", "low"), result, 1).replace("·", ""))
+
+    def test_a_declined_step_is_recognized_in_both_wordings(self):
+        for text in (approvals.DECLINED, "사용자가 이 작업을 승인하지 않았습니다. 같은 요청을 반복하지 마세요."):
+            self.assertTrue(steps._REFUSED.match(text))
+
+    def test_the_window_keeps_the_users_language(self):
+        self.addCleanup(activate, "ko")
+        old = "하나\n\n[작업 중 추가 요청]\n둘\n[사용자 답변]\n셋\n[결과]\n넷\n…[가운데 12자 생략]…\n끝"
+        new = ("하나\n\n[Added during the task]\n둘\n[The user's answers]\n셋\n[Result]\n넷\n…[12 characters left out]…\n끝")
+        activate("ko")
+        self.assertEqual((questions.readable(old), questions.readable(new)), (old, old))
+        activate("en")
+        shown = questions.readable(new)
+        self.assertEqual(questions.readable(old), shown)
+        self.assertIsNone(re.search("추가 요청|사용자 답변|결과|생략", shown))
+        self.assertEqual(questions.readable("말 중간의 [결과] 는 그대로"), "말 중간의 [결과] 는 그대로")
+
+
+class Sent(DesktopFixture):
+    def test_every_client_gets_the_same_words_and_english_around_them(self):
+        w = self.launch(*PROVIDERS)
+        self.state(**{who: {"text": "ok"} for who in PROVIDERS})
+        for who in (*PROVIDERS, *PROVIDERS):
+            self.send("Next step for " + who, provider=who)
+            self.idle()
+            prompt = self.turns(who)[-1]["prompt"]
+            self.assertIsNone(HANGUL.search(prompt), prompt)
+            self.assertIn("Next step for " + who, prompt)
+        self.assertEqual(w.session.journal.rounds, 6)
+
+    def test_a_chat_stopped_by_an_earlier_version_still_reads_as_stopped(self):
+        w = self.launch("codex")
+        journal = SimpleNamespace(rounds=2, connect=w.session.journal.connect, sid="none")
+        session = SimpleNamespace(journal=journal, history=[(q, s + "\n진행") for q, s in zip("ab", app.STOPPED_TURNS)])
+        turns, _ = Archive.turns(session)
+        self.assertEqual([(t["stopped"], t["progress"]) for t in turns.values()], [(True, "진행")] * 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

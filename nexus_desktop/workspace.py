@@ -44,11 +44,13 @@ class ChoiceWriter:
         self.host, self.lock = host, threading.Lock()  # the lock is only for worker threads
         self.stored = {}  # by chat: what is on disk, as far as this window knows
         self.wanted = {}  # by chat: where it goes, all choices, and a mark for each one not known to be stored
+        # A mark is a list. A worker fills it as soon as that pick is stored or given up, before the window hears of it.
         self.failed = set()
 
     def write(self, archive, sid, choices, picked):
         """``picked`` names what was just changed. Earlier ones that are not stored yet go along."""
-        marks = {**(self.wanted[sid][2] if sid in self.wanted else {}), **{name: object() for name in picked}}
+        marks = {name: mark for name, mark in (self.wanted[sid][2] if sid in self.wanted else {}).items() if not mark}
+        marks.update((name, []) for name in picked)
         if marks:
             self.wanted[sid] = archive, choices, marks
             self.submit(sid, picked)
@@ -58,9 +60,14 @@ class ChoiceWriter:
 
         def action():
             with self.lock:
+                left = {name: mark for name, mark in marks.items() if not mark}
+                if not left:
+                    return
                 known = self.stored.get(sid) or {}
-                self.stored[sid] = archive.keep_choices(sid, choices, marks,
-                                                        {name: known.get(name) for name in marks if name not in picked})
+                self.stored[sid] = archive.keep_choices(sid, choices, left,
+                                                        {name: known.get(name) for name in left if name not in picked})
+                for mark in left.values():
+                    mark.append(True)
 
         def done(_, error):
             if error:
@@ -99,7 +106,11 @@ class ChoiceWriter:
             if sid not in self.wanted:
                 return found
             archive, choices, marks = self.wanted[sid]
-            marks = {name: mark for name, mark in marks.items() if same_choice(name, found.get(name), known.get(name))}
+            left = {name: mark for name, mark in marks.items()
+                    if not mark and same_choice(name, found.get(name), known.get(name))}
+            for name in marks.keys() - left.keys():
+                marks[name].append(True)
+            marks = left
             self.settle(sid, archive, choices, marks)
             return {**choices, **found, **{name: choices[name] for name in marks}} if marks else found
 

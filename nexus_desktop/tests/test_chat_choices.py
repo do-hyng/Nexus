@@ -325,6 +325,35 @@ class ChatChoices(ChoiceFixture):
                     self.assertFalse(w.choice_writer.failed)
                     w.close()
 
+    def test_two_repeated_writes_in_a_row_keep_a_newer_pick(self):
+        for then in ("repeat", "pick a model", "reopen"):
+            with self.subTest(then=then), patch("nexus_desktop.workspace.SAVE_AGAIN", 60_000):
+                w = self.launch("codex")
+                sid = self.chat("하나")
+                self.access("manual")
+                self.idle()
+                with self.failing():
+                    self.access("read")
+                    self.wait(lambda: w.choice_writer.failed)
+                if then == "reopen":
+                    w.new()
+                    self.idle()
+                self.other_window(sid, access="auto")
+                w.choice_writer.repeat(sid)  # its result has not arrived yet when the next one starts
+                if then == "repeat":
+                    w.choice_writer.repeat(sid)
+                elif then == "reopen":
+                    w.restore(sid)
+                    w.choice_writer.repeat(sid)
+                else:
+                    w.composer.provider.select_choice(("codex", "gpt-top"))
+                self.idle()
+                self.assertEqual(self.stored(sid)["access"], "auto")
+                self.assertFalse(w.choice_writer.wanted)
+                if then == "reopen":
+                    self.assertEqual(modes.mode_for(w), "auto")
+                w.close()
+
     def test_a_pick_replaces_a_permission_that_cannot_be_used(self):
         w = self.launch("codex")
         sid = self.chat("하나")

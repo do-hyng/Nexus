@@ -421,10 +421,10 @@ class ConversationView(QWidget):
         self.last_event_at = time.monotonic()
         self.set_phase(ui("{client} · {role}", client=LABELS[step.provider], role=ui(step.role)))
 
-    def helper_work(self, ident, provider, role):
+    def helper_work(self, ident, provider, role, using=""):
         """Each helper has one block in the conversation, from its start to its end."""
         if ident not in self.helpers:
-            work = self.helpers[ident] = HelperWork(provider, role)
+            work = self.helpers[ident] = HelperWork(provider, role, using)
             self.clear_draft()
             work.band = self.append_panel(work)
         return self.helpers[ident]

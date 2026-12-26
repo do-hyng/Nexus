@@ -469,7 +469,7 @@ class Handing(TestCase):
                 self.assertEqual(self.log, [("start", "code"), ("end", "code"), ("start", "review"), ("end", "review")])
 
     def test_a_file_promised_to_a_queued_helper_is_held(self):
-        made = self.crew(("code", "claude", ["a.py"]), ("docs", "agy", ["README.md"]), background=True)
+        made = self.crew(("code", "claude", ["a.py"]), ("docs", "agy", ["README.md", "a.py"]), background=True)
         self.assertEqual([j.state for j in made.jobs.values()], ["running", "queued"])
         self.assertTrue(made.holder("a.py"))
         self.assertTrue(made.holder("README.md"))

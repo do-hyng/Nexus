@@ -264,7 +264,7 @@ class DesktopSession(app.Session):
         return super().writer_guard()
 
     def __init__(self, store, folder, emit):
-        self.crew = None
+        self.crew, self.written = None, {}
         self._asking = threading.Lock()
         super().__init__(store, folder)
         self.send_event = emit
@@ -280,6 +280,7 @@ class DesktopSession(app.Session):
 
     def reset(self, cwd=None):
         super().reset(cwd)
+        self.written = {}  # (service, file) for every change in this chat, so that nobody reviews their own work
         self._clear_turn()
 
     def close(self):
@@ -445,16 +446,18 @@ class DesktopSession(app.Session):
         lead = worker.stage
         calls, background = team.arguments(raw)
         parts = []
-        for call in calls:
+        # Whoever writes a part of this call must be known before its reviewer is chosen.
+        for call in sorted(calls, key=lambda c: c["role"] == "review"):
             try:
-                stage = team.helper_stage(cfg, call["role"], call["level"], self.enabled(cfg), self.catalog,
-                                          main=lead.provider, write=lead.write and worker.can_write)
+                stage = team.helper_stage(cfg, call, self.enabled(cfg), self.catalog, main=lead.provider,
+                                          write=lead.write and worker.can_write,
+                                          authors=self.crew.authors(call["files"], parts) if call["role"] == "review" else None)
             except planner.PlanError as exc:
                 raise planner.PlanError(f"{call['role']}: {exc}\nNothing was started. Do this part yourself.") from exc
             call["ask"] = stage.write and worker.asks_edits
             call["reviewed"] = worker.reviewed
             parts.append((stage, call))
-        return parts, background
+        return sorted(parts, key=lambda part: calls.index(part[1])), background
 
     def run_helper(self, job):
         """One hand-off, in its own thread and with its own client process."""
@@ -523,8 +526,8 @@ class DesktopSession(app.Session):
             self.helper_usage.append(usage_record(answer))
             self.chat_events.append((len(self.capture), "helper", {
                 "helper": job.id, "provider": job.stage.provider, "role": job.stage.role, "ok": answer["ok"],
-                "elapsed": answer["elapsed"], "reason": answer.get("reason", ""),
-                "files": len(answer["files"])}))
+                "elapsed": answer["elapsed"], "reason": answer.get("reason", ""), "model": answer["model"],
+                "effort": answer["effort"], "files": len(answer["files"]), "changed": answer["files"][:200]}))
         self.send_event("helper", data)
 
     # --- one turn -----------------------------------------------------------
@@ -634,6 +637,7 @@ class DesktopSession(app.Session):
         if event == "result":
             data["answer"] = turn_record(data["stage"], data["result"], data["elapsed"])
             self.settle_messages(data)
+            self.written.update({(data["answer"]["provider"], name): True for name in data["answer"]["files"]})
             if self.tracker:
                 try:
                     answer = data["answer"]
@@ -686,7 +690,8 @@ class DesktopSession(app.Session):
         self.pool.approval = self.confirm if mode in (*modes.PROMPT_MODES, "full") else None
         self.pool.validate_access = lambda: self.access is access and access.mode(self.config(), self.cwd) == mode
         self.crew = Crew(self.workdir, self.journal, self.begin_helper, self.run_helper, self.helper_changed,
-                         waiting=lambda idle: self.send_event("waiting", {"idle": idle}), parallel=team.parallel(cfg))
+                         waiting=lambda idle: self.send_event("waiting", {"idle": idle}), parallel=team.parallel(cfg),
+                         main=stage.provider, written=self.written)
         tools, rules = team.tools(cfg, enabled, stage.provider), team.rules(cfg, enabled, stage.provider)
         if tools and stage.provider == "codex":
             # Codex cannot add tools to a conversation that has already started.
@@ -721,6 +726,12 @@ class DesktopSession(app.Session):
     def open_saved(self, sid):
         self.restore(sid)
         turns, missing = Archive.read(self)
+        for turn in turns:
+            made = [a for a in turn["answers"] if isinstance(a, dict)]
+            made += [{**e[2], "files": e[2].get("changed")} for e in turn.get("events") or ()
+                     if e[1] == "helper" and isinstance(e[2], dict)]
+            self.written.update({(a.get("provider"), name): True for a in made if isinstance(a.get("files"), list)
+                                 for name in a["files"] if isinstance(name, str)})
         if self.pending and questions.legacy(self.pending):
             # Earlier versions split a request into fixed steps. Keep what was
             # said and let the main agent answer the next message instead.
@@ -855,6 +866,12 @@ def effort_routes(cfg, catalogs, choice=(None, None)):
 
 def effort_label(key):
     return "XHigh" if key == "xhigh" else key.capitalize()
+
+
+def model_used(model, effort):
+    """Model and effort as the client names them. Antigravity's names end with the effort already."""
+    model, effort = str(model or ""), str(effort or "")
+    return " · ".join(filter(None, (model, effort if effort and not model.endswith("-" + effort) else "")))
 
 
 def main_choice(cfg, choice=(None, None)):

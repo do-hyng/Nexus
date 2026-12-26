@@ -28,7 +28,7 @@ flowchart TD
 1. **Choose.** A service or model picked below the message box wins. Next come the saved main AI and finally Auto, which uses a standard model at medium effort. The model allowlist applies to every path. Model and status lookups run on a separate pool so Qt stays responsive.
 2. **Take the folder.** A writing chat locks its folder. Another writing chat in the same folder waits and can be cancelled before it starts. Read-only chats skip the lock.
 3. **Send.** The original message and attachment paths go to the client. Codex and Claude Code continue their native conversation when the model or permission changes. If the user switches services, the new main AI gets a short recap of the turns it missed.
-4. **Hand over.** The main AI calls the helper tool with up to four parts, each with a role, a difficulty and instructions. Nexus picks the service, model and effort from the role settings, or matches the model tier to the difficulty on Auto. Each helper runs in its own thread and client process. The tool call is answered when the report is ready, or at once for a background hand-off that `collect` reads later. Meanwhile the main AI's connection stays open, so follow-ups, approvals and further calls get through. Time spent waiting for a helper doesn't count against the main AI's timeout. Antigravity has no such tools and works alone.
+4. **Hand over.** The main AI calls the helper tool with up to four parts, each with a role, files and instructions. Saved role settings decide the service, model and effort. For anything on Auto, the main AI can name a service, a model size (small, standard or top) and an effort. Nexus maps the size to a model of that service and has a default for whatever is left out. The tool lists sizes instead of model names, so it stays short and the same when a client gets new models. Each helper runs in its own thread and client process. The tool call is answered when the report is ready, or at once for a background hand-off that `collect` reads later. Meanwhile the main AI's connection stays open, so follow-ups, approvals and further calls get through. Time spent waiting for a helper doesn't count against the main AI's timeout. Antigravity has no such tools and works alone.
 5. **Finish.** The journal stores the answer, reported files and token usage. Nothing is reviewed, copied or repeated automatically.
 
 Follow-ups reach Codex and Claude Code during the turn and Antigravity after it. Native questions go to the chat, and the answer returns to the request that asked. They are separate from tool approvals. Codex can also ask inside a message and keep working. Nexus shows the same question card and sends the answer as the next input of that turn, or as a new turn if it has ended. A helper that asks this way is told to decide for itself.
@@ -47,16 +47,17 @@ Stop cancels the current chat's work. The next message continues the conversatio
 
 ## Lookups by Antigravity
 
-A research helper runs without command access. Antigravity lists and searches folders through commands, so its prompt carries up to 400 relative paths instead. Secret files, links and bulky folders are left out. The main AI is told to name the likely files.
+A research helper runs without command access, and so does a reviewer. Antigravity lists and searches folders through commands, so its prompt carries up to 400 relative paths instead. Secret files, links and bulky folders are left out. The main AI is told to name the likely files.
 
 ## Helpers side by side
 
 `crew.Crew` lives for one turn of the main AI and holds the rules in one place.
 
-- **Limits.** Two Antigravity helpers, one Claude and one Codex. One helper that changes files at a time. A review waits for earlier helpers whose files overlap with its own. A queued helper tells the main AI why it waits.
+- **Limits.** Two Antigravity helpers, one Claude and one Codex. Helpers that change files run together only if each named its files and none overlap. Otherwise the earlier part goes first. A review waits for writing helpers whose files overlap with its own. A queued helper tells the main AI why it waits.
 - **Files.** A background helper that changes files must name them, otherwise the main AI waits for it. Claude Code asks Nexus before each edit through a `PreToolUse` hook, and an edit to a file held by a helper is refused. Codex has no such hook. Nexus compares the changes both report and names files changed by both. Changes made through a shell command may be missed by both checks.
 - **Cost.** A turn can start six helpers and one review; further calls are refused. No review, test run or document step is added automatically. One call starts every independent part and returns all reports, so parallel work adds one step to the main AI instead of one per helper. Open work with the same role, instructions and files is joined, not repeated. Helpers of the same service continue their conversation within the turn.
-- **Outdated readings.** A report names files that changed while the helper was reading them.
+- **Outdated readings.** A report names files that someone else changed while the helper was reading or changing them.
+- **Reviewers.** Nexus remembers which service changed which file in a chat, also after reopening it. A review on Auto skips those services, including writers that are still open or part of the same call. The main AI’s service may review in a new session if it wrote none of the files. Without a record, the main AI counts as the author. If everyone took part, the helper with the fewest files reviews, and the chat and the report say so. Changes made only through a shell command are not attributed.
 - **Delivery.** Before the turn ends, Nexus waits for every helper and passes on reports the main AI hasn't read. A follow-up from the user ends the wait, not the helper.
 - **Stopping.** Stop, a failed main turn or closing the chat stops every helper. An unfinished helper is never started again automatically, and files it already changed stay.
 - **Questions.** Approval requests from several clients appear one at a time. If a helper waits 20 seconds for the user, the main AI's open call returns once and says that the helper is waiting, not stuck.
@@ -107,7 +108,7 @@ Windows 앱은 대화마다 메인 AI 하나를 실행합니다. 메인 AI는 �
 1. **선택** — 입력창 아래에서 고른 서비스와 모델, 저장한 메인 AI 설정, 자동 순으로 적용합니다. 자동은 보통급 모델에 medium 강도를 씁니다. 모델 허용 목록은 모든 경우에 적용합니다.
 2. **폴더 확보** — 파일을 바꿀 수 있는 대화는 폴더를 잠급니다. 같은 폴더의 다른 대화는 차례를 기다리며 시작 전에 취소할 수 있습니다. 읽기 전용 대화는 기다리지 않습니다.
 3. **전송** — 원문과 첨부 경로를 전달합니다. 모델이나 권한을 바꿔도 Codex와 Claude Code의 대화는 이어집니다. 서비스를 바꾸면 새 메인 AI에 빠진 대화의 짧은 요약을 전달합니다.
-4. **맡기기** — 메인 AI가 역할, 난이도, 지시문을 담아 도구를 호출합니다. Nexus는 역할 설정에 따라 서비스, 모델, 추론 강도를 정하고 자동이면 난이도에 맞는 등급을 고릅니다. 도우미의 보고가 도구 결과로 돌아갑니다. 도우미가 일한 시간은 메인 AI의 제한 시간에 넣지 않습니다. Antigravity는 이 도구 없이 혼자 작업합니다.
+4. **맡기기** — 메인 AI가 역할, 파일, 지시문을 담아 도구를 호출합니다. 저장한 역할 설정이 서비스, 모델, 추론 강도를 정합니다. 자동인 값은 메인 AI가 서비스, 모델의 급, 추론 강도로 지정하고, 지정하지 않으면 Nexus의 기본값을 씁니다. 파일이 겹치지 않는 도우미는 동시에 파일을 바꿉니다. 검토가 자동이면 그 파일을 바꾼 서비스를 빼고 고릅니다. 도우미의 보고가 도구 결과로 돌아갑니다. 도우미가 일한 시간은 메인 AI의 제한 시간에 넣지 않습니다. Antigravity는 이 도구 없이 혼자 작업합니다.
 5. **완료** — 답변, 보고된 파일, 토큰 사용량을 저장합니다. 검토, 파일 복사, 재실행을 자동으로 하지 않습니다.
 
 추가 요청은 Codex와 Claude Code에는 작업 도중에, Antigravity에는 응답이 끝난 뒤 전달합니다. 실행 중 질문의 답은 질문한 요청에 돌려주며 도구 승인과 구분합니다. Codex가 메시지 안에서 질문하면 같은 질문 카드로 보여 주고 답을 그 작업의 다음 입력으로 보냅니다. 도우미가 이렇게 물으면 스스로 정하라고 알립니다. 도우미가 사용자를 20초 넘게 기다리면 메인 AI에 멈춘 것이 아니라고 한 번 알립니다. 중단하면 현재 대화의 작업만 취소하고, 다음 메시지가 중단된 명령을 다시 실행하지 않습니다. 작업 시작 전에 Codex가 보관된 세션이라고 알리면 보관 상태를 유지하고 요약과 함께 새 세션을 엽니다.

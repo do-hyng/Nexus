@@ -57,7 +57,7 @@ HELPER_GUIDE = {
     "code": "나눠 맡길 수 있는 구현 작업",
     "docs": "문서, README, 글 정리",
     "research": "여러 파일이나 웹 자료를 읽기 전용으로 찾아 정리",
-    "review": "끝낸 작업을 읽기 전용으로 다시 확인",
+    "review": "끝낸 작업을 읽기 전용으로 다시 확인. 자동이면 그 파일을 쓰지 않은 AI가 맡습니다.",
 }
 
 
@@ -466,7 +466,8 @@ class Settings(QFrame):
         layout.addSpacing(8)
         layout.addWidget(self.main_note)
         layout.addWidget(section(ui("도우미")))
-        layout.addWidget(label(ui("메인 AI가 일을 나눌 때 부르는 AI입니다. 짧은 일은 메인 AI가 직접 하는 편이 빠르고 사용량도 적습니다."),
+        layout.addWidget(label(ui("메인 AI가 일을 나눌 때 부르는 AI입니다. 자동으로 둔 서비스, 모델, 추론 강도는 메인 AI가 일마다 정합니다. "
+                                  "짧은 일은 메인 AI가 직접 하는 편이 빠르고 사용량도 적습니다."),
                                "desc", True))
         for role, title in team.HELPERS.items():
             card = frame("row")
@@ -490,7 +491,7 @@ class Settings(QFrame):
         self.side = Switch(ui("동시에 작업"), team.parallel(self.owner.cfg))
         self.side.clicked.connect(self.change_parallel)
         layout.addWidget(detail_row(ui("동시에 작업"), ui("서로 영향을 주지 않는 일은 메인 AI와 도우미가 함께 진행합니다. "
-                                    "파일을 바꾸는 도우미는 한 번에 하나만 일합니다."), self.side))
+                                    "같은 파일을 바꾸는 도우미는 차례대로 일합니다."), self.side))
         self.time_limit(layout)
         layout.addWidget(caption(ui("도우미는 메인 AI보다 넓은 권한을 갖지 않습니다. Antigravity가 메인 AI일 때는 혼자 처리합니다.")))
         layout.addWidget(section(ui("사용할 모델")))

@@ -1,4 +1,4 @@
-# Nexus v0.2.1
+# Nexus v0.2.2
 
 Use Codex, Claude Code and Antigravity in one workspace. One of them is your main AI and works the way it does in its own app. It can hand parts of a task to the others.
 
@@ -18,6 +18,8 @@ Open **Settings → Main AI and helpers**.
 
 - **Main AI** handles every message. It reads your files, edits, runs commands and answers. Set it to Codex, Claude Code or Antigravity. **Auto** uses the first connected service, starting with Codex.
 - **Helpers** take a part of the work when the main AI hands it over. There are four roles: writing code, writing documents, research and review. Nexus starts with Claude for code and Antigravity for documents and research, if those services are on.
+- Set a role’s service to **Auto** and the main AI picks the service, the size of the model and the effort for each part. Anything you choose yourself stays as you set it.
+- On **Auto**, a review goes to an AI that didn’t write the files in question. That can be the main AI’s service in a new conversation. If all of them changed those files, the helper that changed the fewest reviews them, and its line says **Also an author**.
 - For each role, choose **When needed**, **Always** or **Never**. With **When needed**, the main AI decides. Short tasks are usually faster and use less of your allowance when it does them itself. **Always** tells it to hand over that kind of work every time.
 - Codex and Claude Code can call helpers. Antigravity works alone when it is the main AI.
 
@@ -25,13 +27,13 @@ A helper gets written instructions from the main AI, works in the same folder an
 
 ### Working side by side
 
-The main AI can start a helper and keep working, or start several for independent parts. Each one has its own block in the chat from start to finish. The block names the current step and the time so far. Open it to see everything the helper did.
+The main AI can start a helper and keep working, or start several for independent parts. Each one has its own block in the chat from start to finish. The block names the current step and the time so far. Open it to see the model and everything the helper did.
 
 - **Limits per request.** Most requests stay with the main AI. One request can use at most six helpers and one review.
 - Up to two Antigravity helpers run at once, and one each for Claude and Codex. The rest wait their turn.
-- Only one helper changes files at a time. A review waits until the files it needs are finished.
+- Helpers can change different files at the same time. If their files overlap, or a helper wasn’t told which files to change, they take turns. A review waits until the files it needs are finished.
 - Independent parts go out in one request and their reports come back together. The same open task is never started twice.
-- If a file changes while a helper is reading it, the report says so.
+- If a file changes while a helper is reading or changing it, the report says so.
 - Claude Code can’t edit a file that a helper is changing. With Codex, Nexus reports files that both changed so that the main AI checks them again. Changes made through a command may not be noticed.
 - For a broad search, Antigravity may split the work among its own research agents.
 - When a helper needs your approval, its line says so and the main AI is told to wait. If a helper stops early, the chat shows why.
@@ -48,7 +50,7 @@ Below the message box, **Model · Auto** shows the current main AI. **Auto** fol
 How each part is chosen, in order:
 
 1. **Main AI:** your choice below the message box, then **Settings → Main AI and helpers**. If both are on Auto, Nexus picks a standard model at medium effort.
-2. **Helpers:** the model and effort saved for the role. On Auto, the main AI marks the part as light, normal or hard, and Nexus picks a small model at low effort, a standard model at medium effort or a top model at high effort.
+2. **Helpers:** the model and effort saved for the role. On Auto, the main AI decides for each part. It asks for a small, standard or top model and an effort, and Nexus uses the matching model of that service. If it doesn’t say, Nexus uses a standard model at medium effort. A Codex chat started before v0.2.2 keeps the earlier choice of light, normal or hard until you start a new chat.
 
 - **Effort** only offers levels available for your selection. If a saved choice becomes unavailable, pick another level or switch to Auto.
 - **Settings → Main AI and helpers → Available models** limits which models Nexus may use for each service. Auto and helpers follow this list too. If no allowed model is available, Nexus stops before sending a request. **Allow all models, including new ones** also covers future releases.

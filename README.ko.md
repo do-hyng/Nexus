@@ -8,13 +8,13 @@
 
 **메인 AI를 직접 고르고, Windows 앱 하나에서 Codex, Claude Code, Antigravity를 함께 사용하세요.**
 
-<a href="https://github.com/do-hyng/Nexus/releases/download/v0.2.1/Nexus-v0.2.1-Setup.msi"><img src="docs/images/windows.ko.svg" height="50" alt="Windows 설치판" /></a> &nbsp; <a href="https://github.com/do-hyng/Nexus/releases/download/v0.2.1/Nexus-v0.2.1-portable-x64.zip"><img src="docs/images/portable.ko.svg" height="50" alt="무설치 ZIP" /></a>
+<a href="https://github.com/do-hyng/Nexus/releases/download/v0.2.2/Nexus-v0.2.2-Setup.msi"><img src="docs/images/windows.ko.svg" height="50" alt="Windows 설치판" /></a> &nbsp; <a href="https://github.com/do-hyng/Nexus/releases/download/v0.2.2/Nexus-v0.2.2-portable-x64.zip"><img src="docs/images/portable.ko.svg" height="50" alt="무설치 ZIP" /></a>
 
-Windows x64 · 영어·한국어 지원 · 코드 서명 없음 · [SHA-256](https://github.com/do-hyng/Nexus/releases/download/v0.2.1/SHA256SUMS.txt)
+Windows x64 · 영어·한국어 지원 · 코드 서명 없음 · [SHA-256](https://github.com/do-hyng/Nexus/releases/download/v0.2.2/SHA256SUMS.txt)
 
-[![Nexus v0.2.1](docs/images/version.svg)](https://github.com/do-hyng/Nexus/releases/latest) [![Windows CI](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml) [![설치와 사용만 허용](docs/images/usage.svg)](LICENSE.md)
+[![Nexus v0.2.2](docs/images/version.svg)](https://github.com/do-hyng/Nexus/releases/latest) [![Windows CI](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml) [![설치와 사용만 허용](docs/images/usage.svg)](LICENSE.md)
 
-**[처음 시작하기](#처음-시작하기) · [작동 원리](#작동-원리) · [주요 기능](#주요-기능) · [사용 가이드](nexus_desktop/README.ko.md) · [출시 안내](docs/releases/v0.2.1.md)**
+**[처음 시작하기](#처음-시작하기) · [작동 원리](#작동-원리) · [주요 기능](#주요-기능) · [사용 가이드](nexus_desktop/README.ko.md) · [출시 안내](docs/releases/v0.2.2.md)**
 
 </div>
 
@@ -59,7 +59,7 @@ flowchart TD
     B --> M
 ```
 
-서로 영향을 주지 않는 일은 동시에 진행합니다. 도우미가 코드를 쓰거나 자료를 찾는 동안 메인 AI도 계속 일합니다. 넓은 조사를 도우미에게 맡기면 그 파일들이 메인 AI의 대화에 쌓이지 않습니다. 작은 일까지 나누면 도우미마다 파일을 읽어 사용량이 늘기 때문에, 그런 일은 메인 AI가 직접 하도록 안내합니다. 짧은 일은 보통 메인 AI가 직접 합니다. 도우미의 모델이 자동이면 메인 AI가 판단한 난이도에 맞춰 Nexus가 가벼운 모델, 보통급 모델, 상위 모델 중에서 고릅니다. 어려운 작업은 모델과 강도를 직접 고르세요.
+서로 영향을 주지 않는 일은 동시에 진행합니다. 도우미가 코드를 쓰거나 자료를 찾는 동안 메인 AI도 계속 일하고, 서로 다른 파일을 바꾸는 도우미는 동시에 일합니다. 넓은 조사를 도우미에게 맡기면 그 파일들이 메인 AI의 대화에 쌓이지 않습니다. 작은 일까지 나누면 도우미마다 파일을 읽어 사용량이 늘기 때문에, 그런 일은 메인 AI가 직접 하도록 안내합니다. 짧은 일은 보통 메인 AI가 직접 합니다. 역할을 **자동**으로 두면 메인 AI가 일마다 맡길 AI, 모델의 급, 추론 강도를 정합니다. 검토가 **자동**이면 그 파일을 쓰지 않은 AI가 맡습니다. 직접 고른 값은 그대로 지킵니다.
 
 작업 도중 **“오늘 날짜로 돌아가는 버튼도 넣어 줘”**라고 보내 보세요. Codex와 Claude Code는 진행 중인 작업에 바로 반영할 수 있습니다. **Enter**로 추가 요청을 보냅니다. **중단**을 누르면 작업이 끝나고 이미 바뀐 파일은 남습니다. 같은 대화에서 다음 메시지를 보내면 AI가 하던 일을 기억한 채 이어갑니다.
 

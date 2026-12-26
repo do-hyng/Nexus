@@ -2,6 +2,21 @@
 
 [Releases and downloads](https://github.com/do-hyng/Nexus/releases) · [Release procedure](docs/RELEASING.md)
 
+## [v0.2.2](docs/releases/v0.2.2.md) · 2026-12-26
+
+- For a role on **Auto**, the main AI now picks the service, the size of the model and the effort for each part. Before, the service followed a fixed order. Choices you made yourself stay as they are.
+- A review on **Auto** no longer goes to an AI that wrote the files in question while another one is free.
+- Helpers can change different files at the same time. They take turns if the files overlap or weren’t named.
+- **Main AI** shows which roles are left to the main AI, and a helper’s block shows the model it used.
+- An Antigravity reviewer gets the list of files in the folder, as a research helper already did.
+
+<details>
+<summary>한국어</summary>
+
+역할을 **자동**으로 두면 메인 AI가 일마다 맡길 AI, 모델의 급, 추론 강도를 정합니다. 전에는 맡을 AI가 정해진 순서로 결정됐습니다. 직접 고른 값은 그대로 지킵니다. 검토가 **자동**이면 맡을 수 있는 다른 AI가 있는 한 그 파일을 쓴 AI에게 맡기지 않습니다. 서로 다른 파일을 바꾸는 도우미는 동시에 일하고, 파일이 겹치거나 정해지지 않았으면 차례대로 일합니다. **메인 AI**에 자동인 역할이 표시되고, 도우미 블록을 펼치면 사용한 모델이 보입니다. Antigravity가 검토할 때도 조사할 때처럼 폴더의 파일 목록을 받습니다.
+
+</details>
+
 ## [v0.2.1](docs/releases/v0.2.1.md) · 2026-12-26
 
 - Chats that you start in Nexus no longer fill the chat lists of Codex and the ChatGPT app. Nexus also cleans up conversations it created in each AI once no chat uses them.

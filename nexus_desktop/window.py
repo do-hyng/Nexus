@@ -20,7 +20,7 @@ from nexus_terminal.sessions import Journal
 from nexus_terminal.steps import restored
 from nexus_terminal.textutil import one_line, redact
 from .engine import (
-    Archive, DesktopSession, Dispatch, available_models, preferences, save_folder,
+    Archive, DesktopSession, Dispatch, available_models, model_used, preferences, save_folder,
     starting_folder, strings, ui_error,
 )
 from .commands import PermissionPicker
@@ -441,7 +441,7 @@ class Conversation(ConversationView):
         pane, step, key = self.activity, data["stage"], data["id"]
         if data["state"] != "done":
             if self.state == "running":
-                self.helper_work(key, step.provider, step.role).show_state(data["state"])
+                self.helper_work(key, step.provider, step.role, model_used(step.model, step.effort)).show_state(data["state"])
             if key not in pane.open:
                 pane.step(step, "차례 대기 중" if data["state"] == "queued" else "진행 중", key)
             elif data["state"] == "running":
@@ -1363,7 +1363,8 @@ class Window(Workspace):
                                 "helper": str(text.get("helper", "")), "step": step}, folded=True)
         elif provider == "helper" and isinstance(text, dict) and text.get("provider") in PROVIDERS:
             ident = str(text.get("helper", ""))
-            self.chat.helper_work(ident, text["provider"], str(text.get("role", "")))
+            self.chat.helper_work(ident, text["provider"], str(text.get("role", "")),
+                                  model_used(text.get("model"), text.get("effort")))
             self.chat.end_helper(ident, text)
 
     def reset_model(self):

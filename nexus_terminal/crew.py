@@ -5,13 +5,15 @@ its own client process, and the tool call is answered when the result is wanted:
 at once for a background hand-off, or when the helper finishes.
 
 Rules kept here, so that no caller has to repeat them:
-- one helper that changes files at a time, and a limit per service;
+- helpers that change files run together only when each named its files and none overlap, and there is a limit per service;
 - a review waits for the writing helpers whose files it would read, also when both came in one call;
+- who changed which file is remembered, so that a review can go to someone else;
 - a finished result is always delivered, and an unfinished one is never replayed;
 - a helper that waits for the user says so, so that nobody takes it for stuck.
 """
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field
 import os
@@ -84,12 +86,14 @@ class Waiter:
 
 
 class Crew:
-    def __init__(self, cwd, journal, begin, work, changed, *, waiting=None, parallel=True):
+    def __init__(self, cwd, journal, begin, work, changed, *, waiting=None, parallel=True, main="", written=None):
         """``begin(raw, clock, worker)`` checks a call and returns ([(stage, call), ...], background).
 
         ``work(job)`` runs the helper in the job's own thread and calls ``job.finish``.
         ``changed(job)`` reports every state change. ``waiting(bool)`` reports an idle main agent.
+        ``written`` holds (service, file) for every change in this chat, ``main`` is the main agent's service.
         """
+        self.main, self.written = main, {} if written is None else written
         self.cwd, self.journal = cwd, journal
         self._begin, self._work, self._changed, self._waiting = begin, work, changed, waiting
         self.parallel = parallel
@@ -233,7 +237,7 @@ class Crew:
         if not hit:
             return ""
         names = ", ".join(os.path.relpath(p, self.cwd) if self.inside(p, self.path(".")) else p for p in hit[:20])
-        return ("\n\nBoth you and this helper worked on these files at the same time: " + names
+        return ("\n\nSomeone else, you or another helper, worked on these files at the same time: " + names
                 + ". Read them again and make sure no change was lost." if job.stage.write else
                 "\n\nThese files changed while this helper was reading: " + names
                 + ". Check those points against the current files.")
@@ -297,8 +301,23 @@ class Crew:
         return not job.claims or any(self.inside(path, c) for c in job.claims)
 
     def touched(self, name):
-        """The main agent changed a file. Remember it for the helpers that work right now."""
+        """The main agent changed a file. Remember it for a review and for the helpers that work right now."""
+        self.written[self.main, name] = True
         self._moved([name])
+
+    def authors(self, names, parts=()):
+        """How many of these files each service changed. Without names, all files of this chat count."""
+        claims = self._claims(names)
+        near = lambda paths: not claims or not paths or any(  # noqa: E731
+            self.inside(p, c) or self.inside(c, p) for p in paths for c in claims)
+        with self.lock:
+            planned = [(j.stage, j.claims) for j in self.jobs.values() if j.state != "done"]
+            found = {(who, path) for who, path in ((who, self.path(name)) for who, name in tuple(self.written)) if near([path])}
+        # A review waits for work that is still open, so its writers count as well.
+        for stage, paths in (*planned, *((stage, self._claims(call["files"])) for stage, call in parts)):
+            if stage.write and near(paths):
+                found.update((stage.provider, p) for p in paths or ("",))
+        return Counter(who for who, _ in found)
 
     def _moved(self, names, by=None):
         paths = {self.path(n) for n in names}
@@ -326,8 +345,12 @@ class Crew:
             running = [j for j in jobs if j.state == "running"]
             if not self.parallel and running:
                 return "helpers take turns"
-            if job.stage.write and any(j.stage.write for j in running):
-                return "another helper is changing files"
+            if job.stage.write:
+                # Earlier work on the same files comes first, also while it waits itself.
+                earlier = jobs[:jobs.index(job)] if job in jobs else []
+                if any(j.stage.write and j.state != "done" and (j.state == "running" or j in earlier) and self._overlap(job, j)
+                       for j in jobs if j is not job):
+                    return "an earlier part works on the same files, or one of them named no files"
             if job.stage.kind == "review":
                 if any(j.state != "done" and j.stage.write and j.batch <= job.batch and self._overlap(job, j)
                        for j in jobs):
@@ -359,6 +382,7 @@ class Crew:
             with self.lock:
                 job.state = "done"
                 if job.stage.write:
+                    self.written.update({(job.stage.provider, name): True for name in job.files})
                     self._moved(job.files, by=job)
             self._changed(job)
             self._dispatch()

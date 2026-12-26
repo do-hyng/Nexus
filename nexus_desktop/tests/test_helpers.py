@@ -107,15 +107,15 @@ class SideBySide(DesktopFixture):
         spans = [*self.spans("agy").values(), *self.spans("claude").values()]
         self.assertGreater(min(s[1] for s in spans) - max(s[0] for s in spans), .2)
 
-    def test_one_helper_changes_files_at_a_time_and_a_review_waits_for_it(self):
+    def test_the_same_files_are_changed_in_turn_and_a_review_waits(self):
         ConfigStore(self.config).update(lambda d: team.set_helper(d, "review", provider="agy"))
-        self.state(codex={"handoffs": [side(CODE), side(DOCS), side(REVIEW), side(LOOK), ALL]},
+        self.state(codex={"handoffs": [side(CODE), side(DOCS, files=["guide.md", "app.py"]), side(REVIEW), side(LOOK), ALL]},
                    claude={"delay": 1}, agy={"delay": .6})
         self.launch("codex", "claude", "agy")
         self.send("구현하고 문서도 정리해줘")
         self.idle()
         reports = [a["report"] for a in self.answers()]
-        self.assertIn("another helper is changing files", reports[1])
+        self.assertIn("works on the same files", reports[1])
         self.assertIn("still being changed", reports[2])
         self.assertIn("working now", reports[3])
         code = next(iter(self.spans("claude").values()))
@@ -124,6 +124,44 @@ class SideBySide(DesktopFixture):
         self.assertGreaterEqual(find(DOCS)[0], code[1])
         self.assertGreaterEqual(find(REVIEW)[0], code[1])
         self.assertLess(find(LOOK)[0], code[1])
+
+    def test_helpers_change_different_files_together(self):
+        self.state(codex={"handoffs": [side(CODE), side(DOCS), ALL]}, claude={"delay": 1.2}, agy={"delay": 1.2})
+        self.launch("codex", "claude", "agy")
+        self.send("구현하고 문서도 정리해줘")
+        self.idle()
+        self.assertIn("working now", self.answers()[1]["report"])
+        code, docs = (next(iter(self.spans(name).values())) for name in ("claude", "agy"))
+        self.assertLess(docs[0], code[1])
+
+    def test_an_automatic_review_avoids_the_writer_also_after_reopening(self):
+        self.state(codex={"handoffs": [CODE]})
+        w = self.launch("codex", "claude", "agy")
+        self.send("구현해줘")
+        self.idle()
+        mine = {name for who, name in w.session.written if who == "claude"}
+        self.assertTrue(mine)
+        sid = w.active_id
+        w.close()
+        self.state(codex={"handoffs": [{**REVIEW, "files": sorted(mine), "service": "claude"}]})
+        w = self.launch("codex", "claude", "agy")
+        w.session.open_saved(sid)
+        self.assertEqual({name for who, name in w.session.written if who == "claude"}, mine)
+        self.assertEqual(w.session.last_request, "구현해줘")
+        crew = Crew(w.session.workdir, w.session.journal, None, None, None, main="codex", written=w.session.written)
+        self.assertEqual(crew.authors(sorted(mine)), {"claude": len(mine)})
+        w.session.reset()
+        self.assertFalse(w.session.written)
+
+    def test_a_review_in_the_same_call_goes_to_someone_else(self):
+        self.state(codex={"handoffs": [{"parts": [{**REVIEW, "service": "claude"}, CODE]}]})
+        w = self.launch("codex", "claude", "agy")
+        self.send("구현하고 검토해줘")
+        self.idle()
+        self.assertEqual([len([t for t in self.turns(n) if REVIEW["task"] in t["prompt"]]) for n in ("claude", "agy")], [0, 1])
+        self.assertIn(CODE["task"], self.turns("claude")[0]["prompt"])
+        first, second = w.thread_view.findChildren(HelperWork)
+        self.assertTrue(first.using.text() and second.using.text())
 
     def test_an_uncollected_report_is_delivered_before_the_turn_ends(self):
         self.state(codex={"handoffs": [side(LOOK)]}, agy={"text": "app.py:3", "delay": .8})
@@ -457,5 +495,30 @@ class CrewRules(unittest.TestCase):
         self.assertEqual([t["name"] for t in team.tools(cfg, both, "claude")], list(team.TOOLS))
         cfg["parallel"] = False
         self.assertEqual(len(team.tools(cfg, both, "claude")), 1)
-        stage = team.helper_stage(cfg, "research", "light", both, lambda p: [], main="codex", write=True)
+        stage = team.helper_stage(cfg, {"role": "research", "model": "small"}, both, lambda p: [], main="codex", write=True)
         self.assertEqual((stage.provider, stage.write, stage.web), ("agy", False, True))
+
+    def test_writers_overlap_only_with_separate_named_files(self):
+        self.call(side(CODE))
+        self.assertIn("working now", self.call(side(DOCS))[0][1])
+        self.assertIn("same files", self.call(side(DOCS, task="Describe the parser.", files=["new.md", "app.py"]))[0][1])
+        self.call(side(DOCS, task="Without names.", files=[]))
+        self.assertEqual([j.state for j in self.crew.jobs.values()], ["running", "running", "queued", "queued"])
+
+    def test_earlier_work_on_a_file_comes_first_while_it_waits(self):
+        self.call(side(CODE))
+        self.call(side(CODE, task="Second", files=["web.py"]))  # Claude is busy
+        self.assertIn("same files", self.call(side(DOCS, files=["web.py"]))[0][1])
+
+    def test_authors_come_from_finished_open_and_planned_work(self):
+        self.crew.main = "codex"
+        self.crew.touched("C:/work/main.py")
+        self.assertEqual(self.crew.authors(["main.py"]), {"codex": 1})
+        self.assertFalse(self.crew.authors(["other.py"]))
+        self.call(side(CODE))
+        self.assertEqual(self.crew.authors(["app.py"]), {"claude": 1})
+        self.release(*self.crew.jobs.values())
+        self.assertEqual(self.crew.authors(["app.py"]), {"claude": 1})
+        self.assertEqual(self.crew.authors([]), {"codex": 1, "claude": 1})
+        plan = [(planner.Stage("docs", "docs", "agy", None, None, write=True), {"files": ["app.py"]})]
+        self.assertEqual(self.crew.authors(["app.py"], plan), {"claude": 1, "agy": 1})

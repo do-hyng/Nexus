@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import sys
 import time
+from pathlib import Path
 from unittest import mock
 
 from PySide6.QtCore import Qt
@@ -11,12 +12,12 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QDialog, QMessageBox
 
 from nexus_terminal.config import ConfigStore, PROVIDERS
-from nexus_terminal import planner
-from nexus_terminal.tests.test_nexus_terminal import Base
+from nexus_terminal import team
+from nexus_terminal.tests.test_nexus_terminal import Base, result_folder
 from nexus_desktop.engine import Archive, preferences, edit_preferences
-from nexus_desktop.settings import Settings
+from nexus_desktop.settings import AGENTS, Settings
 from nexus_desktop.visuals import apply_style
-from nexus_desktop.widgets import Editor, RequestOptions, TextView
+from nexus_desktop.widgets import Editor, TextView
 from nexus_desktop.permission_ui import RetryPrompt
 from nexus_desktop.window import Window
 
@@ -80,13 +81,29 @@ class DesktopFixture(Base):
                 w = self.win
                 self.fail(f"timeout {w.state}, {w.notice_label.text()}, {w.activity.logs.toPlainText()}")
 
-    def send(self, text, kind=None, **deliberate):
+    def send(self, text, *, provider=None, model=None, effort=None):
         w = self.win
-        w.overrides = deliberate
-        if kind:
-            w.overrides["kind"] = kind
+        if provider or model or effort:
+            w.composer.provider.populate(w.cfg, w.catalogs, (provider, model))
+            w.refresh_efforts(restore=effort)
         w.composer.editor.setPlainText(text)
-        w.composer.send.click()
+        if w.state == "running":
+            self.assertEqual(w.composer.send.property("symbol"), "stop")
+            QTest.keyClick(w.composer.editor, Qt.Key.Key_Return)
+        else:
+            self.assertEqual(w.composer.send.property("symbol"), "arrow")
+            w.composer.send.click()
+
+    def connections(self, name="codex"):
+        return [c for c in self.calls(name) if "connect" in c]
+
+    def private_folder(self):
+        """A chat from an earlier version keeps the result folder it was given then."""
+        session = self.win.session
+        session.journal.output = result_folder(session.cwd)
+        session.pool.close()
+        session.journal.links.clear()
+        return Path(session.workdir)
 
     def inline(self, kind):
         self.wait(lambda: isinstance(self.win.prompt, kind))
@@ -97,7 +114,12 @@ class DesktopFixture(Base):
         self.assertIsNone(QT.activeModalWidget())
         self.assertTrue(self.win.composer.isVisible())
         self.assertTrue(self.win.thread_view.isAncestorOf(card))
-        self.assertFalse(self.win.composer.send.isEnabled())
+        button = self.win.composer.send
+        if self.win.state in ("planning", "running"):
+            self.assertEqual(button.property("symbol"), "stop")
+            self.assertTrue(button.isEnabled())
+        else:
+            self.assertFalse(button.isEnabled())
         return card
 
     def idle(self):
@@ -109,20 +131,19 @@ class Desktop(DesktopFixture):
         w = self.launch("codex")
         draft = "  기존 프로젝트 확인\n두 번째 줄  "
         with mock.patch.object(w.session, "prepare", side_effect=OSError("local check failed")):
-            self.send(draft, "question")
-            self.assertEqual(w.thread_body.count(), 2)
+            self.send(draft)
+            self.assertEqual(w.thread_body.count(), 3)  # the message, the live status and the space below
             self.assertTrue(w.thread_area.isVisible())
             self.assertFalse(w.composer.editor.toPlainText())
             self.idle()
-        self.assertEqual(w.thread_body.count(), 1)
+        self.assertEqual(w.thread_body.count(), 2)
         self.assertTrue(w.start.isVisible())
         self.assertEqual(w.composer.editor.toPlainText(), draft)
-        self.assertEqual(w.overrides.get("kind"), "question")
         self.assertFalse(self.turns())
         w.composer.send.click()
         self.idle()
         self.assertEqual(len(self.turns()), 1)
-        self.assertEqual(w.thread_body.count(), 3)
+        self.assertEqual(w.thread_body.count(), 4)
 
     def test_empty_install_is_quiet(self):
         w = self.launch(language=None)
@@ -143,7 +164,7 @@ class Desktop(DesktopFixture):
     def test_toggle_service_model_roles_and_persist(self):
         w = self.launch()
         dlg = Settings(w)
-        for page in range(7):
+        for page in range(len(dlg.tabs)):
             dlg.tabs[page].click()
             self.assertEqual(dlg.stack.currentIndex(), page)
         dlg.services["codex"][1].click()
@@ -152,12 +173,12 @@ class Desktop(DesktopFixture):
         self.assertTrue(w.states["codex"].ready)
         self.assertFalse(w.enabled("agy"))
         self.assertEqual({r["name"] for r in self.calls()}, {"codex"})
-        _, model, effort, *_ = dlg.models["codex"]
-        for combo, value in ((model, "gpt-top"), (effort, "high")):
+        dlg.go(AGENTS)
+        for key, value in (("provider", "codex"), ("model", "gpt-top"), ("effort", "high")):
+            combo = dlg.main_agent.boxes[key]
             combo.pick(value)
             combo.activated.emit(combo.currentIndex())
-        dlg.go(2)
-        owner = dlg.roles["review"][0]
+        owner = dlg.roles["review"][1].boxes["provider"]
         owner.pick("codex")
         owner.activated.emit(owner.currentIndex())
         dlg.setting("send_key", "ctrl")
@@ -165,15 +186,13 @@ class Desktop(DesktopFixture):
         dlg.setting("timeout", 25)
         self.assertEqual(w.composer.editor.key, "ctrl")
         stored = ConfigStore(self.config).load()
-        self.assertEqual(stored["providers"]["codex"], {"enabled": True, "model": "gpt-top", "effort": "high"})
-        self.assertEqual(stored["roles"]["review"], "codex")
+        self.assertEqual(stored["main"], {"provider": "codex", "model": "gpt-top", "effort": "high"})
+        self.assertEqual(stored["helpers"]["review"]["provider"], "codex")
         self.assertEqual(preferences(stored)["theme"], "dark")
         self.assertEqual(preferences(stored)["timeout"], 25)
         dlg.services["codex"][1].click()
-        dlg.go(2)
-        self.assertIn("꺼져", dlg.roles["review"][1].text())
-        dlg.clear_roles()
-        self.assertIsNone(w.cfg["roles"]["review"])
+        dlg.go(AGENTS)
+        self.assertIn("꺼져", dlg.roles["review"][2].text())
         self.assertFalse(w.enabled("codex"))
         dlg.deleteLater()
 
@@ -182,7 +201,7 @@ class Desktop(DesktopFixture):
         self.assertEqual(w.composer.add.property("symbol"), "plus")
         self.assertNotIn("계획", w.composer.send.toolTip())
         with mock.patch.object(QDialog, "exec", side_effect=AssertionError("unexpected dialog")):
-            self.send("코드 구현해 줘", "code", difficulty="easy")
+            self.send("코드 구현해 줘")
             self.idle()
         self.assertIsNone(w.prompt)
         self.assertEqual(w.composer.editor.toPlainText(), "")
@@ -193,7 +212,7 @@ class Desktop(DesktopFixture):
         w = self.launch("claude")
         w.save(lambda d: edit_preferences(d, confirm_read=True))
         with mock.patch.object(QDialog, "exec", side_effect=AssertionError("unexpected dialog")):
-            self.send("한 문장으로 설명해 줘", "question")
+            self.send("한 문장으로 설명해 줘")
             self.idle()
         self.assertEqual(len(self.turns()), 1)
         self.assertEqual(w.activity.counts[0].text(), "30")
@@ -207,12 +226,12 @@ class Desktop(DesktopFixture):
         self.state(codex={"auth": "api"})
         w = self.launch("codex")
         self.assertFalse(w.states["codex"].ready)
-        self.send("오늘 할 일 정리", "question")
+        self.send("오늘 할 일 정리")
         self.idle()
         self.assertEqual(self.turns(), [])
-        self.assertFalse(w.notice.isHidden())
-        self.assertNotIn("abcdefghijk", w.notice_label.text())
-        self.assertIn("오늘", w.composer.editor.toPlainText())
+        self.assertIn("API 키", w.chat.stopped_reason)
+        self.assertNotIn("abcdefghijk", w.chat.stopped_reason + w.activity.logs.toPlainText())
+        self.assertEqual(self.connections(), [])
 
     def test_subscription_login_uses_external_cli(self):
         w = self.launch("claude")
@@ -229,44 +248,11 @@ class Desktop(DesktopFixture):
         self.idle()
         self.assertFalse(w.login_procs)
 
-    def test_review_repair_recheck(self):
-        self.state(codex={"verdict": "CHANGES", "final": "PASS", "text": "빈 입력 문제"})
-        w = self.launch("codex", "claude", "agy")
-        self.send("복잡한 로그인 기능 만들어줘", "code", difficulty="hard")
-        self.idle()
-        self.assertEqual([r["name"] for r in self.turns()], ["claude", "codex", "claude", "codex"])
-        self.assertIn("빈 입력 문제", self.turns("claude")[-1]["prompt"])
-        self.assertEqual(w.session.journal.state, "done")
-        self.assertEqual(len(w.activity.answers), 4)
-        self.assertFalse(w.resume.isVisible())
-        self.assertIsNone(w.prompt)
-
-
-    def test_two_additions_writer_then_review_redirect(self):
-        self.state(claude={"delay": 1.25}, codex={"delay": 1.45})
-        w = self.launch("claude", "codex")
-        self.send("코드 구현", "code", difficulty="hard")
-        self.wait(lambda: w.accept and self.turns("claude"))
-        self.send("한글 버튼도 넣어줘")
-        self.wait(lambda: not w.adding and any("addition" in r for r in self.calls("claude")))
-        self.wait(lambda: w.accept and self.turns("codex"))
-        self.send("색상도 바꿔줘")
-        self.idle()
-        self.assertEqual(w.session.journal.state, "done")
-        self.assertIn("한글 버튼", next(r["addition"] for r in self.calls("claude") if "addition" in r))
-        turns = [r["name"] for r in self.turns()]
-        self.assertEqual(turns, ["claude", "codex", "claude", "codex"])
-        self.assertIn("색상도", self.turns("claude")[1]["prompt"])
-        self.assertNotIn("색상도", self.turns("codex")[0]["prompt"])
-        self.assertIn("색상도", self.turns("codex")[1]["prompt"])
-        self.assertIn("다시 검토", w.activity.logs.toPlainText())
-        self.assertFalse(w.adding)
-
     def test_hot_session_encrypted_history_and_cold_resume(self):
         w = self.launch("claude")
-        self.send("오프라인 테스트 메시지 백두산", "question")
+        self.send("오프라인 테스트 메시지 백두산")
         self.idle()
-        self.send("다시 한 줄로", "question")
+        self.send("다시 한 줄로")
         self.idle()
         self.assertEqual(len(w.entries), 1)
         self.assertEqual(len(self.turns()), 2)
@@ -281,7 +267,7 @@ class Desktop(DesktopFixture):
         self.assertEqual(len(self.turns()), 2)
         self.assertEqual(w.active_id, w.entries[0]["id"])
         self.assertEqual(len(w.thread_view.findChildren(TextView)), 4)
-        self.send("이어서 질문", "question")
+        self.send("이어서 질문")
         self.idle()
         self.assertEqual(len(self.turns()), 3)
         self.assertNotEqual(self.turns()[1]["pid"], self.turns()[2]["pid"])
@@ -301,7 +287,7 @@ class Desktop(DesktopFixture):
     def test_close_mid_task_uncertain_no_replay_without_approval(self):
         self.state(claude={"mode": "hang"})
         w = self.launch("claude")
-        self.send("중단할 작업", "code", difficulty="easy")
+        self.send("중단할 작업")
         self.wait(lambda: w.accept and self.turns())
         sid = w.active_id
         w.close()
@@ -310,6 +296,10 @@ class Desktop(DesktopFixture):
         w = self.launch()
         w.restore(sid)
         self.idle()
+        self.assertFalse(w.progress.isVisible())
+        self.assertTrue(w.composer.send.isEnabled())
+        self.assertTrue(w.activity.isAncestorOf(w.resume))
+        w.panel(True)
         self.assertTrue(w.resume.isVisible())
         self.assertEqual(w.session.journal.state, "uncertain")
         self.assertEqual(len(self.turns()), 1)
@@ -328,7 +318,7 @@ class Desktop(DesktopFixture):
     def test_disabled_full_history_uses_only_cli_checkpoint(self):
         w = self.launch("agy")
         w.save(lambda d: edit_preferences(d, history=False))
-        self.send("간단한 질문", "question")
+        self.send("간단한 질문")
         self.idle()
         self.assertEqual(w.session.journal.state, "done")
         with w.session.journal.connect() as db:
@@ -341,7 +331,7 @@ class Desktop(DesktopFixture):
         second = self.tmp / "다른 프로젝트"
         second.mkdir()
         w = self.launch("codex")
-        self.send("저장될 요청", "question")
+        self.send("저장될 요청")
         self.idle()
         w.new(folder=str(second))
         self.idle()
@@ -352,25 +342,6 @@ class Desktop(DesktopFixture):
         self.idle()
         self.assertEqual(len(w.entries), 1)
         self.assertEqual(len(self.turns()), 1)
-
-    def test_one_request_override_and_stored_roles(self):
-        w = self.launch("codex", "claude", "agy")
-        w.save(lambda d: d["roles"].update(question="agy"))
-        w.composer.provider.pick("codex")
-        option = RequestOptions(w)
-        option.prefs["model"].pick("gpt-top")
-        option.prefs["effort"].pick("high")
-        self.send("직접 고른 답변자", "question", **option.values())
-        option.deleteLater()
-        self.idle()
-        self.assertEqual(w.activity.answers[0]["model"], "gpt-top")
-        self.assertEqual(w.activity.answers[0]["effort"], "high")
-        self.assertEqual(w.composer.provider.choice(), ("codex", None))
-        self.assertFalse(w.overrides)
-        w.composer.provider.pick(None)
-        self.send("기본 역할로 복귀", "question")
-        self.idle()
-        self.assertEqual([t["name"] for t in self.turns()], ["codex", "agy"])
 
     def test_input_shortcuts_and_ime(self):
         editor = Editor()
@@ -437,20 +408,6 @@ class Desktop(DesktopFixture):
         w.activity.reset()
         self.assertEqual([x.text() for x in w.activity.counts], ["—"]*4)
 
-    def test_request_can_override_a_single_role(self):
-        w = self.launch("codex", "agy")
-        w.save(lambda d: d["roles"].update(question="agy"))
-        opt = RequestOptions(w)
-        opt.roles["question"].pick("codex")
-        self.assertEqual(opt.values(), {"assign": {"question": "codex"}})
-        self.send("이번에만 답변", "question", **opt.values())
-        self.idle()
-        self.assertEqual([t["name"] for t in self.turns()], ["codex"])
-        self.assertEqual(w.cfg["roles"]["question"], "agy")
-        opt.roles["question"].pick(None)
-        self.assertEqual(opt.values(), {"assign": {"question": None}})
-        opt.deleteLater()
-
     def test_failure_to_save_setting_reverts_controls(self):
         from nexus_desktop.visuals import Switch
         from nexus_terminal.config import ConfigError
@@ -506,26 +463,29 @@ class Desktop(DesktopFixture):
         self.assertLess(w.composer.geometry().bottom(), w.height())
         self.assertGreater(w.composer.editor.verticalScrollBar().maximum(), 0)
 
-    def test_unavailable_manual_role_is_never_reassigned(self):
+    def test_unavailable_main_agent_is_never_replaced(self):
         w = self.launch("codex")
-        w.save(lambda d: d["roles"].update(code="claude"))
-        self.send("코드 작업", "code", difficulty="normal")
+        w.save(lambda d: team.set_main(d, provider="claude"))
+        self.send("코드 작업")
         self.idle()
         self.assertIn("Claude",w.notice_label.text())
         self.assertFalse(self.turns())
         self.assertIsNone(w.prompt)
         self.assertEqual(w.composer.editor.toPlainText(),"코드 작업")
 
-    def test_open_terminal_checkpoint_and_reuse_same_context(self):
+    def test_a_chat_from_a_narrower_client_continues_with_its_context(self):
         self.assertEqual(self.cli("enable", "claude")[0], 0)
-        self.assertEqual(self.cli("run", "한 문장으로 답변해 줘", "--type", "question", "--yes")[0], 0)
+        self.assertEqual(self.cli("run", "한 문장으로 답변해 줘")[0], 0)
         w = self.launch()
         self.assertEqual(len(w.entries), 1)
         w.restore(w.entries[0]["id"])
         self.idle()
         self.assertEqual(w.session.journal.rounds, 1)
         self.assertEqual(len(self.turns()), 1)
-        self.send("다음 질문", "question")
+        self.send("다음 질문")
         self.idle()
-        self.assertEqual(self.turns()[0]["sid"], self.turns()[1]["sid"])
+        # A client session with narrower settings is not reused. The app starts its own and passes the context on.
+        self.assertNotEqual(self.turns()[0]["sid"], self.turns()[1]["sid"])
+        self.assertIn("한 문장으로 답변해 줘", self.turns()[1]["prompt"])
+        self.assertTrue(self.turns()[1]["prompt"].endswith("다음 질문"))
         self.assertEqual(w.session.journal.rounds, 2)

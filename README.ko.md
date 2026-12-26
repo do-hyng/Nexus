@@ -6,29 +6,29 @@
 
 [English](README.md) · **한국어**
 
-**Windows 앱 하나에서 Codex, Claude Code, Antigravity를 함께 사용하세요.**
+**메인 AI를 직접 고르고, Windows 앱 하나에서 Codex, Claude Code, Antigravity를 함께 사용하세요.**
 
-<a href="https://github.com/do-hyng/Nexus/releases/download/v0.1.1/Nexus-v0.1.1-Setup.msi"><img src="docs/images/windows.ko.svg" height="50" alt="Windows 설치판" /></a> &nbsp; <a href="https://github.com/do-hyng/Nexus/releases/download/v0.1.1/Nexus-v0.1.1-portable-x64.zip"><img src="docs/images/portable.ko.svg" height="50" alt="무설치 ZIP" /></a>
+<a href="https://github.com/do-hyng/Nexus/releases/download/v0.2.0/Nexus-v0.2.0-Setup.msi"><img src="docs/images/windows.ko.svg" height="50" alt="Windows 설치판" /></a> &nbsp; <a href="https://github.com/do-hyng/Nexus/releases/download/v0.2.0/Nexus-v0.2.0-portable-x64.zip"><img src="docs/images/portable.ko.svg" height="50" alt="무설치 ZIP" /></a>
 
-Windows x64 · 영어·한국어 지원 · 코드 서명 없음 · [SHA-256](https://github.com/do-hyng/Nexus/releases/download/v0.1.1/SHA256SUMS.txt)
+Windows x64 · 영어·한국어 지원 · 코드 서명 없음 · [SHA-256](https://github.com/do-hyng/Nexus/releases/download/v0.2.0/SHA256SUMS.txt)
 
-[![Nexus v0.1.1](docs/images/version.svg)](https://github.com/do-hyng/Nexus/releases/latest) [![Windows CI](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml) [![설치와 사용만 허용](docs/images/usage.svg)](LICENSE.md)
+[![Nexus v0.2.0](docs/images/version.svg)](https://github.com/do-hyng/Nexus/releases/latest) [![Windows CI](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml) [![설치와 사용만 허용](docs/images/usage.svg)](LICENSE.md)
 
-**[처음 시작하기](#처음-시작하기) · [작동 원리](#작동-원리) · [주요 기능](#주요-기능) · [사용 가이드](nexus_desktop/README.ko.md) · [출시 안내](docs/releases/v0.1.1.md)**
+**[처음 시작하기](#처음-시작하기) · [작동 원리](#작동-원리) · [주요 기능](#주요-기능) · [사용 가이드](nexus_desktop/README.ko.md) · [출시 안내](docs/releases/v0.2.0.md)**
 
 </div>
 
-Nexus에서는 한 대화 안에서 여러 AI에게 일을 나눠 맡길 수 있습니다. Claude Code가 기능을 만들고, Codex가 변경 사항을 검토하고, Antigravity가 문서를 작성합니다. 원하는 서비스 하나만 연결해도 됩니다.
+메인 AI에게 원래 앱에서 하던 대로 일을 시키세요. 도구, 설정, 권한 확인 방식이 같습니다. 필요하면 메인 AI가 일부를 다른 서비스에 맡깁니다. 예를 들어 Codex가 작업을 이끌면서 Claude Code에 기능 구현을, Antigravity에 문서 작성을 넘길 수 있습니다. 서비스 하나만 연결해도 됩니다.
 
-![캘린더 앱 요청과 고정 대화, 모델·추론·권한 선택 메뉴가 보이는 Nexus 화면](docs/images/workspace.ko.png)
+![Codex가 메인 AI인 Nexus 대화 화면. 묶인 명령, 바뀐 줄이 보이는 파일, Claude와 Antigravity 도우미 블록, 작업 현황이 보임](docs/images/workspace.ko.png)
 
-*예시 대화와 모의 연결을 사용한 화면입니다. 기본 언어는 영어입니다. **Settings → Display and input → App language**에서 **한국어**를 선택하세요.*
+*예시 대화와 모의 결과를 사용한 화면입니다. 기본 언어는 영어입니다. **Settings → Display and input → App language**에서 **한국어**를 선택하세요.*
 
 ## 처음 시작하기
 
 1. **Nexus를 설치합니다.** Windows 설치판을 실행하거나 무설치 ZIP의 압축을 모두 풀고 `Nexus.exe`를 여세요. 두 버전 모두 Python과 Qt가 포함되어 있습니다.
 2. **서비스를 연결합니다.** 아래 공식 클라이언트 중 하나 이상을 별도로 설치하세요. **설정 → 서비스 연결**에서 사용할 서비스를 켜고 공식 로그인 창에서 인증합니다.
-3. **빈 폴더를 선택합니다.** 아래 요청을 보내고 **작업 현황**에서 단계별 진행 상황과 서비스가 보고한 파일을 확인하세요.
+3. **빈 폴더를 선택합니다.** 아래 요청을 보내고 **작업 현황**에서 누가 일하고 있는지와 서비스가 보고한 파일을 확인하세요.
 
 > 월별 필터가 있는 캘린더 앱을 구현하고 테스트해 줘. 변경 사항을 검토한 뒤 README.md도 작성해 줘.
 
@@ -38,35 +38,42 @@ Nexus에서는 한 대화 안에서 여러 AI에게 일을 나눠 맡길 수 있
 | [Claude Code](https://code.claude.com/docs/en/setup) | `claude` | Claude 구독 계정 |
 | [Antigravity](https://antigravity.google/docs/cli/) | `agy` | Google 계정 |
 
-Nexus는 각 클라이언트의 로그인 상태를 사용합니다. API 키를 입력하는 기능은 없습니다. 작업을 맡은 서비스에 요청 내용과 관련 파일, 앞 단계의 결과가 전달될 수 있습니다.
+Nexus는 각 클라이언트의 로그인 상태를 사용합니다. API 키를 입력하는 기능은 없습니다. 작업을 맡은 서비스에 요청 내용과 관련 파일, 메인 AI의 지시문이 전달될 수 있습니다.
 
 ## 작동 원리
 
-Nexus는 PC에서 작업 순서를 정하고 한 단계씩 실행합니다. 간단한 질문은 답변 한 번으로 끝날 수 있습니다. 세 서비스를 모두 연결하면 위 캘린더 예제는 다음과 같이 진행됩니다.
+메시지는 쓴 그대로 메인 AI에 전달됩니다. Codex와 Claude Code는 이미 해 둔 클라이언트 설정으로 실행되며 권한만 Nexus에서 고른 값을 씁니다. 여기에 도우미를 부르는 도구와 결과를 받는 도구가 더해집니다. 역할을 **항상 맡기기**나 **메인 AI가 직접**으로 정하지 않았다면 도우미를 부를지는 메인 AI가 판단합니다.
 
 ```mermaid
 flowchart TD
-    N["Nexus · 역할과 모델 선택"] --> W["Claude Code · 구현과 테스트"]
-    W --> R["Codex · 읽기 전용 검토"]
-    R -->|통과| D["Antigravity · README 작성"]
-    R -->|수정 필요| F["Claude Code · 한 차례 수정"]
-    F --> V["Codex · 재검토"]
-    V -->|통과| D
-    R -->|판정 불가| S["중단 후 확인"]
-    V -->|미통과 또는 판정 불가| S
-    D --> O["Nexus · 결과와 사용량 표시"]
+    U["내 메시지"] --> M["메인 AI · 기본은 Codex"]
+    M -->|직접 처리| O["답변과 변경된 파일"]
+    M -->|일부를 맡김| N["Nexus · 역할, 모델, 권한 확인"]
+    N --> C["코드 · Claude Code"]
+    N --> D["문서 · Antigravity"]
+    N --> R["검토 · 읽기 전용"]
+    C --> B["짧은 보고"]
+    D --> B
+    R --> B
+    B --> M
 ```
 
-작업 도중 **“오늘 날짜로 돌아가는 버튼도 넣어 줘”**라고 보내 보세요. Nexus는 작성자가 입력을 받을 수 있을 때 추가 요청을 전달합니다. 검토 중이었다면 작성자가 수정한 뒤 다시 검토합니다. **중단**을 누르면 현재 작업이 끝나고 이미 바뀐 파일은 남습니다. 같은 대화에 다음 메시지를 보낼 수 있습니다.
+서로 영향을 주지 않는 일은 동시에 진행합니다. 도우미가 코드를 쓰거나 자료를 찾는 동안 메인 AI도 계속 일합니다. 넓은 조사를 도우미에게 맡기면 그 파일들이 메인 AI의 대화에 쌓이지 않습니다. 작은 일까지 나누면 도우미마다 파일을 읽어 사용량이 늘기 때문에, 그런 일은 메인 AI가 직접 하도록 안내합니다. 짧은 일은 보통 메인 AI가 직접 합니다. 도우미의 모델이 자동이면 메인 AI가 판단한 난이도에 맞춰 Nexus가 가벼운 모델, 보통급 모델, 상위 모델 중에서 고릅니다. 어려운 작업은 모델과 강도를 직접 고르세요.
+
+작업 도중 **“오늘 날짜로 돌아가는 버튼도 넣어 줘”**라고 보내 보세요. Codex와 Claude Code는 진행 중인 작업에 바로 반영할 수 있습니다. **Enter**로 추가 요청을 보냅니다. **중단**을 누르면 작업이 끝나고 이미 바뀐 파일은 남습니다. 같은 대화에서 다음 메시지를 보내면 AI가 하던 일을 기억한 채 이어갑니다.
+
+AI가 질문하면 ↑ 또는 ↓로 고른 뒤 Enter를 누르거나 직접 답하세요.
 
 ## 주요 기능
 
 | 원하는 작업 | 사용 방법 |
 | --- | --- |
-| 담당 AI 선택 | **역할 배정**에서 단계별 담당을 고릅니다. 입력창 아래에서 대화에 쓸 **모델**과 **추론** 강도를 바꿀 수 있습니다. |
-| 사용할 모델 제한 | **설정 → 모델과 추론 강도**에서 허용할 모델을 선택합니다. 자동 선택에도 허용 목록과 모델별 지원 강도가 적용됩니다. |
-| 권한 | **설정 → 권한**에서 프로젝트 기본값을 고릅니다. 입력창 아래 **권한**이나 `/permissions`에서 같은 5가지 모드 중 하나를 현재 세션에만 적용할 수 있습니다. 전체 허용은 별도 확인이 필요합니다. |
-| 결과물 찾기 | 상단 폴더 메뉴에서 엽니다. 새 작업은 대화별 폴더에서, 기존 프로젝트는 원래 위치에서 작업할 수 있습니다. **요청 옵션**에서 작업 위치와 사본 저장 위치를 고릅니다. |
+| 담당 AI 선택 | **설정 → 메인 AI와 도우미**에서 고릅니다. 입력창 아래에서 현재 대화에 쓸 **모델**과 **추론** 강도를 바꿀 수 있습니다. |
+| 작업 과정 보기 | 명령과 결과, 읽은 파일, 바뀐 줄, 할 일 목록, 생각 요약이 진행되는 대로 대화에 표시됩니다. 이어지는 작업은 한 줄로 묶이고 눌러서 펼칠 수 있으며, 도우미마다 블록이 따로 있습니다. 표시되는 내용은 서비스가 알려 주는 정보에 따라 다릅니다. |
+| 사용할 모델 제한 | **설정 → 메인 AI와 도우미 → 사용할 모델**에서 고릅니다. 자동 선택에도 허용 목록과 모델별 지원 강도가 적용됩니다. |
+| 여러 대화 | 작업 중에도 새 대화를 열 수 있습니다. 초록 점은 실행 중, 주황 점은 답변·승인 대기, 파란 점은 미확인 결과입니다. 같은 폴더의 대화는 차례대로, 다른 폴더의 대화는 동시에 실행합니다. |
+| 권한 | **자동**(기본), **직접 승인**, **읽기 전용**, **전체 허용** 네 가지입니다. **설정 → 권한**에서 프로젝트 기본값을, 입력창 아래 **권한**이나 `/permissions`에서 현재 대화의 권한을 바꿉니다. 변경은 다음 메시지부터 적용합니다. 전체 허용은 별도 확인이 필요합니다. |
+| 결과물 찾기 | 선택한 폴더에 저장됩니다. 다른 곳에 저장하려면 AI에게 위치를 말하세요. |
 | 잔여 한도 확인 | **사용량**에서 남은 비율과 PC 기준 초기화 시각을 확인합니다. 한도를 제공하지 않는 서비스는 보고된 토큰 수가 있으면 그 값을 표시합니다. |
 
 ![세 서비스의 남은 한도와 초기화 시각 예시](docs/images/usage-panel.ko.png)

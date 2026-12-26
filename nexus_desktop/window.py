@@ -1,35 +1,564 @@
-"""GUI controller. Provider work is serialized in a single background lane."""
+"""One window owns shared services. Each live conversation owns its editor, events and worker."""
 from __future__ import annotations
 
 import copy
+from concurrent.futures import ThreadPoolExecutor
+import uuid
 import subprocess
 import time
-from pathlib import Path
 
-from PySide6.QtCore import Qt, QTimer, Signal, Slot
-from PySide6.QtWidgets import QApplication, QDialog, QMessageBox, QTextBrowser
+from PySide6.QtCore import QEvent, Qt, QTimer, Signal, Slot
+from PySide6.QtWidgets import QApplication, QDialog, QMessageBox
 
-from nexus_desktop.locales.interface import activate, bind, count_ui, language, retranslate, ui
+from nexus_desktop.locales.interface import activate, bind, count_ui, retranslate, ui
 from nexus_desktop.locales.notifications import notice
 from nexus_terminal import app, planner, providers, scratch
 from nexus_terminal.config import EFFORT_NAME, PROVIDERS, ConfigError, ConfigStore
 from nexus_terminal.providers import LABELS
 from nexus_terminal.sessions import Journal
-from nexus_terminal.textutil import redact
+from nexus_terminal.steps import restored
+from nexus_terminal.textutil import one_line, redact
 from .engine import (
-    Archive, DesktopSession, Dispatch, available_models, effort_routes, model_title, preferences, save_folder,
+    Archive, DesktopSession, Dispatch, available_models, preferences, save_folder,
     starting_folder, strings, ui_error,
 )
 from .commands import PermissionPicker
-from .settings import Settings, change_access_mode
-from . import exports
-from .permission_ui import ToolPrompt, ExportPrompt, RetryPrompt, DestinationDialog
+from .settings import ACCESS, GUIDE, Settings, change_access_mode
+from . import modes
+from .permission_ui import ToolPrompt, RetryPrompt
 from .library import Library, SidebarState
 from .organize import DeleteDialog, GroupDialog, RenameDialog
 from .outputs import Removal
-from .visuals import Dialog, apply_style, box, button, icon, label, row
-from .widgets import RequestOptions, TextView, typeset
-from .workspace import Workspace
+from .visuals import apply_style, icon, set_role
+from .timeline import CodeView, duration
+from .widgets import TextView
+from .workspace import ConversationView, Workspace
+from .writers import Writers
+
+
+
+class Conversation(ConversationView):
+    """No callback in this page can change the target of a different conversation."""
+
+    received_event = Signal(str, object)
+
+    def __init__(self, host, folder):
+        super().__init__(host.pages)
+        self.host = host
+        self.bus, self.store = host.bus, host.store
+        self.lane = None
+        self.retired = False
+        self.parked_draft = False
+        self.received_event.connect(self.handle, Qt.ConnectionType.QueuedConnection)
+        self.session = DesktopSession(ConfigStore(self.store.path), folder, self.received_event.emit)
+        self.session.leases = host.writers.leases
+        self.local_id = "local-" + uuid.uuid4().hex
+        self.active_id = None
+        self.state = "idle"
+        self.accept = self.adding = self.ignore_plan = False
+        self.caption = ""
+        self.unread = False
+        self.started_at = time.time()
+        self.launch_time = time.monotonic()
+        self.clock = QTimer(self)
+        self.clock.setInterval(1000)
+        self.clock.timeout.connect(self.tick)
+        self.build_chat()
+        self.composer.editor.key = preferences(self.cfg)["send_key"]
+
+    @property
+    def key(self):
+        return self.active_id or self.local_id
+
+    @property
+    def busy(self):
+        return self.state != "idle" or self.adding
+
+    def can_navigate(self):
+        return not self.busy and not self.host.updating and not self.closing
+
+    def has_draft(self):
+        return bool(self.composer.editor.toPlainText().strip())
+
+    def run_job(self, action, done):
+        if self.retired:
+            return
+        if self.lane is None:
+            self.lane = ThreadPoolExecutor(1, thread_name_prefix="nexus-chat")
+        self.bus.submit(action, done, lane=self.lane)
+
+    def park(self):
+        """Keep the transcript and editor, without an idle provider or worker thread."""
+        if self.busy or self.foreground or self.lane is None or self.retired:
+            return
+        lane = self.lane
+
+        def release(*_):
+            if not self.retired and not self.busy and not self.foreground and self.lane is lane:
+                lane.shutdown(wait=False)
+                self.lane = None
+
+        self.run_job(self.session.close, release)
+
+    def retire(self):
+        if self.retired:
+            return
+        self.retired = True
+        self.clock.stop()
+        self.clear_permissions()
+        if self.lane is not None:
+            self.lane.submit(self.session.close)
+            self.lane.shutdown(wait=False)
+
+    def clear_task(self, *, keep_model=False):
+        self.composer.editor.clear()
+        if not keep_model:
+            self.composer.effort.pick(None)
+            self.composer.provider.populate(self.cfg, self.host.catalogs, (None, None))
+        self.arrange()
+
+    def finish_paused(self):
+        if not self.can_navigate() or not self.session.pending:
+            return
+        self.clear_permissions()
+        self.tell()
+        self.set_state("stopping", ui("작업 중단 및 기록 저장 중"))
+
+        def finished(_, error):
+            if error:
+                self.tell(error)
+            self.set_state("idle")
+            self.host.reload_list()
+            self.focus_editor()
+
+        self.run_job(self.session.finish_paused, finished)
+
+    def retry(self):
+        if self.can_navigate() and self.session.pending and not self.host.login_procs:
+            self.plan_and_run(self.session.pending[0].request, self.session.last_options.copy(), True)
+
+    def plan_and_run(self, text, options, retry=False):
+        self.tell()
+        if not self.active_id:
+            self.caption = one_line(redact(text), 100)
+            self.parked_draft = False
+        self.started_at = time.time()
+        self.ignore_plan = False
+        self.set_state("planning", ui("작업 준비 중"))
+        unknown = retry and self.session.journal.state == "uncertain"
+        if not retry:
+            draft = self.composer.editor.toPlainText()
+            self.bottom()
+            sent = self.append_message({"text": text}, True)
+            self.composer.editor.clear()
+
+        def abort(error=""):
+            if not retry:
+                self.undo_submission(sent, draft)
+                if not self.active_id:
+                    self.caption = ""
+                    self.parked_draft = not self.foreground
+            self.set_state("idle")
+            if error and not self.ignore_plan:
+                self.tell(error)
+            self.focus_editor()
+
+        def prepare():
+            if not retry:
+                if self.session.pending:
+                    # New user input ends a failed attempt. It never retries its commands.
+                    self.session.finish_paused(silent=True)
+                return self.session.prepare(text, options)
+            original = copy.deepcopy(self.session.pending[0])
+            try:
+                plan = self.session.prepare(text, options)
+            except planner.PlanError:
+                original.stages[0].write = self.session.planned_mode != "read"
+                return original
+            plan.dialog, plan.spent = original.dialog, original.spent
+            plan.stages[0].addition = original.stages[0].addition
+            return plan
+
+        def ready(plan, error):
+            if error or self.ignore_plan or self.closing:
+                abort(error)
+                return
+            mode = modes.mode_for(self)
+            if mode != self.session.planned_mode:
+                self.run_job(prepare, ready)  # the permission changed meanwhile: plan and lock for the new one
+                return
+            if unknown:
+                self.present(RetryPrompt(self, plan.stages[0]),
+                             lambda approved: start(plan, mode, approved))
+            else:
+                start(plan, mode, True)
+
+        def renewed(plan, error):
+            # The user already agreed to continue. Only the permission is new.
+            if error or self.ignore_plan or self.closing:
+                abort(error)
+            else:
+                start(plan, self.session.planned_mode, True)
+
+        def start(plan, mode, approved):
+            if not approved or self.closing or self.ignore_plan:
+                abort()
+                return
+            def begin():
+                if self.closing or self.ignore_plan or self.session.access is not access:
+                    self.host.writers.finish(self, closing=self.closing)
+                    abort()
+                    return
+                selected = modes.mode_for(self)
+                if selected != mode:
+                    self.host.writers.finish(self, closing=self.closing)
+                    self.set_state("planning", ui("작업 준비 중"))
+                    self.run_job(prepare, renewed)
+                    return
+                execute(plan, selected)
+
+            access = self.session.access
+            if not plan.writes:
+                begin()
+                return
+            # Schedule by the directory this conversation actually edits.
+            if not self.host.writers.submit(self, self.session.workdir, begin):
+                self.set_state("queued", ui("폴더 사용 대기 중"))
+
+        def execute(plan, mode):
+            self.session.manual_stop = False
+            self.session.cancel.clear()
+            self.received.clear()
+            self.followups.clear()
+            self.activity.reset()
+            for note in plan.notes:
+                self.activity.logs.appendPlainText(notice(redact(note)))
+            self.bottom()
+            if not retry:
+                self.session.chat_model = list(self.composer.provider.choice())
+                self.session.chat_effort = self.composer.effort.currentData()
+                self.clear_task(keep_model=True)
+            else:
+                self.append_message({"role": ui("이어서 실행"), "text": ui("중단된 작업을 같은 대화에서 이어갑니다.")})
+            self.stopped_reason = ""
+            self.accept = False
+            self.set_state("running", ui("작업 시작 중"))
+            if (preferences(self.cfg)["show_activity"] and self.foreground
+                    and self.host.width() >= (1170 if self.host.want_nav else 1030)):
+                self.host.panel(True)
+            self.focus_editor()
+            self.run_job(lambda: self.session.execute_gui(
+                plan, options, retry, confirmed=unknown, approved_mode=mode), self.finished)
+
+        self.run_job(prepare, ready)
+
+    def add(self, text):
+        folder, sid = self.session.cwd, self.active_id
+        self.adding = True
+        self.refresh_controls()
+
+        def added(result, error):
+            self.adding = False
+            if error:
+                self.tell(error)
+            else:
+                queued_sid, number, role = result
+                if self.composer.editor.toPlainText().strip() == text:
+                    self.composer.editor.clear()
+                if queued_sid == self.active_id:
+                    self.followup(number, text)
+                self.activity.logs.appendPlainText(ui("추가 요청 {number} · {role} 대기열에 저장", number=number, role=ui(role)))
+            self.refresh_controls()
+            self.focus_editor()
+            if self.state == "idle" and not self.closing:
+                self.park()
+                self.host.page_changed(self)
+            if self.closing and self.state == "idle":
+                self.host.close()
+
+        self.bus.submit(lambda: Journal(self.store.path, folder).enqueue(text, sid), added, info=True)
+
+    def stop(self):
+        if self.state == "queued":
+            self.ignore_plan = True
+            self.host.writers.finish(self, closing=self.closing)
+            self.stopped_marker()
+            if not self.active_id:
+                self.caption = ""
+            self.set_state("idle")
+            return
+        if self.state == "planning":
+            self.ignore_plan = True
+        elif self.state == "running":
+            self.session.manual_stop = not self.closing
+            self.session.cancel.set()
+            if self.inquiry:
+                self.inquiry.reply(None)
+                self.inquiry = None
+                self.clear_question()
+        else:
+            return
+        self.set_state("stopping", ui("작업 중단 및 기록 저장 중"))
+        self.clear_permissions()
+        if self.prompt is not None:
+            self.prompt.reject()
+
+    def set_state(self, state, description=""):
+        self.state = state
+        if state != "running":
+            self.live_step = None
+        if state == "idle":
+            self.settle_work()
+            if self.session.apply_next_access():
+                self.clear_permissions()
+                self.run_job(self.session.pool.close, lambda _, error: self.tell(error) if error else None)
+            self.refresh_access()
+            if self.foreground:
+                self.host.update_project()
+            self.clock.stop()
+            self.elapsed.clear()
+            self.clear_question()
+            if self.closing and not self.adding:
+                QTimer.singleShot(0, self.host.close)
+        elif state != "stopping":
+            self.launch_time = time.monotonic()
+            self.tick()
+            self.clock.start()
+        self.set_phase(description)
+        self.refresh_controls()
+        self.host.page_changed(self)
+
+    def tick(self):
+        now = time.monotonic()
+        self.elapsed.setText(duration(now - self.launch_time))
+        for line in self.helpers.values():
+            line.tick(now)
+        self.check_activity(now)
+
+    @Slot(str, object)
+    def handle(self, event, data):
+        if event=="permission":
+            self.request_permission(data)
+            return
+        if event == "withdrawn":  # the helper that asked has stopped
+            if self.prompt is not None and self.asked is data:
+                self.prompt.reject()
+            return
+        if self.bus.closed:
+            return
+        pane = self.activity
+        if event == "access":
+            self.clear_permissions()
+            self.refresh_access()
+            pane.logs.appendPlainText(ui("권한 변경 · {mode}", mode=ui(modes.ACCESS_NAMES[data["mode"]])))
+        elif event == "inquiry":
+            if (self.closing or self.session.cancel.is_set() or self.state != "running"
+                    or self.prompt is not None or self.inquiry is not None):
+                data.reply(None)
+                return
+            self.inquiry = data
+            self.clear_draft()
+            self.stage_updates.clear()
+            self.accept = False
+            self.bottom()
+            self.append_message(data.question, waiting={"multiple":data.request.multiple})
+            bind(pane.phase, "text", ui("답변 대기 중"))
+            self.refresh_controls()
+            self.host.draw_list()
+            self.focus_editor()
+        elif event == "checkpoint":
+            if data["state"] == "ready" and self.inquiry is None:
+                self.clear_question()
+            first = not self.active_id
+            self.active_id = data["sid"]
+            if first:
+                self.host.page_changed(self)
+            self.accept = bool(data["route"]) and self.state == "running"
+            self.refresh_controls()
+        elif event == "stage":
+            self.settle_updates()
+            step = data["stage"]
+            pane.phase.setText(f"{LABELS[step.provider]}  ·  {ui(step.role)}")
+            if self.state == "running":
+                self.running_step(step)
+            pane.bar.setRange(0, 1)
+            pane.bar.setValue(0)
+            pane.step(step)
+        elif event == "helper":
+            self.show_helper(data)
+        elif event == "activity":
+            self.show_live_activity(data["provider"], data["action"], data.get("helper"))
+        elif event == "waiting":
+            self.wait_for_helpers(data["idle"])
+        elif event == "step":
+            self.show_step(data)
+        elif event == "draft":
+            self.show_draft(data["provider"], data["text"])
+        elif event == "message":
+            text = data["text"]
+            if self.state == "running":
+                self.stage_updates.append(self.show_update(data["provider"], text))
+        elif event == "result":
+            self.accept = False
+            self.refresh_controls()
+            answer = data["answer"]
+            self.settle_updates(echo=data.get("echo", False))
+            ok = answer["ok"]
+            pane.finish_step(ui("{seconds:.1f}초", seconds=answer["elapsed"]) if ok else ui("중단"), "ok" if ok else "warning")
+            if answer["text"] or answer["denials"]:
+                self.append_message(answer)
+            if answer["files"]:
+                pane.logs.appendPlainText(ui("변경 파일\n") + "\n".join(redact(f) for f in answer["files"][:40]))
+            pane.count(answer)
+            self.host.usage.record(answer, data["result"].limits)
+            self.host.usage.sync()
+            if ok:
+                pane.bar.setValue(1)
+        elif event == "accepted":
+            for number, msg in zip(data["numbers"], data["messages"]):
+                self.followup(number, msg, received=True)
+            pane.logs.appendPlainText(count_ui(len(data["messages"]), "추가 요청 1건 반영 시작", "추가 요청 {num}건 반영 시작"))
+        elif event == "progress":
+            who = LABELS[data["provider"]] + " · " if data.get("provider") else ""
+            pane.logs.appendPlainText(who + notice(redact(data["text"])))
+        elif event == "warning":
+            self.tell(notice(data["text"]))
+        elif event == "ended" and data["sid"] == self.active_id:
+            self.stopped_marker()
+        elif event == "stopped":
+            reason = notice(redact(data["reason"]))
+            if data["uncertain"]:
+                reason += ui("\n일부 파일은 변경되었을 수 있어요. 이전 명령은 자동으로 다시 실행하지 않아요.")
+            self.stopped_reason = reason
+            self.stopped_marker(reason)
+            pane.logs.appendPlainText(reason)
+
+    def show_helper(self, data):
+        """Helpers work inside the main agent's turn, side by side. Follow each one on its own line."""
+        pane, step, key = self.activity, data["stage"], data["id"]
+        if data["state"] != "done":
+            if self.state == "running":
+                self.helper_work(key, step.provider, step.role).show_state(data["state"])
+            if key not in pane.open:
+                pane.step(step, "차례 대기 중" if data["state"] == "queued" else "진행 중", key)
+            elif data["state"] == "running":
+                bind(pane.open[key], "text", ui("진행 중"))
+                set_role(pane.open[key], "accent")
+            return
+        answer = data.get("answer")
+        self.end_helper(key, answer and {**answer, "files": len(answer["files"])})
+        if not answer:
+            pane.finish_step(ui("실행 안 함"), "muted", key)
+            return
+        pane.finish_step(ui("{seconds:.1f}초", seconds=answer["elapsed"]) if answer["ok"] else ui("중단"),
+                         "ok" if answer["ok"] else "warning", key)
+        if answer["files"]:
+            pane.logs.appendPlainText(ui("변경 파일\n") + "\n".join(redact(f) for f in answer["files"][:40]))
+        pane.count(answer)
+        self.host.usage.record(answer, data["limits"])
+        self.host.usage.sync()
+
+    def answer_inquiry(self, text):
+        ticket = self.inquiry
+        request = ticket.request
+        if self.choices:
+            values = self.choices.native_answer(text, request)
+        else:
+            values = [text] if text else []
+        if not values:
+            self.focus_editor()
+            return
+        if sum(map(len, values)) > planner.MAX_REQUEST:
+            self.tell(ui("요청은 최대 {limit:,}자까지 입력할 수 있습니다.", limit=planner.MAX_REQUEST))
+            return
+        self.tell()
+        self.inquiry = None
+        self.clear_question()
+        if request.custom:
+            self.composer.editor.clear()
+        self.append_message({"text":"\n".join(values)}, True)
+        self.bottom()
+        if self.live_step:
+            self.running_step(self.live_step)
+        bind(self.activity.phase, "text", self.phase.full)
+        self.refresh_controls()
+        self.host.draw_list()
+        ticket.reply(values)
+
+    def request_permission(self, ticket):
+        if (self.closing or self.bus.closed or self.state != "running" or self.session.cancel.is_set()
+                or self.prompt is not None or ticket.event.is_set()):
+            if not ticket.event.is_set():
+                ticket.finish(False)
+            return
+        prior = self.phase.full
+        t = strings(self.cfg)
+        client = LABELS[ticket.request.provider]
+        key = ticket.repeat_key
+        if key and key in self.permission_grants:
+            ticket.finish(True)
+            self.activity.logs.appendPlainText(client + " · " + t("auto"))
+            return
+        try:
+            card = ToolPrompt(self, ticket.request, can_repeat=bool(key))
+            self.asked = ticket
+            self.set_phase(t("pending"))
+
+            def answer(approved):
+                granted = (approved and self.state == "running" and not self.session.cancel.is_set()
+                           and not self.closing and not self.bus.closed)
+                remember = key if granted and card.remember and not self.session.next_access else None
+                outcome = "cancelled" if self.state != "running" else "denied"
+                if granted:
+                    outcome = "remembered" if remember else "acceptedTurn" if ticket.request.for_turn else "accepted"
+                ticket.finish(granted)
+                if not self.closing and outcome != "cancelled":
+                    self.decision_receipt(ticket.request.provider, ticket.request.categories, outcome, remember)
+                self.activity.logs.appendPlainText(client + " · " + t(outcome))
+                if self.state == "running":
+                    self.set_phase(prior)
+
+            self.present(card, answer)
+        except Exception:
+            ticket.finish(False)
+            self.tell(t("declineError"))
+
+    def finished(self, code, error):
+        self.host.writers.finish(self, closing=self.closing)
+        if self.inquiry is not None:
+            self.inquiry.reply(None)
+            self.inquiry = None
+            self.clear_question()
+        if self.prompt is not None:
+            self.prompt.reject()
+        self.accept = False
+        self.settle_updates()
+        for number, item in self.followups.items():
+            item.set_delivery("" if number in self.received else ui("전송 중지됨"))
+        self.followups.clear()
+        self.drop_helpers()
+        seconds = time.monotonic()-self.launch_time
+        pane = self.activity
+        if not error and code == app.CANCELLED and not self.session.pending:
+            desc = ui("응답 중지됨")
+            pane.finish_step(desc, "muted")
+        elif error or code != app.OK:
+            desc = ui("작업 중단")
+            pane.finish_step(ui("중단"), "warning")
+            if not self.stopped_reason:
+                self.stopped_marker(error or ui("실행할 수 없습니다. 같은 폴더에서 다른 작업이 진행 중인지 확인해 주세요."))
+        elif any(a.get("denials") for a in pane.answers):
+            desc = ui("일부 실행 제한")
+        else:
+            desc = ui("작업 완료")
+        if code == app.OK:
+            pane.bar.setValue(pane.bar.maximum())
+        summary = ui("{desc}   ·   {seconds:.1f}초", desc=desc, seconds=seconds)
+        bind(pane.phase, "text", summary)
+        pane.logs.appendPlainText(summary)
+        self.set_state("idle")
+        self.focus_editor()
+        self.host.task_finished(self, not error and code == app.OK)
 
 
 class Window(Workspace):
@@ -44,20 +573,14 @@ class Window(Workspace):
         folder = starting_folder(self.cfg, project)
         self.bus = Dispatch(self)
         self.bus.submit(scratch.sweep, lambda *_: None, info=True)
-        self.bus.event.connect(self.handle, Qt.ConnectionType.QueuedConnection)
-        self.session = DesktopSession(ConfigStore(self.store.path), folder, self.bus.event.emit)
-        self.state, self.active_id = "idle", None
-        self.accept = self.adding = self.updating = self.closing = self.ignore_plan = False
-        self.overrides, self.states, self.catalogs = {}, {}, {}
+        self.writers = Writers()
+        self.updating = self.closing = False
+        self.states, self.catalogs = {}, {}
         self.fetching, self.login_procs, self.lookups = set(), {}, {}
         self.catalog_times = {}
         self.entries, self.list_version = [], 0
         self.organization = SidebarState()
-        self.launch_time = time.monotonic()
-        self.build()
-        self.clock = QTimer(self)
-        self.clock.setInterval(1000)
-        self.clock.timeout.connect(self.tick)
+        self.build(folder)
         self.login_clock = QTimer(self)
         self.login_clock.setInterval(700)
         self.login_clock.timeout.connect(self.follow_logins)
@@ -77,6 +600,142 @@ class Window(Workspace):
         else:
             self.boot()
 
+
+    def create_chat(self, folder):
+        chat = Conversation(self, folder)
+        for name, models in self.catalogs.items():
+            if models and name in self.catalog_times:
+                chat.session._catalogs[name] = (self.catalog_times[name], models)
+        return chat
+
+    def conversations(self):
+        return tuple(self.pages.widget(i) for i in range(self.pages.count()))
+
+    def has_work(self):
+        return any(chat.busy for chat in self.conversations())
+
+    def can_switch(self):
+        return (not self.closing and not self.updating and
+                self.state in ("idle", "planning", "queued", "running", "stopping"))
+
+    def page_changed(self, page):
+        if self.closing:
+            if not self.has_work():
+                QTimer.singleShot(0, self.close)
+            return
+        if not page.foreground:
+            self.refresh_navigation()
+        self.draw_list()
+
+    def task_finished(self, page, notify):
+        if self.closing:
+            return
+        page.unread = notify and (not page.foreground or self.isMinimized())
+        if page.unread and page.active_id:
+            self.remember_status(page, True)
+        page.park()
+        self.draw_list()
+        self.reload_list()
+
+    def remember_status(self, page, unread):
+        journal = page.session.journal
+        if journal.sid and journal.rev:
+            archive = Archive(self.store.path, page.session.cwd)
+            sid, rev = journal.sid, journal.rev
+            self.bus.submit(lambda: archive.mark_unread(sid, rev, unread), self.show_error)
+
+    def seen(self):
+        page = self.chat
+        if not page.unread:
+            return
+        page.unread = False
+        self.remember_status(page, False)
+        for row in self.entries:
+            if row["id"] == page.active_id:
+                row.pop("unread", None)
+        self.draw_list()
+
+    def visible_entries(self):
+        """Merge live and on-disk rows. Queued requests have no journal yet."""
+        rows = {row["id"]: row for row in self.entries}
+        for page in self.conversations():
+            same = page.session.cwd == self.session.cwd
+            if page.active_id and same and page.active_id in rows:
+                entry = dict(rows[page.active_id])
+            elif page.caption or page.active_id or page.parked_draft:
+                title = page.caption or ui("작성 중인 메시지")
+                entry = dict(id=page.key, title=title, group=None, pinned=0, updated=page.started_at,
+                             state="ready", temporary=True)
+            else:
+                continue
+            # A saved question can still be answered, but no process is
+            # waiting on it. Only a live operation can have an amber dot.
+            if page.prompt is not None and page.busy and page.state != "stopping":
+                entry.update(state="waiting", live_wait=True, status=strings(self.cfg)("pending"))
+            elif page.inquiry and page.state == "running":
+                entry.update(state="waiting", live_wait=True)
+            elif page.state in ("planning", "running"):
+                entry["state"] = "running"
+            elif page.state == "stopping":
+                entry["state"] = "paused"
+            elif page.state == "queued":
+                entry.update(state="ready", status=ui("폴더 사용 대기 중"))
+            elif entry["state"] == "waiting":
+                entry["state"] = page.session.journal.state
+            elif entry["state"] == "running":
+                entry["state"] = "done"
+            elif entry.get("temporary") and page.active_id and page.state == "idle":
+                entry["state"] = page.session.journal.state  # finished in another folder
+            entry["unread"] = page.unread
+            if not same:
+                entry["temporary"] = True
+            rows[page.key] = entry
+        return sorted(rows.values(), key=lambda r: r["updated"], reverse=True)
+
+    def forget_chat(self, chat):
+        if chat is self.chat or chat.busy:
+            return
+        chat.retire()
+        self.pages.removeWidget(chat)
+        chat.deleteLater()
+
+    def switch_chat(self, chat):
+        if chat is self.chat:
+            self.seen()
+            return
+        previous = self.chat
+        if not previous.busy and not previous.active_id:
+            previous.parked_draft = previous.has_draft()
+        changed = previous.session.cwd != chat.session.cwd
+        self.list_version += 1
+        self.chat = chat
+        if self.pages.indexOf(chat) < 0:
+            self.pages.addWidget(chat)
+        self.pages.setCurrentWidget(chat)
+        if changed:
+            self.entries, self.organization = [], SidebarState()
+            self.save(lambda d: save_folder(d, chat.session.cwd))
+            self.recheck_services()
+        self.search.clear()
+        self.update_project()
+        self.seen()
+        self.refresh_access()
+        self.refresh_services()
+        self.panel(not chat.activity.isHidden())
+        self.refresh_controls()
+        self.draw_list()
+        self.reload_list()
+        if not previous.busy and previous.has_draft():
+            previous.park()
+        elif not previous.busy:
+            self.forget_chat(previous)
+        if self.prompt is not None:
+            self.chat.bottom()
+        self.composer.editor.setFocus()
+
+    def add(self, text):
+        self.chat.add(text)
+
     def boot(self):
         for name in PROVIDERS:
             self.refresh_provider(name)
@@ -86,14 +745,16 @@ class Window(Workspace):
         apply_style(QApplication.instance(), preferences(self.cfg)["theme"])
         for view in self.findChildren(TextView):
             view.update_text(preferences(self.cfg)["font_size"])
+        for view in self.findChildren(CodeView):
+            view.repaint_colors()
         self.search_action.setIcon(icon("search", 17))
 
     def can_navigate(self):
-        return self.state == "idle" and not self.adding and not self.updating and not self.closing
+        return self.chat.can_navigate()
 
     def save(self, change):
         previous = self.cfg
-        was=exports.mode_for(self)
+        was=modes.mode_for(self)
         try:
             self.cfg = self.store.update(change)
         except ConfigError as exc:
@@ -105,15 +766,15 @@ class Window(Workspace):
             retranslate(self)
             self.draw_list()
             self.refresh_controls()
-            self.describe_options()
             self.refresh_efforts()
-        if (was != exports.mode_for(self)
-                or any(old[k] != current[k] for k in old if k.startswith("ask_"))):
+        if was != modes.mode_for(self):
             self.access_changed()
-        elif previous["providers"] != self.cfg["providers"]:
-            self.clear_permissions()
+        elif any(previous.get(k) != self.cfg.get(k) for k in ("providers", "main", "helpers")):
+            for chat in self.conversations():
+                chat.clear_permissions()
         self.refresh_access()
-        self.composer.editor.key = current["send_key"]
+        for chat in self.conversations():
+            chat.composer.editor.key = current["send_key"]
         if old["theme"] != current["theme"]:
             self.apply_theme()
         elif old["font_size"] != current["font_size"]:
@@ -125,43 +786,41 @@ class Window(Workspace):
 
     def access_changed(self):
         self.clear_permissions()
-        self.bus.submit(self.session.pool.close, lambda value, error: self.tell(error) if error else None)
+        self.chat.run_job(self.session.pool.close, lambda value, error: self.tell(error) if error else None)
 
     def open_settings(self, page=0, provider=None):
-        if not self.can_navigate():
-            self.tell(ui("진행 중인 작업이 끝나면 설정을 변경할 수 있습니다."))
+        if self.has_work():
+            page = GUIDE  # Nothing else can change until the task ends.
+        elif not self.can_navigate():
             return
-        pane = Settings(self, page, provider)
-        pane.exec()
+        if self.settings:
+            self.settings.go(page)
+            return
+        self.settings = Settings(self, page, provider)
+        self.settings.left.connect(self.close_settings)
+        self.screens.addWidget(self.settings)
+        self.screens.setCurrentWidget(self.settings)
+        if not provider:
+            self.settings.tabs[page].setFocus()
+
+    def close_settings(self):
+        if not self.settings:
+            return
+        pane, self.settings = self.settings, None
+        self.screens.setCurrentIndex(0)
+        self.screens.removeWidget(pane)
         pane.deleteLater()
         self.refresh_services()
+        self.arrange()
         self.composer.editor.setFocus()
 
     def open_guide(self):
-        popup = Dialog(QApplication.activeModalWidget() or self)
-        popup.setWindowTitle(ui("Nexus 사용 가이드"))
-        size = self.screen().availableGeometry()
-        popup.resize(min(756, size.width()-42), min(764, size.height()-66))
-        layout = box(popup, (26, 22, 26, 20), 14)
-        layout.addWidget(label(ui("사용 가이드"), "title"))
-        doc = QTextBrowser()
-        doc.setOpenLinks(False)
-        doc.setOpenExternalLinks(False)
-        try:
-            guide = "README.md" if language() == "en" else "README.ko.md"
-            doc.setMarkdown(Path(__file__).with_name(guide).read_text(encoding="utf-8"))
-        except OSError:
-            doc.setPlainText(ui("Ctrl + , 로 설정을 열고 서비스 연결에서 사용할 AI와 로그인 상태를 확인하세요."))
-        typeset(doc.document(), 150)
-        layout.addWidget(doc, 1)
-        buttons = row()
-        close = button(ui("닫기"), "primary")
-        close.clicked.connect(popup.accept)
-        buttons.addStretch()
-        buttons.addWidget(close)
-        layout.addLayout(buttons)
-        popup.exec()
-        popup.deleteLater()
+        self.open_settings(GUIDE)
+
+    def waiting(self):
+        """Whether any chat has stopped for an answer or an approval."""
+        return any(page.prompt is not None and page.busy or page.inquiry and page.state == "running"
+                   for page in self.conversations())
 
     def enabled(self, name):
         return bool(self.cfg["providers"][name]["enabled"])
@@ -182,8 +841,15 @@ class Window(Workspace):
             self.providerChanged.emit(name)
             return
         self.forget_lookup(name)
-        self.bus.submit(lambda: self.session.pool.close(name), self.show_error)
+        self.chat.run_job(lambda session=self.session: session.pool.close(name), self.show_error)
         self.refresh_provider(name, True)
+
+    def recheck_services(self):
+        """Check the connections for another folder. Models belong to the account: keep them usable meanwhile."""
+        for name in PROVIDERS:
+            self.lookups[name] = self.lookups.get(name, 0) + 1
+            self.fetching.discard(name)
+            self.refresh_provider(name, True)
 
     def forget_lookup(self, name):
         self.clear_permissions()
@@ -193,7 +859,7 @@ class Window(Workspace):
         self.catalogs.pop(name, None)
         self.catalog_times.pop(name, None)
         self.states.pop(name, None)
-        self.bus.submit(lambda: self.session._catalogs.pop(name, None), self.show_error)
+        self.chat.run_job(lambda session=self.session: session._catalogs.pop(name, None), self.show_error)
 
     def show_error(self, result, error):
         if error:
@@ -206,7 +872,7 @@ class Window(Workspace):
         picker = self.composer.provider.menu
         if active and (not picker or (active is not picker and active.parentWidget() is not picker)):
             return
-        if not self.can_navigate() or self.isMinimized() or (popup and not isinstance(popup, Settings)):
+        if not self.can_navigate() or self.isMinimized() or popup:
             return
         for name in PROVIDERS:
             if self.enabled(name) and name not in self.fetching:
@@ -238,9 +904,9 @@ class Window(Workspace):
                 self.states[name] = state
                 self.catalogs[name] = models
                 if models:
-                    self.bus.submit(lambda: self.session._catalogs.update({name: (when, models)}), self.show_error)
+                    self.chat.run_job(lambda session=self.session: session._catalogs.update({name: (when, models)}), self.show_error)
             if not self.catalogs.get(name):
-                self.bus.submit(lambda: self.session._catalogs.pop(name, None), self.show_error)
+                self.chat.run_job(lambda session=self.session: session._catalogs.pop(name, None), self.show_error)
             self.refresh_services()
             self.providerChanged.emit(name)
 
@@ -258,7 +924,7 @@ class Window(Workspace):
             QMessageBox.warning(self, ui("로그인 창을 열지 못했습니다"), ui_error(exc))
             return
         self.forget_lookup(name)
-        self.bus.submit(lambda: self.session.pool.close(name), self.show_error)
+        self.chat.run_job(lambda session=self.session: session.pool.close(name), self.show_error)
         self.login_clock.start()
         self.refresh_services()
         self.providerChanged.emit(name)
@@ -273,7 +939,7 @@ class Window(Workspace):
 
     def update_provider(self, name):
         automatic = name == "auto"
-        if self.updating or self.state != "idle" or self.login_procs:
+        if self.updating or self.has_work() or self.login_procs:
             return
         if not automatic:
             if not self.enabled(name):
@@ -306,7 +972,7 @@ class Window(Workspace):
             for p in PROVIDERS:
                 self.providerChanged.emit(p)
 
-        self.bus.submit(lambda: self.session.maintain(name), finished)
+        self.chat.run_job(lambda: self.session.maintain(name), finished)
 
 
     def reload_list(self, auto=False):
@@ -330,10 +996,11 @@ class Window(Workspace):
                 if rows and rows[0]["state"] != "running":
                     self.restore(rows[0]["id"])
 
-        self.bus.submit(lambda: Archive(path, folder).index(), complete, info=True)
+        # Read the index after any already queued changes to unread markers.
+        self.bus.submit(lambda: Archive(path, folder).index(), complete)
 
     def confirm_draft(self):
-        if not self.composer.editor.toPlainText().strip():
+        if self.has_work() or not self.chat.has_draft():
             return True
         return QMessageBox.question(self, ui("전송하지 않은 요청"), ui("작성 중인 입력을 비우고 이동할까요?"),
                                     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
@@ -373,7 +1040,19 @@ class Window(Workspace):
 
     @Slot(str, str, object)
     def conversation_action(self, action, key, target=None):
+        if action == "open":
+            if key != self.chat.key:
+                self.restore(key)
+            else:
+                self.seen()
+            return
+        if action == "fold" and self.can_switch():
+            self.fold_group(key)
+            return
         if not self.can_navigate():
+            return
+        if action == "delete" and any(p.key == key and p.busy for p in self.conversations()):
+            self.tell(ui("이 대화의 작업이 끝나면 다시 시도하세요."))
             return
         group = self.organization.groups.get(key)
         entry = next((item for item in self.entries if item["id"] == key), None)
@@ -381,13 +1060,7 @@ class Window(Workspace):
             self.reload_list()
             return
         if group:
-            if action == "fold":
-                if self.search.text().strip():
-                    self.search.clear()
-                    return
-                folded = not group.get("collapsed")
-                self.update_library(lambda lib, v: lib.change_group(key, version=v, collapsed=folded), "")
-            elif action == "pin":
+            if action == "pin":
                 pinned = not group.get("pinned")
                 self.update_library(lambda lib, v: lib.change_group(key, version=v, pinned=pinned),
                             ui("그룹을 상단에 고정했습니다.") if pinned else ui("그룹 고정을 해제했습니다."))
@@ -405,10 +1078,7 @@ class Window(Workspace):
                     self.update_library(lambda lib, v: lib.change_group(key, version=v, dissolve=True), ui("그룹을 해제했습니다."))
                 prompt.deleteLater()
             return
-        if action == "open":
-            if key != self.active_id:
-                self.restore(key)
-        elif action == "new_group":
+        if action == "new_group":
             self.edit_group(selected=key)
         elif action == "rename":
             dialog = RenameDialog(self, entry["title"])
@@ -423,113 +1093,38 @@ class Window(Workspace):
             pinned = not entry["pinned"]
             self.update_library(lambda lib, v: lib.thread(key, version=v, pinned=pinned),
                         ui("대화를 상단에 고정했습니다.") if pinned else ui("대화 고정을 해제했습니다."))
-        elif action == "export":
-            mode = exports.mode_for(self) if key == self.active_id else exports.default_for(self)
-            if preferences(self.cfg)["export_mode"]=="block" or mode=="read":
-                self.tell(ui("설정 → 권한에서 외부 폴더 저장을 켜 주세요."))
-                return
-            dialog=DestinationDialog(self)
-            if dialog.exec()==QDialog.DialogCode.Accepted and dialog.location.value():
-                self.start_export(key,dialog.location.value())
-            dialog.deleteLater()
         elif action == "delete":
             self.confirm_removal(entry)
 
-    def saved_message(self, saved):
-        t = strings(self.cfg)
-        return {"role": t("save"), "text": t("saved", count=len(saved)) + "\n" + "\n".join(saved)}
-
-    def start_export(self, sid, target, names=None, auto=False, *, user_text=""):
-        if not self.can_navigate() or not sid or not target:
+    def fold_group(self, key):
+        # Folding is navigation. It must never change a running chat's phase.
+        if self.search.text().strip():
+            self.search.clear()
             return
-        config=self.store.path
-        source=self.session.cwd
-        access = self.session.access if sid == self.active_id else None
-        t = strings(self.cfg)
-        self.set_state("organizing", t("checkingCopy"))
+        group = self.organization.groups.get(key)
+        if not group:
+            return
+        folder = self.session.cwd
+        library = Library(self.store.path, folder)
+        folded = not group.get("collapsed")
+        group["collapsed"] = folded
+        self.draw_list()
 
-        def complete(saved,error):
-            self.set_state("idle")
-            if error:
-                self.tell(error, sid=sid)
-                if self.active_id == sid:
-                    self.activity.logs.appendPlainText(error)
-                return
-            message = self.saved_message(saved)
-            if self.active_id != sid:
-                self.tell(message["text"], False, sid=sid)
-                return
-            if self.notice_sid == sid and self.notice_label.objectName() == "noticeText":
-                self.tell()
-            self.activity.logs.appendPlainText(message["text"])
-            if user_text:
-                self.append_message({"text": user_text}, True)
-                if self.composer.editor.toPlainText().strip() == user_text:
-                    self.clear_task(keep_model=True)
-            self.append_message(message)
-
-        def offer(prepared,error):
-            if self.closing or error:
-                self.set_state("idle")
+        def saved(_, error):
+            if folder == self.session.cwd and not self.closing:
                 if error:
-                    self.tell(error, sid=sid)
-                return
-            try:
-                current=self.store.load()
-            except ConfigError as exc:
-                self.set_state("idle")
-                self.tell(ui_error(exc), sid=sid)
-                return
-            mode=preferences(current)["export_mode"]
-            active_mode = access.mode(current, source) if access else exports.access_mode(current, source, prepared.plan.scope)
-            if (active_mode=="read" or mode=="block"
-                    or mode=="trusted" and not exports.trusted(current,prepared.plan.scope,prepared.destination)):
-                self.set_state("idle")
-                self.tell(ui("현재 권한으로는 여기에 저장할 수 없습니다. 설정 → 권한을 확인하세요."), sid=sid)
-                return
-            automatic=auto and exports.can_auto(prepared,current,mode)
-            if automatic:
-                publish_files(prepared, [prepared.files[0].name], True)
-                return
-            card = ExportPrompt(self, prepared)
-            self.phase.setText(t("checkCopy"))
-            self.phase.setToolTip(ui("저장할 파일 확인"))
+                    self.tell(error)
+                self.reload_list()
 
-            def answer(approved):
-                selected = card.selected()
-                batch = card.prepared
-                if not approved or not selected or self.closing:
-                    self.set_state("idle")
-                    self.tell(t("saveCancelled"), False, sid=sid)
-                    return
-                if card.remember and not self.save(lambda data: exports.set_grant(
-                        data, batch.plan.scope, batch.destination, expected=batch.identity)):
-                    self.set_state("idle")
-                    return
-                publish_files(batch, selected, False)
-
-            self.present(card, answer)
-
-        def publish_files(prepared, selected, automatic):
-            self.phase.setText(t("saving"))
-
-            def publish():
-                saved = exports.publish(config, source, prepared, selected, automatic=automatic, access=access)
-                if user_text and self.session.journal.sid == sid:
-                    try:
-                        if preferences(self.store.load())["history"]:
-                            Archive.record_copy(self.session.journal, prepared.plan.rev, user_text, saved)
-                    except (ConfigError, KeyError, AttributeError, TypeError, ValueError):
-                        # A saved file must never be retried because of a transcript failure.
-                        self.session.send_event("warning", {"text": ui("복사 내역을 대화 기록에 추가하지 못했습니다.")})
-                return saved
-            self.bus.submit(publish, complete)
-        self.bus.submit(lambda:exports.prepare(config,source,sid,target,names),offer)
+        self.bus.submit(lambda: library.change_group(key, collapsed=folded), saved)
 
     def confirm_removal(self, entry):
         if not self.can_navigate():
             return
         sid = entry["id"]
+        if any(page.key == sid and page.busy for page in self.conversations()):
+            self.tell(ui("이 대화의 작업이 끝나면 다시 시도하세요."))
+            return
         operation = Removal(self.store.path, self.session.cwd)
         version = self.organization.version
         self.list_version += 1
@@ -550,8 +1145,13 @@ class Window(Workspace):
                 self.set_state("idle")
                 self.draw_list()
                 return
+            if selected and not self.writers.claim(operation, operation.folder):
+                self.set_state("idle")
+                self.tell(ui("이 폴더나 하위 폴더에서 다른 대화가 작업 중입니다. 끝난 뒤 다시 시도하세요."), sid=sid)
+                self.draw_list()
+                return
             active = self.active_id == sid
-            self.phase.setText(ui("파일과 대화 정리 중") if selected else ui("대화 삭제 중"))
+            self.chat.set_phase(ui("파일과 대화 정리 중") if selected else ui("대화 삭제 중"))
 
             def remove():
                 if active:
@@ -562,11 +1162,16 @@ class Window(Workspace):
                 return count
 
             def done(count, error):
+                self.writers.finish(operation)
                 if not error:
                     self.entries = [r for r in self.entries if r["id"] != sid]
                     if self.notice_sid == sid:
                         self.tell()
+                    for page in self.conversations():
+                        if page.key == sid:
+                            self.forget_chat(page)
                     if active:
+                        self.chat.caption = ""
                         self.active_id = None
                         self.activity.reset()
                         self.panel(False)
@@ -580,26 +1185,20 @@ class Window(Workspace):
                 else:
                     self.show_deletion(count)
 
-            self.bus.submit(remove, done)
+            self.chat.run_job(remove, done)
 
         self.bus.submit(lambda: operation.preview(sid), offer)
 
-    def clear_task(self, *, keep_model=False):
-        self.overrides.clear()
-        self.composer.editor.clear()
-        if not keep_model:
-            self.composer.effort.pick(None)
-            self.composer.provider.populate(self.cfg, self.catalogs, (None, None))
-        self.composer.options.setToolTip(ui("유형, 난이도, 실행 전략, 모델과 작업·저장 위치 지정"))
-        self.arrange()
-
     def new(self, _checked=False, *, folder=None):
-        if not self.can_navigate() or not self.confirm_draft():
+        if not self.can_switch() or not self.confirm_draft():
             return
         try:
             path = starting_folder(self.cfg, folder or self.session.cwd)
         except ConfigError as exc:
             self.tell(notice(str(exc)))
+            return
+        if self.chat.busy or (self.has_work() and self.chat.has_draft()):
+            self.switch_chat(self.create_chat(path))
             return
         changed = path != self.session.cwd
         self.set_state("loading", ui("새 대화 준비 중"))
@@ -611,6 +1210,9 @@ class Window(Workspace):
                 self.tell(error)
                 return
             self.active_id = None
+            self.chat.caption = ""
+            self.chat.parked_draft = False
+            self.chat.unread = False
             self.show_chat(False)
             self.panel(False)
             self.clear_task()
@@ -623,18 +1225,26 @@ class Window(Workspace):
                 self.organization = SidebarState()
                 self.draw_list()
                 self.save(lambda d: save_folder(d, path))
-                for name in PROVIDERS:
-                    self.forget_lookup(name)
-                    self.refresh_provider(name, True)
+                self.clear_permissions()
+                self.recheck_services()
             self.reload_list()
             self.composer.editor.setFocus()
 
-        self.bus.submit(lambda: self.session.reset(path), ready)
+        self.chat.run_job(lambda: self.session.reset(path), ready)
 
     def restore(self, sid):
-        if not self.can_navigate() or not self.confirm_draft():
+        if not self.can_switch():
             self.draw_list()
             return
+        for page in self.conversations():
+            if page.key == sid:
+                self.switch_chat(page)
+                return
+        if not self.confirm_draft():
+            self.draw_list()
+            return
+        if self.chat.busy or (self.has_work() and self.chat.has_draft()):
+            self.switch_chat(self.create_chat(self.session.cwd))
         self.set_state("loading", ui("대화 불러오는 중"))
 
         def finish(data, error):
@@ -649,6 +1259,10 @@ class Window(Workspace):
             self.panel(False)
             self.activity.reset()
             self.active_id = self.session.journal.sid
+            self.chat.parked_draft = False
+            self.chat.caption = next((e["title"] for e in self.entries if e["id"] == sid), "")
+            self.chat.unread = True
+            self.seen()
             turns, short = data
             if short:
                 self.append_message({"role": ui("이전 기록"), "text": ui("저장된 최근 내용만 불러왔습니다.")})
@@ -663,13 +1277,27 @@ class Window(Workspace):
                             self.show_update(provider, text)
                         elif not provider:
                             self.append_message({"text": text}, True)
+                        elif provider == "step" and (step := restored(text.get("step"))):
+                            self.chat.add_step({"provider": text.get("provider"), "role": str(text.get("role", "")),
+                                                "helper": str(text.get("helper", "")), "step": step}, folded=True)
+                        elif provider == "helper" and isinstance(text, dict) and text.get("provider") in PROVIDERS:
+                            ident = str(text.get("helper", ""))
+                            self.chat.helper_work(ident, text["provider"], str(text.get("role", "")))
+                            self.chat.end_helper(ident, text)
                     if index < len(turn["answers"]):
-                        self.append_message(turn["answers"][index])
+                        answer = turn["answers"][index]
+                        if answer.get("text") or answer.get("denials"):
+                            self.append_message(answer)
+                for work in self.chat.works:
+                    work.unfold()
+                self.chat.works.clear()
+                self.chat.drop_helpers()
                 if turn.get("stopped"):
-                    self.stopped_marker()
-                for request, saved in turn.get("copies", []):
-                    self.append_message({"text": request}, True)
-                    self.append_message(self.saved_message(saved))
+                    self.chat.stopped_marker(notice(turn.get("stop_reason", "")))
+                for request, saved in turn.get("copies", []):  # written by versions before 0.2.0
+                    saved = saved if isinstance(saved, list) else [saved]
+                    self.append_message({"text": str(request)}, True)
+                    self.append_message({"role": ui("파일 저장"), "text": "\n".join(map(str, saved))})
             if turns:
                 chosen = turns[-1].get("chat_model")
                 if (isinstance(chosen, list) and len(chosen) == 2 and chosen[0] in PROVIDERS
@@ -678,9 +1306,12 @@ class Window(Workspace):
                 effort = turns[-1].get("chat_effort")
                 if isinstance(effort, str) and EFFORT_NAME.fullmatch(effort) and effort != "auto":
                     self.refresh_efforts(restore=effort)
-                for answer in turns[-1]["answers"]:
+                for answer in (*turns[-1]["answers"], *turns[-1].get("helpers", ())):
                     if answer.get("usage"):
                         self.activity.count(answer)
+            if self.session.pending:
+                reason = self.session.pending[0].stop_reason
+                self.chat.stopped_marker(notice(reason) if reason else ui("이전 작업이 중단됐어요. 새 메시지를 보낼 수 있어요."))
             bind(self.activity.phase, "text", ui("저장된 작업"))
             self.activity.logs.appendPlainText(ui("저장된 대화를 열었습니다. 다시 실행한 단계는 없습니다."))
             self.set_state("idle")
@@ -690,46 +1321,16 @@ class Window(Workspace):
             self.composer.editor.setFocus()
             self.bottom()
 
-        self.bus.submit(lambda: self.session.open_saved(sid), finish)
+        self.chat.run_job(lambda: self.session.open_saved(sid), finish)
 
     def reset_model(self):
         self.clear_permissions()
-        for key in ("model", "effort", "assign"):
-            self.overrides.pop(key, None)
         self.arrange()
 
-    def request_options(self):
-        if self.can_navigate():
-            self.refresh_catalogs()
-            popup = RequestOptions(self)
-            if popup.exec() == QDialog.DialogCode.Accepted:
-                self.overrides = popup.values()
-                self.describe_options()
-                self.arrange()
-            popup.deleteLater()
-
-    def describe_options(self):
-        values = self.overrides
-        provider = self.composer.provider.currentData()
-        labels = [ui(table[values[key]]) for key, table in (
-            ("kind", planner.KINDS), ("difficulty", planner.LEVELS), ("strategy", planner.STRATEGY_LABELS)
-        ) if values.get(key) in table]
-        if provider and values.get("model"):
-            labels.append(model_title(provider, self.catalogs.get(provider, []), values["model"]))
-        if values.get("effort"):
-            labels.append(values["effort"])
-        if values.get("layout"):
-            labels.append(ui("대화별 결과물 폴더") if values["layout"] == "new" else ui("현재 폴더에서 직접 작업"))
-        if "destination" in values:
-            labels.append(values["destination"] or ui("작업 폴더만"))
-        for kind, client in values.get("assign", {}).items():
-            labels.append(f"{ui(planner.KINDS[kind])} · {LABELS.get(client, ui('자동'))}")
-        self.composer.options.setToolTip(" / ".join(labels) or ui("요청 옵션"))
-
     def run_command(self, name):
-        if self.prompt is not None or self.composer.editor.composing:
+        if self.composer.editor.composing:
             return
-        if not self.can_navigate() or self.session.pending:
+        if not self.chat.can_choose_access():
             self.tell(ui("진행 중인 작업이 끝나면 설정을 변경할 수 있습니다."))
             return
         if name != "/permissions":
@@ -741,33 +1342,36 @@ class Window(Workspace):
         mode = self.composer.access.itemData(index)
         # Qt selects the row before emitting activated. Keep the old label until confirmed.
         if mode == "full":
-            self.composer.access.pick(exports.mode_for(self))
-        if self.prompt is not None or self.session.pending or not change_access_mode(self, mode):
+            self.composer.access.pick(modes.mode_for(self))
+        if not self.chat.can_choose_access() or not change_access_mode(self, mode):
             self.refresh_access()
         self.composer.editor.setFocus()
 
     def open_permissions(self):
-        if not self.can_navigate() or self.prompt is not None:
+        if not self.chat.can_choose_access():
             return
-        access = self.session.access
+        journal = self.session.journal
         picker = PermissionPicker(self)
         accepted = picker.exec() == QDialog.DialogCode.Accepted
         choice = picker.mode
         picker.deleteLater()
-        if accepted and access is self.session.access:
+        if accepted and journal is self.session.journal:
             if choice == "settings":
-                self.open_settings(7)
-            else:
-                change_access_mode(self, choice)
+                self.open_settings(ACCESS)
+                return
+            change_access_mode(self, choice)
         self.composer.editor.setFocus()
 
     def submit(self):
-        if self.prompt is not None:
-            return
         if command := self.composer.commands.current():
             self.run_command(command)
             return
+        if self.prompt is not None:
+            return
         text = self.composer.editor.toPlainText().strip()
+        if self.chat.inquiry and self.state == "running":
+            self.chat.answer_inquiry(text)
+            return
         if not text:
             self.composer.editor.setFocus()
             return
@@ -778,23 +1382,9 @@ class Window(Workspace):
             if self.accept and self.active_id and not self.adding:
                 self.add(text)
             else:
-                self.tell(ui("현재 단계에서는 추가 요청을 보낼 수 없습니다. 입력은 그대로 두었습니다."))
+                self.tell(ui("지금은 추가 요청을 보낼 수 없습니다. 입력은 그대로 두었습니다."))
             return
-        if not self.can_navigate() or self.session.pending:
-            return
-        if (self.active_id and self.session.journal.last_writer and not self.overrides.get("kind")
-                and (label := exports.save_only(text))):
-            if exports.mode_for(self) == "read" or preferences(self.cfg)["export_mode"] == "block":
-                self.tell(ui("외부 저장이 꺼져 있습니다. 설정 → 권한을 확인하세요."))
-                return
-            if self.overrides.get("destination") == "":
-                self.tell(ui("작업 폴더에만 저장하도록 설정했습니다. 요청 옵션에서 저장 위치를 변경하세요."))
-                return
-            target = self.overrides.get("destination") or exports.places().get(label)
-            if not target:
-                self.tell(ui("요청한 위치를 찾지 못했습니다. 대화 메뉴의 파일 저장에서 폴더를 선택하세요."))
-                return
-            self.start_export(self.active_id, target, names=[], user_text=text)
+        if not self.can_navigate():
             return
         if not any(self.enabled(p) for p in PROVIDERS):
             self.open_settings()
@@ -802,367 +1392,45 @@ class Window(Workspace):
         if self.login_procs:
             self.tell(ui("공식 로그인 창에서 인증을 마친 뒤 다시 시도해 주세요."))
             return
-        opts = self.overrides.copy()
-        picker = self.composer.provider
+        picker, effort = self.composer.provider, self.composer.effort
         provider, model = picker.choice()
         if picker.currentData(picker.UNAVAILABLE):
             self.tell(strings(self.cfg)("selectModel"))
             return
-        # A one-request model has its own effort or Auto. Do not leak the
-        # conversation's strength to a different model.
-        effort = self.composer.effort
-        if not opts.get("model") and not opts.get("effort") and effort.currentData():
-            if effort.currentData() not in effort.routes:
-                self.tell(strings(self.cfg)("selectEffort"))
-                return
-            opts["effort"] = effort.currentData()
-        if provider:
-            opts["provider"] = provider
-            if model:
-                opts.setdefault("model", model)
-        # Workspace and copy preferences belong to Nexus, not to model routing.
-        layout = opts.pop("layout", None)
-        destination = opts.pop("destination", None)
-        self.plan_and_run(text, opts, layout=layout, destination=destination)
-
-    def finish_paused(self):
-        if not self.can_navigate() or not self.session.pending:
+        if effort.currentData() and effort.currentData() not in effort.routes:
+            self.tell(strings(self.cfg)("selectEffort"))
             return
-        self.clear_permissions()
-        self.tell()
-        self.set_state("stopping", ui("작업 중단 및 기록 저장 중"))
+        choice = {"provider": provider, "model": model, "effort": effort.currentData()}
+        self.plan_and_run(text, {k: v for k, v in choice.items() if v})
 
-        def finished(_, error):
-            if error:
-                self.tell(error)
-            self.set_state("idle")
-            self.reload_list()
-            self.composer.editor.setFocus()
-
-        self.bus.submit(self.session.finish_paused, finished)
-
-    def retry(self):
-        if self.can_navigate() and self.session.pending and not self.login_procs:
-            self.plan_and_run(self.session.pending[0].request, self.session.last_options.copy(), True)
-
-    def plan_and_run(self, text, options, retry=False, *, layout=None, destination=None):
-        plan_options = options
-        if options.get("effort") and not options.get("provider"):
-            # Only the current plan sees the live service set. Never store it
-            # in a journal or reuse it after a model or account change.
-            eligible = effort_routes(self.cfg, self.catalogs).get(options["effort"], ())
-            plan_options = dict(options, effort_providers=eligible)
-        self.tell()
-        self.ignore_plan = False
-        self.set_state("planning", ui("작업 준비 중"))
-        first = self.session.pending[1] if retry else 0
-        unknown = retry and self.session.journal.state == "uncertain"
-        if not retry:
-            draft = self.composer.editor.toPlainText()
-            self.bottom()
-            sent = self.append_message({"text": text}, True)
-            self.composer.editor.clear()
-
-        def abort(error=""):
-            if not retry:
-                self.undo_submission(sent, draft)
-            self.set_state("idle")
-            if error and not self.ignore_plan:
-                self.tell(error)
-            self.composer.editor.setFocus()
-
-        def prepare():
-            if not retry:
-                return self.session.prepare(text, plan_options)
-            original = copy.deepcopy(self.session.pending[0])
-            if any(s.addition for s in original.stages):
-                return original
-            try:
-                plan = self.session.prepare(text, plan_options)
-            except planner.PlanError:
-                return original
-            if [(s.role, s.web, s.write) for s in original.stages] == [
-                    (s.role, s.web, s.write) for s in plan.stages]:
-                plan.stages[:first] = original.stages[:first]
-                return plan
-            original.notes.append("단계 구성이 달라져 원래 작업 순서를 유지합니다.")
-            return original
-
-        def ready(plan, error):
-            if error or self.ignore_plan or self.closing:
-                abort(error)
-                return
-            mode = exports.mode_for(self)
-            if mode == "read" and plan.writes:
-                abort(ui("읽기 전용입니다. 파일을 변경하려면 입력창 아래에서 권한을 바꿔 주세요."))
-                return
-            if unknown:
-                self.present(RetryPrompt(self, plan.stages[first]),
-                             lambda approved: start(plan, mode, approved))
-            else:
-                start(plan, mode, True)
-
-        def start(plan, mode, approved):
-            if not approved or self.closing or self.ignore_plan:
-                abort()
-                return
-            try:
-                target = self.session.run_locations(plan, layout, destination, retry=retry)
-            except (ConfigError, OSError) as exc:
-                abort(ui_error(exc))
-                return
-            self.session.manual_stop = False
-            self.session.cancel.clear()
-            self.received.clear()
-            self.followups.clear()
-            self.activity.reset()
-            for note in plan.notes:
-                self.activity.logs.appendPlainText(notice(redact(note)))
-            self.bottom()
-            if not retry:
-                self.session.chat_model = list(self.composer.provider.choice())
-                self.session.chat_effort = self.composer.effort.currentData()
-                self.clear_task(keep_model=True)
-            else:
-                self.append_message({"role": ui("이어서 실행"), "text": ui("{step}단계부터 다시 시작합니다.", step=first + 1)})
-            self.stopped_reason = ""
-            self.accept = False
-            self.set_state("running", ui("작업 시작 중"))
-            if preferences(self.cfg)["show_activity"] and self.width() >= 1030:
-                self.panel(True)
-            self.composer.editor.setFocus()
-            self.bus.submit(lambda: self.session.execute_gui(
-                plan, options, retry, confirmed=unknown, approved_mode=mode, **target), self.finished)
-
-        self.bus.submit(prepare, ready)
-
-    def add(self, text):
-        folder, sid = self.session.cwd, self.active_id
-        self.adding = True
-        self.refresh_controls()
-
-        def added(result, error):
-            self.adding = False
-            if error:
-                self.tell(error)
-            else:
-                queued_sid, number, role = result
-                if self.composer.editor.toPlainText().strip() == text:
-                    self.composer.editor.clear()
-                if queued_sid == self.active_id:
-                    self.followup(number, text)
-                self.activity.logs.appendPlainText(ui("추가 요청 {number} · {role} 대기열에 저장", number=number, role=ui(role)))
-            self.refresh_controls()
-            self.composer.editor.setFocus()
-            if self.closing and self.state == "idle":
-                self.close()
-
-        self.bus.submit(lambda: Journal(self.store.path, folder).enqueue(text, sid), added, info=True)
-
-    def stop(self):
-        if self.state == "planning":
-            self.ignore_plan = True
-        elif self.state == "running":
-            self.session.manual_stop = not self.closing
-            self.session.cancel.set()
-        else:
-            return
-        self.set_state("stopping", ui("작업 중단 및 기록 저장 중"))
-        self.clear_permissions()
-        if self.prompt is not None:
-            self.prompt.reject()
-
-    def set_state(self, state, description=""):
-        self.state = state
-        if state == "idle":
-            self.update_project()
-            self.clock.stop()
-            self.elapsed.clear()
-            if self.session.pending:
-                plan, first, _ = self.session.pending
-                note = ui("결과 확인 필요") if self.session.journal.state == "uncertain" else ui("중단됨")
-                description = ui("{note}   ·   {step}단계 {role}", note=note, step=first + 1, role=ui(plan.stages[first].role))
-            if self.closing and not self.adding:
-                QTimer.singleShot(0, self.close)
-        elif state != "stopping":
-            self.launch_time = time.monotonic()
-            self.tick()
-            self.clock.start()
-        bind(self.phase, "text", description)
-        bind(self.phase, "toolTip", description)
-        self.refresh_controls()
-
-    def tick(self):
-        seconds = int(time.monotonic() - self.launch_time)
-        self.elapsed.setText(f"{seconds // 60:02}:{seconds % 60:02}")
-
-
-    @Slot(str, object)
-    def handle(self, event, data):
-        if event=="permission":
-            self.request_permission(data)
-            return
-        if self.bus.closed:
-            return
-        pane = self.activity
-        if event == "checkpoint":
-            self.active_id = data["sid"]
-            self.accept = bool(data["route"]) and self.state == "running"
-            self.refresh_controls()
-        elif event == "stage":
-            self.settle_updates()
-            step = data["stage"]
-            total = data["total"]
-            n = data["index"]
-            title = f"{n+1}/{total}   {LABELS[step.provider]}  ·  {ui(step.role)}"
-            pane.phase.setText(title)
-            if self.state == "running":
-                self.phase.setText(title)
-                self.phase.setToolTip(title)
-            pane.bar.setRange(0, total)
-            pane.bar.setValue(n)
-            pane.step(step)
-        elif event == "activity":
-            self.show_live_activity(data["provider"], data["action"])
-        elif event == "message":
-            text = data["text"]
-            if self.state == "running" and text not in self.stage_updates:
-                self.stage_updates[text] = self.show_update(data["provider"], text)
-        elif event == "result":
-            self.accept = False
-            self.refresh_controls()
-            answer = data["answer"]
-            self.settle_updates(data.get("updates", ()))
-            ok = answer["ok"]
-            pane.finish_step(ui("{seconds:.1f}초", seconds=answer["elapsed"]) if ok else ui("중단"), "ok" if ok else "warning")
-            if answer["text"] or answer["denials"]:
-                self.append_message(answer)
-            if answer["files"]:
-                pane.logs.appendPlainText(ui("변경 파일\n") + "\n".join(redact(f) for f in answer["files"][:40]))
-            pane.count(answer)
-            self.usage.record(answer, data["result"].limits)
-            self.usage.sync()
-            if ok:
-                pane.bar.setValue(data["index"]+1)
-        elif event == "skip":
-            pane.step(data["stage"], ui("생략"))
-            pane.finish_step(ui("생략"), "muted")
-            pane.bar.setValue(data["index"]+1)
-        elif event in ("accepted", "redirect"):
-            if event == "redirect":
-                pane.finish_step(ui("재검토 예정"), "warning")
-                pane.logs.appendPlainText(ui("작성자가 추가 요청을 반영한 뒤 다시 검토합니다."))
-            for number, msg in zip(data["numbers"], data["messages"]):
-                self.followup(number, msg, received=True)
-            pane.logs.appendPlainText(count_ui(len(data["messages"]), "추가 요청 1건 반영 시작", "추가 요청 {num}건 반영 시작"))
-        elif event == "progress":
-            pane.logs.appendPlainText(notice(redact(data["text"])))
-        elif event == "warning":
-            self.tell(notice(data["text"]))
-        elif event == "ended" and data["sid"] == self.active_id:
-            self.stopped_marker()
-        elif event == "stopped":
-            reason = notice(redact(data["reason"]))
-            if data["uncertain"]:
-                reason += ui("\n완료 여부가 불확실합니다. 변경된 파일을 확인하고 이어서 실행하세요.")
-            self.stopped_reason = reason
-            self.tell(reason)
-            pane.logs.appendPlainText(reason)
-
-    def request_permission(self, ticket):
-        if (self.closing or self.bus.closed or self.state != "running" or self.session.cancel.is_set()
-                or self.prompt is not None or ticket.event.is_set()):
-            if not ticket.event.is_set():
-                ticket.finish(False)
-            return
-        prior = self.phase.text()
-        t = strings(self.cfg)
-        client = LABELS[ticket.request.provider]
-        key = ticket.repeat_key
-        if key and key in self.permission_grants:
-            ticket.finish(True)
-            self.activity.logs.appendPlainText(client + " · " + t("auto"))
-            return
-        try:
-            card = ToolPrompt(self, ticket.request, can_repeat=bool(key))
-            self.phase.setText(t("pending"))
-            self.phase.setToolTip(self.phase.text())
-
-            def answer(approved):
-                granted = (approved and self.state == "running" and not self.session.cancel.is_set()
-                           and not self.closing and not self.bus.closed)
-                remember = key if granted and card.remember else None
-                outcome = "cancelled" if self.state != "running" else "denied"
-                if granted:
-                    outcome = "remembered" if remember else "acceptedTurn" if ticket.request.for_turn else "accepted"
-                ticket.finish(granted)
-                if not self.closing and outcome != "cancelled":
-                    self.decision_receipt(client, ticket.request.categories, outcome, remember)
-                self.activity.logs.appendPlainText(client + " · " + t(outcome))
-                if self.state == "running":
-                    self.phase.setText(prior)
-                    self.phase.setToolTip(prior)
-
-            self.present(card, answer)
-        except Exception:
-            ticket.finish(False)
-            self.tell(t("declineError"))
-
-    def finished(self, code, error):
-        if self.prompt is not None:
-            self.prompt.reject()
-        self.accept = False
-        self.settle_updates()
-        for number, item in self.followups.items():
-            item.set_delivery("" if number in self.received else ui("전송 중지됨"))
-        self.followups.clear()
-        seconds = time.monotonic()-self.launch_time
-        pane = self.activity
-        if not error and code == app.CANCELLED and not self.session.pending:
-            desc = ui("응답 중지됨")
-            pane.finish_step(desc, "muted")
-        elif error or code not in (app.OK, app.UNRESOLVED):
-            desc = ui("작업 중단")
-            pane.finish_step(ui("중단"), "warning")
-            if not self.stopped_reason:
-                self.tell(error or ui("실행할 수 없습니다. 같은 폴더에서 다른 작업이 진행 중인지 확인해 주세요."))
-        elif code == app.UNRESOLVED:
-            desc = ui("검토 미통과")
-            self.tell(ui("최종 검토를 통과하지 못했습니다. 남은 문제를 확인하세요."))
-        elif any(a.get("denials") for a in pane.answers):
-            desc = ui("일부 실행 제한")
-            self.tell(ui("일부 도구가 제한됐습니다. 답변에서 미확인 항목을 확인하세요."))
-        else:
-            desc = ui("작업 완료")
-        if code in (app.OK, app.UNRESOLVED):
-            pane.bar.setValue(pane.bar.maximum())
-        summary = ui("{desc}   ·   {seconds:.1f}초", desc=desc, seconds=seconds)
-        bind(pane.phase, "text", summary)
-        pane.logs.appendPlainText(summary)
-        self.set_state("idle")
-        self.reload_list()
-        self.composer.editor.setFocus()
-        if (not error and not self.session.cancel.is_set() and code in (app.OK,app.UNRESOLVED) and self.session.export_to
-                and self.active_id and not self.closing):
-            self.start_export(self.active_id,self.session.export_to,list(self.session.export_files),
-                              auto=code==app.OK and not self.session.confirm_export
-                              and not any(a.get("denials") for a in pane.answers))
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.WindowStateChange and not self.isMinimized() and hasattr(self, "chat"):
+            self.seen()
 
     def closeEvent(self, event):
-        if self.state != "idle" or self.adding:
+        if self.bus.closed:
+            event.accept()
+            return
+        if self.has_work():
             event.ignore()
-            if not self.closing and self.state == "running":
-                answer = QMessageBox.question(self, ui("작업 중단"), ui("진행 중인 작업을 중단하고 Nexus를 닫을까요?\n"
-                                              "완료된 단계는 유지됩니다. 실행 중인 단계는 결과 확인이 필요할 수 있습니다."),
+            if self.closing:
+                return
+            if any(p.state in ("running", "queued", "planning") for p in self.conversations()):
+                question = ui("진행 중인 대화를 모두 중단하고 Nexus를 닫을까요?")
+                if any(p.state == "queued" for p in self.conversations()):
+                    question += "\n" + ui("대기 중인 작업도 취소됩니다.")
+                answer = QMessageBox.question(self, ui("작업 중단"), question,
                                               QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                                               QMessageBox.StandardButton.No)
                 if answer != QMessageBox.StandardButton.Yes:
                     return
             self.closing = True
-            self.stop()
-            if self.prompt is not None:
-                self.prompt.reject()
-            if self.state == "idle" and not self.adding:
+            for chat in self.conversations():
+                chat.stop()
+                if chat.prompt is not None:
+                    chat.prompt.reject()
+            if not self.has_work():
                 QTimer.singleShot(0, self.close)
             return
         self.closing = True
@@ -1170,7 +1438,8 @@ class Window(Workspace):
         self.usage.clock.stop()
         self.usage.close()
         self.login_clock.stop()
-        self.clock.stop()
+        for chat in self.conversations():
+            chat.retire()
         QApplication.instance().styleHints().colorSchemeChanged.disconnect(self.theme_change)
-        self.bus.shutdown(self.session.close)
+        self.bus.shutdown()
         event.accept()

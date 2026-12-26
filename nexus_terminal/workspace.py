@@ -1,4 +1,4 @@
-"""A stable workspace holds the journal. A new conversation can own a child folder."""
+"""A chat works in the project folder. Chats of earlier versions may own a result folder inside it."""
 from __future__ import annotations
 
 from contextlib import contextmanager
@@ -6,16 +6,10 @@ import os
 from pathlib import Path
 import re
 import stat
-import time
-import uuid
 
 from .config import ConfigError
 
 NAME = re.compile(r"Nexus-[0-9]{8}-[a-f0-9]{8}")
-
-
-def propose() -> str:
-    return time.strftime("Nexus-%Y%m%d-") + uuid.uuid4().hex[:8]
 
 
 def linked(info):
@@ -69,24 +63,6 @@ def validated_layout(value):
         if not isinstance(key, list) or len(key) != 3 or not all(type(n) is int for n in key):
             raise ConfigError("저장된 폴더 식별 정보가 올바르지 않습니다.")
     return value
-
-
-def create(root: Path, name: str, expected_root):
-    if not isinstance(name, str) or not NAME.fullmatch(name):
-        raise ConfigError("새 결과물 폴더 이름이 올바르지 않습니다.")
-    chat = root / name
-    try:
-        with pin(root, expected_root):
-            chat.mkdir()
-            parent = directory(chat)
-            with pin(chat, parent):
-                output = chat / "output"
-                output.mkdir()
-                return dict(name=name, root=expected_root, chat=parent, output=directory(output))
-    except FileExistsError:
-        raise ConfigError("같은 이름의 폴더가 있어 기존 파일을 보호했습니다. 계획을 다시 확인하세요.") from None
-    except (OSError, RuntimeError):
-        raise ConfigError("결과물 폴더를 만들 수 없습니다. 작업 폴더의 위치와 권한을 확인하세요.") from None
 
 
 def location(root: Path, layout):

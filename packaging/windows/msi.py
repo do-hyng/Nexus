@@ -16,7 +16,9 @@ public = root / "public"
 stage = root / "msi"
 stage.mkdir()
 os.chdir(stage)
-assert (source / "Nexus.exe").is_file() and (source / "_internal/nexus_desktop/README.ko.md").exists()
+assert (source / "Nexus.exe").is_file()
+for guide in ("README.md", "README.ko.md"):
+    assert (source / "_internal/nexus_desktop" / guide).is_file(), guide
 
 
 def guid(name):

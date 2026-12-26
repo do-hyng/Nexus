@@ -70,8 +70,22 @@ class Pipe:
             self._ended()
         self.send_queue.put(json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8") + b"\n")
 
+    def interrupt(self, packet, acknowledged):
+        """Give this child a short chance to cancel its turn before process cleanup."""
+        deadline = time.monotonic() + .35
+        try:
+            self.send(packet)
+            while (left := deadline - time.monotonic()) > 0:
+                if acknowledged(self.receive(left)):
+                    return
+        except (Interrupted, OSError, TypeError, AttributeError):
+            # Cancellation wins over EOF or a malformed acknowledgement.
+            pass
+
     def _ended(self):
         detail = " ".join(self.errors.copy()).strip()
+        if not detail and not self.closed:
+            detail = "작업이 끝나기 전에 공식 CLI 프로그램이 종료됐습니다."
         kind = providers.classify_error(detail)
         raise Interrupted(kind if kind != "error" else "unfinished", detail)
 
@@ -108,9 +122,11 @@ class Pipe:
             self.scratch.close()
             for thread in self.threads:
                 thread.join(0.4)
-            for stream in (self.proc.stdout, self.proc.stderr):
-                with contextlib.suppress(OSError, ValueError):
-                    stream.close()
+            # Closing a stream that is still being read waits for whoever holds its other end.
+            for stream, reader in zip((self.proc.stdout, self.proc.stderr), self.threads):
+                if not reader.is_alive():
+                    with contextlib.suppress(OSError, ValueError):
+                        stream.close()
 
 
 class Clock:
@@ -122,6 +138,18 @@ class Clock:
         self.poll_at = self.start
         self.cancelled = cancelled
         self.approval = None
+        self.crew = None  # helpers working beside the main agent
+        self.nudged = False
+        self.unread = []  # added messages the client has not confirmed yet
+        self.watch = self.confirmed = None  # called before each message, and when a receipt arrives
+
+    def received(self, texts):
+        """The client confirmed these messages, so a retry must not send them again."""
+        known = [text for text in texts if text in self.unread]
+        for text in known:
+            self.unread.remove(text)
+        if known and self.confirmed:
+            self.confirmed()
 
     def ask(self, request):
         if not self.approval:
@@ -143,6 +171,10 @@ class Clock:
 
     def receive(self, pipe):
         self.check_cancel()
+        if self.watch:
+            self.watch()
+        if self.crew:
+            self.crew.tick(self)
         now = time.monotonic()
         if now >= self.deadline:
             raise Interrupted("timeout")
@@ -158,5 +190,7 @@ class Clock:
             return []
         self.poll_at = now + 0.18
         batch = self.take(False)
+        self.unread.extend(batch)
         self.check_cancel()
+        self.nudged = self.nudged or bool(batch)
         return batch

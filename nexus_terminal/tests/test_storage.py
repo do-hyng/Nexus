@@ -6,12 +6,13 @@ from pathlib import Path
 import stat
 import subprocess
 import sys
+import unittest
 from unittest.mock import patch
 
 from nexus_terminal import process, scratch, providers, workspace
 from nexus_terminal.config import ConfigError
 from nexus_terminal.sessions import Journal, unseal, seal
-from nexus_terminal.tests.test_nexus_terminal import Base
+from nexus_terminal.tests.test_nexus_terminal import Base, result_folder
 
 
 class Storage(Base):
@@ -20,7 +21,7 @@ class Storage(Base):
         self.enterContext(patch.dict(os.environ, self.env))
         self.journal = Journal(self.config, str(self.project))
         self.journal.sid = "1345789abcde"
-        self.journal.output = workspace.create(self.project, workspace.propose(), workspace.directory(self.project))
+        self.journal.output = result_folder(self.project)
         self.destination = workspace.check(self.project, self.journal.output)
         self.native = self.tmp / "native"
         self.native.mkdir()
@@ -41,6 +42,23 @@ class Storage(Base):
         self.assertFalse(p.is_relative_to(self.destination))
         self.assertTrue(p.is_dir())
         return slot, p
+
+    @unittest.skipUnless(process.WINDOWS, "Windows starts Store apps outside the job of their caller")
+    def test_everything_a_program_started_is_found_without_its_job(self):
+        code = "import subprocess,sys;c=subprocess.Popen([sys.executable,'-c','input()'],stdin=subprocess.PIPE);print(c.pid,flush=True);input()"
+        top = subprocess.Popen([sys.executable, "-c", code], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        try:
+            inner = int(top.stdout.readline())
+            self.assertIn(inner, [pid for pid, _ in process._descendants(top.pid)])
+            self.assertNotIn(os.getpid(), [pid for pid, _ in process._descendants(top.pid)])
+        finally:
+            for pid, handle in process._descendants(top.pid):
+                process._kernel()[1].TerminateProcess(handle, 1)
+                process._kernel()[1].CloseHandle(handle)
+            top.wait(5)
+            for stream in (top.stdin, top.stdout):
+                stream.close()
+        self.assertFalse(process._descendants(top.pid)[1:])
 
     def test_threads_and_providers_have_different_temp_and_preserve_native_state(self):
         marker = self.native / "keep.tmp"
@@ -194,30 +212,28 @@ os._exit(0)
         self.assertEqual(scratch.sweep(), 0)
         self.assertTrue(path.is_dir())
 
-    def test_folder_creation_rejects_collisions_and_disallows_escaping_paths(self):
-        name = self.journal.output["name"]
-        for proposed in ("..", "extra/name", "../escape", "Nexus-x", name):
-            with self.assertRaises(ConfigError):
-                workspace.create(self.project, proposed, workspace.directory(self.project))
-        self.assertEqual([self.destination.parent], list(self.project.iterdir()))
+    def test_a_damaged_folder_record_is_refused(self):
+        for change in ({"name": ".."}, {"name": "extra/name"}, {"name": "Nexus-x"}, {"chat": [1, 2, 3]}, {"output": "x"}):
+            with self.subTest(change), self.assertRaises(ConfigError):
+                workspace.check(self.project, {**self.journal.output, **change})
 
-    def test_cli_create_continue_and_refuse_replaced_output(self):
+    def test_a_chat_with_its_own_folder_continues_and_refuses_a_replaced_one(self):
         self.cli("enable", "claude")
         self.state(claude={"mode": "desktop-copy"})
-        args = ["run", "안내 페이지 작성", "--yes", "--type", "code", "--difficulty", "easy"]
-        code, out, err = self.cli(*args, "--new-folder")
-        self.assertEqual(code, 0, out + err)
-        prior = Journal(self.config, str(self.project))
-        prior.load()
-        target = workspace.check(self.project, prior.output)
+        j = self.journal
+        with j.own():
+            j.save("done", [], None, {})
+        args = ["run", "안내 페이지 작성", "--write", "--session", j.sid]
+        for _ in range(2):
+            code, out, err = self.cli(*args)
+            self.assertEqual(code, 0, out + err)
+        target = self.destination
         self.assertTrue((target / "자기소개.html").is_file())
-        code, out, err = self.cli(*args, "--session", prior.sid)
-        self.assertEqual(code, 0, out + err)
         self.assertEqual({str(target)}, {row["cwd"] for row in self.turns("claude")})
         target.rename(target.with_name("original"))
         target.mkdir()
         n = len(self.turns())
-        code, out, err = self.cli(*args, "--session", prior.sid)
+        code, out, err = self.cli(*args)
         self.assertNotEqual(code, 0)
         self.assertIn("결과물 폴더", out + err)
         self.assertEqual(n, len(self.turns()))

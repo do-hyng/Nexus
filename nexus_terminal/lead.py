@@ -1,0 +1,308 @@
+"""Run the main agent the way its own client would: same settings, tools and approval questions.
+
+Nexus adds three things only: the subscription guard, the saved conversation link
+and host-served tools for handing work to a configured helper and collecting it.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import json
+import time
+import uuid
+
+from . import __version__, approvals, codex_rpc, providers, team
+from .sessions import digest
+from .transport import Interrupted, Pipe
+from .workers import Worker
+
+SERVER = "nexus"
+EDITS = {"matcher": "Edit|MultiEdit|Write|NotebookEdit", "hookCallbackIds": ["nexus-files"]}
+ACCESS = ("auto", "manual", "read", "full")
+CODEX_ACCESS = {
+    "auto": ("workspace-write", "on-request", "auto_review"),
+    "manual": ("workspace-write", "on-request", "user"),
+    "full": ("danger-full-access", "never", "user"),
+    "read": ("read-only", "never", "user"),
+}
+# From the least to the most a Claude Code mode allows without asking.
+CLAUDE_RANK = {"plan": 0, "dontAsk": 0, "default": 1, "manual": 1, "acceptEdits": 2, "auto": 3}
+REVIEWERS = ("auto_review", "guardian_subagent")
+CLAUDE_ACCESS = {"auto": "auto", "manual": "manual", "read": "plan", "full": "bypassPermissions"}
+_SANDBOX = {"workspace-write": "workspaceWrite", "read-only": "readOnly", "danger-full-access": "dangerFullAccess"}
+
+
+@dataclass(frozen=True)
+class Lead:
+    """What one user turn grants the main agent. ``crew`` answers its tool calls."""
+    access: str
+    tools: tuple = ()
+    rules: str = ""
+    crew: object = None
+
+
+def key_for(provider):
+    """One conversation per client. Changing the model or a permission continues it."""
+    return digest(json.dumps(["main", provider]))
+
+
+def launch_key(stage, lead):
+    # Codex takes the model with every turn. Everything else is fixed when the client starts.
+    model = (stage.model, stage.effort) if stage.provider != "codex" else ()
+    return digest(json.dumps([lead.access, lead.tools, lead.rules, model], sort_keys=True))
+
+
+def _serve(worker, name, args, clock, reply, ref):
+    """Pass a tool call to the crew. The answer may follow while the main agent keeps working."""
+    lead = worker.lead
+    if not lead.crew or not lead.tools:
+        reply(False, "No helper is available. Do this part yourself.")
+    else:
+        lead.crew.call(name, args, clock, worker, reply, ref)
+
+
+class NativeCodex(codex_rpc.Codex):
+    def _received(self, clock, turn=None, pending=None):
+        msg = clock.receive(self.worker.pipe)
+        if "method" in msg and "id" in msg:
+            p = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+            here = turn and p.get("threadId") == self.worker.remote and p.get("turnId") in (None, turn)
+            if msg["method"] == "item/tool/call":
+                def reply(ok, text, rid=msg["id"]):
+                    self.worker.pipe.send({"id": rid, "result": {
+                        "contentItems": [{"type": "inputText", "text": text}], "success": ok}})
+                if here and p.get("tool") in team.TOOLS and not p.get("namespace"):
+                    _serve(self.worker, p["tool"], p.get("arguments"), clock, reply, msg["id"])
+                else:
+                    reply(False, "Unsupported tool")
+                return {}
+            if msg["method"] == "mcpServer/elicitation/request":
+                self.worker.pipe.send(approvals.elicitation_reply(msg, self.worker, clock, here))
+                return {}
+            answer = approvals.codex_reply(msg, self.worker, turn, pending or {}, clock)
+            self.worker.pipe.send(answer if answer is not None else {
+                "id": msg["id"], "error": {"code": -32601, "message": "Unsupported server request"}})
+            return {}
+        return msg
+
+    def connect(self, clock, journal):
+        w, st, lead = self.worker, self.worker.stage, self.worker.lead
+        if not w.initialized:
+            self.call(clock, "initialize", {"clientInfo": {"name": "nexus_desktop", "version": __version__},
+                                            "capabilities": {"experimentalApi": True}})
+            w.pipe.send({"method": "initialized", "params": {}})
+        self.identify(clock, journal)
+        if w.initialized:
+            return
+        cfg = self.call(clock, "config/read", {"includeLayers": False, "cwd": w.cwd})["config"]
+        self.check_endpoint(cfg)
+        overrides = {"model_reasoning_effort": st.effort} if st.effort else {}
+        opts = {"modelProvider": "openai", "cwd": w.cwd, "config": overrides}
+        if st.model:
+            opts["model"] = st.model
+        if lead.rules:
+            opts["developerInstructions"] = lead.rules
+        chosen = CODEX_ACCESS[lead.access]
+        opts.update(zip(("sandbox", "approvalPolicy", "approvalsReviewer"), chosen))
+        if codex_rpc.WINDOWS and not (cfg.get("windows") or {}).get("sandbox"):
+            # Without a configured sandbox the Windows client falls back to read-only.
+            overrides["windows.sandbox"] = "unelevated"
+        previous, result = w.remote, None
+        if previous:
+            result = self.resume(clock, journal, opts)
+        if result is None:
+            tools = [{"type": "function", **tool} for tool in lead.tools]
+            result = self.call(clock, "thread/start", {**opts, "ephemeral": False,
+                                                       **({"dynamicTools": tools} if tools else {})})
+            self.replace(previous, result["thread"]["id"], journal)
+            if previous:
+                clock.progress("보관된 Codex 대화는 그대로 두고 새 세션에서 이어갑니다.")
+        thread = result["thread"]
+        w.bind(thread["id"])
+        kind = (result.get("sandbox") or {}).get("type")
+        if (thread.get("ephemeral") or codex_rpc.path_key(thread["cwd"]) != codex_rpc.path_key(w.cwd)
+                or result["modelProvider"] != "openai"
+                or kind != _SANDBOX[chosen[0]] or result["approvalPolicy"] != chosen[1]):
+            raise Interrupted("permission", "Codex 작업 폴더나 샌드박스가 선택한 권한과 다릅니다.")
+        reviewer = result.get("approvalsReviewer") or "user"
+        reviewed = reviewer in REVIEWERS
+        if reviewer != "user" and not (reviewed and lead.access == "auto"):
+            raise Interrupted("permission", "Codex가 직접 승인 대신 자동 승인으로 시작되어 중단했습니다. Codex의 권한 설정을 확인하세요.")
+        if st.model and result["model"] != st.model:
+            raise Interrupted("switched", "Codex 모델 또는 추론 강도가 승인한 계획과 다릅니다.")
+        w.model = result["model"]
+        w.can_write = kind != "readOnly"
+        w.reviewed = reviewed
+        if w.remote != previous:
+            w.has_tools = bool(lead.tools)
+        w.initialized = True
+
+    def turn(self, prompt, clock, col):
+        w = self.worker
+        w.model = w.stage.model or w.model
+        return super().turn(prompt, clock, col)
+
+
+INHERITED_FULL = "Claude Code가 선택한 권한보다 넓은 권한으로 시작되어 중단했습니다. Claude Code의 권한 설정을 확인하세요."
+
+
+class LeadWorker(Worker):
+    """A Worker whose restrictions come from the user's client, not from a Nexus role."""
+
+    def __init__(self, stage, cwd, exe, link, lead, journal):
+        self.lead = lead
+        self.stage, self.cwd, self.exe = stage, cwd, exe
+        self.key, self.launch = key_for(stage.provider), launch_key(stage, lead)
+        self.name = stage.provider
+        self.full = lead.access == "full"
+        self.interactive = True
+        self.native_review = lead.access == "auto"
+        self.open_tools = True
+        self.initialized = self.started = self.bound = False
+        self.can_write = lead.access != "read"
+        self.reviewed = lead.access == "auto"
+        self.asks_edits = self.name == "claude" and lead.access == "manual"
+        self.remote = link.get("id")
+        self.total = link.get("total", {})
+        self.model = link.get("model")
+        self.has_tools = link.get("tools", True)
+        self.rpc = None
+        if self.name == "codex":
+            argv = exe + ["app-server", "--stdio", "--forced-login-method", "chatgpt",
+                          "-c", 'model_provider="openai"', "-c", f'chatgpt_base_url="{codex_rpc.BASE}/"']
+            self.rpc = NativeCodex(self)
+        else:
+            argv = self._claude_arguments()
+        self.pipe = Pipe(argv, cwd, self.name, journal=journal, write=False)
+
+    def _claude_arguments(self):
+        st, lead = self.stage, self.lead
+        argv = self.exe + ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+                           "--replay-user-messages", "--prompt-suggestions", "false",
+                           "--include-partial-messages",
+                           "--settings", json.dumps(providers.claude_settings())]
+        argv += ["--permission-mode", CLAUDE_ACCESS[lead.access],
+                 "--permission-prompts", "host", "--permission-prompt-tool", "stdio"]
+        if lead.tools:
+            argv += ["--mcp-config", json.dumps({"mcpServers": {SERVER: {"type": "sdk", "name": SERVER}}}),
+                     "--allowedTools", ",".join(f"mcp__{SERVER}__{tool['name']}" for tool in lead.tools)]
+        if lead.rules:
+            argv += ["--append-system-prompt", lead.rules]
+        if st.model:
+            argv += ["--model", st.model]
+        if st.effort:
+            argv += ["--effort", st.effort]
+        if self.remote:
+            return argv + ["--resume", self.remote]
+        self.remote = str(uuid.uuid4())
+        return argv + ["--session-id", self.remote]
+
+    def adopt(self, stage, lead):
+        """Reuse a running client for a new turn. The launch digest already matched."""
+        self.stage, self.lead = stage, lead
+        self.started = self.bound = False
+
+    def link(self, journal):
+        # A Codex conversation keeps the tools it was created with.
+        extra = {"tools": self.has_tools} if self.name == "codex" else {}
+        return {**super().link(journal), **extra}
+
+    def follow(self, texts):
+        return "\n\n".join(texts)
+
+    # Claude only -----------------------------------------------------------
+    def open(self, clock):
+        """Register the host tool before the first message, so the first turn can use it."""
+        if self.name != "claude" or self.initialized:
+            return
+        self.listed = not self.lead.tools
+        rid = str(uuid.uuid4())
+        self.pipe.send({"type": "control_request", "request_id": rid, "request": {
+            "subtype": "initialize", "hooks": {"PreToolUse": [EDITS]} if self.lead.tools else {},
+            "sdkMcpServers": [SERVER] if self.lead.tools else []}})
+        ready, limit = False, time.monotonic() + 45
+        while not (ready and self.listed):
+            if time.monotonic() > limit:
+                if not ready:
+                    raise Interrupted("unfinished", "Claude가 시작 확인에 응답하지 않았습니다.")
+                break  # the conversation works without a helper
+            ev = clock.receive(self.pipe)
+            if ev.get("type") == "control_request":
+                answer = self.control(ev, clock)
+                if answer:
+                    self.pipe.send(answer)
+            elif ev.get("type") == "control_response" and (ev.get("response") or {}).get("request_id") == rid:
+                if ev["response"].get("subtype") != "success":
+                    raise Interrupted("unfinished", str(ev["response"].get("error") or ""))
+                ready = True
+        self.initialized = True
+
+    def control(self, ev, clock):
+        data = ev.get("request")
+        if isinstance(data, dict) and data.get("subtype") == "hook_callback":
+            return self._success(ev, self._edit_check(data))
+        if not isinstance(data, dict) or data.get("subtype") != "mcp_message":
+            return approvals.claude_reply(ev, self, clock)
+        msg = data.get("message") if isinstance(data.get("message"), dict) else {}
+        out = {"jsonrpc": "2.0", "result": {}}
+        if "id" in msg:
+            out["id"] = msg["id"]
+        method, params = msg.get("method"), msg.get("params") if isinstance(msg.get("params"), dict) else {}
+        if data.get("server_name") != SERVER or not self.lead.tools:
+            out.pop("result")
+            out["error"] = {"code": -32601, "message": "Unknown server"}
+        elif method == "initialize":
+            out["result"] = {"protocolVersion": params.get("protocolVersion", "2025-06-18"),
+                             "capabilities": {"tools": {}}, "serverInfo": {"name": SERVER, "version": __version__}}
+        elif method == "tools/list":
+            out["result"] = {"tools": list(self.lead.tools)}
+            self.listed = True
+        elif method == "tools/call" and params.get("name") in team.TOOLS and self.started:
+            def reply(ok, text):
+                out["result"] = {"content": [{"type": "text", "text": text}], "isError": not ok}
+                self.pipe.send(self._success(ev, {"mcp_response": out}))
+            _serve(self, params["name"], params.get("arguments"), clock, reply, ev.get("request_id"))
+            return None
+        elif "id" in msg and method != "ping":
+            out.pop("result")
+            out["error"] = {"code": -32601, "message": "Unsupported request"}
+        return self._success(ev, {"mcp_response": out})
+
+    @staticmethod
+    def _success(ev, body):
+        return {"type": "control_response", "response": {
+            "subtype": "success", "request_id": ev.get("request_id"), "response": body}}
+
+    def withdrawn(self, ev):
+        if self.lead.crew:
+            self.lead.crew.drop(ev.get("request_id"))
+
+    def _edit_check(self, data):
+        """Keep the main agent off a file while a helper is changing it. Anything else is not our decision."""
+        event = data.get("input") if isinstance(data.get("input"), dict) else {}
+        args = event.get("tool_input") if isinstance(event.get("tool_input"), dict) else {}
+        path = args.get("file_path") or args.get("notebook_path")
+        job = self.lead.crew.holder(path) if self.lead.crew and isinstance(path, str) and path else None
+        if not job:
+            return {}
+        return {"hookSpecificOutput": {
+            "hookEventName": "PreToolUse", "permissionDecision": "deny",
+            "permissionDecisionReason": f"{job.title} was given this file and is not done yet. Work on something else, "
+                                        f"or call {team.COLLECT} first."}}
+
+    def observed(self, ev):
+        """The client accepted this turn, so its saved conversation now includes it."""
+        self.bound = True
+        mode = ev.get("permissionMode")
+        if mode and self.lead.access != "full":
+            if CLAUDE_RANK.get(mode, 9) > CLAUDE_RANK[CLAUDE_ACCESS[self.lead.access]]:
+                raise Interrupted("permission", INHERITED_FULL)
+        if mode:
+            self.can_write = mode != "plan"
+            self.reviewed = mode == "auto"
+            # Whoever chose to be asked is asked about a helper as well, whatever the client reports.
+            self.asks_edits = self.lead.access == "manual" or mode in ("default", "manual")
+
+    def stray(self, col):
+        """A background task may end its own turn. Only the result for our message counts."""
+        col.text, col.done, col.success = "", False, False
+        return True

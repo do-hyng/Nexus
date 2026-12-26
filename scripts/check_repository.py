@@ -52,12 +52,8 @@ REQUIRED_FILES = (
     "requirements.txt",
     "requirements-build.txt",
     "nexus_desktop/__main__.py",
-    "nexus_terminal/__main__.py",
-    "nexus-terminal.cmd",
     "nexus_desktop/README.md",
     "nexus_desktop/README.ko.md",
-    "nexus_terminal/README.md",
-    "nexus_terminal/README.ko.md",
 )
 REQUIRED_PR_HEADINGS = ("## Changes", "## Verification", "## Release impact")
 
@@ -257,6 +253,7 @@ def check_readme_freshness(repo_root: Path) -> list[dict]:
         ),
         "CONTRIBUTING.md": ("CONTRIBUTING.ko.md", "README_RULES.md", "(#", "check"),
         "CONTRIBUTING.ko.md": ("CONTRIBUTING.md", "README_RULES.md", "(#", "check"),
+        "nexus_desktop/README.md": (v,),
         "nexus_desktop/README.ko.md": (v,),
         "CHANGELOG.md": (v, notes),
         notes: (v, "<details>", "한국어"),

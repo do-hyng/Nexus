@@ -5,19 +5,21 @@ import json
 import time
 import uuid
 
-from . import agy_acp, approvals, codex_rpc, process, providers
+from . import agy_acp, approvals, codex_rpc, planner, process, providers
 from .sessions import digest, valid_id
 from .textutil import one_line, redact
 from .transport import Clock, Interrupted, Pipe
 
 
 def key_for(stage, full=False, native=False):
-    # A review must never inherit an author's native tools, even on one service.
+    # Isolate both role and execution rights, including on a single service.
     spec = [stage.provider, stage.kind, stage.model, stage.effort, stage.write, stage.web]
-    if full and stage.write:
+    if planner.uses_full(stage, full):
         spec.append("full-access")
     elif native and stage.write:
         spec.append("native-review")
+    if stage.provider == "agy" and "full-access" not in spec and approvals.can_prompt(stage):
+        spec.append("own-folder")  # conversations from before 0.2.0 live in the user's client folder
     return digest(json.dumps(spec))
 
 
@@ -26,14 +28,21 @@ def _sum(usage, added):
         usage[key] = usage.get(key, 0) + value
 
 
-class Redirect(Exception):
-    """The approved author must handle a new instruction before a fresh review."""
+def _host_approval(stage, interactive, full):
+    if full:
+        # Claude can request explicit approval even in bypassPermissions.
+        # Leave other full-access protocols and read-only stages unchanged.
+        return bool(interactive and stage.provider == "claude" and planner.uses_full(stage, full))
+    return bool(interactive and approvals.can_prompt(stage))
 
 
 class Worker:
-    def __init__(self, stage, cwd, exe, link, interactive=False, full=False, journal=None, *, native=False):
-        self.full = bool(full and stage.write)
-        self.interactive = bool(interactive and approvals.can_prompt(stage) and not self.full)
+    launch = None
+    open_tools = bound = False
+
+    def __init__(self, stage, cwd, exe, link, interactive=False, full=False, journal=None, *, native=False, questions=False):
+        self.full = planner.uses_full(stage, full)
+        self.interactive = _host_approval(stage, interactive, full)
         self.native_review = bool(native and self.interactive and stage.write)
         self.stage, self.cwd, self.exe = stage, cwd, exe
         self.key = key_for(stage, self.full, self.native_review)
@@ -51,7 +60,7 @@ class Worker:
             self.rpc = agy_acp.Antigravity(self)
         else:
             argv, _, _ = providers.build(self.name, exe, model=stage.model, effort=stage.effort, cwd=cwd,
-                                          write=stage.write, web=stage.web, prompt="")
+                                          write=stage.write or self.full, web=stage.web, prompt="")
             if self.name == "claude":
                 argv.remove("--no-session-persistence")
                 if self.full:
@@ -61,7 +70,10 @@ class Worker:
                 if self.interactive:
                     argv[argv.index("--permission-prompts")+1] = "host"
                     argv += ["--permission-prompt-tool", "stdio"]
-                argv += ["--input-format", "stream-json", "--replay-user-messages", "--prompt-suggestions", "false"]
+                    if questions:
+                        argv[argv.index("--tools") + 1] += ",AskUserQuestion"
+                argv += ["--input-format", "stream-json", "--replay-user-messages", "--prompt-suggestions", "false",
+                         "--include-partial-messages"]
                 if self.remote:
                     argv += ["--resume", self.remote]
                 else:
@@ -80,7 +92,7 @@ class Worker:
                     argv.append("--dangerously-skip-permissions")
                 if self.remote:
                     argv += ["--conversation", self.remote]
-        self.pipe = Pipe(argv, cwd, self.name, journal=journal, write=stage.write)
+        self.pipe = Pipe(argv, cwd, self.name, journal=journal, write=stage.write or self.full)
 
     def bind(self, remote):
         if not valid_id(remote) or self.remote and remote != self.remote:
@@ -102,19 +114,37 @@ class Worker:
             return total
         return {k: v - prev.get(k, 0) for k, v in total.items()}
 
+    def link(self, journal):
+        """What the next turn needs to continue this conversation."""
+        return {"id": self.remote, "round": journal.rounds + 1, "model": self.model, "total": self.total}
+
     def follow(self, texts):
         return ("[작업 중 받은 추가 요청]\n기존 역할과 권한을 유지한다. 이전 작업을 반복하지 말고 "
                 "다음 변경 사항을 반영하고 결과를 알려 준다.\n" + "\n\n".join(texts))
 
+    def control(self, ev, clock):
+        return approvals.claude_reply(ev, self, clock)
+
+    def observed(self, ev):
+        """The client reported the settings it started this turn with."""
+
+    def withdrawn(self, ev):
+        """The client no longer waits for one of its own requests."""
+
+    def stray(self, col):
+        return False
+
     def _claude(self, prompt, clock, col):
         outstanding, echoed = set(), set()
+        batches = {}
         previous = []
         usage = {}
         ack_deadline = None
 
-        def send(content):
+        def send(content, batch=()):
             uid = str(uuid.uuid4())
             outstanding.add(uid)
+            batches[uid] = batch
             self.started = True
             self.pipe.send({"type": "user", "uuid": uid, "parent_tool_use_id": None,
                             "message": {"role": "user", "content": content}})
@@ -125,26 +155,36 @@ class Worker:
                 raise Interrupted("unfinished", "Claude 추가 요청의 수신을 확인하지 못했습니다.")
             additions = clock.additions()
             if additions:
-                send(self.follow(additions))
+                send(self.follow(additions), additions)
                 clock.progress(f"Claude 입력 대기열에 추가 요청 {len(additions)}건을 전달했습니다.")
             ev = clock.receive(self.pipe)
             if not ev:
                 continue
             kind = ev.get("type")
             if kind == "control_request":
-                self.pipe.send(approvals.claude_reply(ev, self, clock))
+                answer = self.control(ev, clock)
+                if answer:  # a hand-off is answered when the helper is done
+                    self.pipe.send(answer)
+                continue
+            if kind == "control_cancel_request":
+                self.withdrawn(ev)
                 continue
             if kind == "user" and ev.get("isReplay") and ev.get("uuid") in outstanding:
                 echoed.add(ev["uuid"])
+                clock.received(batches.pop(ev["uuid"], ()))
                 ack_deadline = None
             if kind == "system" and ev.get("subtype") == "init" or kind == "result" and not ev.get("is_error"):
                 self.bind(ev.get("session_id"))
+                if kind == "system":
+                    self.observed(ev)
             if kind == "assistant" and ev.get("session_id") and ev["session_id"] != self.remote:
                 raise Interrupted("session", "공식 CLI가 다른 대화 번호를 보냈습니다.")
             col._claude(ev)
             if col.fatal:
                 return []
             if kind != "result":
+                continue
+            if not (ev.get("user_message_uuids") or ev.get("user_message_uuid") or echoed) and self.stray(col):
                 continue
             _sum(usage, col.usage)
             col.usage = usage
@@ -191,7 +231,7 @@ class Worker:
                 rid = ev.get("conversation_id") or body.get("conversation_id")
                 if rid:
                     self.bind(rid)
-                    seen = True
+                    seen = self.bound = True
             col._agy(ev)
         if col.success and not seen:
             raise Interrupted("session", "Antigravity 대화 번호가 없습니다.")
@@ -199,11 +239,21 @@ class Worker:
         return waiting
 
     def turn(self, prompt, clock, col):
-        if self.rpc:
-            return self.rpc.turn(prompt, clock, col)
-        if self.name == "claude":
-            return self._claude(prompt, clock, col)
-        return self._agy(prompt, clock, col)
+        try:
+            if self.rpc:
+                return self.rpc.turn(prompt, clock, col)
+            if self.name == "claude":
+                return self._claude(prompt, clock, col)
+            return self._agy(prompt, clock, col)
+        except KeyboardInterrupt:
+            if self.name == "codex":
+                self.rpc.interrupt()
+            elif self.name == "claude" and self.started:
+                rid = str(uuid.uuid4())
+                self.pipe.interrupt({"type": "control_request", "request_id": rid,
+                                     "request": {"subtype": "interrupt"}},
+                                    lambda e: (e.get("response") or {}).get("request_id") == rid)
+            raise
 
 
 class Pool:
@@ -214,12 +264,25 @@ class Pool:
         self.native_review = False
         self.validate_access = None
         self.on_message = None
+        self.on_step = None
+        self.on_draft = None
         self.on_activity = None
+        self.on_input = None
+        self.lead = None
 
     def close(self, provider=None, force=False):
         for name in list(self.hot):
             if provider is None or provider == name:
                 self.hot.pop(name).pipe.close(force)
+
+    def lead_for(self, stage):
+        return self.lead if self.lead and stage.kind == "chat" and stage.provider in ("codex", "claude") else None
+
+    def link_key(self, stage):
+        if self.lead_for(stage):
+            from .lead import key_for as main_key
+            return main_key(stage.provider)
+        return key_for(stage, self.full_access, self.uses_native_review(stage))
 
     def uses_native_review(self, stage):
         # Child processes may make decisions without consulting the host. Never
@@ -228,66 +291,145 @@ class Pool:
 
     def run(self, stage, cwd, journal, status, prompt, progress, timeout, take, checkpoint, cancelled=None):
         clock = Clock(timeout, progress, take, cancelled)
-        full = bool(self.full_access and stage.write)
+        col, spent, files = None, {}, []
+        waiting = []  # added messages that travel with the next prompt
+        clock.on_input = self.on_input
+        full = planner.uses_full(stage, self.full_access)
         native = self.uses_native_review(stage)
         name, key = stage.provider, key_for(stage, full, native)
-        interactive = bool(self.approval and approvals.can_prompt(stage) and not full)
+        interactive = _host_approval(stage, self.approval, self.full_access)
+        lead = self.lead_for(stage)
+        launch = None
+        if lead:
+            from . import lead as main
+            key, launch = main.key_for(name), main.launch_key(stage, lead)
+            interactive = True
+            clock.crew = lead.crew
         if interactive:
             clock.approval = self.approval
         worker = self.hot.get(name)
+        if worker:
+            worker.started = worker.bound = False  # an earlier turn proves nothing about this one
         link = journal.links.get(key, {})
-        keep = False
+        keep = joined = False
+        earlier = stage.addition  # what a previous attempt could not deliver. The first prompt brings it.
+
+        def owed():
+            """Keep the saved record in step with what the client still has to receive."""
+            stage.addition = "\n\n".join(filter(None, (earlier, *clock.unread)))
+
+        def confirmed():
+            owed()
+            checkpoint()
+
+        def accepted():
+            """The client took the last prompt, so a retry must not send that text again."""
+            nonlocal joined, earlier
+            if worker and worker.bound:
+                joined = True
+                if earlier or waiting:
+                    sent, earlier, waiting[:] = list(waiting), "", []
+                    owed()
+                    clock.received(sent)
+                    if not sent:
+                        checkpoint()
+
+        clock.watch, clock.confirmed = accepted, confirmed
+
+        def broken(kind, detail=""):
+            """A turn that ended early still used tokens and may have changed files."""
+            if col:
+                _sum(spent, col.usage)
+            return providers.Result(False, kind, detail=detail, usage=spent,
+                                    files=list(dict.fromkeys((*files, *(col.files if col else ())))),
+                                    started=bool(worker and worker.started))
+
         try:
             clock.check_cancel()
-            if stage.write and self.validate_access and not self.validate_access():
+            if (stage.write or full) and self.validate_access and not self.validate_access():
                 raise Interrupted("permission","작업 권한이 변경됐습니다. 실행 계획을 다시 확인하세요.")
             exe = providers.command(name)
             if worker and (worker.pipe.proc.poll() is not None or worker.key != key or worker.exe != exe
                            or worker.cwd != cwd or worker.remote != link.get("id")
-                           or worker.interactive != interactive):
+                           or worker.interactive != interactive or worker.launch != launch):
                 self.close(name)
                 worker = None
             if worker:
-                worker.started = False
+                if lead:
+                    worker.adopt(stage, lead)
                 progress("실행 중인 CLI와 대화를 재사용합니다.")
             else:
                 if link:
                     progress("저장된 공식 CLI 대화로 이어갑니다.")
-                worker = Worker(stage, cwd, exe, link, interactive, full, journal, native=native)
+                worker = (main.LeadWorker(stage, cwd, exe, link, lead, journal) if lead else
+                          Worker(stage, cwd, exe, link, interactive, full, journal, native=native,
+                                 questions=self.on_input is not None))
                 self.hot[name] = worker
             if name != "codex":
                 worker.check_account(journal, status.identity)
             if worker.rpc:
                 worker.rpc.connect(clock, journal)
+            if lead:
+                worker.open(clock)
+            # A rejected archived link may have changed the context required.
+            if callable(prompt):
+                prompt = prompt()
             # Save the identity before work starts. A crash is never an instruction to replay.
             checkpoint()
-            files, denials, usage, parts, limits = [], [], {}, [], {}
+            denials, usage, parts, limits = [], spent, [], {}
             while True:
                 clock.check_cancel()
                 col = providers.Collector(name, stage.model, progress, on_message=self.on_message,
-                                          on_activity=self.on_activity)
-                late = worker.turn(prompt, clock, col)
+                                          on_activity=self.on_activity, on_step=self.on_step, on_draft=self.on_draft,
+                                          on_touch=lead.crew.touched if lead and lead.crew else None)
+                worker.bound = False
+                try:
+                    late = worker.turn(prompt, clock, col)
+                finally:
+                    col.steps.close(col.success)
+                    accepted()
+                clock.received(waiting)
                 clock.check_cancel()
                 out = process.Outcome()
                 out.returncode = 0
-                result = providers.assessed(col, out, stage.write)
+                # A blocked action fails a helper that could not ask. In a chat, or where the user
+                # was asked, the client's own answer says what was left out.
+                asked = (stage.kind == "chat" and self.approval is not None
+                         or isinstance(worker.rpc, agy_acp.Antigravity))
+                result = providers.assessed(col, out, stage.write and not lead and not asked)
+                if lead and col.success and result.kind == "unfinished" and not col.fatal:
+                    # The client may finish its work without a closing remark.
+                    result.ok, result.kind, result.detail = True, "ok", ""
                 limits.update(result.limits)
                 result.limits = limits
                 if not result.ok:
+                    _sum(spent, result.usage)
+                    result.usage, col = spent, None
+                    result.files = list(dict.fromkeys((*files, *result.files)))
                     return result
                 if not valid_id(worker.remote):
                     raise Interrupted("session", "공식 CLI 응답에 대화 번호가 없습니다.")
                 worker.model = result.model or worker.model
-                journal.links[key] = {"id": worker.remote, "round": journal.rounds + 1,
-                                      "model": worker.model, "total": worker.total}
+                journal.links[key] = worker.link(journal)
                 files.extend(p for p in result.files if p not in files)
                 denials.extend(p for p in result.denials if p not in denials)
                 _sum(usage, result.usage)
+                echoed = col.shown == result.text.strip()
+                col = None
                 parts.append(result.text)
-                late.extend(take(True))
+                late = list(late)
+                reports = lead.crew.settle(clock) if lead and lead.crew and not late else []
+                late.extend(reports)
+                final = take(True)
+                clock.unread.extend(final)
+                late.extend(final)
                 if late:
+                    if lead and echoed:
+                        parts.pop()  # already in the conversation as its own message
                     checkpoint()
-                    progress("이전 응답이 끝나 같은 대화에 남은 추가 요청만 전달합니다.")
+                    if not reports:
+                        progress("이전 응답이 끝나 같은 대화에 남은 추가 요청만 전달합니다.")
+                    waiting = [text for text in late if text in clock.unread]
                     prompt = worker.follow(late)
                     continue
                 keep = True
@@ -297,18 +439,22 @@ class Pool:
                     result.text = "\n\n".join(parts)
                 return result
         except KeyboardInterrupt:
-            return providers.Result(False, "cancel", started=bool(worker and worker.started))
+            return broken("cancel")
         except Interrupted as exc:
-            return providers.Result(False, exc.kind, detail=one_line(redact(str(exc)), 400),
-                                    started=bool(worker and worker.started))
+            return broken(exc.kind, one_line(redact(str(exc)), 400))
         except (providers.CliMissing, OSError) as exc:
-            return providers.Result(False, "missing", detail=one_line(redact(str(exc))),
-                                    started=bool(worker and worker.started))
+            return broken("missing", one_line(redact(str(exc))))
         except (KeyError, TypeError, ValueError, AttributeError, RecursionError):
-            return providers.Result(False, "unfinished", detail="CLI의 세션 응답 형식을 확인할 수 없습니다.",
-                                    started=bool(worker and worker.started))
+            return broken("unfinished", "CLI의 세션 응답 형식을 확인할 수 없습니다.")
         finally:
+            if lead and lead.crew:
+                lead.crew.finish(force=not keep)
             if not keep:
+                if stage.kind == "chat" and joined and valid_id(worker.remote):
+                    # Like the client itself, a stopped turn stays part of the conversation.
+                    journal.links[key] = worker.link(journal)
+                # What the client never confirmed goes out first when the user continues.
+                owed()
                 self.close(name, force=True)
             elif worker.pipe.child.alone():
                 worker.pipe.scratch.idle()

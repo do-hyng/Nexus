@@ -1,23 +1,25 @@
 """Interface contract: brand mark, contrast, reachable controls and theme changes. Offline and off screen."""
 from __future__ import annotations
 
+import sys
 from unittest import mock
 
-from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QSize, Qt
-from PySide6.QtGui import QColor, QEnterEvent, QFocusEvent, QInputMethodEvent, QTextCursor, QTextDocument
+from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QRect, QSize, Qt
+from PySide6.QtGui import (QColor, QEnterEvent, QFocusEvent, QImage, QInputMethodEvent, QPalette, QTextCursor,
+                           QTextDocument)
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QDialog, QLabel, QPushButton, QScrollArea, QStyleOptionComboBox
+from PySide6.QtWidgets import QApplication, QLabel, QPushButton, QStyleOptionComboBox, QToolTip
 
-from nexus_desktop import exports, theme
+from nexus_desktop import modes, theme
 from nexus_desktop.details import Details
 from nexus_desktop.engine import edit_preferences, preferences
 from nexus_desktop.library import Library
 from nexus_desktop.permission_ui import ToolPrompt
-from nexus_desktop.settings import PathText, Settings
+from nexus_desktop.settings import ACCESS, GUIDE, PathText, Settings
 from nexus_desktop.tests import test_desktop as td
 from nexus_desktop.tests.test_library import seed
-from nexus_desktop.visuals import C, MARK, Combo, apply_style, brand_icon, tone
-from nexus_desktop.widgets import Request, RequestOptions, TextView, typeset
+from nexus_desktop.visuals import C, MARK, Combo, Switch, apply_style, brand_icon, button, tone
+from nexus_desktop.widgets import Request, TextView, typeset
 from nexus_terminal.approvals import ToolRequest
 from nexus_terminal.config import ConfigStore, PROVIDERS
 from nexus_terminal.planner import Stage
@@ -54,6 +56,42 @@ class Interface(td.DesktopFixture):
 
     def settle(self):
         QTest.qWait(40)
+
+    def test_tooltip_has_transparent_corners_before_the_platform_window_is_shown(self):
+        class OffscreenTip(QObject):
+            def eventFilter(self, target, event):
+                if (event.type() == QEvent.Type.Polish and isinstance(target, QLabel)
+                        and target.windowType() == Qt.WindowType.ToolTip):
+                    target.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+                return False
+
+        w = self.launch()
+        guard = OffscreenTip()
+        td.QT.installEventFilter(guard)
+        self.addCleanup(td.QT.removeEventFilter, guard)
+        for mode, text in (("light", "폴더 사용 대기 중"), ("dark", "Waiting for the folder")):
+            apply_style(td.QT, mode)
+            if sys.platform == "win32":
+                self.assertFalse(td.QT.isEffectEnabled(Qt.UIEffect.UI_AnimateTooltip))
+                self.assertFalse(td.QT.isEffectEnabled(Qt.UIEffect.UI_FadeTooltip))
+            QToolTip.showText(w.fresh.mapToGlobal(QPoint(3, 4)), text, w.fresh)
+            self.wait(lambda: QToolTip.isVisible() and QToolTip.text() == text)
+            self.settle()
+            tip = next(item for item in td.QT.topLevelWidgets() if item.windowType() == Qt.WindowType.ToolTip
+                       and isinstance(item, QLabel) and item.isVisible())
+            try:
+                self.assertTrue(tip.windowFlags() & Qt.WindowType.FramelessWindowHint)
+                self.assertTrue(tip.windowFlags() & Qt.WindowType.NoDropShadowWindowHint)
+                self.assertTrue(tip.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground))
+                self.assertTrue(tip.testAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating))
+                image = tip.grab().toImage()
+                for x in (0, image.width() - 1):
+                    for y in (0, image.height() - 1):
+                        self.assertEqual(image.pixelColor(x, y).alpha(), 0)
+                self.assertEqual(image.pixelColor(image.width() // 2, image.height() // 2).alpha(), 255)
+            finally:
+                tip.hide()
+            self.settle()
 
     def region(self, widget):
         return QRect(widget.mapTo(self.win, QPoint()), widget.size())
@@ -107,11 +145,10 @@ class Interface(td.DesktopFixture):
             with self.subTest(provider=key):
                 name = LABELS[key]
                 check_names(settings.services[key][0], name)
-                check_names(settings.models[key][0], name)
                 check_names(w.usage.cards[key], name)
                 index = picker.findData(key)
                 self.assertGreaterEqual(index, 0)
-                self.assertEqual(picker.itemText(index), name)
+                self.assertRegex(picker.itemText(index), rf"^{name}( Code)? · ")
                 answer = {"provider": key, "role": "검토", "text": "확인했습니다."}
                 chat = w.append_message(answer).itemAt(1).widget()
                 check_names(chat, name)
@@ -123,7 +160,8 @@ class Interface(td.DesktopFixture):
                 check_names(prompt, name)
                 prompt.deleteLater()
                 w.activity.step(Stage("검토", "review", key, None, None))
-                check_names(w.activity, name + " · 검토")
+                check_names(w.activity, name)
+                check_names(w.activity, "검토")
                 w.activity.finish_step("완료")
         self.assertFalse(self.turns())
 
@@ -160,6 +198,25 @@ class Interface(td.DesktopFixture):
                 with self.subTest(dark=dark, ink=ink, ground=ground):
                     self.assertGreaterEqual(contrast(getattr(palette, ink), getattr(palette, ground)), least)
 
+    def test_service_colors_are_readable_and_follow_the_theme(self):
+        for dark in (False, True):
+            palette = theme.Colors()
+            palette.set(dark)
+            for name in PROVIDERS:
+                for ground in ("page", "panel", "alt"):
+                    with self.subTest(dark=dark, service=name, ground=ground):
+                        self.assertGreaterEqual(contrast(getattr(palette, name + "_text"), getattr(palette, ground)), 4.5)
+                self.assertGreaterEqual(contrast(getattr(palette, name), palette.page), 3)
+        w = self.launch(*PROVIDERS)
+        titles = {name: card.title for name, card in w.usage.cards.items()}
+        for mode in ("light", "dark"):
+            w.save(lambda cfg: edit_preferences(cfg, theme=mode))
+            for name, title in titles.items():
+                self.assertEqual(title.palette().color(QPalette.ColorRole.WindowText), QColor(theme.tone(name + "_text")))
+        self.assertEqual(w.composer.provider.service(), "codex")
+        w.composer.provider.select_choice(("claude", "claude-opus-9-9"))
+        self.assertEqual(w.composer.provider.service(), "claude")
+
     def test_start_controls_are_reachable_at_every_size(self):
         w = self.launch("codex", "claude")
         c = w.composer
@@ -169,10 +226,10 @@ class Interface(td.DesktopFixture):
                     w.resize(width, height)
                     w.panel(panel)
                     self.settle()
-                    self.assertReachable(c.add, c.provider, c.effort, c.access, c.options, c.send, w.usage_button, w.project,
+                    self.assertReachable(c.add, c.provider, c.effort, c.access, c.send, w.usage_button, w.project,
                                          w.roles_button, w.status_button)
                     if not w.nav.isHidden():
-                        self.assertReachable(w.fresh, w.search, w.create_group, w.models_button, w.settings_button)
+                        self.assertReachable(w.fresh, w.search, w.create_group, w.settings_button)
                     self.assertTrue(w.title.isVisible() and w.emblem.isVisible())
                     self.assertFalse(w.hint.isVisible())
                     self.assertFalse(w.usage.isVisible())
@@ -183,10 +240,8 @@ class Interface(td.DesktopFixture):
                     self.assertLess(self.region(w.title).bottom(), self.region(c).top())
                     self.assertGreater(self.region(w.footer).top(), self.region(c).bottom())
                     self.assertLess(self.region(c.surface).bottom(), self.region(c.controls).top())
-                    self.assertLess(self.region(c.options).right(), self.region(c.provider).left())
                     self.assertLess(self.region(c.provider).right(), self.region(c.effort).left())
                     self.assertLess(self.region(c.effort).right(), self.region(c.access).left())
-                    self.assertLessEqual(self.region(c.options).left() - self.region(c).left(), 12)
                     self.assertLessEqual(self.region(c).right() - self.region(c.access).right(), 12)
 
     def test_compact_composer_expands_and_collapses_in_both_chat_states(self):
@@ -215,8 +270,8 @@ class Interface(td.DesktopFixture):
             self.assertLess(self.region(editor).bottom(), self.region(c.add).top())
             self.assertEqual(self.region(c.add).center().y(), self.region(c.send).center().y())
             self.assertEqual(editor.verticalScrollBar().maximum(), 0)
-            self.assertGreater(self.region(c.options).top(), self.region(c.surface).bottom())
-            self.assertReachable(editor, c.add, c.send, c.options, c.effort, c.provider)
+            self.assertGreater(self.region(c.provider).top(), self.region(c.surface).bottom())
+            self.assertReachable(editor, c.add, c.send, c.effort, c.provider)
             editor.selectAll()
             QTest.keyClick(editor, Qt.Key.Key_Backspace)
             self.settle()
@@ -280,19 +335,20 @@ class Interface(td.DesktopFixture):
             w.panel(panel)
             w.refresh_controls()
             self.settle()
-            self.assertReachable(w.composer.add, w.composer.stop, w.composer.send)
+            self.assertReachable(w.composer.add, w.composer.send)
+            self.assertEqual(w.composer.send.property("symbol"), "stop")
             self.assertFalse(w.composer.provider.isEnabled())
         w.state = "idle"
-        with mock.patch.object(w.session, "pending", (mock.Mock(), 0, None)):
+        with mock.patch.object(w.session, "pending", (mock.Mock(waiting=None), 0, None)):
             w.refresh_controls()
-            w.phase.setText("결과 확인 필요")
-            w.tell("완료 여부가 불확실합니다. 변경된 파일을 확인하고 이어서 실행하세요.")
+            w.chat.stopped_marker("완료 여부가 불확실합니다. 변경된 파일을 확인하세요.")
             self.settle()
-            self.assertReachable(w.resume)
-            self.assertEqual(w.phase_icon.property("artcolor"), "warn")
-            self.assertFalse(w.composer.send.isEnabled())
-            self.assertEqual(w.notice.objectName(), "alert")
-            self.assertLess(self.region(w.notice).bottom(), self.region(w.composer).top())
+            self.assertReachable(w.resume, w.composer.send)
+            self.assertTrue(w.activity.isAncestorOf(w.resume))
+            self.assertTrue(w.composer.send.isEnabled())
+            self.assertFalse(w.progress.isVisible())
+            self.assertFalse(w.notice.isVisible())
+            self.assertLess(self.region(w.thread_area).bottom(), self.region(w.composer).top())
         w.refresh_controls()
         self.assertTrue(w.composer.send.isEnabled())
 
@@ -345,12 +401,34 @@ class Interface(td.DesktopFixture):
         self.assertFalse(more.icon().isNull())
         w.recents.setCurrentItem(w.recents.show_rows[ids[0]])
         self.assertTrue(more.icon().isNull())
-        self.assertIn("결과 확인 필요", [x.text() for x in rows[ids[1]].findChildren(QLabel)])
+        self.assertNotIn("결과 확인 필요", [x.text() for x in rows[ids[1]].findChildren(QLabel)])
+        self.assertIn("결과 확인 필요", w.recents.show_rows[ids[1]].data(Qt.ItemDataRole.AccessibleTextRole))
         title = next(x for x in rows[ids[1]].findChildren(QLabel) if x.objectName() == "navText")
         self.assertTrue(title.text().endswith("…"))
         self.assertEqual(title.accessibleName(), w.entries[0]["title"])
         for row in rows.values():
             self.assertTrue(row.rect().contains(row.more.geometry()))
+
+    def test_answer_actions_follow_the_last_line_without_clipping_or_a_hidden_scroll(self):
+        w = self.launch("codex")
+        w.panel(False)
+        for text in ("안녕하세요! 😊 무엇을 도와드릴까요?",
+                     "The first paragraph.\n\nThe second paragraph. " + "A long line with **bold text**. " * 12,
+                     "요약\n\n- 결과 1\n- 결과 2"):
+            w.append_message({"text":text, "provider":"codex", "role":"답변"})
+        for size, width in ((15, 1400), (21, 950), (13, 1150)):
+            w.resize(width, 744)
+            w.save(lambda data: edit_preferences(data, font_size=size))
+            self.settle()
+            for view in w.thread_view.findChildren(TextView):
+                doc = view.document()
+                last = doc.documentLayout().blockBoundingRect(doc.lastBlock()).bottom()
+                self.assertLessEqual(last, view.viewport().height())
+                self.assertLess(view.height() - last, max(6, view.fontMetrics().height() / 2))
+                self.assertEqual(view.verticalScrollBar().maximum(), 0)
+                copy = view.parentWidget().findChildren(QPushButton)[0]
+                self.assertGreaterEqual(copy.y(), view.geometry().bottom())
+                self.assertLess(copy.y() - (view.y() + last), view.fontMetrics().height())
 
     def test_requests_hug_their_text_and_copy_the_original(self):
         w = self.launch()
@@ -406,9 +484,8 @@ class Interface(td.DesktopFixture):
         def shade(widget):
             image = widget.grab().toImage()
             return image.pixelColor(3, image.height() // 2).lightness()
-        dialog = Settings(w, 5)
-        dialog.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
-        dialog.show()
+        w.open_settings(3)
+        dialog = w.settings
         for name, dark in (("dark", True), ("light", False), ("dark", True)):
             self.assertTrue(dialog.setting("theme", name))
             self.settle()
@@ -421,12 +498,12 @@ class Interface(td.DesktopFixture):
             self.assertIn(C.text, view.styleSheet())
             row = w.recents.itemWidget(w.recents.item(0))
             self.assertTrue(row.more.icon().isNull())
-        dialog.close()
+        w.close_settings()
 
     def test_theme_save_keeps_another_window_setting(self):
         w = self.launch()
         ConfigStore(self.config).update(lambda d: edit_preferences(d, send_key="ctrl"))
-        dialog = Settings(w, 5)
+        dialog = Settings(w, 3)
         self.assertTrue(dialog.setting("theme", "dark"))
         self.assertTrue(dialog.setting("theme", "dark"))
         stored = preferences(ConfigStore(self.config).load())
@@ -439,7 +516,7 @@ class Interface(td.DesktopFixture):
         w.resize(935, 630)
         for name in ("light", "dark"):
             w.save(lambda d: edit_preferences(d, theme=name))
-            with mock.patch.object(exports, "mode_for", return_value="full"):
+            with mock.patch.object(modes, "mode_for", return_value="full"):
                 w.refresh_access()
             self.settle()
             access = w.composer.access
@@ -448,21 +525,182 @@ class Interface(td.DesktopFixture):
             self.assertGreaterEqual(access.width(), access.sizeHint().width())
             self.assertIn("전체 허용", access.display_text())
             image = access.grab().toImage()
-            x = image.width() // 2
-            self.assertEqual(image.pixelColor(x, 0).name(), QColor(C.bad).name())
-            self.assertEqual(image.pixelColor(x, round(3 * image.devicePixelRatio())).name(), QColor(C.bad_bg).name())
-            self.assertGreater(contrast(C.bad, C.bad_bg), 4.5)
+            dpi = image.devicePixelRatio()
+            self.assertGreater(access.warning_width(), 0)
+            self.assertEqual(image.pixelColor(image.width() // 2, 0).alpha(), 0)
+            self.assertEqual(image.pixelColor(image.width() // 2, round(3 * dpi)).alpha(), 0)
+            start = round((access.INSET + access.warning_width()) * dpi)
+            end = image.width() - round((access.INSET + access.ARROW + access.GAP / 2) * dpi)
+            colored = {x for x in range(image.width()) for y in range(image.height())
+                       if (p := image.pixelColor(x, y)).alpha() > 100 and p.saturation() > 40}
+            self.assertTrue(any(x < start for x in colored), "missing warning icon")
+            self.assertTrue(any(start <= x < end for x in colored), "missing warning text")
+            self.assertTrue(all(x < end for x in colored), "chevron must stay neutral")
+            self.assertGreater(contrast(C.bad, C.page), 4.5)
         w.refresh_access()
         self.assertFalse(w.composer.access.property("fullAccess"))
+        self.assertEqual(w.composer.access.warning_width(), 0)
         self.assertTrue(w.composer.access.isVisible())
+
+    def test_focus_cue_follows_keyboard_and_disappears_on_same_control_click(self):
+        w = self.launch()
+        controls = (button("Settings", "nav"), button("Deny", "deny"), button("", "icon", "plus"),
+                    Switch(), w.composer.provider, w.composer.effort, w.composer.access, w.recents)
+        for widget in controls:
+            if not widget.parent():
+                self.addCleanup(widget.deleteLater)
+            with self.subTest(widget=widget.objectName()):
+                for reason in (Qt.FocusReason.TabFocusReason, Qt.FocusReason.BacktabFocusReason):
+                    QApplication.sendEvent(widget, QFocusEvent(QEvent.Type.FocusIn, reason))
+                    self.assertTrue(widget.property("keyboardFocus"))
+                    QApplication.sendEvent(widget, QFocusEvent(QEvent.Type.FocusIn, Qt.FocusReason.MouseFocusReason))
+                    self.assertFalse(widget.property("keyboardFocus"))
+                if isinstance(widget, (QPushButton, Switch)):
+                    QApplication.sendEvent(widget, QFocusEvent(QEvent.Type.FocusIn, Qt.FocusReason.TabFocusReason))
+                    QTest.mouseClick(widget, Qt.MouseButton.LeftButton)
+                    self.assertFalse(widget.property("keyboardFocus"))
+                self.assertTrue(widget.focusPolicy() & Qt.FocusPolicy.TabFocus)
+
+    def test_settings_open_in_the_window_and_return_to_the_same_chat(self):
+        w = self.launch("codex")
+        chat = w.chat
+        w.composer.editor.setPlainText("쓰던 글")
+        returns = (lambda: w.settings.back.click(), lambda: QTest.keyClick(w.settings.tabs[1], Qt.Key.Key_Escape))
+        for go_back in returns:
+            QTest.mouseClick(w.settings_button, Qt.MouseButton.LeftButton)
+            pane = w.settings
+            self.assertTrue(pane.isVisible())
+            self.assertIs(pane.window(), w)
+            self.assertEqual(pane.size(), w.screens.size())
+            self.assertFalse(w.nav.isVisible() or chat.isVisible())
+            w.open_settings(ACCESS)
+            self.assertIs(w.settings, pane)
+            self.assertEqual(pane.stack.currentIndex(), ACCESS)
+            go_back()
+            self.assertIsNone(w.settings)
+            self.assertTrue(w.nav.isVisible() and chat.isVisible())
+            self.assertIs(w.chat, chat)
+            self.assertEqual(w.composer.editor.toPlainText(), "쓰던 글")
+
+    def test_every_settings_page_keeps_one_left_edge(self):
+        w = self.launch("codex", "claude", "agy")
+        for size in ((935, 630), (1280, 850)):
+            w.resize(*size)
+            w.open_settings()
+            edges = set()
+            for page in range(len(w.settings.tabs)):
+                w.settings.go(page)
+                self.settle()
+                edges.add(w.settings.title.mapTo(w, QPoint()).x())
+            self.assertEqual(len(edges), 1, edges)
+            w.close_settings()
+
+    def test_chat_shortcuts_leave_settings_and_messages_reach_them(self):
+        w = self.launch("codex")
+        w.open_settings()
+        w.tell("연결하지 못했습니다.")
+        self.assertEqual(w.settings.notice.text(), "연결하지 못했습니다.")
+        w.from_chat(w.focus_search)()
+        self.assertIsNone(w.settings)
+        self.assertEqual(w.screens.count(), 1)
+
+    def test_greeting_shows_at_startup_without_resizing_the_window(self):
+        w = self.launch("codex")
+        self.assertTrue(w.title.isVisible() and w.emblem.isVisible())
+        w.open_settings()
+        w.close_settings()
+        w.new()
+        self.idle()
+        self.assertTrue(w.title.isVisible() and w.emblem.isVisible())
+        for height in (630, 850):
+            w.resize(935, height)
+            self.settle()
+            self.assertTrue(w.title.isVisible(), height)
+
+    def test_menu_text_and_arrow_share_one_center_line(self):
+        self.launch()
+        for compact in (False, True):
+            combo = Combo([(None, "권한 · 자동")], None, compact)
+            combo.resize(120, combo.minimumHeight())
+            combo.ensurePolished()
+            shot = QImage(combo.size(), QImage.Format.Format_RGB32)
+            shot.fill(QColor(C.page))
+            combo.render(shot)
+            inside = range(6, combo.height() - 6)
+            ink = {(x, y) for x in range(6, 114) for y in inside if shot.pixelColor(x, y).lightness() < 190}
+            split = max(x for x, _ in ink) - 11
+            text, arrow = ([y for x, y in ink if (x < split) == before] for before in (True, False))
+            self.assertAlmostEqual((min(text) + max(text)) / 2, (min(arrow) + max(arrow)) / 2, delta=.5, msg=compact)
+
+    def test_guide_is_a_settings_page_in_the_chosen_language(self):
+        w = self.launch("codex")
+        for code, heading in (("ko", "처음 시작하기"), ("en", "Get started")):
+            w.save(lambda c: edit_preferences(c, language=code))
+            next(k for k in w.keys if k.key().toString() == "F1").activated.emit()
+            self.settle()
+            pane = w.settings
+            self.assertEqual(pane.stack.currentIndex(), GUIDE)
+            text = pane.guide.toPlainText()
+            self.assertIn(heading, text)
+            self.assertFalse(text.startswith("Nexus v"))
+            self.assertEqual(text.count("**"), 0)
+            column = pane.guide.parentWidget()
+            self.wait(lambda: pane.guide.geometry().bottom() < column.height())
+            self.assertGreater(pane.stack.currentWidget().verticalScrollBar().maximum(), 0)
+            w.close_settings()
+
+    def test_only_the_guide_opens_while_a_task_runs(self):
+        self.state(codex={"mode": "ask", "delay": .5})
+        w = self.launch("codex")
+        w.session.access.select("manual", w.session.cwd)
+        self.send("시간 확인")
+        self.wait(lambda: w.prompt is not None)
+        w.open_settings()
+        pane = w.settings
+        self.assertEqual(pane.stack.currentIndex(), GUIDE)
+        self.assertEqual([i for i, tab in enumerate(pane.tabs) if tab.isEnabled()], [GUIDE])
+        self.assertEqual(pane.notice.text(), "답변이나 승인을 기다리는 대화가 있습니다.")
+        QTest.keyClick(pane.back, Qt.Key.Key_Escape)
+        self.assertIsNone(w.settings)
+        self.assertIsNotNone(w.prompt)  # Leaving the page never answers the request.
+        w.open_guide()
+        w.prompt.accept()
+        self.idle()
+        self.assertTrue(all(tab.isEnabled() for tab in w.settings.tabs))
+        self.assertEqual(w.settings.notice.text(), "변경한 설정은 자동으로 저장됩니다.")
+
+    def test_menu_arrows_are_drawn_whole(self):
+        for compact in (False, True):
+            for ratio in (1.0, 1.25, 1.5, 2.0):
+                combo = Combo([(None, "자동")], None, compact)
+                combo.resize(120, combo.minimumHeight())
+                combo.ensurePolished()
+                shot = QImage(round(120 * ratio), round(combo.height() * ratio), QImage.Format.Format_RGB32)
+                shot.setDevicePixelRatio(ratio)
+                shot.fill(QColor(C.page))
+                combo.render(shot)
+                # The right part holds only the arrow, inside the frame.
+                start = 60 if compact else 96
+                span = range(round(start * ratio), round(116 * ratio))
+                rows = range(round(8 * ratio), round((combo.height() - 8) * ratio))
+                ink = {(x, y): 255 - shot.pixelColor(x, y).lightness() for x in span for y in rows}
+                if compact:
+                    text = combo.fontMetrics().horizontalAdvance("자동")
+                    edge = (120 + text + combo.GAP + combo.ARROW) / 2 - combo.ARROW - 2
+                    ink = {(x, y): v for (x, y), v in ink.items() if x >= edge * ratio}
+                xs = [x for (x, _), v in ink.items() if v > 60]
+                middle = (min(xs) + max(xs)) / 2
+                left = sum(v for (x, _), v in ink.items() if x < middle)
+                right = sum(v for (x, _), v in ink.items() if x > middle)
+                self.assertGreaterEqual((max(xs) - min(xs) + 1) / ratio, 7, (compact, ratio))
+                self.assertAlmostEqual(left / right, 1, delta=.2, msg=(compact, ratio))
 
     def test_settings_pages_fit_and_reopen(self):
         w = self.launch("codex")
+        w.resize(w.minimumSize())
         for _ in range(2):
-            dialog = Settings(w)
-            dialog.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
-            dialog.resize(dialog.minimumSize())
-            dialog.show()
+            w.open_settings()
+            dialog = w.settings
             for page in range(len(dialog.tabs)):
                 dialog.go(page)
                 self.settle()
@@ -475,23 +713,17 @@ class Interface(td.DesktopFixture):
                 for text in body.findChildren(QLabel):
                     if text.isVisible() and text.wordWrap():
                         self.assertGreaterEqual(text.height(), text.heightForWidth(text.width()), text.text())
-            dialog.accept()
-            self.assertEqual(dialog.result(), QDialog.DialogCode.Accepted)
-            dialog.deleteLater()
+            w.close_settings()
 
     def test_long_settings_paths_wrap_without_changing_the_copy(self):
         w = self.launch("codex")
         path = str(self.project / ("project-" + "x" * 156))
-        grant = path + "-export"
-        with (mock.patch.object(w.session, "cwd", path),
-              mock.patch.object(exports, "grants", return_value=[grant]),
-              mock.patch.object(exports, "trusted", return_value=False)):
-            dialog = Settings(w, 4)
-            dialog.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
-            dialog.resize(dialog.minimumSize())
-            dialog.show()
+        with mock.patch.object(w.session, "cwd", path):
+            w.resize(w.minimumSize())
+            w.open_settings(4)
+            dialog = w.settings
             dialog.default_path.setPlainText(path)
-            for page, expected in ((4, [path]), (7, [path, path, grant])):
+            for page, expected in ((4, [path]), (ACCESS, [path])):
                 dialog.go(page)
                 self.settle()
                 area = dialog.stack.currentWidget()
@@ -505,36 +737,7 @@ class Interface(td.DesktopFixture):
                     self.assertEqual(view.verticalScrollBar().maximum(), 0)
                     view.selectAll()
                     self.assertEqual(view.textCursor().selectedText(), view.toPlainText())
-            dialog.accept()
-            dialog.deleteLater()
-
-    def test_request_options_fit_and_keep_actions_outside_scroll(self):
-        w = self.launch("codex")
-        w.resize(935, 630)
-        self.assertNotIn("confirm_read", preferences(w.cfg))
-        self.assertFalse(w.hint.isVisible())
-        for provider in (None, "codex"):
-            w.composer.provider.pick(provider)
-            dialog = RequestOptions(w)
-            dialog.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
-            dialog.show()
-            self.settle()
-            self.assertLess(dialog.height(), w.height())
-            area = dialog.findChild(QScrollArea)
-            self.assertEqual(area.horizontalScrollBar().maximum(), 0)
-            dialog.resize(dialog.width(), 350)
-            self.settle()
-            if provider is None:
-                self.assertGreater(area.verticalScrollBar().maximum(), 0)
-                area.ensureWidgetVisible(dialog.roles["question"])
-                dialog.roles["question"].pick("codex")
-                self.assertEqual(dialog.values()["assign"], {"question": "codex"})
-            apply = next(b for b in dialog.findChildren(QPushButton) if b.text() == "적용")
-            self.assertTrue(dialog.rect().contains(apply.geometry()))
-            self.assertGreater(apply.y(), area.geometry().bottom())
-            QTest.mouseClick(apply, Qt.MouseButton.LeftButton)
-            self.assertEqual(dialog.result(), QDialog.DialogCode.Accepted)
-            dialog.deleteLater()
+            w.close_settings()
 
     def test_compact_choice_opens_wide_enough(self):
         combo = Combo([(None, "짧음"), ("long", "아주 길게 표시해야 하는 모델 이름")], None, True)

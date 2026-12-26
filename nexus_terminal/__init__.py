@@ -1,3 +1,3 @@
-"""Nexus 터미널: 공식 codex / claude / agy CLI를 골라 쓰는 독립 실행형 한국어 터미널."""
+"""Nexus engine: runs the official codex, claude and agy clients for the desktop app."""
 
 __version__ = "0.2.0"

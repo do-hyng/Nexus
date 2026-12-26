@@ -18,10 +18,10 @@ from pathlib import Path
 
 from . import workspace
 from .config import ConfigError, EFFORT_NAME, MODEL_NAME, PROVIDERS, base_dir, file_lock
-from .planner import KINDS, LEVELS, MAX_REQUEST, STRATEGY_LABELS, Plan, Stage, add_requests
+from .planner import CHAT, KINDS, LEVELS, MAX_REQUEST, STRATEGIES, Plan, Stage, add_requests
 
 LIMIT = 24
-NAMES = {"ready": "대기", "running": "진행 중", "paused": "중단", "done": "완료",
+NAMES = {"ready": "대기", "running": "진행 중", "waiting": "답변 대기 중", "paused": "중단", "done": "완료",
          "uncertain": "결과 확인 필요", "issues": "검토 미통과"}
 
 
@@ -105,14 +105,16 @@ def unpack(data: dict):
         index = job["index"]
         if (not isinstance(plan.request, str) or not isinstance(index, int)
                 or not 0 <= index < len(plan.stages) <= 128 or not isinstance(job["results"], list)
-                or plan.difficulty not in LEVELS or plan.strategy not in STRATEGY_LABELS
+                or plan.difficulty not in LEVELS or plan.strategy not in STRATEGIES
                 or any(k not in KINDS for k in plan.kind.split("+")) or not isinstance(plan.notes, list)):
             raise ValueError
-        for s in plan.stages:
-            if (s.provider not in PROVIDERS or s.kind not in KINDS or not isinstance(s.role, str)
+        for position, s in enumerate(plan.stages):
+            chat = (position == 0 and s.kind == "chat" and s.role == CHAT
+                    and not s.only_if_issues)
+            if (s.provider not in PROVIDERS or (s.kind not in KINDS and not chat) or not isinstance(s.role, str)
                     or not isinstance(s.addition, str)
                     or not all(type(b) is bool for b in (s.write, s.web, s.only_if_issues, s.assigned))
-                    or (s.write and s.kind not in ("code", "docs"))
+                    or (s.write and s.kind not in ("code", "docs") and not chat)
                     or (s.model is not None and not MODEL_NAME.fullmatch(s.model))
                     or (s.effort is not None and not EFFORT_NAME.fullmatch(s.effort))):
                 raise ValueError
@@ -120,6 +122,28 @@ def unpack(data: dict):
             if (r["provider"] not in PROVIDERS or not isinstance(r["text"], str) or not isinstance(r["role"], str)
                     or not all(isinstance(r[k], list) and all(isinstance(x, str) for x in r[k])
                                for k in ("files", "denials"))):
+                raise ValueError
+        if (not isinstance(plan.dialog, list) or not isinstance(plan.stop_reason, str) or not isinstance(plan.spent, list)
+                or not all(isinstance(s, dict) and s.get("provider") in PROVIDERS and isinstance(s.get("usage"), dict)
+                           for s in plan.spent)):
+            raise ValueError
+        position = 0
+        for n, entry in enumerate(plan.dialog):
+            q = entry["question"]
+            if (type(entry["at"]) is not int or not position <= entry["at"] <= len(job["results"])
+                    or q["provider"] not in PROVIDERS or not isinstance(q["role"], str)
+                    or not isinstance(q["text"], str) or not q["text"].strip()
+                    or type(entry["multiple"]) is not bool or type(entry.get("local_only", False)) is not bool
+                    or not all(isinstance(q.get(k), list) and all(isinstance(x, str) for x in q[k])
+                               for k in ("files", "denials"))):
+                raise ValueError
+            position = entry["at"]
+            if entry["answer"] is None:
+                stage = plan.stages[index]
+                if (n != len(plan.dialog) - 1 or position != len(job["results"])
+                        or (q["role"], q["provider"]) != (stage.role, stage.provider)):
+                    raise ValueError
+            elif not isinstance(entry["answer"], str) or not entry["answer"].strip():
                 raise ValueError
         return plan, index, job["results"]
     except (AttributeError, TypeError, IndexError, KeyError, ValueError):
@@ -142,8 +166,6 @@ class Journal:
     def __init__(self, config: Path, project: str):
         self.project = Path(project)
         self.output = None
-        self.can_choose = True
-        self.last_writer = ""
         self.scope = digest(path_key(config) + "\0" + path_key(project))
         self.directory = base_dir() / "sessions" / self.scope
         self.db = self.directory / "sessions.db"
@@ -209,13 +231,15 @@ class Journal:
             row = (c.execute("SELECT * FROM sessions ORDER BY updated DESC LIMIT 1") if sid == "last"
                    else c.execute("SELECT * FROM sessions WHERE id=?", (sid,))).fetchone()
             if not row:
-                raise ConfigError("이 폴더에서 해당 세션을 찾을 수 없습니다. /세션 목록을 확인하세요.")
+                raise ConfigError("이 폴더에서 해당 세션을 찾을 수 없습니다. 최근 대화를 확인하세요.")
             if row["state"] not in NAMES:
                 raise ConfigError("지원하지 않는 세션 상태입니다.")
             if _alive(self._lock(row["id"])):
-                raise ConfigError("다른 창에서 진행 중입니다. 기존 창이나 add 명령을 사용하세요.")
+                raise ConfigError("다른 창에서 진행 중입니다. 그 창에서 이어가세요.")
             data = unseal(row["data"])
             pending = unpack(data)
+            if (row["state"] == "waiting") != bool(pending and pending[0].waiting):
+                raise ConfigError("지원하지 않거나 손상된 세션입니다. 기존 기록은 변경하지 않았습니다.")
             if data.get("scope") != self.scope or data.get("id") != row["id"]:
                 raise ConfigError("선택한 작업 폴더와 세션 기록이 다릅니다.")
             last = 0
@@ -225,23 +249,9 @@ class Journal:
                     batch.append(unseal(q["body"]))
                     last = q["seq"]
                 if batch:
-                    add_requests(pending[0], pending[1], batch)
+                    add_requests(pending[0], pending[1], batch, unsent=True)
         self.sid, self.rev = row["id"], row["rev"]
         self.output = data.get("output")
-        # Earlier releases always worked directly in the selected project.
-        self.can_choose = self.output is None and data.get("can_choose") is True
-        self.last_writer = data.get("last_writer", "")
-        if self.last_writer not in ("code", "docs"):
-            self.last_writer = ""
-        if "last_writer" not in data and self.output:
-            # Old conversations may include a failed read-only reply after the
-            # actual task. Only user text in a known file workspace can supply a hint.
-            from .planner import classify
-            for question, _ in reversed(data["history"]):
-                kinds, _ = classify(question)
-                if "code" in kinds or "docs" in kinds:
-                    self.last_writer = "code" if "code" in kinds else "docs"
-                    break
         self.recovered_seq = last
         self.links, self.accounts, self.rounds = data["links"], data["accounts"], data.get("rounds", 0)
         self.state = "uncertain" if row["state"] == "running" else row["state"]
@@ -256,7 +266,7 @@ class Journal:
                     with self.connect() as c:
                         row = c.execute("SELECT rev FROM sessions WHERE id=?", (sid,)).fetchone()
                         if not row or row["rev"] != self.rev:
-                            raise ConfigError("다른 창에서 세션이 변경됐습니다. /복구로 다시 여세요.")
+                            raise ConfigError("다른 창에서 세션이 변경됐습니다. 대화를 다시 여세요.")
                 self.sid, self.active = sid, True
                 try:
                     yield
@@ -273,8 +283,7 @@ class Journal:
             plan, i, results = pending
             job = {"plan": plan.to_dict(), "index": i, "results": results}
         # An older client must refuse a nested session instead of running in its parent.
-        body = seal({"v": 2 if self.output else 1, "output": self.output, "can_choose": self.can_choose,
-                     "last_writer": self.last_writer,
+        body = seal({"v": 2 if self.output else 1, "output": self.output,
                      "scope": self.scope, "id": self.sid, "history": history, "job": job,
                      "links": self.links, "accounts": self.accounts, "rounds": self.rounds,
                      "options": options if pending else {}})
@@ -285,7 +294,7 @@ class Journal:
             elif not c.execute("""UPDATE sessions SET rev=rev+1,state=?,updated=?,route=?,data=?
                                   WHERE id=? AND rev=?""",
                                (state, time.time(), route, body, self.sid, self.rev)).rowcount:
-                raise ConfigError("세션이 변경되어 중단했습니다. /복구로 다시 여세요.")
+                raise ConfigError("세션이 변경되어 중단했습니다. 대화를 다시 여세요.")
             if consume or self.recovered_seq:
                 c.execute("DELETE FROM inbox WHERE sid=? AND seq<=?", (self.sid, max(consume, self.recovered_seq)))
         self.recovered_seq = 0
@@ -302,7 +311,7 @@ class Journal:
             rows = [r for r in rows if (sid is None or r["id"] == sid)
                     and (self.active and self.sid == r["id"] or _alive(self._lock(r["id"])))]
             if len(rows) > 1:
-                raise ConfigError("여러 세션이 진행 중입니다. --session 으로 대상을 지정하세요.")
+                raise ConfigError("여러 대화가 진행 중입니다. 이어갈 대화를 선택하세요.")
             if not rows:
                 raise ConfigError("진행 중인 단계가 없어 전송하지 않았습니다.")
             row = rows[0]

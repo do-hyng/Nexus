@@ -3,15 +3,17 @@ from __future__ import annotations
 
 import re
 
-from . import __version__, approvals, providers
+from . import __version__, approvals, inquiries, planner, providers
 from .process import WINDOWS
 from .sessions import digest, path_key
 from .transport import Interrupted
 
+BASE = "https://chatgpt.com/backend-api"
+
 
 def arguments(exe, stage, interactive=False, full=False):
     policy = "on-request" if interactive and approvals.can_prompt(stage) and not full else "never"
-    sandbox = "danger-full-access" if full and stage.write else "read-only"
+    sandbox = "danger-full-access" if planner.uses_full(stage, full) else "read-only"
     flags = ['model_provider="openai"', 'chatgpt_base_url="https://chatgpt.com/backend-api/"',
              f'approval_policy="{policy}"', f'sandbox_mode="{sandbox}"', 'sandbox_workspace_write.network_access=false',
              'web_search="live"' if stage.web else 'web_search="disabled"', 'mcp_servers={}',
@@ -36,7 +38,12 @@ def _messages(event, col):
     """App-server reuses exec events with camelCase fields."""
     method = event.get("method", "")
     p = event.get("params") or {}
-    if method in ("item/started", "item/completed"):
+    col.steps.codex(method, p)
+    if method == "item/agentMessage/delta":
+        if p.get("itemId") != col.writing:
+            col.writing, col._drafts = p.get("itemId"), ""
+        col.draft(str(p.get("delta") or ""))
+    elif method in ("item/started", "item/completed"):
         item = dict(p.get("item") or {})
         kind = item.get("type")
         item["type"] = {"agentMessage": "agent_message", "commandExecution": "command_execution",
@@ -50,6 +57,11 @@ def _messages(event, col):
         raise Interrupted("switched", "Codex가 모델 전환을 알렸습니다.")
 
 
+def _add(usage, more):
+    for key, value in more.items():
+        usage[key] = usage.get(key, 0) + value
+
+
 def _counts(total):
     return {label: total[k] for k, label in (("inputTokens", "input"), ("outputTokens", "output"),
                                              ("cachedInputTokens", "cached"))
@@ -60,6 +72,15 @@ class Codex:
     def __init__(self, worker):
         self.worker = worker
         self.counter = 0
+        self.active_turn = None
+
+    def interrupt(self):
+        if not self.active_turn:
+            return
+        self.counter += 1
+        self.worker.pipe.interrupt({"method": "turn/interrupt", "id": self.counter,
+                                    "params": {"threadId": self.worker.remote, "turnId": self.active_turn}},
+                                   lambda event: event.get("id") == self.counter)
 
     def send(self, method, params):
         self.counter += 1
@@ -90,24 +111,59 @@ class Codex:
                     _rpc_error(msg["error"])
                 return msg["result"]
 
-    def connect(self, clock, journal):
-        w, st = self.worker, self.worker.stage
-        if not w.initialized:
-            self.call(clock, "initialize", {"clientInfo": {"name": "nexus_terminal", "version": __version__}})
-            w.pipe.send({"method": "initialized", "params": {}})
+    def identify(self, clock, journal):
         account = self.call(clock, "account/read", {"refreshToken": False})
         info = account.get("account") or {}
         user = account.get("userId") or info.get("email")
         if not user or info.get("type") != "chatgpt":
             raise Interrupted("auth", "ChatGPT 구독 계정을 확인할 수 없습니다.")
-        w.check_account(journal, digest(str(user) + "\0" + str(info.get("workspaceName") or "")))
+        self.worker.check_account(journal, digest(str(user) + "\0" + str(info.get("workspaceName") or "")))
+
+    @staticmethod
+    def check_endpoint(cfg):
+        if (cfg.get("model_provider") != "openai" or cfg.get("openai_base_url")
+                or (cfg.get("chatgpt_base_url") or "").rstrip("/") != BASE
+                or "openai" in (cfg.get("model_providers") or {})):
+            raise Interrupted("permission", "Codex 서비스 주소 또는 검색 설정이 일치하지 않습니다.")
+
+    def resume(self, clock, journal, opts):
+        """Continue the linked conversation, or None when the user archived it."""
+        w = self.worker
+        try:
+            return self.call(clock, "thread/resume", {**opts, "threadId": w.remote, "excludeTurns": True})
+        except Interrupted as exc:
+            # An archive is a deliberate choice. Leave it untouched. Only a
+            # refusal for this exact link before turn/start is safe to replace.
+            key = re.escape(w.remote)
+            if (w.started or journal.links.get(w.key, {}).get("id") != w.remote
+                    or not re.fullmatch(rf"(?:session|thread) {key} is archived\.?"
+                                        rf"(?: Run `codex unarchive {key}` to unarchive it first\.?)?",
+                                        exc.detail.strip(), re.IGNORECASE)):
+                raise
+            clock.check_cancel()
+            return None
+
+    def replace(self, previous, incoming, journal):
+        """Drop an archived link only after the server opened a genuinely new conversation."""
+        w = self.worker
+        if previous:
+            if any(v["id"] == incoming for v in journal.links.values()):
+                raise Interrupted("session", "공식 CLI가 다른 대화 번호를 보냈습니다.")
+            journal.links.pop(w.key)
+            w.total = {}
+        w.remote = None
+
+    def connect(self, clock, journal):
+        w, st = self.worker, self.worker.stage
+        if not w.initialized:
+            self.call(clock, "initialize", {"clientInfo": {"name": "nexus_terminal", "version": __version__}})
+            w.pipe.send({"method": "initialized", "params": {}})
+        self.identify(clock, journal)
         if w.initialized:
             return
         cfg = self.call(clock, "config/read", {"includeLayers": False, "cwd": w.cwd})["config"]
-        if (cfg.get("model_provider") != "openai" or cfg.get("openai_base_url")
-                or (cfg.get("chatgpt_base_url") or "").rstrip("/") != "https://chatgpt.com/backend-api"
-                or "openai" in (cfg.get("model_providers") or {})
-                or cfg.get("web_search") != ("live" if st.web else "disabled")):
+        self.check_endpoint(cfg)
+        if cfg.get("web_search") != ("live" if st.web else "disabled"):
             raise Interrupted("permission", "Codex 서비스 주소 또는 검색 설정이 일치하지 않습니다.")
         # Empty maps from -c can merge with existing entries. Disable each known server.
         overrides = {"mcp_servers": {name: {"enabled": False} for name in cfg.get("mcp_servers") or {}}}
@@ -123,10 +179,12 @@ class Codex:
         opts["approvalsReviewer"] = reviewer
         if st.model:
             opts["model"] = st.model
-        if w.remote:
-            result = self.call(clock, "thread/resume", {**opts, "threadId": w.remote, "excludeTurns": True})
-        else:
+        previous, result = w.remote, None
+        if previous:
+            result = self.resume(clock, journal, opts)
+        if result is None:
             result = self.call(clock, "thread/start", {**opts, "ephemeral": False})
+            self.replace(previous, result["thread"]["id"], journal)
         thread = result["thread"]
         w.bind(thread["id"])
         # Older servers predate reviewer selection. An account may also
@@ -144,6 +202,8 @@ class Codex:
                 st.effort and result.get("reasoningEffort") != st.effort):
             raise Interrupted("switched", "Codex 모델 또는 추론 강도가 승인한 계획과 다릅니다.")
         w.model = result["model"]
+        if previous and previous != w.remote:
+            clock.progress("보관된 Codex 대화는 그대로 두고 새 세션에서 이어갑니다.")
         w.initialized = True
 
     def turn(self, prompt, clock, col):
@@ -152,17 +212,19 @@ class Codex:
         if w.stage.effort:
             params["effort"] = w.stage.effort
         w.started = True
+        self.active_turn = None
         request = self.send("turn/start", params)
         turn = None
         pending = {}
         awaiting = {}
         late = []
-        total = {}
         ended = False
         col.check_model(w.model)
+        replies = []
         while not ended or awaiting:
             if turn and not ended and not col.fatal:
-                additions = clock.additions()
+                additions = [*replies, *clock.additions()]
+                replies.clear()
                 if additions:
                     text = w.follow(additions)
                     steer = self.send("turn/steer", {"threadId": w.remote, "expectedTurnId": turn,
@@ -178,7 +240,8 @@ class Codex:
                 incoming = ev["result"]["turn"]["id"]
                 if turn and turn != incoming:
                     raise Interrupted("session", "Codex 작업 번호가 변경됐습니다.")
-                turn = incoming
+                self.active_turn = turn = incoming
+                w.bound = True
                 continue
             if mid in awaiting:
                 batch = awaiting.pop(mid)
@@ -191,6 +254,7 @@ class Codex:
                     _rpc_error(ev["error"])
                 if ev["result"]["turnId"] != turn:
                     raise Interrupted("session", "Codex 추가 요청의 대상이 달라졌습니다.")
+                clock.received(batch)
                 clock.progress(f"Codex가 현재 작업 중 추가 요청 {len(batch)}건을 접수했습니다.")
                 continue
             p = ev.get("params") or {}
@@ -200,7 +264,7 @@ class Codex:
                 incoming = p["turn"]["id"]
                 if turn and turn != incoming:
                     raise Interrupted("session", "다른 Codex 작업이 시작됐습니다.")
-                turn = incoming
+                self.active_turn = turn = incoming
             if p.get("turnId") and turn and p["turnId"] != turn:
                 continue
             if ev.get("method") in ("item/started", "item/completed") and p.get("turnId") == turn:
@@ -210,13 +274,20 @@ class Codex:
                         pending[item["id"]] = item
                     else:
                         pending.pop(item["id"], None)
+                if item.get("questions") and ev["method"] == "item/completed":
+                    reply = inquiries.codex_message(item, clock)
+                    if reply:
+                        replies.append(reply)
+                        continue
             if ev.get("method") == "thread/tokenUsage/updated":
-                total = _counts((p.get("tokenUsage") or {}).get("total") or {})
+                # Kept as it arrives. A stopped turn has used its tokens as well.
+                _add(col.usage, w.delta(_counts((p.get("tokenUsage") or {}).get("total") or {})))
             elif ev.get("method") == "turn/completed":
                 finished = p["turn"]
                 if not turn or finished["id"] != turn:
                     continue
                 ended = col.done = True
+                self.active_turn = None
                 col.success = finished["status"] == "completed" and not finished.get("error")
                 if not col.success:
                     col.error = str((finished.get("error") or {}).get("message") or finished["status"])
@@ -225,5 +296,4 @@ class Codex:
                 _messages(ev, col)
             if col.fatal:
                 break
-        col.usage = w.delta(total)
-        return late
+        return replies + late

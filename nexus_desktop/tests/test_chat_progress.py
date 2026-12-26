@@ -3,9 +3,9 @@ from pathlib import Path
 from unittest import TestCase
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QLabel
+from PySide6.QtWidgets import QLabel, QPushButton
 
-from nexus_desktop import exports
+from nexus_desktop import modes
 from nexus_desktop.engine import Archive, edit_preferences
 from nexus_desktop.permission_ui import ToolPrompt
 from nexus_desktop.tests.test_desktop import DesktopFixture, QTest
@@ -55,12 +55,12 @@ class ChatProgress(DesktopFixture):
         self.state(**{name: {"update": NOTE, "text": FINAL, "delay": .85}})
         w = self.launch(name)
         if legacy:
-            w.save(lambda cfg: exports.set_access(cfg, w.session.cwd, w.session.journal.scope, "block"))
-        self.send("Look at the page", "question")
+            w.save(lambda cfg: modes.set_access(cfg, w.session.cwd, w.session.journal.scope, "manual"))
+        self.send("Look at the page")
         self.wait(lambda: NOTE in self.visible_text())
         self.assertEqual(w.state, "running")
         self.assertNotIn(FINAL, self.visible_text())
-        self.assertEqual(list(w.stage_updates), [NOTE])
+        self.assertEqual(len(w.stage_updates), 1)
         for value in ("raw-command", "private thought", "hidden reasoning", "foreign conversation", "child text"):
             self.assertNotIn(value, self.visible_text())
         self.idle()
@@ -69,8 +69,7 @@ class ChatProgress(DesktopFixture):
         self.assertFalse(w.stage_updates)
         self.assertEqual(self.visible_text().count(NOTE), 1)
         self.assertEqual(self.visible_text().count(FINAL), 1)
-        if name != "agy" or legacy:
-            self.assertNotIn(NOTE, w.session.history[-1][1])
+        self.assertNotIn(NOTE, w.session.history[-1][1])
         sid = w.active_id
         w.new()
         self.idle()
@@ -82,6 +81,118 @@ class ChatProgress(DesktopFixture):
 
     def test_codex_public_message(self):
         self.updates("codex")
+
+    def test_a_web_search_is_a_step_and_never_an_assistant_message(self):
+        query = "서울 날씨 오늘 기상청"
+        self.state(codex={"query": query, "delay": .7, "text": FINAL})
+        w = self.launch("codex")
+        self.send("날씨 알려줘")
+        self.wait(lambda: w.chat.works)
+        step = next(iter(w.chat.works[0].steps.values()))
+        self.assertEqual((step["kind"], step["title"], step["state"]), ("web", query, "running"))
+        self.assertEqual(w.phase.full, "Codex · 웹 검색 중")
+        self.assertNotIn(query, self.visible_text())
+        self.idle()
+        self.assertNotIn(query, str(w.session.history))
+        self.assertNotIn(query, str(Archive.read(w.session)[0][-1]["answers"]))
+        self.assertEqual(len(self.turns()), 1)
+
+    def test_chat_offering_help_has_no_waiting_dot_or_required_reply(self):
+        answer = "안녕하세요! 😊 무엇을 도와드릴까요?"
+        self.state(codex={"text":answer})
+        w = self.launch("codex")
+        self.send("안녕")
+        self.idle()
+        self.assertEqual(w.session.journal.state, "done")
+        self.assertFalse(w.session.pending)
+        self.assertNotIn("답변하기", w.composer.editor.placeholderText())
+        self.assertEqual(self.visible_text().splitlines(), ["안녕", answer])
+        self.assertFalse(w.visible_entries()[0].get("unread"))
+        self.assertEqual(w.visible_entries()[0]["state"], "done")
+        self.assertTrue(w.composer.provider.isEnabled())
+        sid = w.active_id
+        w.new()
+        self.idle()
+        w.restore(sid)
+        self.idle()
+        self.assertFalse(w.session.pending)
+        self.assertEqual(w.visible_entries()[0]["state"], "done")
+
+    def test_model_prose_is_not_summarised_or_deleted_when_quoted_in_the_answer(self):
+        text = "I checked the footer. Here is the exact text."
+        reply = "I checked the footer. Here is the exact text. The line break is intentional."
+        self.state(claude={"update": text, "text": reply})
+        w = self.launch("claude")
+        self.send("Please check the footer.")
+        self.idle()
+        self.assertEqual(self.visible_text().splitlines(), ["Please check the footer.", text, reply])
+        self.assertEqual(len(self.turns()), 1)
+        turn = Archive.read(w.session)[0][-1]
+        self.assertEqual([row[-1] for row in turn["events"] if row[1] == "claude"], [text])
+        self.assertEqual(turn["answers"][-1]["text"], reply)
+
+    def test_single_button_stays_stop_during_typing_enter_sends_and_click_stops(self):
+        self.state(claude={"mode":"await_addition", "hold_after_addition":True})
+        w = self.launch("claude")
+        c = w.composer
+        self.assertEqual(c.send.property("symbol"), "arrow")
+        self.send("Make a first pass")
+        self.wait(lambda: w.accept and self.turns("claude"))
+        self.assertEqual([x for x in c.surface.findChildren(QPushButton) if x is not c.add], [c.send])
+        self.assertEqual(c.send.property("symbol"), "stop")
+        self.assertIn("중단", c.send.accessibleName())
+        self.assertTrue(w.phase_icon.timer.isActive())
+        self.assertTrue(w.chat.interrupt_hint.isVisible())
+        c.editor.setPlainText("한 줄 더")
+        QTest.keyClick(c.editor, Qt.Key.Key_End)
+        QTest.keyClick(c.editor, Qt.Key.Key_Return, Qt.KeyboardModifier.ShiftModifier)
+        self.assertIn("\n", c.editor.toPlainText())
+        self.assertEqual(c.send.property("symbol"), "stop")
+        QTest.keyClick(c.editor, Qt.Key.Key_Return)
+        self.wait(lambda: w.received and not w.adding)
+        self.assertEqual(w.state, "running")
+        self.assertEqual(c.send.property("symbol"), "stop")
+        self.assertFalse(c.editor.toPlainText())
+        c.editor.setPlainText("아직 보내지 않은 내용")
+        QTest.mouseClick(c.send, Qt.MouseButton.LeftButton)
+        self.idle()
+        self.assertEqual(c.send.property("symbol"), "arrow")
+        self.assertEqual(c.editor.toPlainText(), "아직 보내지 않은 내용")
+        self.assertFalse(w.phase_icon.timer.isActive())
+        self.assertEqual(len(self.turns("claude")), 1)
+
+    def test_quick_completion_after_enter_restores_the_arrow(self):
+        self.state(claude={"mode":"await_addition"})
+        w = self.launch("claude")
+        self.send("Make a first pass")
+        self.wait(lambda: w.accept and self.turns("claude"))
+        self.send("One more detail")
+        self.idle()
+        self.assertTrue(w.received)
+        self.assertEqual(w.composer.send.property("symbol"), "arrow")
+        self.assertFalse(w.composer.editor.toPlainText())
+        self.assertEqual(len(self.turns("claude")), 1)
+
+    def test_silence_only_changes_status_and_never_polls_a_model(self):
+        self.state(codex={"delay":1.3})
+        w = self.launch("codex", language="en")
+        self.send("Summarize")
+        self.wait(lambda: w.accept and self.turns("codex"))
+        chat = w.chat
+        self.assertEqual(w.composer.send.accessibleName(), "Stop this task")
+        self.assertEqual(chat.interrupt_hint.text(), "Esc to stop")
+        chat.launch_time -= 165
+        chat.tick()
+        self.assertIn("2m 4", w.elapsed.text())
+        items = w.thread_body.count()
+        for seconds in (3, 60, 120):
+            chat.check_activity(chat.last_event_at + seconds)
+            self.assertEqual(w.thread_body.count(), items)
+        self.assertIn("Waiting", w.phase.full)
+        self.assertEqual(self.visible_text(), "Summarize")
+        self.idle()
+        self.assertNotIn("Still waiting", str(w.session.history))
+        self.assertEqual(len(self.turns("codex")), 1)
 
     def test_claude_public_message(self):
         self.updates("claude")
@@ -97,7 +208,7 @@ class ChatProgress(DesktopFixture):
         self.state(claude={"update": note, "delay": .55})
         w = self.launch("claude")
         w.save(lambda cfg: edit_preferences(cfg, history=False))
-        self.send("Test", "question")
+        self.send("Test")
         self.wait(lambda: "<b>hello</b> <account> test" in self.visible_text())
         self.assertNotIn("account@example", self.visible_text())
         self.idle()
@@ -118,14 +229,14 @@ class ChatProgress(DesktopFixture):
     def test_two_followups_and_queued_stop_in_same_antigravity_chat(self):
         self.state(agy={"delay": 1.8})
         w = self.launch("agy")
-        self.send("Review the task", "question")
+        self.send("Review the task")
         self.wait(lambda: w.accept and self.turns())
         for n in (1, 2):
             self.send("Make the heading shorter")
             self.wait(lambda: not w.adding and len(w.received) == n)
             self.assertEqual(self.visible_text().count("Make the heading shorter"), n)
         self.assertEqual(len(self.turns()), 1)
-        w.composer.stop.click()
+        w.composer.send.click()
         self.idle()
         self.assertFalse(w.session.pending)
         self.assertEqual(len(self.turns()), 1)
@@ -148,7 +259,7 @@ class ChatProgress(DesktopFixture):
     def test_antigravity_followup_reaches_same_session_next_turn_once(self):
         self.state(agy={"delay": .8})
         w = self.launch("agy")
-        self.send("First question", "question")
+        self.send("First question")
         self.wait(lambda: w.accept and self.turns())
         self.send("Second question")
         self.wait(lambda: not w.adding and w.received)
@@ -163,15 +274,18 @@ class ChatProgress(DesktopFixture):
     def cancel_at_permission(self, service):
         self.state(**{service: {"mode": "ask", "update": NOTE}})
         w = self.launch(service)
-        self.send("Write a page", "code", difficulty="easy")
+        self.send("Write a page")
         card = self.inline(ToolPrompt)
+        self.assertFalse(w.phase_icon.timer.isActive())
+        self.assertTrue(w.phase_icon.waiting)
+        self.assertFalse(w.chat.interrupt_hint.isVisible())
         self.wait(lambda: NOTE in self.visible_text())
         self.assertEqual(len({(b.y(), b.height()) for b in (card.no, card.repeat, card.yes)}), 1)
         sid = w.active_id
         folder = Path(w.session.workdir)
         (folder / "before.txt").write_text("leave me")
         w.composer.editor.setPlainText("Keep this draft")
-        w.composer.stop.click()
+        w.composer.send.click()
         self.idle()
         self.assertTrue(w.composer.send.isEnabled())
         self.assertFalse(w.resume.isVisible())
@@ -192,7 +306,7 @@ class ChatProgress(DesktopFixture):
         self.assertEqual(len(self.turns()), 1)
         self.assertIn("응답 중지됨", [x.text() for x in w.thread_view.findChildren(QLabel)])
         self.state(**{service: {"text": "A new response."}})
-        self.send("New question", "question")
+        self.send("New question")
         self.idle()
         self.assertEqual(len(self.turns()), 2)
         self.assertEqual(w.active_id, sid)
@@ -210,32 +324,40 @@ class ChatProgress(DesktopFixture):
     def test_stop_at_antigravity_approval(self):
         self.cancel_at_permission("agy")
 
-    def test_unexpected_disconnect_can_end_without_replaying(self):
+    def test_unexpected_disconnect_allows_new_message_without_replaying(self):
         self.state(claude={"mode": "noend"})
         w = self.launch("claude")
-        self.send("Write a page", "code", difficulty="easy")
+        self.send("Write a page")
         self.idle()
         sid = w.active_id
-        self.assertTrue(w.resume.isVisible())
-        self.assertTrue(w.end_paused.isVisible())
+        self.assertFalse(w.progress.isVisible())
+        self.assertTrue(w.activity.isAncestorOf(w.resume))
+        self.assertFalse(w.notice.isVisible())
+        self.assertTrue(w.composer.send.isEnabled())
+        self.assertIn("작업 중단", [x.text() for x in w.thread_view.findChildren(QLabel)])
         w.new()
         self.idle()
         w.restore(sid)
         self.idle()
-        w.end_paused.click()
-        self.idle()
         self.assertEqual(len(self.turns()), 1)
+        self.assertTrue(w.composer.send.isEnabled())
+        self.assertFalse(w.progress.isVisible())
+        self.state(claude={})
+        self.send("새 질문입니다")
+        self.idle()
+        self.assertEqual(len(self.turns()), 2)
+        self.assertIn("새 질문입니다", self.turns()[-1]["prompt"])
         self.assertIsNone(w.session.pending)
         self.assertFalse(w.resume.isVisible())
         self.assertTrue(w.composer.send.isEnabled())
         self.assertFalse(w.notice.isVisible())
-        self.assertTrue(Archive.read(w.session)[0][-1]["stopped"])
+        self.assertTrue(Archive.read(w.session)[0][-2]["stopped"])
         self.assertEqual(w.active_id, sid)
 
     def test_automatic_labels_change_together_without_changing_settings(self):
         w = self.launch("codex", language=None)
         saved = w.cfg["providers"].copy()
-        for locale, names in (("ko", ("모델 · 자동", "추론 · 자동")), ("en", ("Model · Auto", "Effort · Auto"))):
+        for locale, names in (("ko", ("모델 · 자동 · Codex", "추론 · 자동")), ("en", ("Model · Auto · Codex", "Effort · Auto"))):
             w.save(lambda cfg: edit_preferences(cfg, language=locale))
             QTest.qWait(20)
             c = w.composer
@@ -247,14 +369,14 @@ class ChatProgress(DesktopFixture):
     def test_tool_only_events_are_temporary_and_escape_ends_without_rollback(self):
         self.state(claude={"mode": "desktop-copy", "delay": 1.6})
         w = self.launch("claude")
-        self.send("Create a website", "code", difficulty="easy")
-        self.wait(lambda: w.live_activity and w.live_activity[0].isVisible())
-        self.assertEqual(w.live_activity[0].text(), "Claude · 파일 변경")
+        self.send("Create a website")
+        self.wait(lambda: w.phase.full == "Claude · 파일 변경 중")
+        self.assertEqual(self.visible_text(), "Create a website")
+        self.assertNotIn("Nexus", [v.text() for v in w.thread_view.findChildren(QLabel) if v.isVisible()])
         self.assertNotIn("자기소개.html", self.visible_text())
         self.assertTrue((Path(w.session.workdir) / "자기소개.html").is_file())
         QTest.keyClick(w.composer.editor, Qt.Key.Key_Escape)
         self.idle()
-        self.assertFalse(w.live_activity)
         self.assertFalse(w.session.pending)
         self.assertTrue(Archive.read(w.session)[0][-1]["stopped"])
         self.assertTrue((Path(w.session.workdir) / "자기소개.html").is_file())
@@ -262,7 +384,7 @@ class ChatProgress(DesktopFixture):
     def test_progress_and_followup_are_in_order_when_reopened(self):
         self.state(claude={"update": NOTE, "delay": 1.0, "text": FINAL})
         w = self.launch("claude")
-        self.send("First", "question")
+        self.send("First")
         self.wait(lambda: w.accept and NOTE in self.visible_text())
         self.send("Second")
         self.idle()

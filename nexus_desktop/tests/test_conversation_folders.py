@@ -4,15 +4,15 @@ from __future__ import annotations
 from pathlib import Path
 from unittest.mock import patch
 
-from PySide6.QtWidgets import QDialog, QMessageBox
+from PySide6.QtWidgets import QDialog, QLabel, QMessageBox
 
 from nexus_desktop.engine import Archive
 from nexus_desktop.organize import DeleteDialog
 from nexus_desktop.outputs import Capture, EXISTING, INDIRECT, MODIFIED, OBSERVED, Removal
-from nexus_desktop.tests.test_desktop import DesktopFixture, RequestOptions
+from nexus_desktop.tests.test_desktop import DesktopFixture
 from nexus_desktop.tests.test_library import seed
 from nexus_desktop.tests.test_recent import intercept
-from nexus_terminal import scratch, workspace
+from nexus_terminal import scratch
 from nexus_terminal.sessions import Journal, seal, unseal
 
 
@@ -31,33 +31,15 @@ class ConversationFolders(DesktopFixture):
         return True
 
     def build(self):
-        self.send("자기소개 웹페이지 제작", "code", difficulty="easy")
+        if not self.win.session.journal.output:
+            self.private_folder()
+        self.send("자기소개 웹페이지 제작")
         self.idle()
         self.assertEqual(self.win.session.journal.state, "done", self.win.notice_label.text())
         area = Path(self.win.session.workdir)
         self.assertTrue((area/"self-intro"/"index.html").is_file())
         self.assertEqual(len(list((area/"self-intro-test").glob("*.png"))), 10)
         return area
-
-    def test_cancelled_options_and_questions_are_side_effect_free(self):
-        w = self.launch("claude")
-        def decline(options):
-            self.assertIsNone(options.layout_choice.currentData())
-            options.layout_choice.pick("direct")
-            return QDialog.DialogCode.Rejected
-        with intercept(RequestOptions, decline):
-            w.request_options()
-        self.assertFalse(w.overrides)
-        self.assertIsNone(w.active_id)
-        self.assertEqual(list(self.project.iterdir()), [])
-        self.send("안녕", "question")
-        self.idle()
-        self.assertEqual(list(self.project.iterdir()), [])
-        self.assertTrue(w.session.journal.can_choose)
-        area = self.build()
-        self.assertTrue(workspace.NAME.fullmatch(area.parent.name))
-        self.assertEqual(area.parent.parent, self.project)
-        self.assertEqual(area.name, "output")
 
     def test_immediate_creates_and_sibling_screenshots_in_an_existing_project(self):
         journal = seed(self.config, self.project, "폴더 안에서 직접 작업")
@@ -177,7 +159,7 @@ class ConversationFolders(DesktopFixture):
         w = self.launch("claude")
         self.state(claude={"mode":"desktop-copy"})
         (self.project / "index.html").write_text("already here")
-        self.send("기존 파일을 수정", "code", difficulty="easy")
+        self.send("기존 파일을 수정")
         self.idle()
         self.assertEqual(Path(w.session.workdir), self.project)
         old = w.active_id
@@ -188,11 +170,9 @@ class ConversationFolders(DesktopFixture):
         with j.connect(True) as db:
             body = unseal(db.execute("SELECT data FROM sessions WHERE id=?", (old,)).fetchone()[0])
             body.pop("output")
-            body.pop("can_choose")
             db.execute("UPDATE sessions SET data=? WHERE id=?", (seal(body),old))
         w.restore(old)
         self.idle()
-        self.assertFalse(w.session.journal.can_choose)
         self.assertEqual(Path(w.session.workdir), self.project)
         self.assertEqual((self.project / "index.html").read_text(), "already here")
 
@@ -207,9 +187,9 @@ class ConversationFolders(DesktopFixture):
         w.restore(sid)
         self.idle()
         calls = len(self.turns())
-        self.send("새 페이지 추가", "code", difficulty="easy")
+        self.send("새 페이지 추가")
         self.idle()
         self.assertEqual(calls, len(self.turns()))
         self.assertEqual([], list(area.iterdir()))
-        self.assertIn("결과물 폴더", w.notice_label.text())
+        self.assertTrue(any("결과물 폴더" in label.text() for label in w.thread_view.findChildren(QLabel)))
         self.assertTrue(w.session.history)

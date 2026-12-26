@@ -1,9 +1,11 @@
 """No credentials, browser, paid turns or client configuration in these transport tests."""
 from copy import deepcopy
 import json
+from pathlib import Path
+import tempfile
 from types import SimpleNamespace
 from unittest import TestCase
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from nexus_terminal import agy_acp as acp, approvals, providers
 from nexus_terminal.transport import Interrupted
@@ -19,6 +21,14 @@ def options(model="gemini-9-pro", level="Extra", mode="default"):
 
 class Protocol(TestCase):
     def setUp(self):
+        area = tempfile.TemporaryDirectory()
+        self.addCleanup(area.cleanup)
+        self.data = Path(area.name) / "data"
+        self.project = Path(area.name) / "project"
+        self.project.mkdir()
+        mocked = patch.object(acp, "base_dir", return_value=self.data)
+        mocked.start()
+        self.addCleanup(mocked.stop)
         self.stage = SimpleNamespace(write=True, web=False, kind="code",
                                      model="gemini-9-pro-xhigh", effort="xhigh")
         self.w = SimpleNamespace(stage=self.stage, remote="a", cwd=".", interactive=True, pipe=Mock())
@@ -37,22 +47,93 @@ class Protocol(TestCase):
                                   self.pending if pending is None else pending)["outcome"]
         return outcome.get("optionId", outcome["outcome"])
 
+    def rules_in(self, argv):
+        folder = Path(argv[argv.index("--gemini-dir") + 1])
+        self.assertTrue(folder.is_relative_to(self.data))  # never the user's own client folder
+        return json.loads((folder / "antigravity-cli" / "settings.json").read_text(encoding="utf-8"))
+
     def test_explicit_command_questions_only_and_no_saved_client_permissions(self):
         for write in (True, False):
             self.stage.write = write
-            argv = acp.arguments(["agy"], self.stage, ".")
-            self.assertEqual(argv[-2:], ["acp", "--disable-telemetry"])
-            settings = json.loads(argv[argv.index("--settings")+1])
+            argv = acp.arguments(["agy"], self.stage, self.project)
+            self.assertEqual((argv[1], argv[-1]), ("acp", "--disable-telemetry"))
+            # The server accepts these and does nothing with them.
+            self.assertFalse({"--settings", "--mode", "--model", "--effort", "--sandbox"} & set(argv))
+            settings = self.rules_in(argv)
             self.assertFalse(settings["allowNonWorkspaceAccess"])
             self.assertFalse(settings["useG1Credits"])
             rules = settings["permissions"]
-            self.assertIn("command(*)", rules["ask" if write else "deny"])
+            self.assertEqual("command(*)" in rules["deny"], not write)
             self.assertIn("mcp(*)", rules["deny"])
             self.assertIn("read_url(*)", rules["deny"])
             self.assertNotIn("--dangerously-skip-permissions", argv)
-            self.assertEqual("--mode" in argv, write)
             if not write:
                 self.assertIn("write_file(*)", rules["deny"])
+
+    def test_secret_files_are_denied_by_their_exact_path(self):
+        for name in (".env", "app/.env.local", "app/keys/site.pem", "app/.env.example", "app/main.py",
+                     "lib/.git/config", "node_modules/pkg/.env"):
+            file = self.project / name
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text("x", encoding="utf-8")
+        root = self.project.as_posix()
+        rules = self.rules_in(acp.arguments(["agy"], self.stage, self.project))["permissions"]
+        denied = {r[len("read_file("):-1].removeprefix(root + "/") for r in rules["deny"] if r.startswith("read_file(")}
+        self.assertEqual(denied, {".git", ".env", "app/.env.local", "app/keys/site.pem", "lib/.git"})
+        self.assertFalse([r for r in rules["deny"] if "**" in r])
+        self.assertEqual(rules["allow"], [f"read_file({root})", f"write_file({root})"])
+        printed = providers.build("agy", ["agy"], model=None, effort=None, write=False, web=True, cwd=str(self.project),
+                                  prompt="")[0]
+        policy = json.loads(printed[printed.index("--settings") + 1])["permissions"]
+        self.assertTrue(set(rules["deny"]) - {"read_url(*)"} <= set(policy["deny"]))
+        self.assertLess(sum(map(len, providers.secret_paths(self.project, room=200))), 400)
+
+    def test_the_file_list_leaves_out_secrets_and_bulk(self):
+        for name in ("b.py", ".env", ".env.example", "key.pem", "src/a.py", "node_modules/x.js", ".git/config"):
+            path = self.project / "listing" / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("x", encoding="utf-8")
+        self.assertEqual(providers.project_files(self.project / "listing"), ([".env.example", "b.py", "src/a.py"], False))
+        self.assertEqual(providers.project_files(self.project / "listing", count=2), ([".env.example", "b.py"], True))
+        self.assertEqual(providers.project_files(self.project / "listing" / "none"), ([], False))
+
+    def test_a_new_secret_file_is_covered_the_next_time_the_client_starts(self):
+        first = acp.arguments(["agy"], self.stage, self.project)
+        (self.project / "late.key").write_text("x", encoding="utf-8")
+        second = acp.arguments(["agy"], self.stage, self.project)
+        self.assertEqual(first, second)
+        self.assertIn(f"read_file({self.project.as_posix()}/late.key)", self.rules_in(second)["permissions"]["deny"])
+        self.assertEqual(sorted(p.name for p in Path(second[3], "antigravity-cli").iterdir()), ["settings.json"])
+        self.stage.web = True
+        self.assertNotEqual(acp.arguments(["agy"], self.stage, self.project)[3], first[3])
+
+    def test_the_session_mode_is_set_after_the_session_opens(self):
+        def start(native, offered, mode="default"):
+            self.w.native_review = native
+            sent = []
+
+            def call(clock, method, params):
+                sent.append(params["value"])
+                return options(mode=params["value"])
+            self.adapter.call = call
+            opened = options(mode=mode)
+            opened["configOptions"][1]["options"] = [{"value": v} for v in offered]
+            self.adapter.configure(self.clock, opened)
+            return sent
+        every = ("default", "accept-edits", "auto", "plan")
+        self.assertEqual(start(True, every), ["auto"])
+        self.assertEqual(start(False, every), ["accept-edits"])
+        self.assertEqual(start(True, every[:2]), ["accept-edits"])  # some accounts have no auto
+        self.assertEqual(start(True, ()), [])  # asks more often, never less
+        self.assertEqual(start(False, every, mode="auto"), ["accept-edits"])
+        self.stage.write = False
+        self.assertEqual(start(True, every), [])
+        self.assertEqual(start(True, every, mode="auto"), ["default"])
+
+    def test_changed_files_have_usable_paths(self):
+        self.assertEqual(acp._local("/C:/work/a.md"), "C:/work/a.md")
+        for same in ("C:\\work\\a.md", "a.md", "/srv/a.md", None):
+            self.assertEqual(acp._local(same), same)
 
     def test_single_use_only_and_hash_changes_with_folder_or_input(self):
         self.assertEqual(self.decision(), "yes")
@@ -73,9 +154,8 @@ class Protocol(TestCase):
 
     def test_auto_mode_requires_a_writer_and_an_enabled_native_reviewer(self):
         self.w.native_review = True
-        argv = acp.arguments(["agy"], self.stage, ".", native=True)
-        policy = json.loads(argv[argv.index("--settings") + 1])
-        self.assertEqual(argv[argv.index("--mode") + 1], "auto")
+        argv = acp.arguments(["agy"], self.stage, self.project, native=True)
+        policy = self.rules_in(argv)
         self.assertIn("--sandbox", argv)
         self.assertFalse(policy["allowNonWorkspaceAccess"] or policy["useG1Credits"])
         self.assertIn("mcp(*)", policy["permissions"]["deny"])
@@ -89,7 +169,7 @@ class Protocol(TestCase):
         self.stage.write = False
         with self.assertRaises(Interrupted):
             self.adapter.configure(self.clock, options(mode="auto"))
-        self.assertNotIn("--mode", acp.arguments(["agy"], self.stage, ".", native=True))
+        self.assertNotIn("--sandbox", acp.arguments(["agy"], self.stage, self.project, native=True))
 
     def test_reject_bad_options_wrong_chat_stale_call_and_unknown_tool(self):
         for changes in ({"sessionId": "other"}, {"options": 1}, {"options": self.choices[:3]},

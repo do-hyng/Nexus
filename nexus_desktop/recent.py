@@ -8,7 +8,7 @@ from PySide6.QtWidgets import QListWidget, QListWidgetItem, QAbstractItemView, Q
 
 from nexus_desktop.locales.interface import bind, count_ui, ui
 from nexus_terminal.sessions import NAMES
-from .visuals import Elided, SubMenu, button, icon, label, pic, popup, row, symbol_icon
+from .visuals import Elided, KeyboardFocus, SubMenu, button, frame, icon, label, pic, popup, row, symbol_icon
 
 USER = Qt.ItemDataRole.UserRole
 
@@ -52,8 +52,9 @@ class Entry(QWidget):
         return False
 
 
-class RecentList(QListWidget):
+class RecentList(KeyboardFocus, QListWidget):
     action = Signal(str, str, object)
+    ACTION_SIZE = 26
 
     def __init__(self):
         super().__init__()
@@ -130,7 +131,7 @@ class RecentList(QListWidget):
 
     def _actions(self, entry, key, title):
         more = button("", "navIcon", "more", title + ui(" 메뉴"), 16)
-        more.setFixedSize(26, 26)
+        more.setFixedSize(self.ACTION_SIZE, self.ACTION_SIZE)
         more.clicked.connect(lambda: self.menu(key, more.mapToGlobal(more.rect().bottomLeft())))
         more.setContextMenuPolicy(Qt.ContextMenuPolicy.NoContextMenu)
         entry.attach(more)
@@ -153,12 +154,23 @@ class RecentList(QListWidget):
     def chat(self, record, active, nested=False):
         sid, title = record["id"], record["title"]
         saved = dt.datetime.fromtimestamp(record["updated"]).strftime("%Y-%m-%d  %H:%M")
-        status = ui(NAMES[record["state"]])
+        status = record.get("status") or ui(NAMES[record["state"]])
         entry = Entry((30 if nested else 9, 2, 3, 2), 6)
         entry.line.addWidget(Elided(title, "navText"), 1)
-        if record["state"] not in ("done", "ready"):  # Only states that need attention take up space.
-            entry.line.addWidget(label(status, "navMuted" if record["state"] == "running" else "navWarn"))
-        self._actions(entry, sid, title)
+        running = record["state"] == "running"
+        waiting = record["state"] == "waiting" and record.get("live_wait", False)
+        if running or waiting or (record["state"] in ("done", "issues") and record.get("unread")):
+            if not running and not waiting:
+                status = ui("읽지 않은 답변")
+            dot = frame("waitingDot" if waiting else "runningDot" if running else "unreadDot")
+            dot.setFixedSize(8, 8)
+            dot.setAccessibleName(status)
+            entry.line.addWidget(dot, 0, Qt.AlignmentFlag.AlignVCenter)
+        if record.get("temporary"):
+            # Keep the dot aligned while a draft or a running task gets its ID.
+            entry.line.addSpacing(self.ACTION_SIZE + entry.line.spacing())
+        else:
+            self._actions(entry, sid, title)
         details = f"{saved}   {status}"
         if record["pinned"] and record["group"]:
             details += ui("\n그룹  ") + self.groups[record["group"]]["title"]
@@ -175,13 +187,13 @@ class RecentList(QListWidget):
 
     def context_at(self, pos):
         item = self.itemAt(pos)
-        if item and item.data(USER):
+        if item and item.data(USER) and not self.records.get(item.data(USER), {}).get("temporary"):
             self.menu(item.data(USER), self.viewport().mapToGlobal(pos))
 
     def menu(self, key, pos):
         group = key in self.groups
         item = self.groups.get(key) if group else self.records.get(key)
-        if not item:
+        if not item or item.get("temporary"):
             return
         menu = popup(QMenu(self))
         choices = {}
@@ -207,7 +219,6 @@ class RecentList(QListWidget):
             if item["group"]:
                 submenu.addSeparator()
                 choices[submenu.addAction(ui("그룹에서 꺼내기"))] = ("move", None)
-            choices[menu.addAction(icon("open"), ui("결과 파일 저장…"))] = ("export", None)
             menu.addSeparator()
             choices[menu.addAction(icon("trash", color="bad"), ui("대화 삭제…"))] = ("delete", None)
         picked = menu.exec(pos)
@@ -219,7 +230,7 @@ class RecentList(QListWidget):
     def keyPressEvent(self, e):
         item = self.currentItem()
         key = item.data(USER) if item else None
-        if key and self.isEnabled():
+        if key and self.isEnabled() and not self.records.get(key, {}).get("temporary"):
             if e.key() == Qt.Key.Key_F2:
                 self.action.emit("edit_group" if key in self.groups else "rename", key, None)
                 return

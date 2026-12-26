@@ -6,6 +6,8 @@ from dataclasses import dataclass, field
 from hashlib import sha256
 import json
 
+from . import inquiries
+from .planner import uses_full
 from .transport import Interrupted
 
 
@@ -71,6 +73,12 @@ def claude_reply(ev, worker, clock):
         reply.update(subtype="error", error="Unsupported control request")
     else:
         tool, args = data.get("tool_name"), data.get("input")
+        if tool == "AskUserQuestion":
+            answer = inquiries.claude_reply(ev, worker, clock)
+            # A question is never a permission. Without a valid form the user answers in the chat.
+            return answer or {"type": "control_response", "response": {**reply, "response": {
+                "behavior": "deny", "message": inquiries.ASK_IN_TEXT,
+                **({"toolUseID": data["tool_use_id"]} if _valid_id(data.get("tool_use_id")) else {})}}}
         allowed = {"Read", "Glob", "Grep", "Edit", "Write", "Bash", "PowerShell"}
         if worker.stage.web:
             allowed.update(("WebSearch", "WebFetch"))
@@ -83,14 +91,18 @@ def claude_reply(ev, worker, clock):
             if tool in ("WebSearch", "WebFetch")
             else "write"
         )
+        full = uses_full(worker.stage, getattr(worker, "full", False))
+        # The main agent keeps the tools from its own client. Each one is still named in the request.
+        worker_open = getattr(worker, "open_tools", False)
+        if worker_open and tool not in allowed | {"NotebookEdit", "WebSearch", "WebFetch"}:
+            category = "tool"
         permitted = (
             worker.interactive
-            and can_prompt(worker.stage)
-            and (worker.stage.write or category == "read")
+            and (full or can_prompt(worker.stage) and (worker.stage.write or category == "read"))
             and isinstance(tool, str)
-            and tool in allowed
+            and (tool in allowed or worker_open and bool(tool))
             and isinstance(args, dict)
-            and bool(args)
+            and (bool(args) or worker_open)
             and ev.get("session_id") in (None, worker.remote)
             and _present(
                 clock,
@@ -100,6 +112,7 @@ def claude_reply(ev, worker, clock):
                 args,
                 data.get("decision_reason") or data.get("blocked_path"),
                 (category,),
+                repeatable=not getattr(worker, "full", False),
             )
         )
         if permitted:
@@ -113,6 +126,20 @@ def claude_reply(ev, worker, clock):
             response["toolUseID"] = data["tool_use_id"]
         reply["response"] = response
     return {"type": "control_response", "response": reply}
+
+
+def elicitation_reply(ev, worker, clock, current):
+    """A configured MCP server may ask before a tool runs. Forms that want typed data stay unsupported."""
+    p = ev.get("params") if isinstance(ev.get("params"), dict) else {}
+    schema = p.get("requestedSchema")
+    fields = schema.get("properties") if isinstance(schema, dict) else None
+    accepted = bool(
+        current and worker.interactive and worker.stage.write and p.get("mode") in (None, "form") and not fields
+        and isinstance(p.get("message"), str) and p["message"].strip()
+        and _present(clock, "codex", str(p.get("serverName") or "MCP"), worker.cwd,
+                     {"server": p.get("serverName"), "message": p["message"]}, p["message"], ("tool",),
+                     repeatable=False))
+    return {"id": ev["id"], "result": {"action": "accept", "content": {}} if accepted else {"action": "decline"}}
 
 
 COMMAND = "item/commandExecution/requestApproval"
@@ -162,6 +189,8 @@ def _rights_categories(permissions):
 
 def codex_reply(ev, worker, turn, pending, clock):
     method, rid = ev.get("method"), ev.get("id")
+    if method == "item/tool/requestUserInput" and _valid_id(rid):
+        return inquiries.codex_reply(ev, worker, turn, pending, clock)
     if method not in (COMMAND, PATCH, RIGHTS) or not _valid_id(rid):
         return None
     p = ev.get("params") or {}

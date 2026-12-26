@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 from dataclasses import replace
+import json
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,17 +15,15 @@ from PySide6.QtTest import QTest
 from nexus_desktop.tests import test_desktop as td
 from nexus_desktop.tests.test_recent import intercept
 from nexus_desktop.tests.test_library import seed
-from nexus_desktop import exports
-from nexus_desktop.engine import Archive, Ticket, preferences, edit_preferences
+from nexus_desktop import modes, outputs
+from nexus_desktop.engine import Ticket
 from nexus_desktop.organize import DeleteDialog
-from nexus_desktop.outputs import Capture, Removal, Ineligible, MISSING, MODIFIED
-from nexus_desktop.permission_ui import ToolPrompt, ExportPrompt
-from nexus_desktop.settings import Settings, FullWarning
-from nexus_desktop.widgets import RequestOptions, TextView
+from nexus_desktop.outputs import Capture, Removal, MISSING, MODIFIED
+from nexus_desktop.permission_ui import ToolPrompt
+from nexus_desktop.settings import ACCESS, Settings, FullWarning
 from nexus_terminal import planner, approvals
 from nexus_terminal.workers import Worker, key_for
 from nexus_terminal.config import ConfigError, ConfigStore
-from nexus_terminal.sessions import Journal
 
 
 class Permissions(td.DesktopFixture):
@@ -39,7 +38,6 @@ class Permissions(td.DesktopFixture):
         self.project.mkdir()
         self.dest = self.isolated / "임시 바탕화면"
         self.dest.mkdir()
-        self.enterContext(patch.object(exports, "places", return_value={"바탕화면": str(self.dest)}))
         self.rm = Removal(self.config, self.project)
         self.scope = self.rm.journal.scope
         self.sample = "자기소개.html"
@@ -52,9 +50,9 @@ class Permissions(td.DesktopFixture):
 
     def test_full_warning_requires_explicit_approval_local_proof_and_can_be_revoked(self):
         w = self.launch()
-        dlg = Settings(w, 7)
-        self.assertEqual(exports.mode_for(w), "ask")
-        self.assertEqual(w.composer.access.currentData(), "ask")
+        dlg = Settings(w, ACCESS)
+        self.assertEqual(modes.mode_for(w), "auto")
+        self.assertEqual(w.composer.access.currentData(), "auto")
 
         def cancel(box):
             self.assertTrue(box.allow.isEnabled())
@@ -64,8 +62,8 @@ class Permissions(td.DesktopFixture):
 
         with intercept(FullWarning, cancel, "settings"):
             self.change(dlg, "full")
-        self.assertEqual(exports.mode_for(w), "ask")
-        self.assertEqual(dlg.tool_mode.currentData(), "ask")
+        self.assertEqual(modes.mode_for(w), "auto")
+        self.assertEqual(dlg.tool_mode.currentData(), "auto")
 
         def confirm(box):
             self.assertTrue(box.allow.isEnabled())
@@ -74,47 +72,38 @@ class Permissions(td.DesktopFixture):
 
         with intercept(FullWarning, confirm, "settings"):
             self.change(dlg, "full")
-        self.assertEqual(exports.mode_for(w), "full")
+        self.assertEqual(modes.mode_for(w), "full")
         self.assertTrue(w.composer.access.isVisible())
         self.assertIn("전체 허용", w.composer.access.display_text())
         stored = ConfigStore(self.config).load()
-        self.assertEqual(exports.access_mode(stored, self.project, self.scope), "full")
-        self.assertEqual(exports.access_mode(stored, self.dest, self.scope), "ask")
-        self.assertEqual(exports.access_mode(stored, self.project, "another"), "ask")
+        self.assertEqual(modes.access_mode(stored, self.project, self.scope), "full")
+        self.assertEqual(modes.access_mode(stored, self.dest, self.scope), "auto")
+        self.assertEqual(modes.access_mode(stored, self.project, "another"), "auto")
+        folder, stamp = modes.folder_info(self.project)
+        old_proof = modes.seal({"scope": self.scope, "mode": "full", "folder": str(folder), "stamp": stamp})
+        stored["desktop"]["workspace_access"][self.scope] = "full." + modes.base64.b64encode(old_proof).decode()
+        self.assertEqual(modes.access_mode(stored, self.project, self.scope), "auto")
         stored["desktop"]["workspace_access"][self.scope] = "full"
-        self.assertEqual(exports.access_mode(stored, self.project, self.scope), "ask")
+        self.assertEqual(modes.access_mode(stored, self.project, self.scope), "auto")
         with self.assertRaises(ConfigError):
-            exports.set_access(stored, self.project, self.scope, "full")
-        self.change(dlg, "ask")
-        self.assertEqual(w.composer.access.currentData(), "ask")
-        self.assertEqual(exports.mode_for(w), "ask")
+            modes.set_access(stored, self.project, self.scope, "full")
+        self.change(dlg, "auto")
+        self.assertEqual(w.composer.access.currentData(), "auto")
+        self.assertEqual(modes.mode_for(w), "auto")
         self.assertFalse(self.calls())
         dlg.close()
-
-    def test_read_only_prevents_writing_or_elevating(self):
-        w = self.launch("claude")
-        dlg = Settings(w, 7)
-        self.change(dlg, "read")
-        self.assertFalse(dlg.file_mode.isEnabled())
-        dlg.close()
-        self.send("파일을 만들어줘", "code", difficulty="easy")
-        self.idle()
-        self.assertFalse(self.turns())
-        self.assertIn("읽기 전용", w.notice_label.text())
-        self.assertTrue(w.composer.editor.toPlainText())
-        self.send("기능 설명", "question")
-        self.idle()
-        self.assertEqual(len(self.turns()), 1)
-        self.assertNotIn("bypassPermissions", self.turns()[0]["args"])
 
     def handshake(self, name, approve):
         self.state(claude={"mode": "ask"}, codex={"mode": "ask"}, agy={"mode": "ask"})
         w = self.launch(name)
-        self.send("모의 코드 작성", "code", difficulty="easy")
+        self.send("모의 코드 작성")
         card = self.inline(ToolPrompt)
         self.assertIn("Get-Date", card.details.toPlainText())
         self.assertFalse(card.yes.isDefault())
-        self.assertFalse(w.composer.send.isEnabled())
+        self.assertEqual(w.composer.send.property("symbol"), "stop")
+        entry = next(row for row in w.visible_entries() if row["id"] == w.active_id)
+        self.assertEqual(entry["state"], "waiting")
+        self.assertEqual(entry["status"], "승인을 기다리고 있어요")
         QTest.keyClick(card.no, Qt.Key.Key_Return)
         self.assertIs(card, w.prompt)
         (card.yes if approve else card.no).click()
@@ -126,6 +115,37 @@ class Permissions(td.DesktopFixture):
 
     def test_claude_allow_once_reaches_stream(self):
         self.assertEqual(self.handshake("claude", True), ["allow"])
+
+    def select_access(self, value):
+        control = self.win.composer.access
+        self.assertTrue(control.isEnabled())
+        control.pick(value)
+        control.activated.emit(control.currentIndex())
+
+    def test_change_access_while_asking_requires_existing_card_and_is_chat_local(self):
+        self.state(claude={"mode": "ask"})
+        w = self.launch("claude")
+        self.send("Build a sample")
+        prompt = self.inline(ToolPrompt)
+        active = w.chat
+        self.select_access("manual")
+        self.assertEqual(modes.mode_for(w), "auto")
+        self.assertEqual(active.session.next_access.override, "manual")
+        self.assertIn("다음 메시지", w.hint.text())
+        self.assertIs(w.prompt, prompt)
+        self.assertFalse([r for r in self.calls() if "permission" in r])
+        w.new()
+        self.assertEqual(modes.mode_for(w), "auto")
+        self.assertIsNone(w.session.next_access)
+        prompt.yes.click()
+        self.wait(lambda: not active.busy and not w.bus.callbacks)
+        self.assertEqual(modes.mode_for(active), "manual")
+        self.assertIsNone(active.session.next_access)
+        self.assertEqual(modes.mode_for(w), "auto")
+        self.assertEqual([r["permission"] for r in self.calls() if "permission" in r], ["allow"])
+        w.restore(active.key)
+        self.assertEqual(w.composer.access.currentData(), "manual")
+        self.assertEqual(modes.default_for(w), "auto")
 
     def test_claude_decline_reaches_stream(self):
         self.assertEqual(self.handshake("claude", False), ["deny"])
@@ -141,11 +161,20 @@ class Permissions(td.DesktopFixture):
 
     def test_antigravity_decline_reaches_acp(self):
         self.assertEqual(self.handshake("agy", False), ["no"])
+        answer = self.win.activity.answers[-1]
+        self.assertTrue(answer["ok"])  # the user's own decision is not a failure
+        self.assertIn("승인하지 않은 요청이 있어", answer["text"])
+        self.assertEqual(self.win.session.journal.state, "done")
+        self.send("이어서 해줘")
+        self.inline(ToolPrompt).yes.click()
+        self.idle()
+        self.assertTrue(self.win.activity.answers[-1]["ok"])
+        self.assertEqual(len({t["sid"] for t in self.turns("agy")}), 1)
 
     def test_escape_declines_once_and_restores_the_composer(self):
         self.state(claude={"mode": "ask"})
         w = self.launch("claude")
-        self.send("모의 코드 작성", "code", difficulty="easy")
+        self.send("모의 코드 작성")
         card = self.inline(ToolPrompt)
         QTest.keyClick(card.no, Qt.Key.Key_Escape)
         self.assertIsNone(w.prompt)
@@ -158,9 +187,9 @@ class Permissions(td.DesktopFixture):
     def test_stop_during_a_permission_request_does_not_grant_or_resume(self):
         self.state(codex={"mode": "ask"})
         w = self.launch("codex")
-        self.send("모의 코드 작성", "code", difficulty="easy")
+        self.send("모의 코드 작성")
         self.inline(ToolPrompt)
-        w.composer.stop.click()
+        w.composer.send.click()
         self.idle()
         self.assertIsNone(w.prompt)
         self.assertTrue(w.composer.isVisible())
@@ -192,61 +221,7 @@ class Permissions(td.DesktopFixture):
         self.assertFalse(delayed.approved)
         self.assertIsNone(w.prompt)
 
-    def test_request_options_handle_workspace_and_copy_without_a_plan_dialog(self):
-        self.state(claude={"mode": "desktop-copy"})
-        w = self.launch("claude")
-        options = RequestOptions(w)
-        self.assertNotIn("destination", options.values())
-        self.assertNotIn("layout", options.values())
-        options.layout_choice.pick("direct")
-        options.destination.combo.pick(str(self.dest))
-        selected = options.values()
-        options.deleteLater()
-        self.send("한 페이지로 소개 웹사이트를 만들어줘", "code", difficulty="easy", **selected)
-        card = self.inline(ExportPrompt)
-        self.assertEqual(Path(w.session.workdir), self.project)
-        self.assertEqual(Path(card.prepared.destination), self.dest)
-        self.assertNotIn("layout", w.session.last_options)
-        self.assertNotIn("destination", w.session.last_options)
-        self.assertFalse(self.wanted.exists())
-        card.no.click()
-        self.idle()
-        self.assertFalse(self.wanted.exists())
-        self.assertTrue((self.project / self.sample).is_file())
-        self.assertFalse(exports.trusted(w.cfg, self.scope, str(self.dest)))
-
-    def test_local_only_applies_to_automatic_delivery_and_save_only_turns(self):
-        self.state(claude={"mode": "desktop-copy"})
-        w = self.launch("claude")
-        w.save(lambda data: exports.set_grant(data, self.scope, self.dest))
-        options = RequestOptions(w)
-        options.destination.combo.pick("")
-        selected = options.values()
-        options.deleteLater()
-        self.assertEqual(selected["destination"], "")
-        self.send("자기소개 HTML을 만들어서 바탕화면에 저장해줘", "code", difficulty="easy", **selected)
-        self.idle()
-        self.assertTrue((Path(w.session.workdir) / self.sample).exists())
-        self.send("그거 바탕화면에 저장해줘", **selected)
-        self.idle()
-        self.assertFalse(self.wanted.exists())
-        self.assertEqual(len(self.turns()), 1)
-        self.assertIn("작업 폴더", w.notice_label.text())
-
-    def test_toggled_command_requests_are_declined_without_dialog(self):
-        self.state(claude={"mode": "ask"}, codex={"mode": "ask"})
-        w = self.launch("claude")
-        dlg = Settings(w, 7)
-        dlg.permission_switches["command"].click()
-        self.assertFalse(preferences(w.cfg)["ask_command"])
-        dlg.close()
-        with patch("nexus_desktop.window.ToolPrompt") as prompt:
-            self.send("테스트 코드 작성", "code", difficulty="easy")
-            self.idle()
-            prompt.assert_not_called()
-        self.assertIn("deny", [r.get("permission") for r in self.calls()])
-
-    def test_full_flag_is_only_in_explicitly_enabled_writers_and_key_isolated(self):
+    def test_full_workers_share_rights_but_isolate_authors_reviews_and_restricted_sessions(self):
         with patch("nexus_terminal.workers.Pipe") as pipe:
             for name, flag in (
                 ("claude", "bypassPermissions"),
@@ -261,143 +236,50 @@ class Permissions(td.DesktopFixture):
                 self.assertNotIn(flag, pipe.call_args.args[0])
                 review = replace(stage, kind="review", write=False)
                 r = Worker(review, str(self.project), ["fake"], {}, True, True)
-                self.assertNotIn(flag, pipe.call_args.args[0])
-                self.assertFalse(r.interactive or r.full)
-                self.assertEqual(r.key, key_for(review))
+                args = pipe.call_args.args[0]
+                self.assertIn(flag, args)
+                self.assertTrue(r.full and pipe.call_args.kwargs["write"])
+                self.assertEqual(r.interactive, name == "claude")
+                self.assertNotEqual(r.key, key_for(review))
+                self.assertNotEqual(r.key, first.key)
+                if name == "claude":
+                    self.assertIn("Bash", args[args.index("--tools")+1].split(","))
+                    self.assertIn("PowerShell", args[args.index("--tools")+1].split(","))
+                elif name == "agy":
+                    cfg = json.loads(args[args.index("--settings")+1])
+                    self.assertTrue(cfg["allowNonWorkspaceAccess"])
+                    self.assertNotIn("command(*)", cfg["permissions"]["deny"])
+                    self.assertNotIn("write_file(*)", cfg["permissions"]["deny"])
+                    self.assertIn("mcp(*)", cfg["permissions"]["deny"])
+                for restricted, grant in ((review, False), (replace(review, web=True), True),
+                                          (replace(review, kind="question"), True)):
+                    rr = Worker(restricted, str(self.project), ["fake"], {}, True, grant)
+                    self.assertNotIn(flag, pipe.call_args.args[0])
+                    self.assertFalse(rr.full)
+                    self.assertEqual(rr.key, key_for(restricted))
 
     def test_native_permissions_follow_the_service_and_never_enable_full_access(self):
         for service in ("codex", "claude", "agy"):
             with self.subTest(service=service):
                 w = self.launch(service)
-                self.send("Make an example page", "code", provider=service, difficulty="easy")
+                self.send("Make an example page", provider=service)
                 self.idle()
                 run = self.turns(service)[-1]
                 args = run["args"]
                 self.assertNotRegex(" ".join(args), "bypassPermissions|dangerously-skip|danger-full-access")
                 if service == "codex":
-                    hello = next(c for c in self.calls(service) if c.get("connect") == "thread/start")
-                    self.assertEqual((hello["reviewer"], hello["policy"], hello["scope"]),
-                                     ("auto_review", "on-request", "workspace-write"))
+                    hello = self.connections()[0]
+                    self.assertEqual((hello["scope"], hello["reviewer"]), ("workspace-write", "auto_review"))
                 elif service == "claude":
                     self.assertEqual(args[args.index("--permission-mode") + 1], "auto")
                     self.assertEqual(args[args.index("--permission-prompts") + 1], "host")
                     self.assertEqual(args[args.index("--permission-prompt-tool") + 1], "stdio")
                 else:
-                    self.assertEqual(args[args.index("--mode") + 1], "auto")
+                    self.assertEqual(run["scope"], "auto")
                     self.assertIn("--sandbox", args)
                 self.assertNotIn("permission", run)
                 self.assertFalse(w.session.pool.full_access)
                 w.close()
-
-    def test_a_disabled_switch_excludes_native_review_and_its_session(self):
-        w = self.launch("claude")
-        self.send("첫 페이지", "code", difficulty="easy")
-        self.idle()
-        self.assertTrue(w.save(lambda c: edit_preferences(c, ask_network=False)))
-        self.idle()
-        self.send("다음 페이지", "code", difficulty="easy")
-        self.idle()
-        first, second = self.turns("claude")
-        self.assertNotEqual(first["sid"], second["sid"])
-        self.assertIn("acceptEdits", second["args"])
-        self.assertNotIn("--resume", second["args"])
-        self.assertIn("첫 페이지", second["prompt"])
-
-    def test_codex_may_require_a_user_but_cannot_override_a_stricter_mode(self):
-        self.state(codex={"mode":"ask", "reviewer":"user"})
-        w = self.launch("codex")
-        self.send("First task", "code", difficulty="easy")
-        self.inline(ToolPrompt).no.click()
-        self.idle()
-        self.assertIn("decline", [row.get("permission") for row in self.calls()])
-        self.state(codex={"reviewer":"auto_review"})
-        self.assertTrue(w.save(lambda c: edit_preferences(c, ask_command=False)))
-        self.idle()
-        self.send("Second task", "code", difficulty="easy")
-        self.idle()
-        self.assertEqual(len(self.turns()), 1)
-        self.assertIsNotNone(w.session.pending)
-
-    def test_stopped_writer_gets_context_after_reopen_without_replaying_or_exporting(self):
-        self.state(claude={"mode":"ask"})
-        w = self.launch("claude", "codex")
-        w.save(lambda c: exports.set_grant(c, self.scope, self.dest))
-        message = "바탕화면에 자기소개 웹사이트 하나 만들어줘"
-        self.send(message)
-        self.inline(ToolPrompt)
-        sid, folder = w.active_id, Path(w.session.workdir)
-        w.composer.stop.click()
-        self.idle()
-        self.assertFalse(w.session.pending or w.permission_grants or self.wanted.exists())
-        self.assertEqual(w.session.journal.last_writer, "code")
-        w.new()
-        self.idle()
-        w.restore(sid)
-        self.idle()
-        self.assertEqual(len(self.turns()), 1)
-        self.state(claude={"mode":"desktop-copy"})
-        self.send("계속해줘")
-        copy = self.inline(ExportPrompt)
-        self.assertFalse(self.wanted.exists())
-        copy.yes.click()
-        self.idle()
-        first, resumed = self.turns("claude")
-        self.assertNotEqual(first["sid"], resumed["sid"])
-        self.assertIn(message, resumed["prompt"])
-        self.assertEqual(resumed["prompt"].count("계속해줘"), 1)
-        self.assertNotIn("읽기 전용 단계다", resumed["prompt"])
-        self.assertIn("읽기 전용 단계다", self.turns("codex")[-1]["prompt"])
-        self.assertEqual(folder, Path(w.session.workdir))
-        self.assertEqual(self.wanted.read_bytes(), (folder / self.sample).read_bytes())
-
-    def test_stop_does_not_turn_questions_or_later_restrictions_into_writes(self):
-        self.state(claude={"mode": "ask"})
-        w = self.launch("claude", "codex")
-        self.send("Build this page", "code", difficulty="easy")
-        self.inline(ToolPrompt)
-        w.composer.stop.click()
-        self.idle()
-        self.state()
-        self.send("어디까지 했어?")
-        self.idle()
-        self.assertIn("읽기 전용 단계다", self.turns()[-1]["prompt"])
-        self.send("Finish the rest please", provider="codex", difficulty="easy")
-        self.idle()
-        self.assertNotIn("읽기 전용 단계다", self.turns()[-1]["prompt"])
-        self.assertEqual(self.turns()[-1]["name"], "codex")
-        self.assertTrue(w.save(lambda c: exports.set_access(c, self.project, self.scope, "read")))
-        self.idle()
-        before = len(self.turns())
-        self.send("계속해줘")
-        self.idle()
-        self.assertEqual(len(self.turns()), before)
-        self.assertIn("읽기 전용", w.notice_label.text())
-        self.assertEqual(w.composer.editor.toPlainText(), "계속해줘")
-        self.assertFalse(w.session.pool.hot)
-
-    def test_legacy_stopped_output_chat_recovers_only_the_role(self):
-        self.state(claude={"mode": "ask"})
-        w = self.launch("claude")
-        self.send("바탕화면에 자기소개 웹사이트 하나 만들어줘")
-        self.inline(ToolPrompt)
-        w.composer.stop.click()
-        self.idle()
-        journal = w.session.journal
-        sid = journal.sid
-        with journal.own():
-            journal.last_writer = ""
-            journal.save("paused", w.session.history, None, {})
-            turn = Archive.read(w.session)[0][-1]
-            turn.pop("stopped_place")
-            Archive.record(journal, turn)
-        w.new()
-        self.idle()
-        w.restore(sid)
-        self.idle()
-        self.assertEqual(w.session.journal.last_writer, "code")
-        self.assertEqual(len(self.turns()), 1)
-        self.assertFalse(w.session.pending or w.permission_grants or w.session.export_to)
-        self.assertFalse(w.session.stopped_place or self.wanted.exists())
 
     def test_unmatched_codex_thread_or_item_never_elevates(self):
         clock = MagicMock()
@@ -425,10 +307,10 @@ class Permissions(td.DesktopFixture):
 
     def cycle_permissions(self, provider):
         w = self.launch(provider)
-        dlg = Settings(w, 7)
+        dlg = Settings(w, ACCESS)
 
         def writer():
-            self.send("한 줄 코드 작성", "code", difficulty="easy")
+            self.send("한 줄 코드 작성")
             self.idle()
             self.assertEqual(w.session.journal.state, "done", w.notice_label.text())
             return w.session.pool.hot[provider]
@@ -445,33 +327,47 @@ class Permissions(td.DesktopFixture):
             self.change(dlg, "full")
         self.assertIsNotNone(first.pipe.proc.poll())
         full = writer()
-        self.assertTrue(full.full and not full.interactive)
-        self.assertNotEqual(full.remote, first.remote)
-        self.assertNotEqual(full.key, first.key)
-        self.change(dlg, "ask")
+        self.assertTrue(full.full)
+        self.change(dlg, "manual")
         self.assertIsNotNone(full.pipe.proc.poll())
         last = writer()
-        self.assertFalse(last.full)
+        self.assertFalse(last.full or last.native_review)
         self.assertTrue(last.interactive)
-        self.assertEqual(first.remote, last.remote)
-        self.assertEqual([r["sid"] for r in self.turns(provider)], [first.remote, full.remote, first.remote])
+        # Changing a permission restarts the client but, as in its own app, keeps the conversation.
+        self.assertEqual({r["sid"] for r in self.turns(provider)}, {first.remote})
+        self.assertEqual(len({r["pid"] for r in self.turns(provider)}), 3)
         dlg.close()
 
-    def test_codex_switch_revokes_full_worker_and_resumes_only_normal_session(self):
-        self.cycle_permissions("codex")
-        events = [(r["scope"], r["policy"]) for r in self.calls("codex") if "connect" in r]
-        self.assertEqual(
-            events,
-            [
-                ("workspace-write", "on-request"),
-                ("danger-full-access", "never"),
-                ("workspace-write", "on-request"),
-            ],
-        )
+    def test_full_claude_exception_is_explicit_once_and_scoped_to_its_own_chat(self):
+        self.state(claude={"mode": "ask"})
+        w = self.launch("claude")
+        w.session.access.select("full", w.session.cwd, confirmed=True)
+        w.refresh_access()
+        for decision in ("allow", "deny"):
+            self.send("Check the current app")
+            card = self.inline(ToolPrompt)
+            self.assertTrue(card.repeat.isHidden())
+            self.assertTrue(any("전체 허용" in v.text() for v in card.findChildren(QLabel)))
+            self.assertFalse(w.chat.permission_grants)
+            args = self.turns("claude")[-1]["args"]
+            for flag, value in (("--permission-mode", "bypassPermissions"), ("--permission-prompts", "host"),
+                                ("--permission-prompt-tool", "stdio")):
+                self.assertEqual(args[args.index(flag)+1], value)
+            (card.yes if decision == "allow" else card.no).click()
+            self.idle()
+            self.assertEqual([r["permission"] for r in self.calls() if "permission" in r][-1], decision)
+            self.assertFalse(w.chat.permission_grants)
 
-    def test_claude_switch_revokes_full_worker_and_resumes_only_normal_session(self):
-        self.cycle_permissions("claude")
-        self.assertEqual(["bypassPermissions" in r["args"] for r in self.turns("claude")], [False, True, False])
+    def test_a_blocked_file_does_not_fail_a_chat_with_full_access(self):
+        self.state(agy={"mode": "denied", "text": "Everything else is done."})
+        w = self.launch("agy")
+        w.session.access.select("full", w.session.cwd, confirmed=True)
+        w.refresh_access()
+        self.send("Check the current app")
+        self.idle()
+        answer = w.activity.answers[-1]
+        self.assertTrue(answer["ok"], answer)
+        self.assertEqual((answer["denials"], answer["text"]), (["read_file"], "Everything else is done."))
 
     def test_only_file_reads_are_approvable_for_questions(self):
         clock = MagicMock()
@@ -528,38 +424,31 @@ class Permissions(td.DesktopFixture):
         with patch(
             "nexus_desktop.workspace.QFileDialog.getOpenFileNames", return_value=([str(self.wanted)], "")
         ):
-            w.save(lambda c: exports.set_access(c, self.project, self.scope, "full", confirmed=True))
+            w.save(lambda c: modes.set_access(c, self.project, self.scope, "full", confirmed=True))
             w.attach()
             self.assertIn(str(self.wanted), w.composer.editor.toPlainText())
             self.assertNotIn("these contents", w.composer.editor.toPlainText())
             w.composer.editor.clear()
-            w.save(lambda c: exports.set_access(c, self.project, self.scope, "ask"))
+            w.save(lambda c: modes.set_access(c, self.project, self.scope, "auto"))
             w.attach()
             self.assertFalse(w.composer.editor.toPlainText())
             self.idle()
 
-    def test_user_desktop_request_prompt_approve_copy_and_selective_removal(self):
+    def test_a_copy_saved_elsewhere_by_an_earlier_version_is_removed_only_when_chosen(self):
         self.state(claude={"mode": "desktop-copy"})
         w = self.launch("claude")
-        calls = []
-
-        def approve(d):
-            calls.append(d.prepared.destination)
-            relative = (Path(w.session.workdir) / self.sample).relative_to(self.project)
-            self.assertEqual(relative.parts[-2:], ("output", self.sample))
-            self.assertEqual(d.selected(), (relative.as_posix(),))
-            d.yes.click()
-
-        self.send("자기소개 웹페이지 하나 만들어서 html로 바탕화면에 저장")
-        approve(self.inline(ExportPrompt))
+        self.private_folder()
+        self.send("자기소개 웹페이지 하나 만들어줘")
         self.idle()
-        self.assertEqual(calls, [self.dest])
-        self.assertTrue(w.notice.isHidden())
-        self.assertEqual(sum(str(self.wanted) in v.raw for v in w.thread_view.findChildren(TextView)), 1)
-        self.assertTrue(self.wanted.is_file(), w.notice_label.text())
-        self.assertEqual(self.wanted.read_bytes(), (Path(w.session.workdir) / self.sample).read_bytes())
-        self.assertIn("Nexus 저장 처리", self.turns("claude")[0]["prompt"])
-        self.assertFalse(exports.trusted(w.cfg, self.scope, self.dest))
+        original = Path(w.session.workdir) / self.sample
+        self.wanted.write_bytes(original.read_bytes())
+        j = w.session.journal
+        with j.connect(True) as db:
+            records = outputs.ledger(db, j.scope, j.sid)
+            records[outputs.key_of(str(self.wanted))] = {
+                "name": str(self.wanted), "signature": outputs.signature(self.dest, self.sample),
+                "exported": outputs.identity(self.dest.lstat())[:2]}
+            outputs._store(db, j.scope, j.sid, records)
         plan = self.rm.preview(w.active_id)
         self.assertEqual(len(plan.files), 2)
         outside = next(f for f in plan.files if f.external)
@@ -577,344 +466,56 @@ class Permissions(td.DesktopFixture):
 
         with patch("nexus_desktop.outputs.recycle", side_effect=move):
             self.assertEqual(self.rm.commit(plan, [str(self.wanted)]), 1)
-        self.assertTrue((Path(w.session.workdir) / self.sample).exists())
+        self.assertTrue(original.exists())
         self.assertTrue((self.isolated / "saved-to-bin").exists())
 
-    def test_deleting_open_chat_after_export_clears_path_and_keeps_draft(self):
+    def test_deleting_the_open_chat_keeps_the_draft_and_files(self):
         self.state(claude={"mode": "desktop-copy"})
         w = self.launch("claude")
-        w.save(lambda c: exports.set_grant(c, self.scope, self.dest))
-        self.send("동아리 소개 웹페이지 만들어서 HTML로 바탕화면에 저장")
+        self.private_folder()
+        self.send("동아리 소개 웹페이지 만들어줘")
         self.idle()
         entry = next(e for e in w.entries if e["id"] == w.active_id)
         original = Path(w.session.workdir) / self.sample
-        calls_before_delete = len(self.turns())
-        self.assertTrue(w.notice.isHidden())
-        self.assertEqual(sum(str(self.wanted) in v.raw for v in w.thread_view.findChildren(TextView)), 1)
         w.composer.editor.setPlainText("보내지 않은 요청")
         with intercept(DeleteDialog, lambda d: QDialog.DialogCode.Rejected):
             w.confirm_removal(entry)
             self.idle()
         self.assertEqual(w.active_id, entry["id"])
-        self.assertTrue(w.notice.isHidden())
-        self.assertEqual(sum(str(self.wanted) in v.raw for v in w.thread_view.findChildren(TextView)), 1)
         with intercept(DeleteDialog, lambda d: QDialog.DialogCode.Accepted):
             w.confirm_removal(entry)
             self.idle()
         self.assertIsNone(w.active_id)
-        self.assertTrue(w.start.isVisible())
-        self.assertTrue(w.notice.isHidden())
-        self.assertEqual(w.notice_label.text(), "")
-        self.assertEqual(w.notice_label.toolTip(), "")
-        self.assertEqual(w.activity.logs.toPlainText(), "")
-        self.assertFalse(w.session.export_to)
-        self.assertFalse(w.session.export_files)
+        self.assertTrue(w.start.isVisible() and w.notice.isHidden())
+        self.assertEqual((w.notice_label.text(), w.notice_label.toolTip(), w.activity.logs.toPlainText()), ("", "", ""))
         self.assertFalse(w.session.capture)
         self.assertTrue(w.deletion.isVisible())
         self.assertIn("대화만 삭제", w.deletion.message.text())
         w.deletion.timer.start(10)
         self.wait(w.deletion.isHidden)
-        self.assertTrue(w.notice.isHidden())
         self.assertEqual(w.composer.editor.toPlainText(), "보내지 않은 요청")
         self.assertTrue(original.is_file())
-        self.assertEqual(self.wanted.read_bytes(), original.read_bytes())
-        self.assertEqual(len(self.turns()), calls_before_delete)
+        self.assertEqual(len(self.turns()), 1)
 
-    def test_export_notice_follows_its_source_when_another_chat_is_open(self):
+    def test_a_file_changed_after_the_turn_is_never_removed(self):
         self.state(claude={"mode": "desktop-copy"})
         w = self.launch("claude")
-        self.send("자기소개 웹페이지 제작", "code", difficulty="easy")
-        self.idle()
-        source = next(e for e in w.entries if e["id"] == w.active_id)
-        w.new()
-        self.idle()
-        self.send("다른 대화", "question")
-        self.idle()
-        current = w.active_id
-        w.start_export(source["id"], self.dest)
-        self.inline(ExportPrompt).yes.click()
-        self.idle()
-        self.assertIn(str(self.wanted), w.notice_label.toolTip())
-        with intercept(DeleteDialog, lambda d: QDialog.DialogCode.Accepted):
-            w.confirm_removal(source)
-            self.idle()
-        self.assertTrue(w.notice.isHidden())
-        self.assertEqual(w.notice_label.toolTip(), "")
-        self.assertEqual(w.active_id, current)
-        self.assertTrue(w.thread_area.isVisible())
-        self.assertTrue(self.wanted.is_file())
-
-    def test_desktop_export_uses_the_repaired_page_when_the_shell_reported_no_path(self):
-        self.state(claude={"mode": "desktop-repair"}, codex={"verdict": "CHANGES", "final": "PASS"})
-        w = self.launch("claude", "codex")
-        w.save(lambda data: exports.set_grant(data, self.scope, self.dest))
-        self.send("자기소개 웹페이지를 만들어 바탕화면에 저장", "code", difficulty="normal")
-        self.idle()
-        self.assertIsNone(w.prompt)
-        self.assertEqual([c["name"] for c in self.turns()], ["claude", "codex", "claude", "codex"])
-        for call in self.turns("claude"):
-            self.assertIn("NEXUS_WORKER_TEMP", call["env"])
-            self.assertIn("NEXUS_WORKER_TEMP", call["prompt"])
-        page = Path(w.session.workdir) / self.sample
-        self.assertEqual(page.read_bytes(), b"<html>final</html>".ljust(8714))
-        self.assertTrue(self.wanted.is_file(), w.notice_label.text())
-        self.assertEqual(self.wanted.read_bytes(), page.read_bytes())
-        plan = self.rm.preview(w.active_id)
-        self.assertEqual(len(plan.files), 2)
-        self.assertTrue(all(f.enabled and f.mark[2] == 8714 for f in plan.files))
-
-    def test_redesign_and_short_remake_reach_writer_after_restore_with_visible_save_target(self):
-        self.state(claude={"mode": "desktop-copy", "separate_revisions": True})
-        w = self.launch("claude", "codex", "agy")
-        w.save(lambda c: exports.set_grant(c, self.scope, self.dest))
-        prompts = ["동아리 소개 웹페이지 만들어서 HTML로 바탕화면에 저장",
-                   "다른 색상으로 다시 꾸며서 바탕화면에 저장해줘", "새로 만들어줘"]
-        for n, message in enumerate(prompts, 1):
-            self.send(message)
-            if n == 3:
-                # A short remake can suggest the previous destination but cannot authorize it.
-                card = self.inline(ExportPrompt)
-                self.assertEqual(card.prepared.destination, self.dest)
-                card.yes.click()
-            self.idle()
-            if n == 1:
-                sid, path = w.active_id, Path(w.session.workdir)
-            self.assertEqual(w.active_id, sid)
-            self.assertEqual(Path(w.session.workdir), path)
-            self.assertEqual(Path(w.session.export_to), self.dest)
-            w.new()
-            self.idle()
-            w.restore(sid)
-            self.idle()
-        self.assertEqual([a["name"] for a in self.turns()], ["claude", "codex"]*3)
-        for provider in ("claude", "codex"):
-            turns = self.turns(provider)
-            self.assertEqual(len({t["sid"] for t in turns}), 1)
-            for turn in turns[1:]:
-                self.assertNotIn("[이전 대화", turn["prompt"])
-                self.assertNotIn(prompts[0], turn["prompt"])
-        self.assertNotEqual(self.turns("claude")[0]["sid"], self.turns("codex")[0]["sid"])
-        for turn in self.turns("claude")[1:]:
-            self.assertIn("외부 조회·쓰기 금지", turn["prompt"])
-            self.assertIn("NEXUS_WORKER_TEMP", turn["prompt"])
-            self.assertIn("권한 우회", turn["prompt"])
-            self.assertLess(len(turn["prompt"]), len(self.turns("claude")[0]["prompt"]))
-        for n, message in enumerate(prompts, 1):
-            self.assertIn(message, self.turns("claude")[n-1]["prompt"])
-            filename = self.sample if n == 1 else f"자기소개-{n}.html"
-            self.assertIn(f"Revision {n}", (self.dest / filename).read_text(encoding="utf8"))
-            self.assertEqual((path / filename).read_bytes(), (self.dest / filename).read_bytes())
-        self.assertEqual(len(self.rm.preview(sid).files), 6)
-
-    def test_context_uses_only_the_gap_and_never_leaks_to_a_new_conversation(self):
-        self.state(claude={"mode": "desktop-copy", "separate_revisions": True},
-                   codex={"text": "앞 내용을 보고 답했습니다."})
-        w = self.launch("claude", "codex")
-        original = "자기소개 웹페이지 하나 만들어줘"
-        self.send(original)
-        self.idle()
-        before = self.turns("claude")[0]
-        page = Path(w.session.workdir) / self.sample
-        old = page.read_bytes()
-        self.send("왜 이 디자인을 골랐어?")
-        self.idle()
-        self.assertEqual(len(self.turns("claude")), 1)
-        self.assertIn("읽기 전용", self.turns("codex")[-1]["prompt"])
-        self.assertEqual(page.read_bytes(), old)
-        self.send("그럼 여백만 한 뼘 더")
-        self.idle()
-        after = self.turns("claude")[-1]
-        self.assertEqual((before["pid"],before["sid"]), (after["pid"],after["sid"]))
-        self.assertIn("왜 이 디자인을 골랐어?", after["prompt"])
-        self.assertIn("그럼 여백만 한 뼘 더", after["prompt"])
-        self.assertNotIn(original, after["prompt"])
-        self.assertEqual(page.read_bytes(), old)
-        self.assertEqual(len(self.turns()), 5)
-        w.new()
-        self.idle()
-        self.send("새로 만들어줘")
-        self.idle()
-        self.assertFalse(w.session.journal.last_writer)
-        self.assertIsNone(w.session.journal.output)
-        self.assertNotIn(original, self.turns()[-1]["prompt"])
-        self.assertIn("읽기 전용", self.turns()[-1]["prompt"])
-
-    def test_save_only_uses_the_native_picker_with_zero_extra_model_runs(self):
-        self.state(claude={"mode": "desktop-copy"})
-        w = self.launch("claude")
-        self.send("소개 페이지 제작", "code", difficulty="easy")
-        self.idle()
-        original = Path(w.session.workdir) / self.sample
-        w.save(lambda data: exports.set_grant(data, self.scope, self.dest))
-        before = len(self.turns())
-        request = "그거 바탕화면에 저장해줘"
-        self.send(request)
-        self.inline(ExportPrompt).no.click()
-        self.idle()
-        self.assertFalse(self.wanted.exists())
-        self.assertEqual(w.composer.editor.toPlainText(), request)
-        seen = []
-
-        def choose(d):
-            seen.append((d.origin, d.selected()))
-            next(iter(d.checks.values())).click()
-            d.yes.click()
-
-        self.send(request)
-        choose(self.inline(ExportPrompt))
-        self.idle()
-        self.assertEqual(seen, [(original.parent, ())])
-        self.assertEqual(self.wanted.read_bytes(), original.read_bytes())
-        self.assertEqual(w.composer.editor.toPlainText(), "")
-        self.assertEqual(len(self.turns()), before)
-        self.assertEqual(w.session.journal.rounds, 1)
-        sid = w.active_id
-        w.new()
-        self.idle()
-        w.restore(sid)
-        self.idle()
-        turns, short = Archive.read(w.session)
-        self.assertFalse(short)
-        self.assertEqual(turns[0]["copies"], [[request, [str(self.wanted)]]])
-        self.assertNotIn(request, str(w.session.history))
-        self.assertEqual(w.session.journal.rounds, 1)
-        w.save(lambda data: edit_preferences(data, export_mode="block"))
-        with patch("nexus_desktop.window.ExportPrompt") as prompt:
-            self.send(request)
-            self.idle()
-            prompt.assert_not_called()
-        self.assertEqual(len(self.turns()), before)
-        self.assertIn("외부 저장", w.notice_label.text())
-
-    def test_only_exact_save_requests_bypass_models(self):
-        for text in ("바탕화면에 저장해줘", "이거 바탕 화면에 복사해 줘", "save it to the desktop"):
-            self.assertEqual(exports.save_only(text), "바탕화면")
-        for text in ("저장해줘", "저장 방법 알려줘", "바탕화면에 저장하지 마", "바탕화면 저장해도 돼?",
-                     "조금 바꿔서 바탕화면에 저장해줘", "다른 색상으로 다시 꾸며서 바탕화면에 저장해줘",
-                     "바탕화면에 저장해줘. 그리고 다른 파일도 수정해줘", "do not save to the desktop"):
-            self.assertFalse(exports.save_only(text), text)
-
-    def test_suggested_export_expires_and_never_grants_permission(self):
-        self.state(claude={"mode": "desktop-copy", "separate_revisions": True})
-        w = self.launch("claude", "codex")
-        self.send("자기소개 웹페이지 만들어서 바탕화면에 저장")
-        self.inline(ExportPrompt).yes.click()
-        self.idle()
-        self.assertTrue(self.wanted.is_file())
-        self.assertFalse(exports.trusted(w.cfg, self.scope, self.dest))
-        self.send("새로 만들어줘")
-        card = self.inline(ExportPrompt)
-        self.assertEqual(card.prepared.destination, self.dest)
-        card.no.click()
-        self.idle()
-        self.send("다시 만들어줘")
-        self.idle()
-        self.assertFalse(w.session.export_to)
-        self.assertEqual(list(self.dest.iterdir()), [self.wanted])
-        self.assertFalse(exports.trusted(w.cfg, self.scope, self.dest))
-        before = len(self.turns())
-        w.save(lambda data: exports.set_access(data, self.project, self.scope, "read"))
-        self.send("다른 색으로 새로 만들어줘")
-        self.idle()
-        self.assertIn("읽기 전용", w.notice_label.text())
-        self.assertEqual(len(self.turns()), before)
-
-    def test_untrusted_desktop_is_prompted_with_the_final_revision_and_no_extra_grants(self):
-        self.state(claude={"mode": "desktop-repair"}, codex={"verdict": "CHANGES", "final": "PASS"})
-        w = self.launch("claude", "codex")
-        seen = []
-
-        def approve(d):
-            seen.append((d.origin, len(d.selected()), d.prepared.files[0].mark[2]))
-            d.yes.click()
-
-        self.send("자기소개 페이지를 바탕화면에 저장", "code", difficulty="normal")
-        approve(self.inline(ExportPrompt))
-        self.idle()
-        self.assertEqual(seen, [(Path(w.session.workdir), 1, 8714)])
-        self.assertEqual(self.wanted.read_bytes(), (Path(w.session.workdir) / self.sample).read_bytes())
-        self.assertFalse(exports.trusted(w.cfg, self.scope, self.dest))
-
-    def test_stale_draft_can_be_copied_manually_without_relaxing_deletion_or_auto_export(self):
-        self.state(claude={"mode": "desktop-copy"})
-        w = self.launch("claude")
-        self.send("자기소개 페이지 제작", "code", difficulty="easy")
+        self.private_folder()
+        self.send("자기소개 페이지 제작")
         self.idle()
         page = Path(w.session.workdir) / self.sample
         page.write_text("manual update")
-        w.save(lambda data: exports.set_grant(data, self.scope, self.dest))
-        batch = exports.prepare(self.config, self.project, w.active_id, self.dest)
-        self.assertEqual(len(batch.files), 1)
-        item = batch.files[0]
-        self.assertTrue(item.manual)
-        self.assertFalse(exports.can_auto(batch, w.cfg, "ask"))
-        self.assertFalse(batch.plan.files[0].enabled)
-        self.assertEqual(batch.plan.files[0].reason, MODIFIED)
-        dlg = ExportPrompt(w, batch)
-        self.assertFalse(dlg.selected())
-        self.assertFalse(dlg.yes.isEnabled())
-        dlg.checks[item.name].click()
-        self.assertTrue(dlg.yes.isEnabled())
+        plan = self.rm.preview(w.active_id)
+        self.assertEqual([(f.enabled, f.reason) for f in plan.files], [(False, MODIFIED)])
         with self.assertRaises(ConfigError):
-            exports.publish(self.config, self.project, batch, dlg.selected(), automatic=True)
-        self.assertFalse(self.wanted.exists())
-        exports.publish(self.config, self.project, batch, dlg.selected())
-        dlg.reject()
-        self.assertEqual(self.wanted.read_text(), "manual update")
-        latest = self.rm.preview(w.active_id)
-        self.assertFalse(next(f for f in latest.files if not f.external).enabled)
-        with self.assertRaises(ConfigError):
-            self.rm.commit(latest, [item.name])
+            self.rm.commit(plan, [plan.files[0].name])
         self.assertTrue(page.exists())
-
-    def test_file_picker_uses_the_selected_conversation_even_when_another_is_open(self):
-        self.state(claude={"mode": "desktop-copy"})
-        w = self.launch("claude")
-        self.send("첫 페이지 제작", "code", difficulty="easy")
-        self.idle()
-        sid, original = w.active_id, Path(w.session.workdir)
-        w.new()
-        self.idle()
-        self.send("다른 페이지 제작", "code", difficulty="easy")
-        self.idle()
-        other = Path(w.session.workdir) / self.sample
-        self.assertNotEqual(other.parent, original)
-        prepared = exports.prepare(self.config, self.project, sid, self.dest)
-        dlg = ExportPrompt(w, prepared)
-        self.assertEqual(dlg.origin, original)
-        with patch("nexus_desktop.permission_ui.QFileDialog.getOpenFileNames", return_value=([], "")) as pick:
-            dlg.browse()
-            self.assertEqual(Path(pick.call_args.args[2]), original)
-        dlg.reject()
-        prefix = prepared.plan.output_root
-        with self.assertRaises(Ineligible):
-            exports.chosen_by_user(self.project, [str(other)], output_root=prefix)
-        chosen = exports.chosen_by_user(self.project, [str(original / self.sample)], output_root=prefix)
-        self.assertEqual(chosen[0].name, prefix + self.sample)
-        original.rename(original.with_name("keep"))
-        original.mkdir()
-        with self.assertRaises(ConfigError):
-            exports.prepare(self.config, self.project, sid, self.dest)
-        with self.assertRaises(ConfigError):
-            exports.publish(self.config, self.project, prepared, [prepared.files[0].name])
-        self.assertFalse(self.wanted.exists())
-
-    def test_earlier_files_require_selection_on_a_save_only_followup(self):
-        self.state(claude={"mode": "desktop-copy"})
-        w = self.launch("claude")
-        self.send("자기소개 페이지 제작", "code", difficulty="easy")
-        self.idle()
-        w.save(lambda data: exports.set_grant(data, self.scope, self.dest))
-        batch = exports.prepare(self.config, self.project, w.active_id, self.dest, names=[])
-        self.assertEqual(len(batch.files), 1)
-        self.assertTrue(batch.files[0].manual)
-        self.assertFalse(exports.can_auto(batch, w.cfg, "ask"))
-        self.assertFalse(self.wanted.exists())
 
     def test_no_implicit_authority_for_replacement_failure_or_out_of_turn_edits(self):
         self.state(claude={"mode": "desktop-copy"})
         w = self.launch("claude")
-        self.send("자기소개 페이지 제작", "code", difficulty="easy")
+        self.private_folder()
+        self.send("자기소개 페이지 제작")
         self.idle()
         journal = w.session.journal
         base = Path(w.session.workdir)
@@ -948,55 +549,6 @@ class Permissions(td.DesktopFixture):
         self.assertTrue(by_name["same-size.html"].enabled)
         for name in ("prior", "between", "replace", "failed", "denied"):
             self.assertFalse(by_name[name + ".html"].enabled)
-        self.assertFalse(by_name["replace.html"].copy_mark)
-        self.assertTrue(by_name["between.html"].copy_mark)
-
-    def test_reject_external_copy_leaves_project_and_no_grant(self):
-        self.state(claude={"mode": "desktop-copy"})
-        w = self.launch("claude")
-        self.send("바탕화면에 저장해줘", "code", difficulty="easy")
-        self.inline(ExportPrompt).no.click()
-        self.idle()
-        self.assertTrue((Path(w.session.workdir) / self.sample).exists())
-        self.assertFalse(self.wanted.exists())
-        self.assertFalse(exports.grants(w.cfg, self.scope))
-        self.assertIn("취소", w.notice_label.text())
-
-    def test_always_grant_collision_never_overwrites_revoke_and_cross_scope(self):
-        self.state(claude={"mode": "desktop-copy"})
-        w = self.launch("claude")
-        self.wanted.write_text("original")
-
-        def approve(d):
-            d.always.click()
-
-        self.send("자기소개 페이지 바탕화면에 저장", "code", difficulty="easy")
-        approve(self.inline(ExportPrompt))
-        self.idle()
-        self.assertEqual(self.wanted.read_text(), "original")
-        self.assertTrue((self.dest / "자기소개 (2).html").exists(), w.notice_label.text())
-        self.assertTrue(exports.trusted(w.cfg, self.scope, self.dest))
-        other = Journal(self.config, self.tmp)
-        self.assertFalse(exports.trusted(w.cfg, other.scope, self.dest))
-        settings = Settings(w, 7)
-        settings.revoke(str(self.dest))
-        self.assertFalse(exports.trusted(w.cfg, self.scope, self.dest))
-        self.assertTrue(self.wanted.exists())
-        self.assertTrue((self.dest / "자기소개 (2).html").exists())
-        settings.close()
-
-    def test_pregranted_desktop_single_file_auto_saves_without_an_extra_dialog(self):
-        self.state(claude={"mode": "desktop-copy"})
-        w = self.launch("claude")
-        settings = Settings(w, 7)
-        settings.desktop_allow.click()
-        self.assertTrue(exports.trusted(w.cfg, self.scope, self.dest))
-        settings.close()
-        with patch("nexus_desktop.window.ExportPrompt") as dlg:
-            self.send("자기소개를 바탕화면에 저장", "code", difficulty="easy")
-            self.idle()
-            dlg.assert_not_called()
-        self.assertTrue(self.wanted.is_file(), w.notice_label.text())
 
     def test_unknown_legacy_file_shows_deleted_case_with_strikeout(self):
         prev = seed(
@@ -1017,51 +569,90 @@ class Permissions(td.DesktopFixture):
         self.assertTrue(dlg.only.isChecked())
         dlg.close()
 
-    def test_export_refuses_changed_content_outside_files_and_revoked_folder(self):
-        saved = seed(self.config, self.project, "작업")
-        original = self.project / self.sample
-        original.write_text("A")
-        with self.assertRaises(Ineligible):
-            exports.chosen_by_user(self.project, [str(self.bin / "claude.py")])
-        chosen = exports.chosen_by_user(self.project, [str(original)])
-        batch = exports.prepare(self.config, self.project, saved.sid, self.dest, extra=chosen)
-        with self.assertRaises(ConfigError):
-            exports.publish(self.config, self.project, batch, ["unknown"])
-        original.write_text("B")
-        with self.assertRaises(ConfigError):
-            exports.publish(self.config, self.project, batch, [self.sample])
-        ConfigStore(self.config).update(lambda c: edit_preferences(c, export_mode="trusted"))
-        with self.assertRaises(ConfigError):
-            exports.publish(self.config, self.project, batch, [self.sample])
-        self.assertFalse(self.wanted.exists())
+    def test_read_only_lets_the_client_answer_without_write_access(self):
+        w = self.launch("claude")
+        dlg = Settings(w, ACCESS)
+        self.change(dlg, "read")
+        dlg.close()
+        for text in ("파일을 만들어줘", "기능 설명"):
+            self.send(text)
+            self.idle()
+            args = self.turns()[-1]["args"]
+            self.assertEqual(args[args.index("--permission-mode") + 1], "plan")
+        self.assertEqual([t["prompt"] for t in self.turns()], ["파일을 만들어줘", "기능 설명"])
+        self.assertFalse(w.writers.active or w.writers.pending)
 
-    def test_permission_revoked_while_saving_and_replaced_target_are_refused(self):
-        saved = seed(self.config, self.project, "작업")
-        original = self.project / self.sample
-        original.write_text("A")
-        chosen = exports.chosen_by_user(self.project, [str(original)])
-        batch = exports.prepare(self.config, self.project, saved.sid, self.dest, extra=chosen)
-        store = ConfigStore(self.config)
-        store.update(lambda c: exports.set_access(c, self.project, self.scope, "read"))
-        with self.assertRaisesRegex(ConfigError, "읽기 전용"):
-            exports.publish(self.config, self.project, batch, [self.sample])
-        self.assertFalse(self.wanted.exists())
-        store.update(lambda c: exports.set_access(c, self.project, self.scope, "ask"))
-        store.update(lambda c: exports.set_grant(c, self.scope, self.dest))
-        self.dest.rename(self.isolated / "old")
-        self.dest.mkdir()
-        self.assertFalse(exports.trusted(store.load(), self.scope, self.dest))
-        with self.assertRaisesRegex(ConfigError, "폴더가 변경"):
-            exports.publish(self.config, self.project, batch, [self.sample])
-        self.assertEqual(list(self.dest.iterdir()), [])
+    def test_full_attached_request_reaches_each_service_unchanged(self):
+        # As in the reported chat, "Desktop" is part of the source path.
+        directory = self.isolated / "Desktop"
+        directory.mkdir()
+        source = directory / "Flowboard_작업관리_92차_요청서.txt"
+        source.write_text("fixture", encoding="utf-8")
+        request = f"참고 파일 경로\n{source}\n이거 보고 만들어줘"
+        for service, flag in (("claude", "bypassPermissions"), ("agy", "--dangerously-skip-permissions"), ("codex", None)):
+            with self.subTest(service=service):
+                self.state(**{service: {"mode": "model-action", "reference": str(source), "act_on": "이거 보고 만들어줘"}})
+                w = self.launch(service)
+                w.session.access.select("full", w.session.cwd, confirmed=True)
+                w.refresh_access()
+                self.send(request, provider=service)
+                self.idle()
+                turns = self.turns(service)
+                self.assertEqual(len(turns), 1, w.activity.logs.toPlainText())
+                self.assertIn(request, turns[0]["prompt"])
+                if flag:
+                    self.assertIn(flag, turns[0]["args"])
+                else:
+                    self.assertEqual(self.connections()[-1]["scope"], "danger-full-access")
+                self.assertEqual(source.read_text(encoding="utf-8"), "fixture")
+                self.assertEqual(list(directory.iterdir()), [source])
+                self.assertEqual((self.project / "result.html").read_text(), "<title>fixture</title>")
+                (self.project / "result.html").unlink()
+                self.assertFalse(w.session.pending)
+                w.close()
 
-    def test_destination_detection_requires_actual_user_instruction(self):
-        self.assertEqual(exports.requested("바탕 화면에 저장해줘"), "바탕화면")
-        self.assertEqual(exports.requested("바탕화면에 저장하지 마"), "")
-        self.assertEqual(exports.requested("문서를 작성해"), "")
-        self.assertEqual(exports.requested("save to Desktop"), "바탕화면")
-        self.assertEqual(exports.requested("바탕화면 주소가 어디야?"), "")
-        self.assertEqual(exports.requested("취소 버튼을 만들고 바탕화면에 저장해"), "바탕화면")
-        self.assertEqual(exports.requested("바탕화면 말고 현재 폴더에 저장"), "")
-        self.assertEqual(exports.requested("don't save this to desktop"), "")
-        self.assertEqual(exports.requested("save to desktop without changing the source"), "바탕화면")
+    def test_read_only_session_never_gets_a_writing_client(self):
+        w = self.launch("codex", "agy")
+        self.select_access("read")
+        for service in ("codex", "agy"):
+            self.state(**{service: {"mode": "model-action", "act_on": "go ahead"}})
+            self.send("go ahead", provider=service)
+            self.idle()
+            self.assertFalse((self.project / "result.html").exists())
+            self.assertFalse(w.session.pool.full_access)
+        self.assertEqual([c["scope"] for c in self.connections()], ["read-only"])
+
+    def test_attachment_picker_then_instruction_uses_the_chosen_folder(self):
+        source = self.project / "brief with spaces.txt"
+        source.write_text("fixture")
+        self.state(codex={"mode": "model-action", "act_on": "Please make the result", "reference": source.name})
+        w = self.launch("codex", language="en")
+        self.send("Hello")
+        self.idle()
+        with patch("nexus_desktop.workspace.QFileDialog.getOpenFileNames", return_value=([str(source)], "")):
+            w.attach()
+        editor = w.composer.editor
+        editor.insertPlainText("Please make the result at result.html")
+        message = editor.toPlainText()
+        self.assertTrue(message.startswith("Attached file paths\n"))
+        w.composer.send.click()
+        self.idle()
+        self.assertEqual(self.turns()[-1]["prompt"], message)
+        self.assertEqual(Path(w.session.workdir), self.project)
+        self.assertTrue((self.project / "result.html").is_file())
+        self.assertEqual(source.read_text(), "fixture")
+        self.assertEqual({t["cwd"] for t in self.turns()}, {str(self.project)})
+        self.assertEqual(self.turns()[0]["sid"], self.turns()[1]["sid"])
+
+    def test_codex_switch_revokes_full_worker_and_keeps_the_conversation(self):
+        self.cycle_permissions("codex")
+        self.assertEqual([(r["connect"], r["native"], r["scope"], r["policy"]) for r in self.connections()],
+                         [("thread/start", False, "workspace-write", "on-request"),
+                          ("thread/resume", False, "danger-full-access", "never"),
+                          ("thread/resume", False, "workspace-write", "on-request")])
+
+    def test_claude_switch_revokes_full_worker_and_keeps_the_conversation(self):
+        self.cycle_permissions("claude")
+        runs = [r["args"] for r in self.turns("claude")]
+        self.assertEqual(["bypassPermissions" in a for a in runs], [False, True, False])
+        self.assertEqual(["--resume" in a for a in runs], [False, True, True])

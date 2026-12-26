@@ -1,4 +1,4 @@
-"""Palette and style sheet. Neutral ink carries the interface; hue is reserved for status."""
+"""Palette and style sheet. Neutral ink carries the interface; hue marks status and the three services."""
 from __future__ import annotations
 
 
@@ -9,14 +9,21 @@ class Colors:
         "pick": ("#E8E8E8", "#363636"), "bubble": ("#F2F2F2", "#2E2E2E"),
         "text": ("#171717", "#ECECEC"), "sub": ("#484848", "#C2C2C2"),
         "muted": ("#6B6B6B", "#9E9E9E"), "line": ("#E9E9E9", "#343434"),
+        "waiting": ("#CF790C", "#F6B951"),
         "edge": ("#D3D3D3", "#4A4A4A"), "focus": ("#858585", "#949494"),
         "accent": ("#171717", "#ECECEC"), "primary": ("#171717", "#F2F2F2"),
         "on_primary": ("#FFFFFF", "#171717"), "hover": ("#3B3B3B", "#D4D4D4"),
         "good": ("#14734F", "#72CDA4"), "bad": ("#B3261E", "#FF9D94"),
         "bad_bg": ("#FDF0EF", "#3D2624"), "warn": ("#835500", "#E8BC6C"),
         "warn_bg": ("#FDF6E7", "#362D1C"), "switch": ("#BDBDBD", "#5E5E5E"),
+        "added": ("#E6F4EC", "#1C3329"), "removed": ("#FBEAE8", "#3B2523"),
         "select": ("#CFE0FA", "#3F5875"),
+        # Service colors for bars and rings, then the shades that stay readable as text.
+        "codex": ("#1E9B7B", "#1E9B7B"), "codex_text": ("#187B62", "#22AF8A"),
+        "claude": ("#D97757", "#D97757"), "claude_text": ("#B54C29", "#DC8468"),
+        "agy": ("#4C8DF5", "#8AB4F8"), "agy_text": ("#0E63ED", "#8AB4F8"),
     }
+    SERVICES = ("codex", "claude", "agy")
 
     def set(self, dark):
         self.dark = dark
@@ -34,12 +41,19 @@ def tone(color, default="sub"):
     return getattr(C, color) if color in C.PAIRS else color
 
 
+def service_rules():
+    return "".join(f"""
+    QLabel[service="{name}"],QLabel#desc[service="{name}"],QLabel#muted[service="{name}"] {{color:{getattr(C, name + "_text")};}}
+    QProgressBar#limit[service="{name}"]::chunk {{background:{getattr(C, name)};border-radius:2px;}}"""
+                   for name in C.SERVICES)
+
+
 def sheet():
-    return f"""
+    return service_rules() + f"""
     QWidget {{color:{C.text};font-size:14px;}}
     QMainWindow,QDialog,QFrame#page,QWidget#page {{background:{C.page};}}
     QLabel,QScrollArea,QScrollArea>QWidget>QWidget,QStackedWidget,QTextBrowser {{background:transparent;border:0;}}
-    QToolTip {{background:{C.panel};color:{C.text};border:1px solid {C.edge};padding:5px 7px;font-size:12px;}}
+    QToolTip {{background:{C.panel};color:{C.text};border:1px solid {C.edge};border-radius:10px;padding:1px 4px;font-size:13px;}}
 
     QFrame#card {{background:transparent;border-radius:12px;border:1px solid {C.line};}}
     QFrame#modelCard {{background:{C.panel};border:1px solid {C.line};border-radius:14px;}}
@@ -53,12 +67,13 @@ def sheet():
     QProgressBar#limitLow::chunk {{background:{C.bad};border-radius:2px;}}
     QFrame#bar {{background:{C.page};border:0;}}
     QFrame#right {{background:{C.page};border:0;border-left:1px solid {C.line};}}
-    QFrame#nav,QWidget#nav,QFrame#settingsnav {{background:{C.nav};border:0;}}
+    QFrame#nav,QWidget#nav {{background:{C.nav};border:0;}}
     QFrame#bubble {{background:{C.bubble};border-radius:18px;}}
     QFrame#soft {{background:{C.alt};border-radius:12px;}}
     QFrame#alert {{background:{C.warn_bg};border-radius:12px;}}
     QFrame#deletion {{background:{C.bad_bg};border-radius:12px;}}
-    QFrame#usagePopup {{background:{C.page};border-radius:15px;border:1px solid {C.edge};}}
+    QFrame#usagePopup {{background:{C.page};border-radius:18px;border:1px solid {C.edge};}}
+    QFrame#usageCard {{background:{C.panel if C.dark else C.nav};border:0;border-radius:12px;}}
     QFrame#hr,QFrame#navline,QFrame#vr {{background:{C.line};border:0;}}
 
     QLabel#brand {{font-size:16px;font-weight:600;}}
@@ -85,6 +100,9 @@ def sheet():
     QLabel#navLabel,QLabel#navMuted,QLabel#pinnedTitle {{font-size:12px;color:{C.muted};}}
     QLabel#navText,QLabel#groupTitle {{font-size:13px;}}
     QLabel#navWarn {{font-size:12px;color:{C.warn};}}
+    QFrame#runningDot {{background:{C.good};border:none;border-radius:4px;}}
+    QFrame#waitingDot {{background:{C.waiting};border:none;border-radius:4px;}}
+    QFrame#unreadDot {{background:{"#69ABFF" if C.dark else "#2574DB"};border:none;border-radius:4px;}}
 
     QCheckBox,QRadioButton {{background:transparent;spacing:8px;}}
     QRadioButton:disabled {{color:{C.muted};}}
@@ -100,22 +118,33 @@ def sheet():
     QPushButton#danger {{background:#C0352B;font-weight:600;color:white;}}
     QPushButton#danger:hover {{background:#A32A21;}}
     QPushButton#deny {{background:{C.bad_bg};color:{C.bad};font-weight:600;}}
-    QPushButton#deny:focus {{border:1px solid {C.bad};}}
+    QPushButton#deny[keyboardFocus="true"]:focus {{border-color:{C.bad};}}
     QPushButton#deny:hover {{background:#C0352B;color:white;}}
     QPushButton#deny:pressed {{background:#A32A21;color:white;}}
     QPushButton#deny:disabled {{background:{C.alt};color:{C.muted};}}
     QPushButton#flat {{font-size:13px;padding:5px 8px;}}
     QPushButton#active {{background:{C.pick};color:{C.text};font-size:13px;padding:5px 8px;}}
+    QPushButton#step {{padding:0;border-radius:8px;}}
+    QPushButton#step:hover {{background:{C.alt};}}
+    QLabel#stepVerb {{font-size:13px;font-weight:600;color:{C.sub};}}
+    QLabel#stepVerb[service="codex"] {{color:{C.codex_text};}}
+    QLabel#stepVerb[service="claude"] {{color:{C.claude_text};}}
+    QLabel#stepVerb[service="agy"] {{color:{C.agy_text};}}
+    QLabel#peek {{font-family:"Cascadia Mono","Consolas","Malgun Gothic";font-size:12px;color:{C.muted};}}
+    QLabel#plus {{font-size:12px;color:{C.good};}}
+    QLabel#minus {{font-size:12px;color:{C.bad};}}
+    QLabel#stepTitle {{font-size:13px;color:{C.muted};}}
+    QTextEdit#code {{font-family:"Cascadia Mono","Consolas","Malgun Gothic";font-size:12px;background:{C.panel if C.dark else C.nav};color:{C.text};border:0;border-radius:10px;}}
     QPushButton#link {{color:{C.sub};padding:4px 8px;font-size:13px;}}
     QPushButton#icon,QPushButton#navIcon {{padding:0;}}
     QPushButton#project {{color:{C.text};font-size:14px;font-weight:600;padding:5px 7px;}}
     QPushButton#nav {{padding:0 9px;color:{C.text};text-align:left;font-size:14px;}}
-    QPushButton#settingsItem {{padding:0 11px;text-align:left;color:{C.sub};font-size:14px;}}
+    QPushButton#settingsItem {{padding:0 9px;text-align:left;color:{C.sub};font-size:14px;}}
     QPushButton#nav:hover,QPushButton#navIcon:hover,QPushButton#settingsItem:hover {{background:{C.pick};color:{C.text};}}
     QPushButton#settingsItem:checked {{background:{C.pick};color:{C.text};font-weight:600;}}
     QPushButton#command:checked,QPushButton#permissionOption:checked {{background:{C.alt};}}
     QPushButton#command:hover,QPushButton#permissionOption:hover {{background:{C.pick};}}
-    QPushButton:focus,QPushButton#outline:focus {{border-color:{C.focus};}}
+    QPushButton[keyboardFocus="true"]:focus,QPushButton#outline[keyboardFocus="true"]:focus {{border-color:{C.focus};}}
     QPushButton:disabled {{background:transparent;color:{C.muted};}}
     QPushButton#primary:disabled,QPushButton#send:disabled,QPushButton#danger:disabled {{background:{C.pick};color:{C.muted};}}
     QPushButton#outline:disabled {{color:{C.muted};border-color:{C.line};}}
@@ -128,13 +157,12 @@ def sheet():
     QComboBox {{combobox-popup:0;}}
     QComboBoxPrivateContainer {{background:transparent;border:0;}}
     QComboBox::drop-down {{width:0;border:none;}}
-    QSpinBox:focus,QLineEdit:focus,QComboBox:focus,QComboBox#compact:focus {{border-color:{C.focus};}}
+    QSpinBox:focus,QLineEdit:focus,QComboBox[keyboardFocus="true"]:focus,
+    QComboBox#compact[keyboardFocus="true"]:focus {{border-color:{C.focus};}}
     QSpinBox::up-button,QSpinBox::down-button {{width:26px;border:0;background:transparent;}}
     QSpinBox::up-arrow,QSpinBox::down-arrow {{image:none;width:0;height:0;}}
     QComboBox:disabled,QSpinBox:disabled {{color:{C.muted};border-color:{C.line};}}
     QComboBox#compact:disabled {{color:{C.muted};border-color:transparent;}}
-    QComboBox#compact[fullAccess="true"],QComboBox#compact[fullAccess="true"]:disabled {{border-color:{C.bad};background:{C.bad_bg};color:{C.bad};font-weight:600;}}
-    QComboBox#compact[fullAccess="true"]:hover {{border-color:{C.bad};background:{C.bad_bg};}}
     QComboBox QAbstractItemView {{border:1px solid {C.edge};border-radius:10px;background:{C.panel};
       selection-background-color:{C.pick};selection-color:{C.text};outline:none;padding:0;}}
     QComboBox QAbstractItemView::item {{min-height:30px;padding:0 8px;margin:2px 3px;border:0;border-radius:7px;}}
@@ -149,7 +177,7 @@ def sheet():
     QListWidget {{border:none;background:transparent;outline:none;}}
     QListWidget#recents::item {{padding:0;border:1px solid transparent;border-radius:9px;}}
     QListWidget#recents::item:hover,QListWidget#recents::item:selected {{background:{C.pick};}}
-    QListWidget#recents:focus::item:selected {{border-color:{C.focus};}}
+    QListWidget#recents[keyboardFocus="true"]:focus::item:selected {{border-color:{C.focus};}}
     QMenu {{background:{C.panel};border:1px solid {C.edge};border-radius:10px;padding:5px;}}
     QMenu#modelPicker {{menu-scrollable:1;}}
     QMenu::item {{padding:8px 24px 8px 12px;border-radius:7px;}}
@@ -160,6 +188,10 @@ def sheet():
     QScrollBar:vertical {{width:9px;background:transparent;margin:1px;}}
     QScrollBar::handle:vertical {{background:{C.edge};min-height:32px;border-radius:3px;}}
     QScrollBar::handle:vertical:hover {{background:{C.focus};}}
+    QScrollBar:horizontal {{height:9px;background:transparent;margin:1px;}}
+    QScrollBar::handle:horizontal {{background:{C.edge};min-width:32px;border-radius:3px;}}
+    QScrollBar::add-line:horizontal,QScrollBar::sub-line:horizontal {{width:0;}}
+    QScrollBar::add-page:horizontal,QScrollBar::sub-page:horizontal {{background:transparent;}}
     QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical {{height:0;}}
     QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical {{background:transparent;}}
     QProgressBar {{background:{C.pick};border:none;border-radius:2px;}}

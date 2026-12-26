@@ -1,6 +1,6 @@
 # Nexus engineering rules
 
-Work on Nexus and its shared terminal engine. The repository is a standalone distribution. Keep other repository histories, previous skill installations, and private run data separate.
+Work on the Nexus app and its engine. The repository is a standalone distribution. Keep other repository histories, previous skill installations, and private run data separate.
 
 ## Working here
 

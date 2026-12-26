@@ -290,6 +290,7 @@ class Pool:
         self.on_draft = None
         self.on_activity = None
         self.on_input = None
+        self.on_title = None
         self.lead = None
 
     def close(self, provider=None, force=False):
@@ -407,7 +408,8 @@ class Pool:
                 clock.check_cancel()
                 col = providers.Collector(name, stage.model, progress, on_message=self.on_message,
                                           on_activity=self.on_activity, on_step=self.on_step, on_draft=self.on_draft,
-                                          on_touch=lead.crew.touched if lead and lead.crew else None)
+                                          on_touch=lead.crew.touched if lead and lead.crew else None,
+                                          on_title=self.on_title if stage.kind == "chat" else None)
                 worker.bound = False
                 try:
                     late = worker.turn(prompt, clock, col)

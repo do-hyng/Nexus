@@ -186,8 +186,12 @@ class Session:
         if link and link["round"] > rounds:
             # The client already has the request. Only messages it never received are new.
             return "\n\n".join(filter(None, (CONTINUE, plan.stages[i].addition)))
-        gap = rounds - link["round"] if link else len(self.history)
-        return team.recap(self.history[-gap:] if gap > 0 else []) + plan.request
+        gap = rounds - link["round"] if link else rounds
+        return (self.recap(gap) if gap > 0 else "") + plan.request
+
+    def recap(self, gap):
+        """The last turns, for a client that was not part of them."""
+        return team.recap(self.history[-gap:])
 
     def _take(self, plan, i, close):
         stage = plan.stages[i]

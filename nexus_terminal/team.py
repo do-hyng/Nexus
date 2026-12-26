@@ -263,14 +263,20 @@ def offered(tools) -> list:
     return [*fields["parts"]["items"]["properties"]["role"]["enum"], *(["background"] if "background" in fields else [])]
 
 
-def rules(cfg, enabled, main) -> str:
-    """Only a role the user always assigns needs a standing instruction."""
+def rules(cfg, enabled, main, among=tuple(HELPERS)) -> str:
+    """Only a role the user always assigns needs a standing instruction. ``among`` is what the conversation can hand over."""
     fixed = [role for role, (_, policy) in (available(cfg, enabled, main) if main in HAND_OFF else {}).items()
-             if policy == "always"]
+             if policy == "always" and role in among]
     if not fixed:
         return ""
     return (f"The user's Nexus settings assign this work to a helper: {', '.join(fixed)}. When a request includes it, "
             f"use the {TOOL} tool for that part instead of doing it yourself, however small it is.")
+
+
+def changed_rules(text) -> str:
+    """The standing instruction for a conversation that started with another one."""
+    return ("The user changed the Nexus settings. This replaces what they said before and also covers unfinished work. "
+            + (text or f"No work is assigned to a helper in advance any more. Decide yourself when to use the {TOOL} tool."))
 
 
 def arguments(raw) -> tuple[list, bool]:

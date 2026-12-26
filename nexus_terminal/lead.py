@@ -16,6 +16,10 @@ from .transport import Interrupted, Pipe
 from .workers import Worker, check_claude
 
 SERVER = "nexus"
+# The same words in every turn, so the client's prompt cache stays valid.
+TITLE = ("Nexus shows this conversation in a list. Begin your very first message of the conversation with one line "
+         "<title>…</title>: what it is about, in the user's language, at most 6 words. Nexus takes that line out. "
+         "Do this once, never again and never in a file.")
 EDITS = {"matcher": "Edit|MultiEdit|Write|NotebookEdit", "hookCallbackIds": ["nexus-files"]}
 ACCESS = ("auto", "manual", "read", "full")
 CODEX_ACCESS = {
@@ -97,8 +101,7 @@ class NativeCodex(codex_rpc.Codex):
         opts = {"modelProvider": "openai", "cwd": w.cwd, "config": overrides}
         if st.model:
             opts["model"] = st.model
-        if lead.rules:
-            opts["developerInstructions"] = lead.rules
+        opts["developerInstructions"] = "\n\n".join(filter(None, (TITLE, lead.rules)))
         chosen = CODEX_ACCESS[lead.access]
         opts.update(zip(("sandbox", "approvalPolicy", "approvalsReviewer"), chosen))
         if codex_rpc.WINDOWS and not (cfg.get("windows") or {}).get("sandbox"):
@@ -131,6 +134,11 @@ class NativeCodex(codex_rpc.Codex):
         w.reviewed = reviewed
         if w.remote != previous:
             w.has_tools = team.offered(lead.tools)
+        elif lead.rules != (w.told_rules or ""):
+            # Codex reads developerInstructions when a conversation starts and ignores new ones when it continues.
+            self.call(clock, "thread/inject_items", {"threadId": w.remote, "items": [{"type": "message", "role": "developer",
+                      "content": [{"type": "input_text", "text": team.changed_rules(lead.rules)}]}]})
+        w.told_rules = lead.rules
         w.initialized = True
 
     def turn(self, prompt, clock, col):
@@ -159,6 +167,7 @@ class LeadWorker(Worker):
         self.total = link.get("total", {})
         self.model = link.get("model")
         self.has_tools = link.get("tools", True)
+        self.told_rules = link.get("rules")  # missing in conversations from before 0.2.3
         self.rpc = None
         if self.name == "codex":
             argv = exe + ["app-server", "--stdio", "--forced-login-method", "chatgpt",
@@ -179,8 +188,7 @@ class LeadWorker(Worker):
         if lead.tools:
             argv += ["--mcp-config", json.dumps({"mcpServers": {SERVER: {"type": "sdk", "name": SERVER}}}),
                      "--allowedTools", ",".join(f"mcp__{SERVER}__{tool['name']}" for tool in lead.tools)]
-        if lead.rules:
-            argv += ["--append-system-prompt", lead.rules]
+        argv += ["--append-system-prompt", "\n\n".join(filter(None, (TITLE, lead.rules)))]
         if st.model:
             argv += ["--model", st.model]
         if st.effort:
@@ -197,8 +205,8 @@ class LeadWorker(Worker):
         self.started = self.bound = False
 
     def link(self, journal):
-        # A Codex conversation keeps the tools it was created with.
-        extra = {"tools": self.has_tools} if self.name == "codex" else {}
+        # A Codex conversation keeps the tools it was created with, and has to be told about new rules.
+        extra = {"tools": self.has_tools, "rules": self.told_rules} if self.name == "codex" else {}
         return {**super().link(journal), **extra}
 
     def follow(self, texts):

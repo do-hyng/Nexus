@@ -742,6 +742,15 @@ def cache_stats(provider, usage):
             "percent": round(cached / total * 100, 2)}
 
 
+_TITLE = re.compile(r"\A\s*<title>([^<>]{1,200})</title>[ \t]*\n?\s*")
+
+
+def split_title(text):
+    """A main agent names a new chat on its first line. That line is for the chat list, not for the reader."""
+    match = _TITLE.match(text)
+    return (match[1].strip(), text[match.end():]) if match else ("", text)
+
+
 @dataclass
 class Collector:
     """Turns one CLI's event stream into progress lines and a verdict."""
@@ -766,6 +775,7 @@ class Collector:
     on_step: Callable[[str, dict], None] | None = field(default=None, repr=False)
     on_draft: Callable[[str, str], None] | None = field(default=None, repr=False)
     on_touch: Callable[[str], None] | None = field(default=None, repr=False)
+    on_title: Callable[[str], None] | None = field(default=None, repr=False)  # only for the main agent
     _responses: dict[int, str] = field(default_factory=dict, init=False, repr=False)
     _activity: str = field(default="", init=False, repr=False)
     _drafts: str = field(default="", init=False, repr=False)
@@ -785,17 +795,30 @@ class Collector:
         now = time.monotonic()
         # Hold back the word being written: half a key would not be recognised as one.
         ready = self._drafts[:len(self._drafts) - len(re.search(r"\S*\Z", self._drafts)[0])]
+        if self.on_title:
+            if ready.lstrip().startswith("<title>") and "</title>" not in ready and len(ready) < 250:
+                return
+            ready = split_title(ready)[1]
         if self.on_draft and not self.fatal and ready.strip() and now - self._drafted >= .12:
             self._drafted = now
             self.on_draft(self.provider, redact(ready))
 
     def message(self, text: object) -> bool:
         """Only user-facing assistant text goes here. Diagnostics stay on the progress channel."""
+        if isinstance(text, str):
+            text = self.named(text)
         if self.on_message and not self.fatal and isinstance(text, str) and text.strip():
             if self.on_message(self.provider, text) is True:
                 self.shown = text.strip()
                 return True
         return False
+
+    def named(self, text: str) -> str:
+        """Report a title at the start of the text and return the rest."""
+        title, rest = split_title(text) if self.on_title else ("", text)
+        if title and not self.fatal:
+            self.on_title(title)
+        return rest
 
     def activity(self, tool: object) -> None:
         """An action category, never its arguments, output, or free-form name."""
@@ -1103,5 +1126,5 @@ def assessed(col: Collector, out: process.Outcome, write: bool) -> Result:
     elif not clean(col.text).strip():
         res.kind, res.detail = "unfinished", "답변이 비어 있습니다"
     else:
-        res.ok, res.kind, res.text = True, "ok", clean(col.text).strip()
+        res.ok, res.kind, res.text = True, "ok", col.named(clean(col.text)).strip()
     return res

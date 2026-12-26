@@ -246,6 +246,8 @@ def run_live():
                 emit({"id": msg["id"], "error": {"code": -32600, "message": "unknown history mode"}})
                 continue
             if method == "thread/inject_items":
+                if params["threadId"] == sid:
+                    log(injected=[(i["role"], i["content"][0]["text"]) for i in params["items"]])
                 emit({"id": msg["id"], "result": {}})
                 continue
             if method == "thread/start" and params.get("historyMode"):

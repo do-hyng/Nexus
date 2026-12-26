@@ -18,16 +18,16 @@ from nexus_terminal.approvals import ToolRequest
 from nexus_terminal.config import ConfigError, ConfigStore, PROVIDERS
 from nexus_terminal.steps import COMMAND, EDIT, READ, compact
 from nexus_terminal.sessions import Journal, seal, unseal, unpack
-from nexus_terminal.lead import Lead, key_for as main_key
-from nexus_terminal.textutil import clean, one_line, redact
+from nexus_terminal.lead import TITLE, Lead, key_for as main_key
+from nexus_terminal.textutil import clean, clip_middle, one_line, redact
 from nexus_terminal.transport import Interrupted
 from nexus_terminal.crew import Crew
-from .library import SidebarState, exists as exists_table
+from .library import Library, SidebarState, exists as exists_table
 from .locales import CATALOGS, DEFAULT, Strings
 from .locales.interface import ui
 from .locales.notifications import notice
 from .outputs import Capture, Ineligible
-from . import modes, questions
+from . import handover, modes, questions
 
 STEPS_KEPT = 200  # per request, so that a stored conversation stays small
 
@@ -178,7 +178,7 @@ class Archive:
                         pass
                 if sid in unread:
                     row["unread"] = unread[sid]
-                if state.threads.get(sid, {}).get("title"):
+                if state.threads.get(sid, {}).get("title") or state.threads.get(sid, {}).get("auto"):
                     continue
                 label = ""
                 try:
@@ -198,15 +198,16 @@ class Archive:
         return state.decorate(sessions), state
 
     @staticmethod
-    def read(session):
+    def turns(session, since=0, limit=100):
+        """Finished turns by number, and whether some could not be read."""
         journal = session.journal
         turns = {}
         missing = False
         try:
             with journal.connect() as db:
                 if Archive.exists(db):
-                    for row in db.execute("""SELECT round,body FROM desktop_turns WHERE sid=? AND round<=?
-                                          ORDER BY round DESC LIMIT 100""", (journal.sid, journal.rounds)):
+                    for row in db.execute("""SELECT round,body FROM desktop_turns WHERE sid=? AND round<=? AND round>?
+                                          ORDER BY round DESC LIMIT ?""", (journal.sid, journal.rounds, since, limit)):
                         body = unseal(row[1])
                         if isinstance(body, dict) and isinstance(body.get("answers"), list):
                             turns[row[0]] = body
@@ -214,9 +215,16 @@ class Archive:
             missing = True
         start = journal.rounds - len(session.history) + 1
         for index, (q, a) in enumerate(session.history, start):
-            if index not in turns:
-                turns[index] = ({"request": q, "answers": [], "stopped": True} if a == app.STOPPED_TURN else
+            if index not in turns and index > since:
+                turns[index] = ({"request": q, "answers": [], "stopped": True,
+                                 "progress": a.removeprefix(app.STOPPED_TURN).strip()} if a.startswith(app.STOPPED_TURN) else
                                 {"request": q, "answers": [{"role": "저장된 요약", "text": a}]})
+        return turns, missing
+
+    @staticmethod
+    def read(session):
+        journal = session.journal
+        turns, missing = Archive.turns(session)
         missing |= len(turns) < journal.rounds
         if session.pending:
             plan, _, results = session.pending
@@ -264,7 +272,7 @@ class DesktopSession(app.Session):
         return super().writer_guard()
 
     def __init__(self, store, folder, emit):
-        self.crew, self.written = None, {}
+        self.crew, self.written, self.has_title = None, {}, False
         self._asking = threading.Lock()
         super().__init__(store, folder)
         self.send_event = emit
@@ -272,6 +280,7 @@ class DesktopSession(app.Session):
         self.cancel = threading.Event()
         self.cancelled = self.cancel.is_set
         self.pool.on_message = self.public_message
+        self.pool.on_title = self.titled
         self.pool.on_input = self.ask_user
         self.pool.on_step = self.show_step
         self.pool.on_draft = lambda provider, text: self.send_event("draft", {"provider": provider, "text": text})
@@ -280,6 +289,7 @@ class DesktopSession(app.Session):
 
     def reset(self, cwd=None):
         super().reset(cwd)
+        self.has_title = False
         self.written = {}  # (service, file) for every change in this chat, so that nobody reviews their own work
         self._clear_turn()
 
@@ -301,7 +311,8 @@ class DesktopSession(app.Session):
         self.manual_stop = False
         self.updates = []
         self.original_request = ""
-        self.stopped_reason = ""
+        self.stopped_reason = self.progress_note = self.worked = ""
+        self.turn_files, self.unstarted = [], []
         self.chat_events = []
         self._earlier_turn = None
         self.helper_files, self.unsure_files, self.helper_usage = [], [], []
@@ -527,14 +538,49 @@ class DesktopSession(app.Session):
             self.chat_events.append((len(self.capture), "helper", {
                 "helper": job.id, "provider": job.stage.provider, "role": job.stage.role, "ok": answer["ok"],
                 "elapsed": answer["elapsed"], "reason": answer.get("reason", ""), "model": answer["model"],
-                "effort": answer["effort"], "files": len(answer["files"]), "changed": answer["files"][:200]}))
+                "effort": answer["effort"], "files": len(answer["files"]), "changed": answer["files"][:200],
+                "task": one_line(redact(job.call["task"]), 200)}))
+        elif job.state == "done":
+            self.unstarted.append({"provider": job.stage.provider, "role": job.stage.role, "waiting": True,
+                                   "task": one_line(redact(job.call["task"]), 200)})
         self.send_event("helper", data)
 
     # --- one turn -----------------------------------------------------------
     def _prompt(self, plan, i, results):
         text = super()._prompt(plan, i, results)
+        if plan.stages[i].provider == "agy" and not self.journal.rounds and text.endswith(plan.request):
+            # Antigravity takes no standing instructions, and its own titles are always in English.
+            text += f"\n\n[Nexus]\n{TITLE}"
         fresh = self.journal.links.get(self.pool.link_key(plan.stages[i]), {}).get("round", 0) <= self.journal.rounds
         return text + questions.context(plan.dialog) if plan.dialog and fresh else text
+
+    def recap(self, gap):
+        """The turns this client missed. The full record says more than the short history."""
+        turns, _ = Archive.turns(self, self.journal.rounds - gap, 60)
+        return handover.recap([turns[n] for n in sorted(turns)], gap)
+
+    def titled(self, text):
+        """The main AI named this chat. The first name stays, and one the user typed always wins."""
+        title = one_line(redact(text), 60).strip(" \"'“”‘’`*#.")
+        if not title or self.has_title:
+            return
+        self.has_title = True
+        try:
+            library = Library(self.store.path, self.cwd)
+            with library.journal.connect() as db:
+                known = SidebarState.load(db, library.journal.scope).threads.get(self.journal.sid, {})
+            if known.get("title") or known.get("auto"):
+                return
+            library.thread(self.journal.sid, auto=title)
+        except ConfigError:
+            return  # the first message stays as the name
+        self.send_event("titled", {"sid": self.journal.sid, "title": title})
+
+    def left_behind(self, plan):
+        """How far a turn came that did not finish, together with earlier attempts at it."""
+        events = [*self.chat_events, *((0, "helper", h) for h in self.unstarted)]
+        text = handover.progress({"stopped": True, "events": events, "files": self.turn_files})
+        return clip_middle("\n".join(filter(None, (plan.progress, text))), 4_000)
 
     def public_message(self, provider, text):
         """Mirror public prose to the GUI only. Never put previews into handoffs or usage."""
@@ -568,7 +614,10 @@ class DesktopSession(app.Session):
     def _stopped(self, plan, index, reason, uncertain):
         if not self.manual_stop or not self.cancel.is_set():
             plan.stop_reason = redact(reason)[:1400]
+            plan.progress = self.left_behind(plan)
             return super()._stopped(plan, index, reason, uncertain)
+        self.stop_helpers()
+        plan.progress = self.left_behind(plan)
         self.end_turn(plan, index)
         return app.CANCELLED
 
@@ -595,7 +644,7 @@ class DesktopSession(app.Session):
         waiting = journal.incoming(close=True)
         self.pool.close(plan.stages[index].provider, force=True)
         self.stop_helpers()
-        self.history = planner.remember(self.history, plan.request, app.STOPPED_TURN)
+        self.history = planner.remember(self.history, plan.request, "\n".join(filter(None, (app.STOPPED_TURN, plan.progress))))
         if plan.stages[index].addition:
             # The client never saw these messages. Let the next one bring a recap of this turn.
             for link in journal.links.values():
@@ -606,7 +655,8 @@ class DesktopSession(app.Session):
         self.pending = None
         self.last_options = {}
         journal.rounds += 1
-        self.stopped_reason = plan.stop_reason
+        self.stopped_reason, self.progress_note = plan.stop_reason, plan.progress
+        self.worked = plan.stages[index].provider
         self._save_job("paused", consume=waiting[-1][0] if waiting else 0)
         if not silent:
             self.send_event("ended", {"sid": journal.sid})
@@ -627,6 +677,7 @@ class DesktopSession(app.Session):
             self.updates = []
             self.step_log = {}
             self.helper_files, self.unsure_files = [], []
+            self.turn_files, self.unstarted = [], []
             self.helper_usage = list(self.pending[0].spent) if self.pending else []
             self.tracker = None
             if data["stage"].write:
@@ -637,6 +688,7 @@ class DesktopSession(app.Session):
         if event == "result":
             data["answer"] = turn_record(data["stage"], data["result"], data["elapsed"])
             self.settle_messages(data)
+            self.turn_files = list(data["answer"]["files"])
             self.written.update({(data["answer"]["provider"], name): True for name in data["answer"]["files"]})
             if self.tracker:
                 try:
@@ -662,6 +714,7 @@ class DesktopSession(app.Session):
                                               "events": self.chat_events, "stopped": ended,
                                               "helpers": self.helper_usage,
                                               "stop_reason": self.stopped_reason if ended else "",
+                                              **({"provider": self.worked, "progress": self.progress_note} if ended else {}),
                                               "chat_model": self.chat_model,
                                               "chat_effort": self.chat_effort,
                                               "output_root": Path(self.workdir).relative_to(self.cwd).as_posix(),
@@ -697,6 +750,8 @@ class DesktopSession(app.Session):
             # Codex cannot add tools to a conversation that has already started.
             known = self.journal.links.get(main_key("codex"), {}).get("tools", True)
             told = ""
+            if isinstance(known, list):
+                rules = team.rules(cfg, enabled, stage.provider, known)
             if not known:
                 tools, rules = (), ""
                 told = "이 Codex 대화는 도우미 없이 시작했습니다. 도우미는 새 대화부터 사용할 수 있습니다."

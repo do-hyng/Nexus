@@ -1,0 +1,227 @@
+"""Every chat keeps its own model, effort and permission."""
+import shutil
+import sqlite3
+import unittest
+from contextlib import closing
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from PySide6.QtWidgets import QDialog, QLabel
+
+from nexus_desktop import modes
+from nexus_desktop.engine import Archive
+from nexus_desktop.organize import DeleteDialog
+from nexus_desktop.tests.test_desktop import DesktopFixture
+from nexus_desktop.tests.test_model_access import choose
+from nexus_desktop.tests.test_recent import intercept
+
+
+class ChoiceFixture(DesktopFixture):
+    def look(self):
+        c = self.win.composer
+        return c.provider.choice(), c.effort.currentData(), c.access.currentData(), modes.mode_for(self.win)
+
+    def pick(self, model, effort, mode):
+        w = self.win
+        w.composer.provider.select_choice(model)
+        choose(w.composer.effort, effort)
+        w.composer.effort.activated.emit(w.composer.effort.currentIndex())
+        w.composer.access.pick(mode)
+        w.composer.access.activated.emit(w.composer.access.currentIndex())
+        self.idle()
+        self.assertEqual(self.look(), (model, effort, mode, mode))
+
+    def restart(self):
+        w = self.win
+        w.close()
+        self.wait(lambda: w.bus.closed)
+        w.bus.lane.shutdown(wait=True)
+        return self.launch()
+
+    def chat(self, text):
+        self.send(text)
+        self.idle()
+        return self.win.active_id
+
+
+class ChatChoices(ChoiceFixture):
+    def test_each_chat_returns_with_its_own_choices(self):
+        w = self.launch("codex", "claude")
+        models = [w.composer.provider.itemData(i, w.composer.provider.MODEL) for i in range(w.composer.provider.count())
+                  if w.composer.provider.itemData(i) == "claude"]
+        first = (("codex", "gpt-top"), "high", "read")
+        second = (("claude", models[0]), "low", "manual")
+        a = self.chat("첫 대화")
+        w.new()
+        self.idle()
+        self.assertEqual(self.look(), ((None, None), None, "auto", "auto"))
+        self.pick(*second)  # before the first message
+        b = self.chat("둘째 대화")
+        w.restore(a)
+        self.idle()
+        self.assertEqual(self.look(), ((None, None), None, "auto", "auto"))
+        self.pick(*first)  # and with no message afterwards
+        for _ in range(2):
+            for sid, (model, effort, mode) in ((b, second), (a, first), (b, second)):
+                self.win.restore(sid)
+                self.idle()
+                self.assertEqual(self.look(), (model, effort, mode, mode))
+            self.win.new()
+            self.idle()
+            self.assertEqual(self.look(), ((None, None), None, "auto", "auto"))
+            self.restart()
+        self.win.restore(a)
+        self.idle()
+        self.send("이어서")
+        self.idle()
+        self.assertEqual(self.connections()[-1]["scope"], "read-only")
+        self.assertEqual((self.win.activity.answers[-1]["provider"], self.win.activity.answers[-1]["effort"]), ("codex", "high"))
+
+    def test_going_back_to_auto_is_kept_too(self):
+        self.launch("codex")
+        self.pick(("codex", "gpt-top"), "high", "read")
+        sid = self.chat("하나")
+        self.pick((None, None), None, "auto")
+        self.restart().restore(sid)
+        self.idle()
+        self.assertEqual(self.look(), ((None, None), None, "auto", "auto"))
+
+    def test_a_mode_chosen_during_a_task_is_kept(self):
+        self.state(codex={"text": "Done", "delay": 1.5})
+        w = self.launch("codex")
+        self.send("하나")
+        self.wait(lambda: w.accept)
+        w.composer.access.pick("read")
+        w.composer.access.activated.emit(w.composer.access.currentIndex())
+        self.idle()
+        sid = w.active_id
+        self.restart().restore(sid)
+        self.idle()
+        self.assertEqual(modes.mode_for(self.win), "read")
+
+    def test_model_and_effort_can_change_during_a_task(self):
+        self.state(codex={"text": "Done", "delay": 1.5}, claude={"text": "Done"})
+        w = self.launch("codex", "claude")
+        c = w.composer
+        c.provider.select_choice(("codex", "gpt-top"))
+        self.send("하나")
+        self.wait(lambda: w.accept)
+        self.assertTrue(c.provider.isEnabled() and c.effort.isEnabled() and c.access.isEnabled())
+        model = next(c.provider.itemData(i, c.provider.MODEL) for i in range(c.provider.count())
+                     if c.provider.itemData(i) == "claude")
+        c.provider.select_choice(("claude", model))
+        choose(c.effort, "low")
+        c.effort.activated.emit(c.effort.currentIndex())
+        self.assertIn("Claude 차례에 예약", w.hint.text())
+        self.assertEqual(w.state, "running")
+        self.idle()
+        # The task that was running finished with what it began with, and its record says so.
+        self.assertEqual(w.activity.answers[-1]["provider"], "codex")
+        self.assertEqual(Archive.read(w.session)[0][-1]["chat_model"], ["codex", "gpt-top"])
+        self.assertNotIn("예약", w.hint.text())
+        self.assertEqual((c.provider.choice(), c.effort.currentData()), (("claude", model), "low"))
+        sid = w.active_id
+        self.restart().restore(sid)
+        self.idle()
+        self.assertEqual(self.look()[:2], (("claude", model), "low"))
+        self.send("둘")
+        self.idle()
+        answer = self.win.activity.answers[-1]
+        self.assertEqual((answer["provider"], answer["effort"]), ("claude", "low"))
+
+    def lines(self):
+        texts = [lab.text() for lab in self.win.thread_view.findChildren(QLabel) if not lab.isHidden()]
+        return [t for t in texts if t.endswith("전환됨")]
+
+    def test_a_changed_setting_leaves_a_line_in_the_chat(self):
+        w = self.launch("codex")
+        self.pick(("codex", "gpt-top"), "high", "read")
+        self.assertEqual(self.lines(), [])  # nothing has been said yet
+        sid = self.chat("하나")
+        self.pick(("codex", "gpt-top"), "high", "read")
+        self.assertEqual(self.lines(), [])  # the same again is no change
+        self.pick((None, None), "low", "manual")
+        expected = ["자동 모델로 전환됨", "Low 추론으로 전환됨", "직접 승인 권한으로 전환됨"]
+        self.assertEqual(self.lines(), expected)
+        self.state(codex={"text": "Done", "delay": 1.5})
+        self.send("둘")
+        self.wait(lambda: w.accept)
+        w.composer.access.pick("read")
+        w.composer.access.activated.emit(w.composer.access.currentIndex())
+        self.idle()
+        expected.append("읽기 전용 권한으로 전환됨")
+        self.assertEqual(self.lines(), expected)
+        self.assertFalse(any("전환됨" in t["prompt"] for t in self.turns("codex")))
+        self.restart().restore(sid)
+        self.idle()
+        self.assertEqual(self.lines(), expected)
+        records = Archive.read(self.win.session)[0]
+        self.assertEqual([len(r["picked"]) for r in records], [0, 3])
+        for broken in ({}, {"kind": "access", "value": "x"}, {"kind": "model", "value": 3}, {"kind": "other"}):
+            self.win.chat.show_choice(broken)
+        self.assertEqual(self.lines(), expected)
+
+    def test_a_chat_without_its_own_mode_follows_the_default(self):
+        w = self.launch("codex")
+        sid = self.chat("하나")
+        w.save(lambda d: modes.set_access(d, w.session.cwd, w.session.journal.scope, "manual"))
+        self.idle()
+        w.new()
+        self.idle()
+        w.restore(sid)
+        self.idle()
+        self.assertEqual(modes.mode_for(w), "manual")
+
+    def test_deleting_a_chat_removes_its_choices(self):
+        w = self.launch("codex")
+        self.pick(("codex", "gpt-top"), "high", "read")
+        sid = self.chat("하나")
+        self.wait(lambda: not w.bus.callbacks)
+        path = w.session.journal.db
+
+        def stored():
+            with closing(sqlite3.connect(path)) as db:
+                return [r[0] for r in db.execute("SELECT sid FROM desktop_choices")]
+
+        self.assertEqual(stored(), [sid])
+        Archive(w.store.path, w.session.cwd).keep_choices("missing", {"access": "read"})
+        self.assertEqual(stored(), [sid])
+        with intercept(DeleteDialog, lambda _: QDialog.DialogCode.Accepted):
+            w.confirm_removal(next(e for e in w.entries if e["id"] == sid))
+            self.idle()
+        self.assertEqual(stored(), [])
+
+
+class FullAccess(ChoiceFixture):
+    """Full access refuses AppData, where the default folder of the tests is."""
+
+    def setUp(self):
+        super().setUp()
+        self.project = Path(self.enterContext(TemporaryDirectory(dir=Path(__file__).resolve().parents[2],
+                                                                 prefix=".nexus-permission-test-"))) / "내 프로젝트"
+        self.project.mkdir()
+
+    def test_full_access_returns_only_for_the_approved_folder(self):
+        w = self.launch("codex")
+        sid = self.chat("하나")
+        w.session.access.select("full", w.session.cwd, confirmed=True)
+        w.chat.keep_choices()
+        w.new()
+        self.idle()
+        self.assertEqual(modes.mode_for(w), "auto")
+        self.restart().restore(sid)
+        self.idle()
+        self.assertEqual(self.look()[2:], ("full", "full"))
+        value = self.win.session.access.stored()
+        shutil.rmtree(self.project)
+        self.project.mkdir()  # another folder at the same place
+        access = modes.SessionAccess(self.win.session.journal.scope)
+        access.recall(value, self.win.session.cwd)
+        self.assertIsNone(access.override)
+        for broken in ("full.x", "full", 7, None, "everything"):
+            access.recall(broken, self.win.session.cwd)
+            self.assertIsNone(access.override)
+
+
+if __name__ == "__main__":
+    unittest.main()

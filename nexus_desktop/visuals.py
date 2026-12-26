@@ -684,7 +684,7 @@ def apply_style(app, theme="light"):
     pal = app.palette()
     for k, color in {"Window": C.page, "Base": C.panel, "AlternateBase": C.alt, "WindowText": C.text,
                      "Text": C.text, "Button": C.panel, "ButtonText": C.text, "PlaceholderText": C.muted,
-                     "Highlight": C.select, "HighlightedText": C.text, "Link": C.accent}.items():
+                     "Highlight": C.select, "HighlightedText": C.text, "Link": C.link}.items():
         pal.setColor(getattr(QPalette.ColorRole, k), QColor(color))
     app.setPalette(pal)
     app.setStyleSheet(sheet())

@@ -33,7 +33,7 @@ flowchart TD
 
 The main AI names a new chat. A standing instruction asks for one `<title>` line at the start of its first message, and Nexus takes the line out before anything is shown or stored. Antigravity accepts no standing instructions, so its first message carries that note. No extra request is sent. A name the user typed stays in front of the automatic one.
 
-Follow-ups reach Codex and Claude Code during the turn and Antigravity after it. Native questions go to the chat, and the answer returns to the request that asked. They are separate from tool approvals. Codex can also ask inside a message and keep working. Nexus shows the same question card and sends the answer as the next input of that turn, or as a new turn if it has ended. A helper that asks this way is told to decide for itself.
+Follow-ups reach Codex and Claude Code during the turn and Antigravity after it. If the user picked another model during the turn, the message is held in the window instead and starts the next turn, with the recap, once the running one has ended. Ctrl+Enter ends it early. Esc returns the message to the input. While it waits, Nexus refreshes that service's model list, which uses no tokens. Nothing reads files ahead, because the running AI may still change them. Native questions go to the chat, and the answer returns to the request that asked. They are separate from tool approvals. Codex can also ask inside a message and keep working. Nexus shows the same question card and sends the answer as the next input of that turn, or as a new turn if it has ended. A helper that asks this way is told to decide for itself.
 
 Stop cancels the current chat's work. The next message continues the conversation and doesn't replay the interrupted command. If Codex reports an archived session before a turn begins, Nexus leaves it archived and starts a new one with a recap. An error after the turn starts never triggers that fallback.
 
@@ -41,7 +41,7 @@ Stop cancels the current chat's work. The next message continues the conversatio
 
 `nexus_terminal.steps` turns what each client already reports into one kind of record: a read, search, edit, command, web lookup, thought summary, to-do list or other tool. It asks the clients for nothing extra except Claude Code's partial messages, which carry the answer as it is written and use no additional tokens. `nexus_desktop.timeline` draws the records.
 
-- **One layout for three clients.** Everything between two file changes shares a line. A running command adds the last three lines of its output, and only an edit shows its content without being opened. The clients differ in what they group, so this is Nexus's own rule. A search that ends with exit code 1 found nothing, as in Codex's published source. An edit without a result from the client is never counted as a change.
+- **One layout for three clients.** Everything between two file changes shares a line. A running command adds the last three lines of its output, and only an edit shows its content without being opened. The clients differ in what they group, so this is Nexus's own rule. A search that ends with exit code 1 found nothing, as in Codex's published source. A failed command is red on its own line, and folded lines don't count failures. An edit without a result from the client is never counted as a change.
 - **Helpers.** A helper is one block at the place where it started. The journal keeps its steps under its id and one record of how it ended.
 - **Privacy.** The text of a file that was read is never shown or stored, only its line count. Everything else passes the same filter as other output, and the word being written is held back until it is complete, so half a key can't slip through.
 - **Limits.** The screen keeps 12,000 characters of output and 400 changed lines per step. The encrypted journal keeps 2,000 characters, 80 lines and 200 steps per request. A stored record with an unknown shape is skipped.
@@ -78,7 +78,7 @@ A research helper runs without command access, and so does a reviewer. Antigravi
 
 ## Permission boundaries
 
-Nexus saves one default per project. The **Permissions** menu and `/permissions` set an in-memory choice for one chat. New and reopened chats start with the default, which is Auto until the user changes it. A change applies from the next message and cannot approve an open request.
+Nexus saves one default per project. The **Permissions** menu and `/permissions` set the choice for one chat. It is stored encrypted with the chat's model and effort as soon as the user picks it, and returns when the chat is opened again. Full access is sealed together with the folder it was approved for and is dropped if that folder was replaced. Every other chat uses the default, which is Auto until the user changes it. A change applies from the next message and cannot approve an open request.
 
 | Mode | Codex | Claude Code | Antigravity |
 | --- | --- | --- | --- |
@@ -116,9 +116,9 @@ Windows 앱은 대화마다 메인 AI 하나를 실행합니다. 메인 AI는 �
 
 새 대화의 제목은 메인 AI가 첫 메시지 맨 앞에 `<title>` 한 줄로 적고, Nexus가 표시하거나 저장하기 전에 그 줄을 떼어냅니다. 별도 요청은 보내지 않습니다. 역할 설정이 바뀌면 이미 열린 Codex 대화에는 다음 요청 전에 바뀐 지시를 한 번 전달합니다.
 
-추가 요청은 Codex와 Claude Code에는 작업 도중에, Antigravity에는 응답이 끝난 뒤 전달합니다. 실행 중 질문의 답은 질문한 요청에 돌려주며 도구 승인과 구분합니다. Codex가 메시지 안에서 질문하면 같은 질문 카드로 보여 주고 답을 그 작업의 다음 입력으로 보냅니다. 도우미가 이렇게 물으면 스스로 정하라고 알립니다. 도우미가 사용자를 20초 넘게 기다리면 메인 AI에 멈춘 것이 아니라고 한 번 알립니다. 중단하면 현재 대화의 작업만 취소하고, 다음 메시지가 중단된 명령을 다시 실행하지 않습니다. 작업 시작 전에 Codex가 보관된 세션이라고 알리면 보관 상태를 유지하고 요약과 함께 새 세션을 엽니다.
+추가 요청은 Codex와 Claude Code에는 작업 도중에, Antigravity에는 응답이 끝난 뒤 전달합니다. 작업 중에 다른 모델을 골랐다면 메시지를 창에 두었다가 작업이 끝난 뒤 요약과 함께 다음 차례로 시작합니다. Ctrl+Enter는 작업을 일찍 끝내고, Esc는 메시지를 입력창으로 되돌립니다. 기다리는 동안에는 토큰을 쓰지 않는 모델 목록 조회만 미리 합니다. 작업 중인 AI가 파일을 더 바꿀 수 있어 미리 읽지는 않습니다. 실행 중 질문의 답은 질문한 요청에 돌려주며 도구 승인과 구분합니다. Codex가 메시지 안에서 질문하면 같은 질문 카드로 보여 주고 답을 그 작업의 다음 입력으로 보냅니다. 도우미가 이렇게 물으면 스스로 정하라고 알립니다. 도우미가 사용자를 20초 넘게 기다리면 메인 AI에 멈춘 것이 아니라고 한 번 알립니다. 중단하면 현재 대화의 작업만 취소하고, 다음 메시지가 중단된 명령을 다시 실행하지 않습니다. 작업 시작 전에 Codex가 보관된 세션이라고 알리면 보관 상태를 유지하고 요약과 함께 새 세션을 엽니다.
 
-**작업 과정 표시** — `nexus_terminal.steps`가 세 클라이언트의 보고를 읽기, 검색, 수정, 명령, 웹 확인, 생각 요약, 할 일 같은 한 가지 기록으로 바꾸고 `nexus_desktop.timeline`이 그립니다. 세 클라이언트에 같은 방식을 씁니다. 파일 변경 사이의 작업은 한 줄로 묶고, 실행 중인 명령은 출력의 마지막 세 줄을 보여 주며, 펼치지 않아도 내용이 보이는 것은 파일 변경뿐입니다. 읽은 파일은 내용 대신 줄 수만 다루고, 작성 중인 단어는 끝날 때까지 표시하지 않아 키의 일부가 보이지 않게 합니다. 화면에는 단계마다 출력 12,000자와 변경 400줄까지, 저장 기록에는 2,000자와 80줄, 요청마다 200단계까지 남깁니다. 이 기록은 모델이나 도우미 보고에 전달하지 않으며, Claude Code의 작성 중 메시지를 받는 것 외에 추가로 요청하는 것이 없습니다.
+**작업 과정 표시** — `nexus_terminal.steps`가 세 클라이언트의 보고를 읽기, 검색, 수정, 명령, 웹 확인, 생각 요약, 할 일 같은 한 가지 기록으로 바꾸고 `nexus_desktop.timeline`이 그립니다. 세 클라이언트에 같은 방식을 씁니다. 파일 변경 사이의 작업은 한 줄로 묶고, 실행 중인 명령은 출력의 마지막 세 줄을 보여 주며, 펼치지 않아도 내용이 보이는 것은 파일 변경뿐입니다. 실패한 명령은 그 명령의 줄에만 빨간색으로 표시하고 접힌 줄에서는 세지 않습니다. 읽은 파일은 내용 대신 줄 수만 다루고, 작성 중인 단어는 끝날 때까지 표시하지 않아 키의 일부가 보이지 않게 합니다. 화면에는 단계마다 출력 12,000자와 변경 400줄까지, 저장 기록에는 2,000자와 80줄, 요청마다 200단계까지 남깁니다. 이 기록은 모델이나 도우미 보고에 전달하지 않으며, Claude Code의 작성 중 메시지를 받는 것 외에 추가로 요청하는 것이 없습니다.
 
 **클라이언트에 남는 기록** — `nexus_terminal.leftovers`가 Nexus가 만든 대화를 적어 두고, 적어 둔 기록 중 어느 폴더의 대화에서도 쓰지 않는 것만 지웁니다. Codex는 다른 대화에 붙은 대화를 목록에서 빼므로, 새 대화를 설정이 같은 빈 대화에 붙여 숨깁니다. 이를 지원하지 않는 이전 Codex에서는 목록에 보입니다. Codex와 Claude 도우미는 기록을 저장하지 않고 실행합니다. Claude 기록은 휴지통으로 옮기고, Antigravity 기록은 자체 정리 명령으로 지웁니다. 정리는 앱을 시작한 직후와 대화를 지운 뒤에 켜 둔 서비스만 대상으로 하며 모델을 호출하지 않습니다. 이전 버전이 남긴 Codex 기록은 지우지 않고 보관함으로 옮깁니다.
 

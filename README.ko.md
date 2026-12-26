@@ -8,13 +8,13 @@
 
 **메인 AI를 직접 고르고, Windows 앱 하나에서 Codex, Claude Code, Antigravity를 함께 사용하세요.**
 
-<a href="https://github.com/do-hyng/Nexus/releases/download/v0.2.3/Nexus-v0.2.3-Setup.msi"><img src="docs/images/windows.ko.svg" height="50" alt="Windows 설치판" /></a> &nbsp; <a href="https://github.com/do-hyng/Nexus/releases/download/v0.2.3/Nexus-v0.2.3-portable-x64.zip"><img src="docs/images/portable.ko.svg" height="50" alt="무설치 ZIP" /></a>
+<a href="https://github.com/do-hyng/Nexus/releases/download/v0.2.4/Nexus-v0.2.4-Setup.msi"><img src="docs/images/windows.ko.svg" height="50" alt="Windows 설치판" /></a> &nbsp; <a href="https://github.com/do-hyng/Nexus/releases/download/v0.2.4/Nexus-v0.2.4-portable-x64.zip"><img src="docs/images/portable.ko.svg" height="50" alt="무설치 ZIP" /></a>
 
-Windows x64 · 영어·한국어 지원 · 코드 서명 없음 · [SHA-256](https://github.com/do-hyng/Nexus/releases/download/v0.2.3/SHA256SUMS.txt)
+Windows x64 · 영어·한국어 지원 · 코드 서명 없음 · [SHA-256](https://github.com/do-hyng/Nexus/releases/download/v0.2.4/SHA256SUMS.txt)
 
-[![Nexus v0.2.3](docs/images/version.svg)](https://github.com/do-hyng/Nexus/releases/latest) [![Windows CI](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml) [![설치와 사용만 허용](docs/images/usage.svg)](LICENSE.md)
+[![Nexus v0.2.4](docs/images/version.svg)](https://github.com/do-hyng/Nexus/releases/latest) [![Windows CI](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml) [![설치와 사용만 허용](docs/images/usage.svg)](LICENSE.md)
 
-**[처음 시작하기](#처음-시작하기) · [작동 원리](#작동-원리) · [주요 기능](#주요-기능) · [사용 가이드](nexus_desktop/README.ko.md) · [출시 안내](docs/releases/v0.2.3.md)**
+**[처음 시작하기](#처음-시작하기) · [작동 원리](#작동-원리) · [주요 기능](#주요-기능) · [사용 가이드](nexus_desktop/README.ko.md) · [출시 안내](docs/releases/v0.2.4.md)**
 
 </div>
 
@@ -65,7 +65,7 @@ flowchart TD
 
 ### 한 대화에서 AI를 바꿔 가며 작업하기
 
-Codex로 시작한 일을 Claude Code에 넘겼다가 다시 돌아와도 같은 대화에서 이어집니다. 입력창 아래에서 메인 AI, 모델, 추론 강도, 권한을 바꾸고 다음 메시지를 보내세요. AI마다 자기가 한 부분은 기억하고, 못 본 부분은 Nexus가 알려 줍니다. 요청과 답변, 바뀐 파일, 중단한 작업이 어디까지 됐는지를 전달합니다. 한 서비스의 한도가 찼을 때도 다른 AI로 이어갈 수 있습니다.
+Codex로 시작한 일을 Claude Code에 넘겼다가 다시 돌아와도 같은 대화에서 이어집니다. 입력창 아래에서 메인 AI, 모델, 추론 강도, 권한을 바꾸고 다음 메시지를 보내세요. 작업이 진행 중이면 끝난 뒤 자동으로 넘어가고, **Ctrl+Enter**를 누르면 바로 넘어갑니다. AI마다 자기가 한 부분은 기억하고, 못 본 부분은 Nexus가 알려 줍니다. 요청과 답변, 바뀐 파일, 중단한 작업이 어디까지 됐는지를 전달합니다. 한 서비스의 한도가 찼을 때도 다른 AI로 이어갈 수 있습니다.
 
 AI가 질문하면 ↑ 또는 ↓로 고른 뒤 Enter를 누르거나 직접 답하세요.
 

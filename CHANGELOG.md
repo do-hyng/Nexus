@@ -2,6 +2,22 @@
 
 [Releases and downloads](https://github.com/do-hyng/Nexus/releases) · [Release procedure](docs/RELEASING.md)
 
+## [v0.2.4](docs/releases/v0.2.4.md) · 2026-12-26
+
+- A helper that finished has a green check, and one that stopped early has a red cross. Commands are green or red in the same way.
+- Each chat keeps its own model, effort and permission when you switch chats or restart Nexus. Before, the permission went back to the default, and a model or effort was only kept once you sent a message.
+- You can pick another model or effort while a task runs. The message you send then waits and starts when the task ends. **Ctrl+Enter** hands it over at once, and **↑** brings it back.
+- Changing the model, effort or permission leaves a short line in the chat.
+- Links in answers are now blue, and a click on a file offers to open it or show it in its folder. Before, links looked like plain text.
+- Folded lines no longer count failed commands. Open the line to see which one failed.
+
+<details>
+<summary>한국어</summary>
+
+일을 마친 도우미는 초록색 체크, 도중에 멈춘 도우미는 빨간색 X로 표시합니다. 명령도 성공은 초록색, 실패는 빨간색입니다. 모델, 추론 강도, 권한은 대화마다 따로 저장되어 다른 대화로 옮기거나 앱을 다시 켜도 유지됩니다. 전에는 권한이 기본값으로 돌아갔고, 모델과 추론 강도는 메시지를 보내야 저장됐습니다. 작업 중에도 모델과 추론 강도를 고를 수 있습니다. 바꾸고 보낸 메시지는 기다렸다가 작업이 끝나면 자동으로 시작합니다. **Ctrl+Enter**를 누르면 바로 넘어가고, ↑ 키를 누르면 입력창으로 돌아옵니다. 모델, 추론 강도, 권한을 바꾸면 대화에 짧은 줄이 남습니다. 답변의 링크는 파란색으로 보이고, 파일을 누르면 열거나 폴더에서 볼 수 있습니다. 전에는 링크가 보통 글자처럼 보였습니다. 접힌 줄에는 실패한 명령의 개수를 더 이상 적지 않습니다. 줄을 펼치면 어떤 명령이 실패했는지 볼 수 있습니다.
+
+</details>
+
 ## [v0.2.3](docs/releases/v0.2.3.md) · 2026-12-26
 
 - You can switch between Codex, Claude Code and Antigravity in one chat without losing the thread. The next AI gets every turn it missed, including how far a stopped or failed task came. Before, it got at most four short summaries and nothing about unfinished work.

@@ -19,7 +19,7 @@ from nexus_terminal.steps import COMMAND, DENIED, EDIT, FAILED, OK, PLAN, READ, 
 from .locales.interface import bind, count_ui, joined, ui
 from .locales.notifications import notice
 from .theme import C
-from .visuals import ActivityRing, Elided, box, button, label, pic, row, service_label, set_role, wipe
+from .visuals import ActivityRing, Elided, box, button, label, pic, recolor, row, service_label, set_role, wipe
 
 SYMBOLS = {READ: "file", SEARCH: "search", EDIT: "edit", COMMAND: "terminal", WEB: "globe", THINK: "spark", PLAN: "list",
            TOOL: "plug"}
@@ -92,11 +92,16 @@ def summary(steps):
                             else ui("중지됨") if any(s["state"] == STOPPED for s in ran) else ui("수정")])
 
 
-def misses(steps):
-    """What went wrong in a folded line."""
-    failed, refused = (sum(s["state"] == state for s in steps) for state in (FAILED, DENIED))
-    return joined([count_ui(n, one, many) for n, one, many in (
-        (failed, "실패 1개", "실패 {num}개"), (refused, "거부 1개", "거부 {num}개")) if n])
+def refusals(steps):
+    """The commands that did not run. A failed one is marked on its own line: agents often try something
+    else afterwards, so a number here would read as if the whole work had failed."""
+    refused = sum(s["state"] == DENIED for s in steps)
+    return count_ui(refused, "거부 1개", "거부 {num}개") if refused else ""
+
+
+def tint(step):
+    """The color of a step's symbol: green and red tell how a command ended."""
+    return "bad" if step["state"] == FAILED else "good" if step["kind"] == COMMAND and step["state"] == OK else "muted"
 
 
 class CodeView(QTextEdit):
@@ -176,7 +181,7 @@ class CodeView(QTextEdit):
 class PlanView(QWidget):
     """A client's own to-do list."""
     MARKS = {"done": ("check", "good"), "active": ("right", "text"), "todo": ("circle", "muted"),
-             "failed": ("close", "warn")}
+             "failed": ("close", "bad")}
 
     def __init__(self, items=()):
         super().__init__()
@@ -235,10 +240,10 @@ class Line(QWidget):
             self.peek.setText("\n".join(line.replace("\t", "    ")[:300] for line in lines))
             self.peek.setVisible(bool(lines))
 
-    def set_symbol(self, name):
-        if self.symbol.property("artname") != name:
+    def set_symbol(self, name, color="muted"):
+        if (self.symbol.property("artname"), self.symbol.property("artcolor")) != (name, color):
             self.symbol.setProperty("artname", name)
-            self.symbol.update()
+            recolor(self.symbol, color)
 
     def describe(self, word, title, note, added=0, removed=0):
         bind(self.verb, "text", word)
@@ -286,7 +291,8 @@ class StepLine(Line):
         self.step = step
         done = step["state"] in (OK, RUNNING)
         self.describe(verb(step), headline(step), remark(step), step["added"] * done, step["removed"] * done)
-        set_role(self.note, "navWarn" if step["state"] in (FAILED, DENIED) else "small")
+        self.set_symbol(SYMBOLS[step["kind"]], tint(step))
+        set_role(self.note, {FAILED: "navBad", DENIED: "navWarn"}.get(step["state"], "small"))
         self.refresh_arrow()
         self.show_peek(step)
         if self.body is not None:
@@ -350,15 +356,15 @@ class Bundle(Line):
         self.steps[step["id"]] = step
         steps = [self.steps[i] for i in self.order]
         live = self.live = next((s for s in reversed(steps) if s["state"] == RUNNING), None)
-        missed = misses(steps)
+        refused = refusals(steps)
         kinds = {s["kind"] for s in steps}
         self.set_symbol(SYMBOLS[live["kind"]] if live else SYMBOLS[kinds.pop()] if len(kinds) == 1 else "layers")
         if live:
             number = count_ui(len(steps), "1개", "{num}개")
-            self.describe(verb(live), headline(live), joined([number, missed]) if missed else number)
+            self.describe(verb(live), headline(live), joined([number, refused]) if refused else number)
         else:
-            self.describe(summary(steps), "", missed)
-        set_role(self.note, "navWarn" if missed else "small")
+            self.describe(summary(steps), "", refused)
+        set_role(self.note, "navWarn" if refused else "small")
         self.refresh_arrow()
         self.show_peek(live)
         if self.body is not None:
@@ -452,7 +458,7 @@ class Work(QFrame):
             return
         steps = list(self.steps.values())
         added, removed = (sum(s[k] for s in steps if s["state"] == OK) for k in ("added", "removed"))
-        self.head.describe(summary(steps), "", misses(steps), added, removed)
+        self.head.describe(summary(steps), "", refusals(steps), added, removed)
         self.head.refresh_arrow()
 
     def length(self):
@@ -566,7 +572,7 @@ class HelperWork(Work):
         self.outcome = outcome
         self.ring.set_state(False, False)
         self.ring.hide()
-        self.head.set_symbol("check" if outcome["ok"] else "close")
+        self.head.set_symbol(*(("check", "good") if outcome["ok"] else ("close", "bad")))
         self.head.symbol.show()
         self.describe()
 
@@ -577,11 +583,11 @@ class HelperWork(Work):
         if outcome.get("files") and not done:
             parts.append(count_ui(outcome["files"], "변경 파일 1개", "변경 파일 {num}개"))
         state = ui("완료") if outcome["ok"] else ui("중지됨")
-        missed = misses(steps)
-        note = [*([missed] if missed else []), duration(outcome["elapsed"])]
+        refused = refusals(steps)
+        note = [*([refused] if refused else []), duration(outcome["elapsed"])]
         self.head.describe(joined([state, *parts]), notice(outcome.get("reason", "")), joined(note),
                            sum(s["added"] for s in done), sum(s["removed"] for s in done))
-        set_role(self.head.note, "small" if outcome["ok"] and not missed else "navWarn")
+        set_role(self.head.note, "navBad" if not outcome["ok"] else "navWarn" if refused else "small")
         self.head.show_peek(None)
 
 

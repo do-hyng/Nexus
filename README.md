@@ -8,13 +8,13 @@
 
 **Codex, Claude Code and Antigravity in one Windows app, with one main AI you choose.**
 
-<a href="https://github.com/do-hyng/Nexus/releases/download/v0.2.3/Nexus-v0.2.3-Setup.msi"><img src="docs/images/windows.svg" height="50" alt="Windows installer" /></a> &nbsp; <a href="https://github.com/do-hyng/Nexus/releases/download/v0.2.3/Nexus-v0.2.3-portable-x64.zip"><img src="docs/images/portable.svg" height="50" alt="Portable ZIP" /></a>
+<a href="https://github.com/do-hyng/Nexus/releases/download/v0.2.4/Nexus-v0.2.4-Setup.msi"><img src="docs/images/windows.svg" height="50" alt="Windows installer" /></a> &nbsp; <a href="https://github.com/do-hyng/Nexus/releases/download/v0.2.4/Nexus-v0.2.4-portable-x64.zip"><img src="docs/images/portable.svg" height="50" alt="Portable ZIP" /></a>
 
-Windows x64 &nbsp;·&nbsp; English and Korean &nbsp;·&nbsp; Unsigned downloads &nbsp;·&nbsp; [SHA-256](https://github.com/do-hyng/Nexus/releases/download/v0.2.3/SHA256SUMS.txt)
+Windows x64 &nbsp;·&nbsp; English and Korean &nbsp;·&nbsp; Unsigned downloads &nbsp;·&nbsp; [SHA-256](https://github.com/do-hyng/Nexus/releases/download/v0.2.4/SHA256SUMS.txt)
 
-[![Nexus v0.2.3](docs/images/version.svg)](https://github.com/do-hyng/Nexus/releases/latest) [![Windows CI](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml) [![Installation and use only](docs/images/usage.svg)](LICENSE.md)
+[![Nexus v0.2.4](docs/images/version.svg)](https://github.com/do-hyng/Nexus/releases/latest) [![Windows CI](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml) [![Installation and use only](docs/images/usage.svg)](LICENSE.md)
 
-**[Quick start](#quick-start) · [How it works](#how-it-works) · [Controls](#controls) · [User guide](nexus_desktop/README.md) · [Release notes](docs/releases/v0.2.3.md)**
+**[Quick start](#quick-start) · [How it works](#how-it-works) · [Controls](#controls) · [User guide](nexus_desktop/README.md) · [Release notes](docs/releases/v0.2.4.md)**
 
 </div>
 
@@ -65,7 +65,7 @@ While the app is being built, send **“Add a Today button.”** Codex and Claud
 
 ### Switch between the AIs in one chat
 
-Start with Codex, let Claude Code take over and come back later, all in the same chat. Pick another main AI, model, effort or permission below the message box and send your next message. Each AI remembers its own part. Nexus tells it what it missed: your requests, the answers, the changed files and how far a stopped task came. This also helps when one service reaches its limit.
+Start with Codex, let Claude Code take over and come back later, all in the same chat. Pick another main AI, model, effort or permission below the message box and send your next message. If a task is still running, the message waits for it to end, or press **Ctrl+Enter** to hand it over at once. Each AI remembers its own part. Nexus tells it what it missed: your requests, the answers, the changed files and how far a stopped task came. This also helps when one service reaches its limit.
 
 If the AI asks a question, use ↑ or ↓ to choose an answer and press Enter, or type a reply.
 

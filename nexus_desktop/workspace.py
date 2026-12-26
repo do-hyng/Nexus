@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
 )
 
 from nexus_desktop.locales.interface import bind, joined, tagged, ui
+from nexus_terminal.planner import MAX_REQUEST
 from nexus_terminal.providers import LABELS
 from nexus_terminal.steps import PLAN
 from nexus_terminal.textutil import one_line
@@ -21,7 +22,7 @@ from . import modes, questions
 from .question_ui import ChoicePanel
 from .visuals import (ActivityRing, Elided, box, button, fit_window, frame, icon, label, line, pic, popup, row, scroll, service_label,
                       set_role, tint_titlebar, tone, wipe)
-from .engine import preferences, strings
+from .engine import Archive, effort_label, preferences, strings
 from .recent import RecentList
 from .timeline import ACTIONS, FEW, Draft, HelperWork, Notes, PlanView, Work
 from .widgets import Activity, Composer, Request, message, update_message
@@ -164,12 +165,16 @@ class ConversationView(QWidget):
         self.home_slot = self.centered(work, self.progress)
         self.prompt = None
         self.stage_updates = []
+        self.kept = self.sent_choice = self.seen_choice = self.waiting = None
+        self.handing_over = False
         self.followups = {}
         self.received = set()
         self.permission_grants = {}
         self.composer = Composer()
         self.composer.setMaximumWidth(730)
         self.composer.submitted.connect(self.host.submit)
+        self.composer.editor.hurried.connect(self.host.submit_now)
+        self.composer.editor.recalled.connect(self.take_back)
         self.composer.access.activated.connect(self.host.select_session_access)
         self.composer.commands.requested.connect(self.host.run_command)
         self.composer.stopped.connect(self.stop)
@@ -179,6 +184,9 @@ class ConversationView(QWidget):
         self.composer.provider.refreshed.connect(self.refresh_efforts)
         self.composer.provider.currentIndexChanged.connect(lambda: self.refresh_efforts(switched=True))
         self.composer.service_change.connect(self.host.reset_model)
+        # Only what the user does counts. Refreshing a list must not replace a choice.
+        self.composer.provider.activated.connect(lambda _: self.model_picked())
+        self.composer.effort.activated.connect(lambda _: self.model_picked())
         self.composer.editor.document().documentLayout().documentSizeChanged.connect(self.fit_header)
         self.centered(work, self.composer)
         self.footer = QWidget()
@@ -205,11 +213,18 @@ class ConversationView(QWidget):
         return band
 
     def end_thread(self):
-        """The live status is always the last entry of a conversation."""
+        """The live status is always the last entry of a conversation. Only a waiting message comes after it."""
         self.thread_slot = row()
         self.thread_slot.addStretch(1)
         self.thread_slot.addStretch(1)
-        self.thread_body.addLayout(self.thread_slot)
+        end = box(spacing=self.thread_body.spacing())
+        self.thread_body.addLayout(end)
+        end.addLayout(self.thread_slot)
+        self.waiting_slot = row()
+        self.waiting_slot.addStretch(1)
+        self.waiting_slot.addStretch(1)
+        end.addLayout(self.waiting_slot)
+        self.waiting = None
         self.thread_body.addStretch()
 
     def place_progress(self, inside):
@@ -236,6 +251,114 @@ class ConversationView(QWidget):
     def arrange(self):
         if self.foreground:
             self.host.arrange()
+
+    def model_choice(self):
+        return self.composer.provider.choice(), self.composer.effort.currentData()
+
+    def model_picked(self):
+        before, self.seen_choice = self.seen_choice, self.model_choice()
+        (service, model), effort = self.seen_choice
+        if before and before[0] != (service, model):
+            self.note_choice("model", self.composer.provider.currentText() if service else None)
+        elif before and before[1] != effort:
+            self.note_choice("effort", effort)
+        self.keep_choices()
+        self.show_waiting()
+        self.adjust_hint()
+
+    def note_choice(self, kind, value):
+        """Leave a line about a changed setting. It is stored with the chat and never sent."""
+        if not self.active_id:
+            return  # before the first message nothing has changed yet
+        picked = {"kind": kind, "value": value}
+        self.show_choice(picked)
+        if self.state == "running":
+            self.session.chat_events.append((len(self.session.capture), "picked", picked))
+        else:
+            self.session.picks.append(picked)
+
+    def show_choice(self, picked):
+        kind, value = picked.get("kind"), picked.get("value")
+        if kind == "access" and value in modes.ACCESS_NAMES:
+            text = ui("{value} 권한으로 전환됨", value=ui(modes.ACCESS_NAMES[value]))
+        elif kind in ("model", "effort") and (value is None or isinstance(value, str)):
+            name = ui("자동") if value is None else value if kind == "model" else effort_label(value)
+            text = ui("{value} 모델로 전환됨", value=name) if kind == "model" else ui("{value} 추론으로 전환됨", value=name)
+        else:
+            return
+        self.app_line(text)
+
+    def reserves(self):
+        """Another model was picked during the task, so the next message is for that one."""
+        return self.state == "running" and self.sent_choice not in (None, self.model_choice())
+
+    def next_client(self):
+        return LABELS.get(self.composer.provider.service(), "AI")
+
+    def hold(self, text):
+        """Keep a message until the running task ends. A second one joins it."""
+        whole = "\n\n".join(filter(None, (self.waiting and self.waiting.text, text)))
+        if len(whole) > MAX_REQUEST:
+            self.tell(ui("요청은 최대 {limit:,}자까지 입력할 수 있습니다.", limit=MAX_REQUEST))
+            return False
+        self.release()
+        self.waiting = item = Request({"text": whole}, preferences(self.cfg)["font_size"])
+        item.text = whole
+        item.setMaximumWidth(740)
+        self.waiting_slot.insertWidget(1, item, 10000)
+        self.composer.editor.clear()
+        self.composer.editor.holding = True
+        self.show_waiting()
+        self.bottom()
+        self.adjust_hint()
+        self.host.look_ahead(self)
+        return True
+
+    def show_waiting(self):
+        if self.waiting:
+            self.waiting.set_delivery(ui("{client} 차례 대기 중 · Ctrl+Enter 지금 넘기기 · ↑ 되돌리기", client=self.next_client()))
+
+    def release(self):
+        """Take the waiting message out of the chat and return its text."""
+        item, self.waiting = self.waiting, None
+        self.composer.editor.holding = False
+        if item is None:
+            return ""
+        self.waiting_slot.removeWidget(item)
+        item.hide()
+        item.deleteLater()
+        return item.text
+
+    def take_back(self):
+        self.give_back(self.release())
+        self.adjust_hint()
+
+    def give_back(self, text):
+        """Unsent words return to the input, in front of what was typed since."""
+        if text:
+            editor = self.composer.editor
+            editor.setPlainText("\n\n".join(filter(None, (text, editor.toPlainText()))))
+            editor.moveCursor(QTextCursor.MoveOperation.End)
+
+    def hand_over(self):
+        """Stop the running task so that the waiting message starts now."""
+        self.handing_over = True
+        self.stop()
+
+    def keep_choices(self):
+        """Reopening a chat brings back its model, effort and permission, also when no message followed."""
+        session = self.session
+        sid = session.journal.sid
+        if not self.active_id or self.active_id != sid or self.state == "loading":
+            return
+        access = session.next_access or session.access
+        picked = (sid, *self.model_choice(), access.override)
+        if picked == self.kept:
+            return
+        self.kept = picked
+        archive = Archive(self.host.store.path, session.cwd)
+        choices = {"model": list(picked[1]), "effort": picked[2], "access": access.stored()}
+        self.host.bus.submit(lambda: archive.keep_choices(sid, choices), self.host.show_error)
 
     def refresh_access(self):
         self.composer.access.populate(modes.mode_for(self), modes.default_for(self))
@@ -499,16 +622,19 @@ class ConversationView(QWidget):
             item.set_delivery(ui("추가 요청 접수") if received else ui("전달 대기 중"))
 
     def stopped_marker(self, reason=""):
+        self.app_line(ui("작업 중단") if reason else ui("응답 중지됨"), reason)
+
+    def app_line(self, text, detail=""):
+        """A line from Nexus itself, not from an AI."""
         panel = frame("message")
         body = box(panel, 0, 6)
         heading = row(spacing=8)
         heading.addWidget(label("Nexus", "strong"))
-        note = label(ui("작업 중단") if reason else ui("응답 중지됨"), "muted")
-        heading.addWidget(note)
+        heading.addWidget(label(text, "muted"))
         heading.addStretch()
         body.addLayout(heading)
-        if reason:
-            body.addWidget(label(reason, "desc", True))
+        if detail:
+            body.addWidget(label(detail, "desc", True))
         self.append_panel(panel)
 
     def append_panel(self, panel):
@@ -602,14 +728,13 @@ class ConversationView(QWidget):
         question = {"question": self.inquiry.question} if self.inquiry and self.state == "running" else None
         client = LABELS[question["question"]["provider"]] if question and self.prompt is None else None
         self.composer.enable_run(self.state, reply_to=client)
-        self.composer.access.setEnabled(self.can_choose_access())
+        for ctrl in (self.composer.provider, self.composer.effort, self.composer.access):
+            ctrl.setEnabled(self.can_choose_access())  # during a task they are for the message after it
         if self.choices:
             self.choices.set_active(bool(question and self.prompt is None))
             self.question_body.setVisible(not self.choices.active)
         fixed = bool(self.choices and self.choices.active and not self.choices.custom)  # only the listed answers count
         if client:
-            for ctrl in (self.composer.provider, self.composer.effort):
-                ctrl.setEnabled(False)
             tip = ui("{client}에게 답변하기", client=client)
             if self.inquiry.count > 1:
                 tip = ui("{client}에게 답변하기 · {number}/{count}", client=client,
@@ -638,7 +763,14 @@ class ConversationView(QWidget):
     def adjust_hint(self):
         key = "Enter" if preferences(self.cfg)["send_key"] == "enter" else "Ctrl + Enter"
         upcoming = self.session.next_access
-        if upcoming:
+        if self.reserves() and not self.inquiry and self.prompt is None:
+            tip = (ui("Enter로 {client} 차례에 예약 · Ctrl+Enter로 지금 넘기기", client=self.next_client())
+                   if key == "Enter" else
+                   ui("Ctrl+Enter로 {client} 차례에 예약 · 한 번 더 누르면 지금 넘기기", client=self.next_client()))
+        elif self.state in ("planning", "queued", "stopping") and self.sent_choice not in (None, self.model_choice()):
+            tip = (ui("바꾼 모델, 추론, 권한은 이 작업이 끝난 뒤 보내는 메시지부터 적용돼요.") if upcoming else
+                   ui("바꾼 모델과 추론은 이 작업이 끝난 뒤 보내는 메시지부터 적용돼요."))
+        elif upcoming:
             tip = ui("다음 메시지부터 {mode} 권한을 사용해요. 진행 중인 작업의 권한은 유지돼요.",
                      mode=ui(modes.ACCESS_NAMES[upcoming.override]))
         elif self.prompt is not None:

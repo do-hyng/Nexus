@@ -1,0 +1,70 @@
+"""Links in answers: which words are one, where a file link points and what may be done with the file."""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import re
+import subprocess
+from urllib.parse import unquote
+
+# Markdown leaves out addresses without a dot, such as http://localhost:3000, and those set as code.
+ADDRESS = re.compile(r"https?://[^\s<>()\[\]\"'`|가-힣]+", re.I)
+_PLACE = re.compile(r"(#[^\\/]*|:\d+(:\d+)?(-\d+)?)$")  # app.py#L12, app.py:12
+
+
+# Only these are offered to open. Everything else, such as programs and scripts, is just shown in its folder.
+READABLE = frozenset("""
+    .pdf .txt .md .log .csv .tsv .json .xml .yaml .yml .toml .css .html .htm
+    .png .jpg .jpeg .gif .webp .bmp .svg .mp3 .wav .m4a .mp4 .mov .mkv .webm
+    .docx .xlsx .pptx .hwp .hwpx .odt .ods .odp .zip""".split())
+HERE = ("localhost", "127.0.0.1", "::1")
+
+
+def addresses(text):
+    """Start and end of every web address in a line, without the punctuation after it."""
+    for found in ADDRESS.finditer(text):
+        address = found.group().rstrip(".,;:!?*_~")
+        if len(address) > len("https://"):
+            yield found.start(), found.start() + len(address)
+
+
+def _fixed(path):
+    """Looking at a network path would already contact that computer."""
+    if not re.match(r"[A-Za-z]:[\\/]", path):
+        return False
+    import ctypes
+    return ctypes.windll.kernel32.GetDriveTypeW(path[:2] + "\\") == 3
+
+
+def is_web(href):
+    return bool(re.match(r"https?://", href, re.I))
+
+
+def place_removed(href):
+    """Qt drops an address like ``my%20app.py:12`` because it reads the colon as a scheme."""
+    return href if is_web(href) else _PLACE.sub("", href)
+
+
+def can_open(path):
+    return path.suffix.lower() in READABLE and path.is_file() and not path.is_symlink()
+
+
+def local_file(href, folders):
+    """The existing file or folder on this PC that a link names, or None."""
+    text = unquote(href)
+    text = re.sub(r"^file:(///|/(?=[A-Za-z]:))?", "", text, flags=re.I)
+    text = re.sub(r"^/(?=[A-Za-z]:)", "", text)
+    if not text or "\0" in text:
+        return None
+    for name in dict.fromkeys((text, _PLACE.sub("", text))):
+        for folder in dict.fromkeys(folders):
+            path = os.path.normpath(os.path.join(folder, name))
+            if name and _fixed(path) and os.path.lexists(path):
+                return Path(path)
+    return None
+
+
+def reveal(path):
+    """Select the file in Explorer. The file itself is not opened, since an answer chose it."""
+    explorer = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "explorer.exe")
+    subprocess.Popen(f'"{explorer}" /select,"{path}"')

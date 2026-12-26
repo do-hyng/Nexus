@@ -405,7 +405,7 @@ class Interface(td.DesktopFixture):
             self.settle()
             self.assertReachable(w.composer.add, w.composer.send)
             self.assertEqual(w.composer.send.property("symbol"), "stop")
-            self.assertFalse(w.composer.provider.isEnabled())
+            self.assertTrue(w.composer.provider.isEnabled() and w.composer.effort.isEnabled())
         w.state = "idle"
         with mock.patch.object(w.session, "pending", (mock.Mock(waiting=None), 0, None)):
             w.refresh_controls()

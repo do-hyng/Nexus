@@ -167,7 +167,7 @@ class FullWarning(Dialog):
         body = box(self, (26, 22, 26, 20), 14)
         title = row(spacing=10)
         title.addWidget(pic("shield", 22, "bad"))
-        heading = ui("전체 허용을 기본값으로 설정할까요?" if persistent else "이 세션에서 전체 허용을 켤까요?")
+        heading = ui("전체 허용을 기본값으로 설정할까요?" if persistent else "이 대화에서 전체 허용을 켤까요?")
         title.addWidget(label(heading, "title", True), 1)
         body.addLayout(title)
         content = Page()
@@ -191,8 +191,8 @@ class FullWarning(Dialog):
         details.addWidget(label(ui("작업 폴더") + "   " + owner.session.cwd, "desc", True))
         details.addWidget(
             label(
-                ui("이 프로젝트에서 새로 시작하거나 다시 여는 대화에도 적용됩니다. 설정에서 변경할 때까지 유지됩니다."
-                   if persistent else "현재 세션에서만 적용됩니다. 다른 대화를 열어도 실행 중인 작업은 이 권한으로 계속됩니다."),
+                ui("이 프로젝트의 새 대화와 권한을 따로 고르지 않은 대화에 적용됩니다. 설정에서 변경할 때까지 유지됩니다."
+                   if persistent else "이 대화에만 적용됩니다. 권한을 바꿀 때까지 이 대화에 저장되며, 앱을 다시 열어도 유지됩니다."),
                 "desc",
                 True,
             )

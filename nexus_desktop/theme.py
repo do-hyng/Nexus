@@ -16,6 +16,7 @@ class Colors:
         "good": ("#14734F", "#72CDA4"), "bad": ("#B3261E", "#FF9D94"),
         "bad_bg": ("#FDF0EF", "#3D2624"), "warn": ("#835500", "#E8BC6C"),
         "warn_bg": ("#FDF6E7", "#362D1C"), "switch": ("#BDBDBD", "#5E5E5E"),
+        "link": ("#0B5CC4", "#7FB2F7"),
         "added": ("#E6F4EC", "#1C3329"), "removed": ("#FBEAE8", "#3B2523"),
         "select": ("#CFE0FA", "#3F5875"),
         # Service colors for bars and rings, then the shades that stay readable as text.
@@ -99,6 +100,7 @@ def sheet():
     QLabel#navLabel,QLabel#navMuted,QLabel#pinnedTitle {{font-size:12px;color:{C.muted};}}
     QLabel#navText,QLabel#groupTitle {{font-size:13px;}}
     QLabel#navWarn {{font-size:12px;color:{C.warn};}}
+    QLabel#navBad {{font-size:12px;color:{C.bad};}}
     QFrame#runningDot {{background:{C.good};border:none;border-radius:4px;}}
     QFrame#waitingDot {{background:{C.waiting};border:none;border-radius:4px;}}
     QFrame#unreadDot {{background:{"#69ABFF" if C.dark else "#2574DB"};border:none;border-radius:4px;}}

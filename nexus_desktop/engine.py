@@ -157,6 +157,23 @@ class Archive:
             elif exists_table(db, "desktop_unread"):
                 db.execute("DELETE FROM desktop_unread WHERE sid=? AND rev<=?", (sid, revision))
 
+    def keep_choices(self, sid, choices):
+        """The model, effort and permission picked for a chat."""
+        with self.journal.connect(True) as db:
+            db.execute("CREATE TABLE IF NOT EXISTS desktop_choices (sid TEXT PRIMARY KEY, body BLOB NOT NULL)")
+            db.execute("INSERT OR REPLACE INTO desktop_choices SELECT id, ? FROM sessions WHERE id=?", (seal(choices), sid))
+
+    @staticmethod
+    def choices(session):
+        try:
+            with session.journal.connect() as db:
+                row = (db.execute("SELECT body FROM desktop_choices WHERE sid=?", (session.journal.sid,)).fetchone()
+                       if exists_table(db, "desktop_choices") else None)
+            choices = unseal(row[0]) if row else None
+        except ConfigError:
+            choices = None  # the last message still says which model it used
+        return choices if isinstance(choices, dict) else {}
+
     def index(self):
         sessions = self.journal.sessions()
         if not self.journal.db.exists():
@@ -318,6 +335,8 @@ class DesktopSession(app.Session):
         self.helper_files, self.unsure_files, self.helper_usage = [], [], []
         self.step_log = {}
         self.planned_mode = None
+        self.choices = {}
+        self.picks, self.turn_picks = [], []  # what the user changed since the last request, and before this one
         self.told_tools = False
         self.chat_model = None
         self.chat_effort = None
@@ -712,6 +731,7 @@ class DesktopSession(app.Session):
             try:
                 Archive.record(self.journal, {"request": self.original_request, "answers": self.capture,
                                               "events": self.chat_events, "stopped": ended,
+                                              "picked": self.turn_picks,
                                               "helpers": self.helper_usage,
                                               "stop_reason": self.stopped_reason if ended else "",
                                               **({"provider": self.worked, "progress": self.progress_note} if ended else {}),
@@ -780,6 +800,8 @@ class DesktopSession(app.Session):
 
     def open_saved(self, sid):
         self.restore(sid)
+        self.choices = Archive.choices(self)
+        self.access.recall(self.choices.get("access"), self.cwd)
         turns, missing = Archive.read(self)
         for turn in turns:
             made = [a for a in turn["answers"] if isinstance(a, dict)]

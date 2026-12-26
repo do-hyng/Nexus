@@ -49,14 +49,26 @@ def access_mode(config, folder, scope):
     """Only grants approved for both writing and review apply to this exact folder."""
     entry = config.get("desktop", {})
     modes = entry.get("workspace_access", {}) if isinstance(entry, dict) else {}
-    value = modes.get(scope, "auto") if isinstance(modes, dict) else "auto"
+    return _opened(modes.get(scope) if isinstance(modes, dict) else None, folder, scope) or "auto"
+
+
+def _stored(mode, identity, scope):
+    """Full access is sealed together with the folder the user approved it for."""
+    if mode != "full":
+        return mode
+    path, stamp = identity
+    payload = seal({"scope": scope, "mode": "full", "folder": str(path), "stamp": stamp, "version": 2})
+    return "full." + base64.b64encode(payload).decode("ascii")
+
+
+def _opened(value, folder, scope):
     if not isinstance(value, str):
-        return "auto"
+        return None
     value = RENAMED.get(value, value)
     if value in ("read", *PROMPT_MODES):
         return value
     if not value.startswith("full."):
-        return "auto"
+        return None
     try:
         path, stamp = folder_info(folder)
         proof = unseal(base64.b64decode(value[5:], validate=True))
@@ -64,7 +76,7 @@ def access_mode(config, folder, scope):
             return "full"
     except (ConfigError, ValueError, TypeError):
         pass
-    return "auto"
+    return None
 
 
 def _validate_mode(mode, folder, confirmed, expected):
@@ -84,12 +96,7 @@ def set_access(config, folder, scope, mode, *, confirmed=False, expected=None):
     data = config["desktop"]
     if not isinstance(data.get("workspace_access"), dict):
         data["workspace_access"] = {}
-    value = mode
-    if mode == "full":
-        path, stamp = identity
-        payload = seal({"scope": scope, "mode": "full", "folder": str(path), "stamp": stamp, "version": 2})
-        value = "full." + base64.b64encode(payload).decode("ascii")
-    data["workspace_access"][scope] = value
+    data["workspace_access"][scope] = _stored(mode, identity, scope)
 
 
 def default_for(window):
@@ -97,7 +104,7 @@ def default_for(window):
 
 
 class SessionAccess:
-    """Live window state only. Never serialize this into a config or conversation."""
+    """What the user picked for one chat. None follows the project default."""
 
     def __init__(self, scope):
         self.scope = scope
@@ -107,6 +114,15 @@ class SessionAccess:
     def select(self, mode, folder, *, confirmed=False, expected=None):
         self._full_folder = _validate_mode(mode, folder, confirmed, expected)
         self.override = mode
+
+    def stored(self):
+        """For this chat's own record. Full access only opens again for the same folder."""
+        return self.override and _stored(self.override, self._full_folder, self.scope)
+
+    def recall(self, value, folder):
+        mode = _opened(value, folder, self.scope)
+        if mode:
+            self.select(mode, folder, confirmed=True)
 
     def mode(self, config, folder):
         if self.override is None:

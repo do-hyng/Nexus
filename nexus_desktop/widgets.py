@@ -109,7 +109,6 @@ class ChatModel(Combo):
         return self.currentData() or self.main
 
     def describe(self):
-        self.setToolTip(self.currentText())
         self.fit_label(242)
 
     def initStyleOption(self, option):
@@ -117,7 +116,7 @@ class ChatModel(Combo):
         if (self.currentData(self.MODEL) and not self.currentData(self.UNAVAILABLE)
                 and self.fontMetrics().horizontalAdvance(self.currentText()) > self.width() - self.RESERVED):
             # Keep the service at the start and the version at the end. The
-            # popup and tooltip always show the full qualified model name.
+            # list always shows the full qualified model name.
             option.currentText = self.fontMetrics().elidedText(
                 self.currentText(), Qt.TextElideMode.ElideMiddle, max(0, self.width() - 40))
 
@@ -148,7 +147,6 @@ class ChatModel(Combo):
         for n, (provider, model, title) in enumerate(items):
             self.addItem(title, provider)
             self.setItemData(n, model, self.MODEL)
-            self.setItemData(n, title, Qt.ItemDataRole.ToolTipRole)
         self.setCurrentIndex(index or 0)
         if unavailable:
             self.setItemData(index, True, self.UNAVAILABLE)
@@ -290,7 +288,7 @@ class ChatEffort(Combo):
         if selected:
             names = ", ".join(LABELS[k] for k in self.routes.get(selected, ()))
             tip = self.t("effort") + " · " + self.currentText() + "\n" + names if names else self.t("selectEffort")
-        self.setToolTip(tip)
+        self.setAccessibleDescription(tip)
         self.fit_label(152)
 
     def showPopup(self):
@@ -319,10 +317,7 @@ class ChatPermissions(Combo):
                 for key, name in modes.ACCESS_NAMES.items()]
         self.set_items(rows, mode)
         self.setAccessibleName(ui("세션 권한"))
-        for index, key in enumerate(modes.ACCESS_NAMES):
-            self.setItemData(index, permission_description(key), Qt.ItemDataRole.ToolTipRole)
-        self.setToolTip(ui("현재 세션 · {mode}", mode=ui(modes.ACCESS_NAMES[mode])) + "\n"
-                        + permission_description(mode))
+        self.setAccessibleDescription(permission_description(mode))
         if self.property("fullAccess") != (mode == "full"):
             self.setProperty("fullAccess", mode == "full")
             restyle(self)
@@ -472,9 +467,7 @@ class Composer(QFrame):
             tip = ui("{client}에게 답변하기", client=reply_to)
         else:
             tip = ui("요청 보내기 · 현재 권한으로 바로 실행")
-        if self.send.toolTip() != tip:
-            bind(self.send, "toolTip", tip)
-            bind(self.send, "accessibleName", tip)
+        bind(self.send, "accessibleName", tip)
 
 
 CODE_FONTS = ["Cascadia Mono", "Consolas", "Noto Sans KR", "Malgun Gothic"]
@@ -584,6 +577,9 @@ class TextView(QTextBrowser):
         self.update_text(size)
         self.document().documentLayout().documentSizeChanged.connect(self.height_for_text)
 
+    def viewportEvent(self, event):
+        return event.type() == QEvent.Type.ToolTip or super().viewportEvent(event)  # a link can bring its own
+
     def update_text(self, pixels):
         self.setStyleSheet(f"QTextBrowser {{color:{C.text};background:transparent;font-size:{pixels}px;border:0;}}")
         font = self.font()
@@ -650,7 +646,9 @@ class TextView(QTextBrowser):
                 QDesktopServices.openUrl(url)
         else:
             QApplication.clipboard().setText(url.toDisplayString())
-            self.setToolTip(ui("경로를 복사했습니다."))
+            tell = getattr(self.window(), "tell", None)
+            if tell:
+                tell(ui("경로를 복사했습니다."), False)
 
 
 def copy_button(answer):
@@ -660,7 +658,7 @@ def copy_button(answer):
     def copy_message():
         QApplication.clipboard().setText(answer["text"])
         duplicate.setIcon(icon("check", 15, "good"))
-        duplicate.setToolTip(ui("복사했습니다"))
+        bind(duplicate, "accessibleName", ui("복사했습니다"))
 
     duplicate.clicked.connect(copy_message)
     return duplicate

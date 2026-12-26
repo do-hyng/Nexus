@@ -136,7 +136,6 @@ class PermissionPicker(Dialog):
         title.addWidget(label("/permissions", "muted"))
         outer.addLayout(title)
         scope = Elided(owner.session.cwd, "medium")
-        scope.setToolTip(owner.session.cwd)
         outer.addWidget(scope)
         explanation = (ui("지금 선택한 권한은 이번 작업이 끝나면 이 대화에 적용돼요.")
                        if owner.state in ("running", "stopping") else

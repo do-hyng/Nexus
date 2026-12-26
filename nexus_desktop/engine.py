@@ -33,7 +33,7 @@ STEPS_KEPT = 200  # per request, so that a stored conversation stays small
 
 DEFAULTS = {
     "folder": "", "restore": False, "history": True, "remember_folder": True,
-    "theme": "light", "send_key": "enter", "timeout": 60, "show_activity": True,
+    "theme": "light", "send_key": "enter", "timeout": 60, "show_activity": False,
     "font_size": 15, "recent": [], "language": DEFAULT,
 }
 CHOICES = {"theme": ("system", "dark", "light"), "send_key": ("enter", "ctrl")}
@@ -688,12 +688,18 @@ class DesktopSession(app.Session):
         self.crew = Crew(self.workdir, self.journal, self.begin_helper, self.run_helper, self.helper_changed,
                          waiting=lambda idle: self.send_event("waiting", {"idle": idle}), parallel=team.parallel(cfg))
         tools, rules = team.tools(cfg, enabled, stage.provider), team.rules(cfg, enabled, stage.provider)
-        if tools and stage.provider == "codex" and not self.journal.links.get(main_key("codex"), {}).get("tools", True):
-            # Codex cannot add tools to a conversation that started without them.
-            tools, rules = (), ""
-            if not self.told_tools:
+        if tools and stage.provider == "codex":
+            # Codex cannot add tools to a conversation that has already started.
+            known = self.journal.links.get(main_key("codex"), {}).get("tools", True)
+            told = ""
+            if not known:
+                tools, rules = (), ""
+                told = "이 Codex 대화는 도우미 없이 시작했습니다. 도우미는 새 대화부터 사용할 수 있습니다."
+            elif isinstance(known, list) and not set(team.offered(tools)) <= set(known):
+                told = "이 Codex 대화는 시작할 때의 도우미 구성을 그대로 씁니다. 새로 켠 역할이나 동시 작업은 새 대화부터 사용할 수 있습니다."
+            if told and not self.told_tools:
                 self.told_tools = True
-                self.send_event("warning", {"text": "이 Codex 대화는 도우미 없이 시작했습니다. 도우미는 새 대화부터 사용할 수 있습니다."})
+                self.send_event("warning", {"text": told})
         self.pool.lead = Lead(mode, tools, rules, self.crew)
         self.created_this_run.clear()
         self.timeout = prefs["timeout"] * 60

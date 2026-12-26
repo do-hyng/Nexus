@@ -8,13 +8,13 @@
 
 **Codex, Claude Code and Antigravity in one Windows app, with one main AI you choose.**
 
-<a href="https://github.com/do-hyng/Nexus/releases/download/v0.2.0/Nexus-v0.2.0-Setup.msi"><img src="docs/images/windows.svg" height="50" alt="Windows installer" /></a> &nbsp; <a href="https://github.com/do-hyng/Nexus/releases/download/v0.2.0/Nexus-v0.2.0-portable-x64.zip"><img src="docs/images/portable.svg" height="50" alt="Portable ZIP" /></a>
+<a href="https://github.com/do-hyng/Nexus/releases/download/v0.2.1/Nexus-v0.2.1-Setup.msi"><img src="docs/images/windows.svg" height="50" alt="Windows installer" /></a> &nbsp; <a href="https://github.com/do-hyng/Nexus/releases/download/v0.2.1/Nexus-v0.2.1-portable-x64.zip"><img src="docs/images/portable.svg" height="50" alt="Portable ZIP" /></a>
 
-Windows x64 &nbsp;·&nbsp; English and Korean &nbsp;·&nbsp; Unsigned downloads &nbsp;·&nbsp; [SHA-256](https://github.com/do-hyng/Nexus/releases/download/v0.2.0/SHA256SUMS.txt)
+Windows x64 &nbsp;·&nbsp; English and Korean &nbsp;·&nbsp; Unsigned downloads &nbsp;·&nbsp; [SHA-256](https://github.com/do-hyng/Nexus/releases/download/v0.2.1/SHA256SUMS.txt)
 
-[![Nexus v0.2.0](docs/images/version.svg)](https://github.com/do-hyng/Nexus/releases/latest) [![Windows CI](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml) [![Installation and use only](docs/images/usage.svg)](LICENSE.md)
+[![Nexus v0.2.1](docs/images/version.svg)](https://github.com/do-hyng/Nexus/releases/latest) [![Windows CI](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml) [![Installation and use only](docs/images/usage.svg)](LICENSE.md)
 
-**[Quick start](#quick-start) · [How it works](#how-it-works) · [Controls](#controls) · [User guide](nexus_desktop/README.md) · [Release notes](docs/releases/v0.2.0.md)**
+**[Quick start](#quick-start) · [How it works](#how-it-works) · [Controls](#controls) · [User guide](nexus_desktop/README.md) · [Release notes](docs/releases/v0.2.1.md)**
 
 </div>
 
@@ -27,8 +27,9 @@ Work with your main AI the way you do in its own app, with the same tools, setti
 ## Quick start
 
 1. **Install Nexus.** Run the Windows installer or extract the entire portable ZIP and open `Nexus.exe`. Both include Python and Qt.
-2. **Connect a service.** Install at least one official client separately. In **Settings → Connections**, enable it and sign in through its own login window.
-3. **Choose an empty folder** and send the request below. Open **Activity** to see who is working and the files each service reports.
+2. **Choose a folder.** The first screen asks where the AIs should work. Start with a new, empty folder.
+3. **Connect a service.** Install at least one official client separately. In **Settings → Connections**, enable it and sign in through its own login window. One is enough.
+4. **Send the request below.** The work appears in the chat. Open **Activity** to see who is working and the files each service reports.
 
 > Build a calendar app with a month filter. Add tests, review the changes, and write README.md.
 
@@ -64,17 +65,21 @@ While the app is being built, send **“Add a Today button.”** Codex and Claud
 
 If the AI asks a question, use ↑ or ↓ to choose an answer and press Enter, or type a reply.
 
+### Your other chat lists stay clean
+
+Each AI keeps its own record of a conversation. Nexus hides the records it creates from the chat lists of Codex, the ChatGPT app and Claude Code. Deleting a chat in Nexus also removes its record in the AI, and leftover records are cleared at startup. Chats you started in an AI yourself are never touched. The [user guide](nexus_desktop/README.md#records-nexus-creates) has the details.
+
 ## Controls
 
 | Task | Where to start |
 | --- | --- |
-| Pick who does the work | **Settings → Main AI and helpers**. **Model** and **Effort** below the message box change the current chat. |
+| Pick who does the work | **Settings → Main AI and helpers**. **Model** and **Effort** below the message box change the current chat. Point at **Main AI** at the top to see who does what. |
 | Follow the work | The chat shows commands with their results, files read, changed lines, to-do lists and thought summaries as they happen. Steps in a row share one line that you can open, and each helper has its own block. What appears depends on what each service reports. |
 | Limit which models can run | **Settings → Main AI and helpers → Available models**. Automatic selection respects your list and the levels each model supports. |
-| Several chats | Start a new chat while another runs. Green means running, amber means a task needs your answer or approval, and blue marks an unread result. Chats in the same folder take turns. Different folders run together. |
+| Several chats | Start a new chat while another runs. Green means running, amber means a task needs your answer or approval, and blue marks an unread result. Chats in the same folder take turns. Different folders run together. Point at a chat for its **⋯** menu. |
 | Permissions | Four modes: **Auto** (default), **Ask for approval**, **Read-only** and **Full access**. Change the project default in **Settings → Permissions**, or the current chat with **Permissions** below the message box or `/permissions`. Changes apply from your next message. Full access requires confirmation. |
 | Find your results | In the folder you opened. To save somewhere else, tell the AI where. |
-| Check remaining limits | **Usage** shows reported balances and local reset times. If limits are unavailable, it shows reported token counts when available. |
+| Check remaining limits | Point at **Usage**. It shows reported balances and local reset times. If limits are unavailable, it shows reported token counts when available. |
 
 ![Sample remaining balances and reset times for all three services](docs/images/usage-panel.png)
 

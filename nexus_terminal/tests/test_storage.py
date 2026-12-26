@@ -117,6 +117,10 @@ sys.stdin.readline()
             self.assertEqual(child.proc.stdout.readline().strip(), b"done")
             if os.name == "nt":
                 self.assertTrue(child.alone())
+                # Windows starts Store programs outside the job. They still work for this client.
+                with patch.object(process, "_descendants", return_value=[(child.proc.pid, 0), (4, 0)]), \
+                        patch.object(process._kernel()[1], "CloseHandle"):
+                    self.assertFalse(child.alone())
         finally:
             try:
                 child.proc.communicate(input=b"\n", timeout=10)

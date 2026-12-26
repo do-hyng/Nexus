@@ -5,16 +5,20 @@ from pathlib import Path
 import tempfile
 from unittest import mock
 
-from nexus_desktop import modes
+from PySide6.QtWidgets import QDialog
+
+from nexus_desktop import modes, window
 from nexus_desktop.engine import preferences
+from nexus_desktop.organize import DeleteDialog
 from nexus_desktop.permission_ui import ToolPrompt
 from nexus_desktop.settings import AGENTS, Settings
-from nexus_terminal import config, lead, planner, team
+from nexus_terminal import config, lead, leftovers, planner, team
 from nexus_terminal.config import ConfigStore
 from nexus_terminal.sessions import Journal
 from nexus_terminal.transport import Interrupted
 
 from nexus_desktop.tests.test_desktop import DesktopFixture
+from nexus_desktop.tests.test_recent import intercept
 
 CODE = {"role": "code", "task": "Add a parser for the settings file.", "files": ["settings.py"], "level": "normal"}
 
@@ -267,6 +271,35 @@ class Delegation(DesktopFixture):
         turns, _ = w.session.open_saved(sid)
         line, = (text for _, provider, text in turns[-1]["events"] if provider == "helper")
         self.assertEqual((line["provider"], line["role"], line["ok"]), ("claude", "코드 작성", True))
+
+    def test_nothing_made_by_nexus_appears_among_the_users_own_chats(self):
+        for main, helper in (("codex", "claude"), ("claude", "codex")):
+            with self.subTest(main):
+                self.state(**{main: {"handoffs": [CODE]}})
+                w = self.launch("codex", "claude")
+                ConfigStore(self.config).update(lambda d, h=helper: team.set_helper(d, "code", provider=h))
+                w.cfg = w.store.load()
+                before = len(self.calls("codex"))
+                self.send("설정 기능 만들어줘", provider=main)
+                self.idle()
+                link, = w.session.journal.links.values()
+                self.assertTrue(leftovers.noted(main, link["id"]))  # so it can be tidied up later
+                started = {c["brief"]: c["hidden"] for c in self.calls("codex")[before:]
+                           if c.get("connect") == "thread/start"}
+                self.assertEqual(started, {False: True} if main == "codex" else {True: False})
+                args = [t["args"] for t in self.turns("claude")][-1]
+                self.assertEqual("--no-session-persistence" in args, helper == "claude")
+                self.assertEqual(len([p for p in leftovers.folder().iterdir() if p.name.startswith(helper)]), 0)
+                self.tidying.stop()
+                with intercept(DeleteDialog, lambda dialog: QDialog.DialogCode.Accepted), \
+                        mock.patch.object(window.leftovers, "sweep") as sweep:
+                    w.confirm_removal(w.entries[0])
+                    self.idle()
+                self.tidying.start()
+                self.assertEqual(sweep.call_args.args[1:], (["codex", "claude"], ((main, link["id"]),)))
+                w.close()
+                for file in leftovers.folder().iterdir():
+                    file.unlink()
 
     def test_helper_never_gets_more_access(self):
         self.state(codex={"handoffs": [CODE]})

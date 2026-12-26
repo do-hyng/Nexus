@@ -177,9 +177,11 @@ class Steps:
     def think(self, text):
         """Only a summary the client chose to publish. An empty one is not shown."""
         self.heard += text
+        if self.thought and time.monotonic() - self.shown_at < .15:
+            return
         # Hold back the word being written: half a key would not be recognised as one.
         ready = self.heard[:len(self.heard) - len(re.search(r"\S*\Z", self.heard)[0])]
-        if not ready.strip() or self.thought and time.monotonic() - self.shown_at < .15:
+        if not ready.strip():
             return
         self.shown_at = time.monotonic()
         self._think(ready)
@@ -293,7 +295,7 @@ class Steps:
             sign = {"add": "+", "delete": "-"}.get(what)
             patch(step, [sign + line for line in _lines(text)] if sign and not _HUNK.match(text) else _lines(text))
             if len(changes) > 1:
-                rows.append(["@", None, str(change.get("path"))])
+                rows.append(["@", None, redact(str(change.get("path")))])
             rows += step.diff
             added, removed = added + step.added, removed + step.removed
         step.diff, step.added, step.removed = rows[:LINES], added, removed
@@ -420,7 +422,9 @@ class Steps:
         output = _text(raw) or _text([c for c in call.get("content") or [] if isinstance(c, dict) and c.get("type") != "diff"])
         self._agy_changes(step, [c for c in call.get("content") or [] if isinstance(c, dict) and c.get("type") == "diff"])
         if step.kind == COMMAND:
-            output = re.sub(r"\ACommand exited with code -?\d+\.\s*(?:Command output:\n?)?", "", output)
+            told = re.match(r"Command exited with code (-?\d+)\.\s*(?:Command output:\n?)?", output)
+            if told:
+                step.code, output = int(told[1]), output[told.end():]
             if isinstance(raw, dict) and isinstance(raw.get("exit_code"), int):
                 step.code = raw["exit_code"]
         self.end(ident, ok=status == "completed" and not step.code, output="" if step.kind == EDIT and status != "failed" else output)
@@ -432,7 +436,7 @@ class Steps:
         for part in parts:
             compare(step, part.get("oldText") or "", part.get("newText") or "")
             if len(parts) > 1:
-                rows.append(["@", None, str(part.get("path") or "")])
+                rows.append(["@", None, redact(str(part.get("path") or ""))])
             rows += step.diff
             added, removed = added + step.added, removed + step.removed
         if len(parts) > 1:

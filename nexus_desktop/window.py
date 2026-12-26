@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 from concurrent.futures import ThreadPoolExecutor
+from itertools import groupby
 import uuid
 import subprocess
 import time
@@ -12,7 +13,7 @@ from PySide6.QtWidgets import QApplication, QDialog, QMessageBox
 
 from nexus_desktop.locales.interface import activate, bind, count_ui, retranslate, ui
 from nexus_desktop.locales.notifications import notice
-from nexus_terminal import app, planner, providers, scratch
+from nexus_terminal import app, leftovers, planner, providers, scratch
 from nexus_terminal.config import EFFORT_NAME, PROVIDERS, ConfigError, ConfigStore
 from nexus_terminal.providers import LABELS
 from nexus_terminal.sessions import Journal
@@ -28,13 +29,15 @@ from . import modes
 from .permission_ui import ToolPrompt, RetryPrompt
 from .library import Library, SidebarState
 from .organize import DeleteDialog, GroupDialog, RenameDialog
-from .outputs import Removal
+from .outputs import Removal, recycle
 from .visuals import apply_style, icon, set_role
-from .timeline import CodeView, duration
+from .timeline import CodeView, HelperWork, duration
 from .widgets import TextView
 from .workspace import ConversationView, Workspace
 from .writers import Writers
 
+SLICE = .012  # seconds of drawing before the window answers again
+SETTLED = 1500  # ms after the start, when the services have been asked first
 
 
 class Conversation(ConversationView):
@@ -599,7 +602,7 @@ class Window(Workspace):
             self.update_provider("auto")
         else:
             self.boot()
-
+        QTimer.singleShot(SETTLED, self.tidy_records)
 
     def create_chat(self, folder):
         chat = Conversation(self, folder)
@@ -764,6 +767,8 @@ class Window(Workspace):
         if old["language"] != current["language"]:
             activate(current["language"])
             retranslate(self)
+            for work in self.findChildren(HelperWork):
+                work.describe()  # its line is put together from several texts
             self.draw_list()
             self.refresh_controls()
             self.refresh_efforts()
@@ -1038,6 +1043,12 @@ class Window(Workspace):
             self.update_library(lambda lib, ver: lib.save_group(title, members, gid, version=ver), ui("그룹을 저장했습니다."))
         dialog.deleteLater()
 
+    def tidy_records(self, deleted=()):
+        """Remove what Nexus itself left in the connected AIs, once per start and with a deleted chat."""
+        names = [name for name in PROVIDERS if self.enabled(name)]
+        if names and not self.closing:
+            self.bus.submit(lambda: leftovers.sweep(recycle, names, deleted), lambda *_: None, info=True)
+
     @Slot(str, str, object)
     def conversation_action(self, action, key, target=None):
         if action == "open":
@@ -1184,6 +1195,8 @@ class Window(Workspace):
                     self.tell(error, sid=sid)
                 else:
                     self.show_deletion(count)
+                    if plan.links:
+                        self.tidy_records(plan.links)
 
             self.chat.run_job(remove, done)
 
@@ -1237,7 +1250,7 @@ class Window(Workspace):
             self.draw_list()
             return
         for page in self.conversations():
-            if page.key == sid:
+            if sid == page.key:
                 self.switch_chat(page)
                 return
         if not self.confirm_draft():
@@ -1266,38 +1279,25 @@ class Window(Workspace):
             turns, short = data
             if short:
                 self.append_message({"role": ui("이전 기록"), "text": ui("저장된 최근 내용만 불러왔습니다.")})
-            for turn in turns:
-                self.append_message({"text": turn["request"]}, True)
-                events = {}
-                for index, provider, text in turn.get("events", ()):
-                    events.setdefault(index, []).append((provider, text))
-                for index in range(len(turn["answers"]) + 1):
-                    for provider, text in events.get(index, ()):
-                        if provider in PROVIDERS:
-                            self.show_update(provider, text)
-                        elif not provider:
-                            self.append_message({"text": text}, True)
-                        elif provider == "step" and (step := restored(text.get("step"))):
-                            self.chat.add_step({"provider": text.get("provider"), "role": str(text.get("role", "")),
-                                                "helper": str(text.get("helper", "")), "step": step}, folded=True)
-                        elif provider == "helper" and isinstance(text, dict) and text.get("provider") in PROVIDERS:
-                            ident = str(text.get("helper", ""))
-                            self.chat.helper_work(ident, text["provider"], str(text.get("role", "")))
-                            self.chat.end_helper(ident, text)
-                    if index < len(turn["answers"]):
-                        answer = turn["answers"][index]
-                        if answer.get("text") or answer.get("denials"):
-                            self.append_message(answer)
-                for work in self.chat.works:
-                    work.unfold()
-                self.chat.works.clear()
-                self.chat.drop_helpers()
-                if turn.get("stopped"):
-                    self.chat.stopped_marker(notice(turn.get("stop_reason", "")))
-                for request, saved in turn.get("copies", []):  # written by versions before 0.2.0
-                    saved = saved if isinstance(saved, list) else [saved]
-                    self.append_message({"text": str(request)}, True)
-                    self.append_message({"role": ui("파일 저장"), "text": "\n".join(map(str, saved))})
+            self.chat.thread_area.setUpdatesEnabled(False)
+            draw(self.draw_turns(turns), lambda: complete(turns))
+
+        def draw(parts, done):
+            """A long conversation takes a while. In between, the window keeps answering."""
+            until = time.monotonic() + SLICE
+            try:
+                for _ in parts:
+                    if time.monotonic() > until:
+                        QTimer.singleShot(0, lambda: self.closing or draw(parts, done))
+                        return
+            except BaseException:
+                self.chat.thread_area.setUpdatesEnabled(True)
+                self.set_state("idle")
+                raise
+            done()
+
+        def complete(turns):
+            self.chat.thread_area.setUpdatesEnabled(True)
             if turns:
                 chosen = turns[-1].get("chat_model")
                 if (isinstance(chosen, list) and len(chosen) == 2 and chosen[0] in PROVIDERS
@@ -1322,6 +1322,49 @@ class Window(Workspace):
             self.bottom()
 
         self.chat.run_job(lambda: self.session.open_saved(sid), finish)
+
+    def draw_turns(self, turns):
+        """One step per exchange, so that the caller can pause in between."""
+        for turn in turns:
+            self.append_message({"text": turn["request"]}, True)
+            events = {}
+            for index, provider, text in turn.get("events", ()):
+                events.setdefault(index, []).append((provider, text))
+            for index in range(len(turn["answers"]) + 1):
+                for provider, group in groupby(events.get(index, ()), key=lambda event: event[0]):
+                    if provider in PROVIDERS:
+                        self.chat.show_updates(provider, [text for _, text in group])
+                        yield
+                        continue
+                    for _, text in group:
+                        self.draw_event(provider, text)
+                if index < len(turn["answers"]):
+                    answer = turn["answers"][index]
+                    if answer.get("text") or answer.get("denials"):
+                        self.append_message(answer)
+            for work in self.chat.works:
+                work.unfold()
+            self.chat.works.clear()
+            self.chat.drop_helpers()
+            if turn.get("stopped"):
+                self.chat.stopped_marker(notice(turn.get("stop_reason", "")))
+            for request, saved in turn.get("copies", []):  # written by versions before 0.2.0
+                saved = saved if isinstance(saved, list) else [saved]
+                self.append_message({"text": str(request)}, True)
+                self.append_message({"role": ui("파일 저장"), "text": "\n".join(map(str, saved))})
+            yield
+
+    def draw_event(self, provider, text):
+        if not provider:
+            self.append_message({"text": text}, True)
+        elif (provider == "step" and isinstance(text, dict) and text.get("provider") in PROVIDERS
+              and (step := restored(text.get("step")))):
+            self.chat.add_step({"provider": text.get("provider"), "role": str(text.get("role", "")),
+                                "helper": str(text.get("helper", "")), "step": step}, folded=True)
+        elif provider == "helper" and isinstance(text, dict) and text.get("provider") in PROVIDERS:
+            ident = str(text.get("helper", ""))
+            self.chat.helper_work(ident, text["provider"], str(text.get("role", "")))
+            self.chat.end_helper(ident, text)
 
     def reset_model(self):
         self.clear_permissions()

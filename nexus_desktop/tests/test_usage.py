@@ -125,7 +125,7 @@ class UsageInterface(td.DesktopFixture):
         panel.limits["codex"] = [usage.Limit("주간", 72, int(time.time()) + 3600)]
         panel.due["codex"] = time.monotonic() + 120
         panel.stale.add("codex")
-        panel.open_usage()
+        panel.reveal()
         td.QTest.qWait(30)
         for label in (panel.heading, panel.legend, panel.manage):
             self.assertTrue(label.isVisible())
@@ -139,7 +139,7 @@ class UsageInterface(td.DesktopFixture):
         card = panel.cards["claude"]
         self.assertEqual([m.value.text() for m in card.meters], ["85%", "17%"])
         self.assertGreater(panel.due["claude"] - time.monotonic(), 290)
-        panel.open_usage()
+        panel.reveal()
         self.assertTrue(panel.reload.isVisible())
         self.state(claude={"quota": "Current session: 40% used · resets in 3h"})
         panel.reload.click()
@@ -203,18 +203,22 @@ class UsageInterface(td.DesktopFixture):
             try:
                 self.assertTrue(w.usage_button.isEnabled())
                 self.assertFalse(w.usage_button.icon().isNull())
-                w.usage_button.click()
+                panel.reveal()
                 QTest.qWait(40)
                 self.assertTrue(panel.isVisible())
                 self.assertEqual(panel.grab().toImage().pixelColor(20, 24).alpha(), 255)
-                self.assertEqual(panel.grab().toImage().pixelColor(0, 0).alpha(), 0)
+                corner = panel.mapTo(w, QPoint(1, 1))
+                shown = w.grab().toImage().pixelColor(corner)
+                panel.hide()
+                self.assertEqual(w.grab().toImage().pixelColor(corner), shown)  # nothing but the window behind it
+                panel.reveal()
                 for card in panel.cards.values():
                     self.assertTrue(panel.rect().contains(card.mapTo(panel, card.rect().bottomRight())))
                 weekly = panel.cards["codex"].meters[0]
                 self.assertEqual(weekly.value.text(), "80%")
                 self.assertEqual(weekly.bar.value(), 800)
                 self.assertIn(datetime.fromtimestamp(reset).strftime("%H:%M"), weekly.reset.full)
-                self.assertIn("남음", weekly.toolTip())
+                self.assertIn("남음", weekly.bar.accessibleName())
                 self.assertEqual(panel.cards["agy"].meters[0].value.text(), "70%")
                 self.assertTrue(panel.cards["claude"].count.isVisible())
                 QTest.keyClick(panel, Qt.Key.Key_Escape)

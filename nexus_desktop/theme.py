@@ -53,7 +53,6 @@ def sheet():
     QWidget {{color:{C.text};font-size:14px;}}
     QMainWindow,QDialog,QFrame#page,QWidget#page {{background:{C.page};}}
     QLabel,QScrollArea,QScrollArea>QWidget>QWidget,QStackedWidget,QTextBrowser {{background:transparent;border:0;}}
-    QToolTip {{background:{C.panel};color:{C.text};border:1px solid {C.edge};border-radius:10px;padding:1px 4px;font-size:13px;}}
 
     QFrame#card {{background:transparent;border-radius:12px;border:1px solid {C.line};}}
     QFrame#modelCard {{background:{C.panel};border:1px solid {C.line};border-radius:14px;}}
@@ -124,6 +123,9 @@ def sheet():
     QPushButton#deny:disabled {{background:{C.alt};color:{C.muted};}}
     QPushButton#flat {{font-size:13px;padding:5px 8px;}}
     QPushButton#active {{background:{C.pick};color:{C.text};font-size:13px;padding:5px 8px;}}
+    QPushButton#folderRow {{border:1px solid {C.line};border-radius:12px;padding:0;}}
+    QPushButton#folderRow:hover {{background:{C.alt};}}
+    QPushButton#folderRow[keyboardFocus="true"]:focus {{border-color:{C.focus};}}
     QPushButton#step {{padding:0;border-radius:8px;}}
     QPushButton#step:hover {{background:{C.alt};}}
     QLabel#stepVerb {{font-size:13px;font-weight:600;color:{C.sub};}}

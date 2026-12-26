@@ -20,7 +20,7 @@ from nexus_desktop.writers import Writers
 from nexus_terminal import agy_acp, approvals, codex_rpc, inquiries, lead, planner, team, workers
 from nexus_terminal.config import ConfigError, file_lock
 from nexus_terminal.crew import Crew
-from nexus_terminal.sessions import workspace_lock
+from nexus_terminal.sessions import workspace_lock, writing
 from nexus_terminal.transport import Interrupted
 
 CODE = {"role": "code", "task": "Fix it.", "files": ["app.py"]}
@@ -133,6 +133,33 @@ class Delivery(DesktopFixture):
         self.retry()
         self.assertIn("추가 원문", self.turns("agy")[-1]["prompt"])
 
+    def test_what_the_client_took_is_not_sent_again_after_nexus_itself_was_cut_off(self):
+        for name in ("codex", "claude"):
+            with self.subTest(name):
+                self.state(**{name: {"delay": 2}})
+                w = self.launch(name)
+                self.send("메일을 보내", provider=name)
+                self.wait(lambda: w.accept and self.turns(name))
+                self.send("참조도 넣어")
+                self.wait(lambda: w.received and w.session.pending and not w.session.pending[0].stages[0].addition)
+                copy, db, sid = self.project / f"{name}.db", w.session.journal.db, w.session.journal.sid
+                with closing(sqlite3.connect(db)) as source, closing(sqlite3.connect(copy)) as target:
+                    source.backup(target)  # what is on the disk at this moment
+                self.idle()
+                w.close()
+                with closing(sqlite3.connect(copy)) as source, closing(sqlite3.connect(db)) as target:
+                    source.backup(target)
+                self.state(**{name: {}})
+                w = self.launch()
+                w.restore(sid)
+                self.idle()
+                self.retry()
+                last = self.turns(name)[-1]
+                self.assertNotIn("메일을 보내", last["prompt"])
+                self.assertNotIn("참조도 넣어", last["prompt"])
+                self.assertEqual(last["sid"], self.turns(name)[0]["sid"])
+                w.close()
+
     def test_a_request_stopped_before_it_left_is_sent_in_full(self):
         self.launch("codex")
         self.send("첫 요청")
@@ -192,6 +219,17 @@ class Delivery(DesktopFixture):
         self.idle()
         self.assertFalse(any(c.get("tools") or c.get("rules") for c in self.connections()))
         self.assertIn("도우미는 새 대화부터", w.activity.logs.toPlainText() + w.notice_label.text())
+
+    def test_a_codex_chat_says_when_a_new_role_needs_a_new_chat(self):
+        w = self.launch("codex", "claude")
+        w.save(lambda d: d.update(helpers={r: {"provider": "claude", "policy": "off"} for r in ("docs", "research", "review")}))
+        self.send("하나", provider="codex")
+        self.idle()
+        self.assertNotIn("새 대화부터", w.activity.logs.toPlainText())
+        w.save(lambda d: d["helpers"].update(docs={"provider": "claude", "policy": "auto"}))
+        self.send("둘", provider="codex")
+        self.idle()
+        self.assertIn("시작할 때의 도우미 구성", w.activity.logs.toPlainText() + w.notice_label.text())
 
 
 class Access(DesktopFixture):
@@ -314,6 +352,36 @@ class Files(DesktopFixture):
                 capture.finish({"ok": True, "text": "", "denials": [], "files": [str(path)], "unsure": [str(path)]})
             found = next(f for f in self.preview() if f.name == name)
             self.assertEqual(bool(found.enabled and not found.manual), not swap)
+
+    def test_a_file_replaced_before_the_main_agent_failed_is_not_preselected(self):
+        self.state(claude={"mode": "desktop-copy"})
+        w = self.launch("claude")
+        self.send("만들어")
+        self.idle()
+        name = next(f.name for f in self.preview() if f.enabled and not f.manual)
+        path = self.project / name
+        for ok, swap, kept in ((False, False, True), (True, True, True), (False, True, False)):
+            with self.subTest(ok=ok, swap=swap), w.session.journal.own():
+                capture = Capture(w.session.journal, str(self.project))
+                if swap:  # an editor and anybody else replace a file in the same way
+                    other = path.with_name("other.tmp")
+                    other.write_text(f"new {ok}", encoding="utf-8")
+                    os.replace(other, path)
+                capture.finish({"ok": ok, "text": "", "denials": [], "files": [str(path)]})
+            found = next(f for f in self.preview() if f.name == name)
+            self.assertEqual(bool(found.enabled and not found.manual), kept)
+
+    def test_two_windows_never_write_above_and_below_each_other(self):
+        above, below, beside = (self.project / n for n in ("a", "a/sub", "b"))
+        for folder in (below, beside):
+            folder.mkdir(parents=True)
+        for first, second in ((above, below), (below, above), (above, above)):
+            with writing(first), self.assertRaises(TimeoutError), writing(second, 0):
+                self.fail("two writers in the same files")
+        with writing(below), writing(beside), writing(above.with_name("c"), 0):
+            pass
+        with writing(above):  # everything was let go
+            pass
 
     def test_deleting_waits_for_another_window_in_a_folder_below(self):
         self.state(claude={"mode": "desktop-copy"})

@@ -2,6 +2,27 @@
 
 [Releases and downloads](https://github.com/do-hyng/Nexus/releases) · [Release procedure](docs/RELEASING.md)
 
+## [v0.2.1](docs/releases/v0.2.1.md) · 2026-12-26
+
+- Chats that you start in Nexus no longer fill the chat lists of Codex and the ChatGPT app. Nexus also cleans up conversations it created in each AI once no chat uses them.
+- Long chats open without freezing the window. More than three progress updates in a row share one line that you can open.
+- In the chat list, **⋯** takes the place of the colored dot while you point at a chat. Long titles slide by instead of opening a tooltip, and tooltips are gone.
+- Point at **Usage** or **Main AI** to see limits and who does what. Neither needs a click.
+- **Activity** no longer opens by itself when a task starts, unless you turn that on in **Settings**.
+- The first launch explains the choice of a folder inside the app instead of opening a file dialog at once.
+- After a failed turn, a file that something else may have replaced is no longer preselected for deletion.
+- A message that a client already received is not sent again if Nexus itself is cut off.
+- Chats in a folder and in one of its subfolders no longer change files at the same time.
+- A Claude helper that reports wider permissions than it was given is stopped.
+- Updated Qt to 6.11.3.
+
+<details>
+<summary>한국어</summary>
+
+Nexus에서 시작한 대화는 더 이상 Codex와 ChatGPT 앱의 목록에 쌓이지 않으며, Nexus가 각 AI에 만든 기록은 쓰는 대화가 없으면 자동으로 정리합니다. 긴 대화를 열 때 화면이 멈추지 않으며, 네 개 이상 이어지는 진행 상황은 펼쳐 볼 수 있는 한 줄로 묶습니다. 대화에 마우스를 올리면 색 점 자리에 **⋯**가 나타나고 긴 제목은 옆으로 움직입니다. 마우스를 올릴 때 뜨던 설명은 없앴습니다. **사용량**과 **메인 AI**는 누르지 않고 마우스만 올려 봅니다. 작업을 시작할 때 **작업 현황**이 저절로 열리지 않으며, 설정에서 다시 켤 수 있습니다. 처음 실행하면 파일 탐색기 창이 바로 뜨지 않고 앱 안에서 폴더 선택을 안내합니다. 실패한 작업 뒤 다른 프로그램이 바꿨을 수 있는 파일은 삭제 대상으로 미리 선택하지 않습니다. Nexus가 갑자기 꺼져도 AI가 이미 받은 메시지는 다시 보내지 않습니다. 상위 폴더와 하위 폴더의 대화가 동시에 파일을 바꾸지 않습니다. 허용한 것보다 넓은 권한을 보고하는 Claude 도우미는 중단합니다. Qt를 6.11.3으로 업데이트했습니다.
+
+</details>
+
 ## [v0.2.0](docs/releases/v0.2.0.md) · 2026-12-26
 
 - Choose one main AI. It receives your message as written and works with its own client’s tools and connections. Codex leads by default.

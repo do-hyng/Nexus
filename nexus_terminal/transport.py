@@ -19,6 +19,10 @@ class Interrupted(Exception):
         self.kind, self.detail = kind, detail
 
 
+class Refused(Interrupted):
+    """The client answered a request with an error and keeps running."""
+
+
 class Pipe:
     def __init__(self, argv, cwd, provider, *, journal=None, write=False):
         env = providers.run_env(provider)

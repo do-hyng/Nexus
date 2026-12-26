@@ -7,10 +7,11 @@ import sys
 import time
 from unittest import mock
 
-from nexus_terminal import app, planner, providers
+from nexus_terminal import app, planner, providers, workers
 from nexus_terminal.config import ConfigError
 from nexus_terminal.sessions import Journal, seal, unseal
 from nexus_terminal.tests import test_nexus_terminal as baseline
+from nexus_terminal.transport import Interrupted
 from nexus_terminal.workers import key_for
 
 alive = baseline.EndToEndTests.alive
@@ -178,6 +179,16 @@ class Continuity(baseline.Base):
                 self.assertEqual(rc, app.FAILED)
                 self.assertIn("다른 대화", err)
                 self.cli("disable", name)
+
+    def test_a_claude_helper_with_more_rights_than_given_is_stopped(self):
+        for write, chosen, wider in ((True, "acceptEdits", ("auto", "bypassPermissions", "unheard-of")), (False, "manual", ("acceptEdits",))):
+            worker = workers.Worker.__new__(workers.Worker)
+            worker.full, worker.claude_mode = False, chosen
+            for mode in (chosen, "default", "plan", None):
+                worker.observed({"permissionMode": mode})
+            for mode in wider:
+                with self.subTest(chosen=chosen, mode=mode), self.assertRaises(Interrupted):
+                    worker.observed({"permissionMode": mode})
 
     def test_mismatched_claude_result_and_bad_sandbox_fail_closed(self):
         self.cli("enable", "claude", "codex")

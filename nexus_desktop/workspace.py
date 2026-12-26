@@ -19,13 +19,14 @@ from . import __version__
 from .locales.notifications import notice
 from . import modes, questions
 from .question_ui import ChoicePanel
-from .visuals import (ActivityRing, Elided, box, button, frame, icon, label, line, pic, popup, row, scroll, service_label,
+from .visuals import (ActivityRing, Elided, box, button, fit_window, frame, icon, label, line, pic, popup, row, scroll, service_label,
                       set_role, tint_titlebar, tone, wipe)
 from .engine import preferences, strings
 from .recent import RecentList
-from .timeline import ACTIONS, Draft, HelperWork, PlanView, Work
+from .timeline import ACTIONS, FEW, Draft, HelperWork, Notes, PlanView, Work
 from .widgets import Activity, Composer, Request, message, update_message
 from .usage_panel import UsagePanel
+from .role_panel import RolePanel
 
 CENTER = Qt.AlignmentFlag.AlignHCenter
 
@@ -397,9 +398,22 @@ class ConversationView(QWidget):
             self.running_step(self.live_step)
         return self.append_panel(update_message(provider, text, preferences(self.cfg)["font_size"]))
 
+    def show_updates(self, provider, texts):
+        """A few stay readable where they were. Many in a row open on request, like in the clients themselves."""
+        if len(texts) > FEW:
+            size = preferences(self.cfg)["font_size"]
+            notes = Notes(provider, texts, lambda text: update_message(provider, text, size))
+            notes.head.head.pressed.connect(self.stay)  # what somebody opens keeps its place
+            self.append_panel(notes)
+        else:
+            for text in texts:
+                self.show_update(provider, text)
+
+    def stay(self):
+        self.follow = False
+
     def set_phase(self, description):
         self.phase.set_full(description)
-        bind(self.phase, "toolTip", description)
 
     def running_step(self, step):
         self.live_step = step
@@ -490,7 +504,6 @@ class ConversationView(QWidget):
         heading = row(spacing=8)
         heading.addWidget(label("Nexus", "strong"))
         note = label(ui("작업 중단") if reason else ui("응답 중지됨"), "muted")
-        bind(note, "toolTip", ui("중지하기 전에 변경된 파일은 그대로 유지됩니다."))
         heading.addWidget(note)
         heading.addStretch()
         body.addLayout(heading)
@@ -612,7 +625,7 @@ class ConversationView(QWidget):
         self.interrupt_hint.setVisible(self.state in ("running", "planning", "queued") and self.prompt is None)
         locked = self.adding or (self.prompt is None and self.state in ("planning", "loading", "stopping", "organizing", "queued"))
         self.composer.editor.setReadOnly(locked or fixed)
-        self.composer.add.setEnabled(not locked and self.prompt is None)
+        self.composer.add.setEnabled(not locked and not fixed and self.prompt is None)
         if self.prompt is not None:
             self.composer.editor.setPlaceholderText(strings(self.cfg)("draft"))
         self.adjust_hint()
@@ -658,8 +671,7 @@ class ConversationView(QWidget):
         if not text:
             self.deletion.dismiss()
         self.notice.setVisible(bool(text))
-        self.notice_label.setText(one_line(str(text), 155))
-        self.notice_label.setToolTip(str(text))
+        self.notice_label.setText(one_line(str(text), 320))  # more would push the input out of a small window
         set_role(self.notice, "alert" if error else "soft")
         set_role(self.notice_label, "alertText" if error else "noticeText")
         if text and self.foreground and self.host.settings:
@@ -728,9 +740,7 @@ class Workspace(QMainWindow):
 
     def build(self, folder):
         self.setWindowTitle("Nexus")
-        self.setMinimumSize(935, 630)
-        area = self.screen().availableGeometry()
-        self.resize(min(1280, area.width() - 40), min(852, area.height() - 62))
+        fit_window(self)
         root = frame("page")
         self.screens = QStackedWidget()  # The chat screen, with the settings above it while they are open.
         self.screens.addWidget(root)
@@ -747,7 +757,9 @@ class Workspace(QMainWindow):
         self.header(right)
         self.pages = QStackedWidget()
         right.addWidget(self.pages, 1)
-        self.usage = UsagePanel(self)
+        self.usage, self.duties = UsagePanel(self), RolePanel(self)
+        self.usage.attach(self.usage_button)
+        self.duties.attach(self.roles_button)
         self.chat = self.create_chat(folder)
         self.pages.addWidget(self.chat)
         self.keys = []
@@ -784,7 +796,6 @@ class Workspace(QMainWindow):
         bind(self.search, "placeholderText", ui("대화와 그룹 검색"))
         self.search.setClearButtonEnabled(True)
         bind(self.search, "accessibleName", ui("현재 프로젝트의 대화 찾기"))
-        bind(self.search, "toolTip", ui("대화와 그룹 검색  Ctrl+K"))
         self.search.setFixedHeight(36)
         self.search_action = self.search.addAction(icon("search", 17), QLineEdit.ActionPosition.LeadingPosition)
         self.search.textChanged.connect(self.draw_list)
@@ -834,10 +845,8 @@ class Workspace(QMainWindow):
         h.addWidget(self.down)
         h.addStretch()
         self.usage_button = button(ui(" 사용량"), "flat", "gauge", ui("사용량과 남은 한도 보기"), 16)
-        self.usage_button.clicked.connect(lambda: self.usage.open_usage())
         h.addWidget(self.usage_button)
-        self.roles_button = button(ui(" 메인 AI"), "flat", "branch", ui("메인 AI와 도우미 설정"), 16)
-        self.roles_button.clicked.connect(lambda: self.open_settings(1))
+        self.roles_button = button(ui(" 메인 AI"), "flat", "branch", ui("역할 분담 보기"), 16)
         h.addWidget(self.roles_button)
         self.status_button = button(ui(" 작업 현황"), "flat", "panel", ui("작업 현황 열기 / 닫기  Ctrl+J"), 16)
         self.status_button.clicked.connect(lambda: self.panel())
@@ -849,7 +858,7 @@ class Workspace(QMainWindow):
         path = Path(self.session.cwd)
         short = self.project.fontMetrics().elidedText(path.name or str(path), Qt.TextElideMode.ElideMiddle, 190)
         self.project.setText(" " + short.replace("&", "&&"))
-        self.project.setToolTip(self.session.workdir)
+        self.project.setAccessibleDescription(self.session.workdir)
         self.setWindowTitle(f"{path.name or path}  ·  Nexus")
 
     def project_menu(self):
@@ -861,7 +870,6 @@ class Workspace(QMainWindow):
         output = None
         if self.session.workdir != self.session.cwd:
             output = menu.addAction(icon("folder"), ui("이 대화의 결과물 폴더 열기"))
-            output.setToolTip(self.session.workdir)
         menu.addSeparator()
         pick = menu.addAction(icon("folder"), ui("다른 폴더 선택…"))
         explore = menu.addAction(icon("open"), ui("탐색기에서 열기"))
@@ -980,8 +988,7 @@ class Workspace(QMainWindow):
     def refresh_navigation(self):
         allow = self.can_navigate()
         free = allow and not self.has_work()
-        for ctrl in (self.roles_button, self.usage.manage):
-            ctrl.setEnabled(free)
+        self.usage.manage.setEnabled(free)
         for ctrl in (self.fresh, self.recents, self.project, self.down):
             ctrl.setEnabled(self.can_switch())
         self.create_group.setEnabled(allow)

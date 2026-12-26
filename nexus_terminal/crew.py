@@ -32,6 +32,8 @@ ANSWERING = 20  # seconds the user has for a question before the main agent hear
 
 class Links:
     """Give a helper its own short-lived conversations. They never touch the main one."""
+    brief = True  # nothing continues them after the turn, so the clients need not keep a record
+
     def __init__(self, journal):
         self._journal, self.links = journal, {}
 

@@ -8,13 +8,13 @@
 
 **메인 AI를 직접 고르고, Windows 앱 하나에서 Codex, Claude Code, Antigravity를 함께 사용하세요.**
 
-<a href="https://github.com/do-hyng/Nexus/releases/download/v0.2.0/Nexus-v0.2.0-Setup.msi"><img src="docs/images/windows.ko.svg" height="50" alt="Windows 설치판" /></a> &nbsp; <a href="https://github.com/do-hyng/Nexus/releases/download/v0.2.0/Nexus-v0.2.0-portable-x64.zip"><img src="docs/images/portable.ko.svg" height="50" alt="무설치 ZIP" /></a>
+<a href="https://github.com/do-hyng/Nexus/releases/download/v0.2.1/Nexus-v0.2.1-Setup.msi"><img src="docs/images/windows.ko.svg" height="50" alt="Windows 설치판" /></a> &nbsp; <a href="https://github.com/do-hyng/Nexus/releases/download/v0.2.1/Nexus-v0.2.1-portable-x64.zip"><img src="docs/images/portable.ko.svg" height="50" alt="무설치 ZIP" /></a>
 
-Windows x64 · 영어·한국어 지원 · 코드 서명 없음 · [SHA-256](https://github.com/do-hyng/Nexus/releases/download/v0.2.0/SHA256SUMS.txt)
+Windows x64 · 영어·한국어 지원 · 코드 서명 없음 · [SHA-256](https://github.com/do-hyng/Nexus/releases/download/v0.2.1/SHA256SUMS.txt)
 
-[![Nexus v0.2.0](docs/images/version.svg)](https://github.com/do-hyng/Nexus/releases/latest) [![Windows CI](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml) [![설치와 사용만 허용](docs/images/usage.svg)](LICENSE.md)
+[![Nexus v0.2.1](docs/images/version.svg)](https://github.com/do-hyng/Nexus/releases/latest) [![Windows CI](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml) [![설치와 사용만 허용](docs/images/usage.svg)](LICENSE.md)
 
-**[처음 시작하기](#처음-시작하기) · [작동 원리](#작동-원리) · [주요 기능](#주요-기능) · [사용 가이드](nexus_desktop/README.ko.md) · [출시 안내](docs/releases/v0.2.0.md)**
+**[처음 시작하기](#처음-시작하기) · [작동 원리](#작동-원리) · [주요 기능](#주요-기능) · [사용 가이드](nexus_desktop/README.ko.md) · [출시 안내](docs/releases/v0.2.1.md)**
 
 </div>
 
@@ -27,8 +27,9 @@ Windows x64 · 영어·한국어 지원 · 코드 서명 없음 · [SHA-256](htt
 ## 처음 시작하기
 
 1. **Nexus를 설치합니다.** Windows 설치판을 실행하거나 무설치 ZIP의 압축을 모두 풀고 `Nexus.exe`를 여세요. 두 버전 모두 Python과 Qt가 포함되어 있습니다.
-2. **서비스를 연결합니다.** 아래 공식 클라이언트 중 하나 이상을 별도로 설치하세요. **설정 → 서비스 연결**에서 사용할 서비스를 켜고 공식 로그인 창에서 인증합니다.
-3. **빈 폴더를 선택합니다.** 아래 요청을 보내고 **작업 현황**에서 누가 일하고 있는지와 서비스가 보고한 파일을 확인하세요.
+2. **작업할 폴더를 고릅니다.** 처음 실행하면 AI가 작업할 폴더를 묻습니다. 새로 만든 빈 폴더로 시작하세요.
+3. **서비스를 연결합니다.** 아래 공식 클라이언트 중 하나 이상을 별도로 설치하세요. **설정 → 서비스 연결**에서 사용할 서비스를 켜고 공식 로그인 창에서 인증합니다. 하나만 있어도 됩니다.
+4. **아래 요청을 보냅니다.** 작업 과정은 대화에 표시됩니다. **작업 현황**을 열면 누가 일하고 있는지와 서비스가 보고한 파일을 볼 수 있습니다.
 
 > 월별 필터가 있는 캘린더 앱을 구현하고 테스트해 줘. 변경 사항을 검토한 뒤 README.md도 작성해 줘.
 
@@ -64,17 +65,21 @@ flowchart TD
 
 AI가 질문하면 ↑ 또는 ↓로 고른 뒤 Enter를 누르거나 직접 답하세요.
 
+### 다른 앱의 대화 목록을 어지럽히지 않습니다
+
+AI마다 대화 기록을 따로 남깁니다. Nexus는 자신이 만든 기록을 Codex, ChatGPT 앱, Claude Code의 대화 목록에 보이지 않게 합니다. Nexus에서 대화를 지우면 AI에 남은 기록도 함께 정리하고, 쓰지 않는 기록은 앱을 시작할 때 정리합니다. AI에서 직접 시작한 대화는 건드리지 않습니다. 자세한 내용은 [사용 가이드](nexus_desktop/README.ko.md#nexus가-만드는-기록)에 있습니다.
+
 ## 주요 기능
 
 | 원하는 작업 | 사용 방법 |
 | --- | --- |
-| 담당 AI 선택 | **설정 → 메인 AI와 도우미**에서 고릅니다. 입력창 아래에서 현재 대화에 쓸 **모델**과 **추론** 강도를 바꿀 수 있습니다. |
+| 담당 AI 선택 | **설정 → 메인 AI와 도우미**에서 고릅니다. 입력창 아래에서 현재 대화에 쓸 **모델**과 **추론** 강도를 바꿀 수 있습니다. 위쪽 **메인 AI**에 마우스를 올리면 역할 분담이 보입니다. |
 | 작업 과정 보기 | 명령과 결과, 읽은 파일, 바뀐 줄, 할 일 목록, 생각 요약이 진행되는 대로 대화에 표시됩니다. 이어지는 작업은 한 줄로 묶이고 눌러서 펼칠 수 있으며, 도우미마다 블록이 따로 있습니다. 표시되는 내용은 서비스가 알려 주는 정보에 따라 다릅니다. |
 | 사용할 모델 제한 | **설정 → 메인 AI와 도우미 → 사용할 모델**에서 고릅니다. 자동 선택에도 허용 목록과 모델별 지원 강도가 적용됩니다. |
-| 여러 대화 | 작업 중에도 새 대화를 열 수 있습니다. 초록 점은 실행 중, 주황 점은 답변·승인 대기, 파란 점은 미확인 결과입니다. 같은 폴더의 대화는 차례대로, 다른 폴더의 대화는 동시에 실행합니다. |
+| 여러 대화 | 작업 중에도 새 대화를 열 수 있습니다. 초록 점은 실행 중, 주황 점은 답변·승인 대기, 파란 점은 미확인 결과입니다. 같은 폴더의 대화는 차례대로, 다른 폴더의 대화는 동시에 실행합니다. 대화에 마우스를 올리면 **⋯** 메뉴가 나타납니다. |
 | 권한 | **자동**(기본), **직접 승인**, **읽기 전용**, **전체 허용** 네 가지입니다. **설정 → 권한**에서 프로젝트 기본값을, 입력창 아래 **권한**이나 `/permissions`에서 현재 대화의 권한을 바꿉니다. 변경은 다음 메시지부터 적용합니다. 전체 허용은 별도 확인이 필요합니다. |
 | 결과물 찾기 | 선택한 폴더에 저장됩니다. 다른 곳에 저장하려면 AI에게 위치를 말하세요. |
-| 잔여 한도 확인 | **사용량**에서 남은 비율과 PC 기준 초기화 시각을 확인합니다. 한도를 제공하지 않는 서비스는 보고된 토큰 수가 있으면 그 값을 표시합니다. |
+| 잔여 한도 확인 | **사용량**에 마우스를 올려 남은 비율과 PC 기준 초기화 시각을 확인합니다. 한도를 제공하지 않는 서비스는 보고된 토큰 수가 있으면 그 값을 표시합니다. |
 
 ![세 서비스의 남은 한도와 초기화 시각 예시](docs/images/usage-panel.ko.png)
 

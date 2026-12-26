@@ -1,20 +1,20 @@
-"""Account usage popup. Account limits and Nexus token totals have separate units."""
+"""Account usage panel. Account limits and Nexus token totals have separate units."""
 from __future__ import annotations
 
 import re
 import time
 from datetime import datetime
 
-from PySide6.QtCore import QPoint, Qt, QTimer
-from PySide6.QtGui import QColor
-from PySide6.QtWidgets import QFrame, QGraphicsDropShadowEffect, QMenu, QProgressBar, QWidget
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtWidgets import QFrame, QMenu, QProgressBar, QWidget
 
-from nexus_desktop.locales.interface import bind, ui
+from nexus_desktop.locales.interface import ui
 from nexus_terminal import providers, team
 from nexus_terminal.config import ConfigStore, PROVIDERS
 from nexus_terminal.providers import LABELS
 from . import usage
-from .visuals import Elided, box, button, frame, label, popup, row, service_label, set_role
+from .hover import HoverPanel
+from .visuals import Elided, box, button, label, popup, row, service_label, set_role
 
 REFRESH_SECONDS = 300
 RETRY_SECONDS = 60
@@ -82,7 +82,6 @@ class Meter(QWidget):
             hours, mins = divmod(rest, 60)
             parts = [f"{v}{ui(unit)}" for v, unit in ((days, "일"), (hours, "시간"), (mins, "분")) if v]
             description += " " + ui("({duration} 후)", duration=" ".join(parts[:2]))
-        self.setToolTip(description)
         self.bar.setAccessibleName(description)
 
 
@@ -143,15 +142,15 @@ class UsageCard(QFrame):
                                     ("전체", LABELS[self.name].casefold()))
         self.group_label.set_full(usage_group(self.selected or ""))
         if self.selected:
-            self.choose.setToolTip(usage_group(self.selected) + (ui(" · 한도 그룹 선택") if len(self.groups) > 1 else ""))
-            self.choose.setAccessibleName(LABELS[self.name] + " " + self.choose.toolTip())
+            self.choose.setAccessibleName(LABELS[self.name] + " " + usage_group(self.selected) +
+                                          (ui(" · 한도 그룹 선택") if len(self.groups) > 1 else ""))
             self.fit_group()
         for i, meter in enumerate(self.meters):
             meter.setVisible(i < len(rows))
             if i < len(rows):
                 meter.display(rows[i], len(rows) == 1)
                 if self.stale:
-                    meter.setToolTip(ui("마지막으로 확인된 사용량입니다. 잠시 후 다시 조회합니다."))
+                    meter.bar.setAccessibleDescription(ui("마지막으로 확인된 사용량입니다. 잠시 후 다시 조회합니다."))
                     meter.value.setText(meter.value.text() + " *")
         self.count.setVisible(not rows)
         self.scope.setVisible(not rows)
@@ -184,29 +183,18 @@ class UsageCard(QFrame):
         if not self.groups:
             self.count.setText(ui("조회 중…") if loading else ui("1 토큰" if total == 1 else "{total:,} 토큰", total=total) if total is not None else ui("기록 없음"))
             self.scope.setText(ui("계정 한도") if loading else ui("Nexus 사용량 · 이번 실행"))
-            self.setToolTip(ui("계정 한도를 확인하고 있습니다.") if loading else
-                            ui("계정 한도 정보가 없어 이번 앱 실행 중 Nexus에 보고된 토큰만 표시합니다."))
+            self.setAccessibleDescription(ui("계정 한도를 확인하고 있습니다.") if loading else
+                                         ui("계정 한도 정보가 없어 이번 앱 실행 중 Nexus에 보고된 토큰만 표시합니다."))
         else:
-            self.setToolTip(ui("서비스가 보고한 한도 잔량과 이 PC의 현지 초기화 시각입니다."))
+            self.setAccessibleDescription(ui("서비스가 보고한 한도 잔량과 이 PC의 현지 초기화 시각입니다."))
 
 
-class UsagePanel(QWidget):
-    """One read-only popup and one refresh schedule for the whole window."""
+class UsagePanel(HoverPanel):
+    """One read-only panel and one refresh schedule for the whole window."""
     def __init__(self, owner):
-        super().__init__(owner, Qt.WindowType.Popup)
-        popup(self)
-        self.owner = owner
-        bind(self, "accessibleName", ui("연결된 AI 사용량"))
-        self.setAttribute(Qt.WidgetAttribute.WA_NoMouseReplay)
-        surface = frame("usagePopup")
-        box(self, 9).addWidget(surface)
-        shadow = QGraphicsDropShadowEffect(surface)
-        shadow.setBlurRadius(16)
-        shadow.setOffset(0, 2)
-        shadow.setColor(QColor(0, 0, 0, 34))
-        surface.setGraphicsEffect(shadow)
-        body = box(surface, (12, 10, 12, 12), 9)
-        top = row(margin=(4, 0, 0, 0), spacing=5)
+        super().__init__(owner, ui("연결된 AI 사용량"))
+        body = self.body
+        top = row(margin=(4, 0, 4, 0), spacing=5)
         self.heading = label(ui("남은 한도"), "strong")
         top.addWidget(self.heading)
         self.reload = button("", "icon", "refresh", ui("남은 한도 새로고침"), 15, "muted")
@@ -219,10 +207,6 @@ class UsagePanel(QWidget):
         self.manage = button(ui("연결 설정"), "link", "plug", ui("서비스 로그인 및 연결"), 15)
         self.manage.clicked.connect(self.settings)
         top.addWidget(self.manage)
-        close = button("", "icon", "close", ui("사용량 닫기"), 15)
-        close.setFixedSize(26, 26)
-        close.clicked.connect(self.close)
-        top.addWidget(close)
         body.addLayout(top)
         cards = row(spacing=9)
         self.cards = {}
@@ -243,37 +227,14 @@ class UsagePanel(QWidget):
         self.close()
         self.owner.open_settings(0)
 
-    def position(self):
-        anchor = self.owner.usage_button
-        below = anchor.mapToGlobal(QPoint(0, anchor.height()))
-        screen = anchor.screen().availableGeometry()
-        count = sum(not card.isHidden() for card in self.cards.values())
+    def prepare(self):
+        self.sync()
+
+    def best_width(self):
         # A single service still needs room for the localized stale-balance
         # legend and the connection control. Recalculate when either changes.
-        hint = self.layout().sizeHint()
-        width = min(max((402, 462, 610, 782)[count], hint.width()), screen.width() - 16)
-        self.setFixedSize(width, hint.height())
-        left = min(self.owner.mapToGlobal(QPoint(self.owner.width() - 14, 0)).x(), screen.right() - 8) - width
-        top = min(below.y(), screen.bottom() - self.height() - 8)
-        self.move(max(screen.left() + 8, left), max(screen.top() + 8, top))
-
-    def open_usage(self):
-        if self.isVisible():
-            self.close()
-            return
-        self.sync()
-        self.show()
-
-    def showEvent(self, event):
-        super().showEvent(event)
-        # The layout only knows the visible cards after Qt shows its children.
-        self.position()
-
-    def keyPressEvent(self, event):
-        if event.key() == Qt.Key.Key_Escape:
-            self.close()
-        else:
-            super().keyPressEvent(event)
+        count = sum(not card.isHidden() for card in self.cards.values())
+        return max((402, 462, 610, 782)[count], super().best_width())
 
     def forget(self, name):
         if name == "codex":
@@ -399,7 +360,7 @@ class UsagePanel(QWidget):
         self.legend.setText((ui("* 이전 조회값   ·   ") if stale else "") + ui("초기화 시각 · PC 기준"))
         self.reload.setVisible(bool(ready))
         self.reload.setEnabled(not self.pending and not owner.fetching and not owner.updating)
-        self.reload.setToolTip(ui("잔량 조회 중…") if self.pending else ui("연결된 AI 잔량 새로고침"))
+        self.reload.setAccessibleName(ui("잔량 조회 중…") if self.pending else ui("연결된 AI 잔량 새로고침"))
         self.manage.setVisible(len(ready) < len(PROVIDERS))
         self.manage.setEnabled(owner.can_navigate() and not owner.has_work())
         if self.isVisible():

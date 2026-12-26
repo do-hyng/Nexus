@@ -1,14 +1,13 @@
 """Interface contract: brand mark, contrast, reachable controls and theme changes. Offline and off screen."""
 from __future__ import annotations
 
-import sys
 from unittest import mock
 
-from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QRect, QSize, Qt
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QSize, Qt
 from PySide6.QtGui import (QColor, QEnterEvent, QFocusEvent, QImage, QInputMethodEvent, QPalette, QTextCursor,
                            QTextDocument)
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QLabel, QPushButton, QStyleOptionComboBox, QToolTip
+from PySide6.QtWidgets import QApplication, QLabel, QPushButton, QStyleOptionComboBox, QWidget
 
 from nexus_desktop import modes, theme
 from nexus_desktop.details import Details
@@ -18,7 +17,7 @@ from nexus_desktop.permission_ui import ToolPrompt
 from nexus_desktop.settings import ACCESS, GUIDE, PathText, Settings
 from nexus_desktop.tests import test_desktop as td
 from nexus_desktop.tests.test_library import seed
-from nexus_desktop.visuals import C, MARK, Combo, Switch, apply_style, brand_icon, button, tone
+from nexus_desktop.visuals import C, Elided, MARK, Combo, Switch, apply_style, box, brand_icon, button, tone
 from nexus_desktop.widgets import Request, TextView, typeset
 from nexus_terminal.approvals import ToolRequest
 from nexus_terminal.config import ConfigStore, PROVIDERS
@@ -57,41 +56,109 @@ class Interface(td.DesktopFixture):
     def settle(self):
         QTest.qWait(40)
 
-    def test_tooltip_has_transparent_corners_before_the_platform_window_is_shown(self):
-        class OffscreenTip(QObject):
-            def eventFilter(self, target, event):
-                if (event.type() == QEvent.Type.Polish and isinstance(target, QLabel)
-                        and target.windowType() == Qt.WindowType.ToolTip):
-                    target.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
-                return False
+    def test_nothing_explains_itself_in_a_floating_box(self):
+        w = self.launch(*PROVIDERS)
+        seed(self.config, self.project, "대화 제목")
+        w.reload_list()
+        self.idle()
+        w.append_message({"role": "답변", "provider": "claude", "text": ANSWER})
+        w.open_settings(ACCESS)
+        w.duties.prepare()
+        w.tell("오류 안내")
+        self.settle()
+        for widget in w.findChildren(QWidget):
+            self.assertEqual(widget.toolTip(), "", widget)
+        for number in range(w.recents.count()):
+            self.assertEqual(w.recents.item(number).toolTip(), "")
 
-        w = self.launch()
-        guard = OffscreenTip()
-        td.QT.installEventFilter(guard)
-        self.addCleanup(td.QT.removeEventFilter, guard)
-        for mode, text in (("light", "폴더 사용 대기 중"), ("dark", "Waiting for the folder")):
-            apply_style(td.QT, mode)
-            if sys.platform == "win32":
-                self.assertFalse(td.QT.isEffectEnabled(Qt.UIEffect.UI_AnimateTooltip))
-                self.assertFalse(td.QT.isEffectEnabled(Qt.UIEffect.UI_FadeTooltip))
-            QToolTip.showText(w.fresh.mapToGlobal(QPoint(3, 4)), text, w.fresh)
-            self.wait(lambda: QToolTip.isVisible() and QToolTip.text() == text)
-            self.settle()
-            tip = next(item for item in td.QT.topLevelWidgets() if item.windowType() == Qt.WindowType.ToolTip
-                       and isinstance(item, QLabel) and item.isVisible())
-            try:
-                self.assertTrue(tip.windowFlags() & Qt.WindowType.FramelessWindowHint)
-                self.assertTrue(tip.windowFlags() & Qt.WindowType.NoDropShadowWindowHint)
-                self.assertTrue(tip.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground))
-                self.assertTrue(tip.testAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating))
-                image = tip.grab().toImage()
-                for x in (0, image.width() - 1):
-                    for y in (0, image.height() - 1):
-                        self.assertEqual(image.pixelColor(x, y).alpha(), 0)
-                self.assertEqual(image.pixelColor(image.width() // 2, image.height() // 2).alpha(), 255)
-            finally:
-                tip.hide()
-            self.settle()
+    def hover(self, widget, inside=True):
+        point = QPointF(5, 5)
+        QApplication.sendEvent(widget, QEnterEvent(point, point, point) if inside else QEvent(QEvent.Type.Leave))
+
+    def test_a_long_title_fades_out_and_slides_by_under_the_pointer(self):
+        text = "아주 긴 대화 제목이 끝까지 보여야 합니다 " * 4
+        apply_style(td.QT, "light")
+        row = QWidget()
+        self.addCleanup(row.deleteLater)
+        row.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+        line = Elided(text, "navText", row)
+        box(row).addWidget(line)
+        row.setFixedSize(180, 34)
+        row.show()
+        self.settle()
+        self.assertEqual((line.text().strip(), line.accessibleName()), (text.strip(), text))
+        self.assertGreater(line.hidden_width(), 100)
+
+        def ink(at):
+            image = line.grab().toImage()
+            return max(image.pixelColor(x, y).alpha() for x in range(at, at + 5) for y in range(image.height()))
+
+        self.assertLess(ink(line.width() - 5), max(map(ink, range(30, 90, 5))) / 2)  # fades instead of ending in dots
+        with mock.patch.object(Elided, "WAIT", 1), mock.patch.object(Elided, "SPEED", 4000):
+            self.hover(row)
+            self.wait_for(lambda: line.offset == line.hidden_width())
+        self.assertLess(ink(0), max(map(ink, range(30, 90, 5))) / 2)  # now the beginning is the hidden side
+        self.assertGreater(max(map(ink, range(line.width() - 40, line.width() - 5, 5))), 200)
+        line.set_full(text)  # an update with the same text does not start over
+        self.assertGreater(line.offset, 0)
+        self.hover(row, False)
+        self.assertEqual(line.offset, 0)
+        line.set_full("짧음")
+        self.assertEqual(line.hidden_width(), 0)
+        self.hover(row)
+        line.start()
+        self.assertEqual(line.offset, 0)
+
+    def wait_for(self, condition):
+        for _ in range(200):
+            if condition():
+                return
+            QTest.qWait(10)
+        self.fail("nothing moved")
+
+    def test_header_panels_open_under_the_pointer_and_close_behind_it(self):
+        w = self.launch("codex", "claude")
+        for anchor, panel, other in ((w.usage_button, w.usage, w.duties), (w.roles_button, w.duties, w.usage)):
+            with self.subTest(panel=type(panel).__name__):
+                QTest.mouseClick(anchor, Qt.MouseButton.LeftButton)
+                self.assertFalse(panel.isVisible())  # a click does nothing
+                self.hover(anchor)
+                self.assertFalse(panel.isVisible())  # passing by is not enough
+                self.wait_for(panel.isVisible)
+                self.assertFalse(other.isVisible())
+                self.assertEqual(anchor.objectName(), "active")
+                self.assertTrue(w.rect().contains(self.region(panel)))
+                self.assertGreaterEqual(self.region(panel).top(), self.region(anchor).bottom() - 4)
+                with mock.patch.object(type(panel), "underMouse", return_value=True):
+                    self.hover(anchor, False)
+                    QTest.qWait(panel.CLOSE + 80)
+                    self.assertTrue(panel.isVisible())  # the pointer is inside the panel
+                self.wait_for(panel.isHidden)
+                self.assertEqual(anchor.objectName(), "flat")
+                QApplication.sendEvent(anchor, QFocusEvent(QEvent.Type.FocusIn, Qt.FocusReason.TabFocusReason))
+                self.assertTrue(panel.isVisible())
+                QTest.keyClick(anchor, Qt.Key.Key_Escape)
+                self.assertFalse(panel.isVisible())
+        self.assertEqual(w.usage.reload.focusPolicy(), Qt.FocusPolicy.TabFocus)  # a click must not hold it open
+
+    def test_the_role_panel_shows_who_does_what_in_this_chat(self):
+        w = self.launch(*PROVIDERS)
+        def choose(data):
+            data["main"] = {"provider": "claude", "model": None, "effort": None}
+            data["helpers"] = {"code": {"provider": "codex", "model": None, "effort": "high", "policy": "always"},
+                               "docs": {"provider": "agy", "model": None, "effort": None, "policy": "auto"},
+                               "research": {"provider": "agy", "model": None, "effort": None, "policy": "off"}}
+        w.save(choose)
+        texts = lambda: [x.text() for x in w.duties.findChildren(QLabel) if x.isVisibleTo(w.duties)]
+        w.duties.prepare()
+        shown = texts()
+        for text in ("메인 AI", "Claude", "코드 작성", "Codex", "항상 맡기기", "문서 작성", "Antigravity", "필요할 때만",
+                     "메인 AI가 직접 처리", "동시에 작업 · 켜짐"):
+            self.assertIn(text, shown)
+        w.composer.provider.populate(w.cfg, w.catalogs, ("agy", "gemini-9-pro"))
+        w.duties.prepare()
+        self.assertIn("Antigravity가 메인 AI일 때는 혼자 처리합니다.", texts())
+        self.assertNotIn("코드 작성", texts())
 
     def region(self, widget):
         return QRect(widget.mapTo(self.win, QPoint()), widget.size())
@@ -100,7 +167,7 @@ class Interface(td.DesktopFixture):
         """Each control is whole, on top at its center, and clear of the others."""
         inside, seen = self.win.rect(), []
         for control in controls:
-            name = control.accessibleName() or control.toolTip()
+            name = control.accessibleName()
             area = self.region(control)
             self.assertTrue(control.isVisible(), name)
             self.assertTrue(inside.contains(area), (name, area, inside))
@@ -180,7 +247,7 @@ class Interface(td.DesktopFixture):
         self.assertLessEqual(picker.fontMetrics().horizontalAdvance(option.currentText), picker.width() - 40)
         self.assertEqual(picker.itemText(i), title)
         self.assertTrue(option.currentIcon.isNull())
-        self.assertEqual(picker.toolTip(), title)
+        self.assertEqual(picker.currentText(), title)
         self.assertEqual(picker.choice(), ("agy", "long-model"))
 
     def test_text_and_focus_contrast_in_both_themes(self):
@@ -361,27 +428,28 @@ class Interface(td.DesktopFixture):
         self.assertFalse(w.footer.findChildren(Switch))
         self.assertFalse(any(card.isVisible() for card in w.usage.cards.values()))
         with mock.patch.object(w, "open_settings") as opened:
-            QTest.keyClick(w.usage_button, Qt.Key.Key_Space)
-            self.assertTrue(w.usage.isVisible())
+            w.usage.reveal()
             QTest.keyClick(w.usage.manage, Qt.Key.Key_Space)
-            QTest.mouseClick(w.usage_button, Qt.MouseButton.LeftButton)
+            self.assertFalse(w.usage.isVisible())
+            w.usage.reveal()
             QTest.mouseClick(w.usage.manage, Qt.MouseButton.LeftButton)
             self.assertEqual(opened.call_args_list, [mock.call(0)] * 2)
         settings = Settings(w)
         QTest.keyClick(settings.services["claude"][1], Qt.Key.Key_Space)
         self.idle()
         self.assertEqual([p for p in PROVIDERS if w.enabled(p)], ["claude"])
-        w.usage_button.click()
+        w.usage.reveal()
         self.assertTrue(w.usage.cards["claude"].isVisible())
         self.assertFalse(w.usage.findChildren(Switch))
         w.usage.close()
         settings.deleteLater()
 
-    def test_row_menu_appears_for_hover_selection_and_keyboard(self):
+    def test_row_menu_takes_the_place_of_the_dot_for_the_pointer_and_the_keyboard(self):
         ids = [seed(self.config, self.project, title).sid for title in ("짧은 제목", "아주 긴 대화 제목 " * 6)]
         Library(self.config, self.project).save_group("긴 그룹 이름을 가진 묶음입니다", ids[:1])
         w = self.launch()
         w.entries[0]["state"] = "uncertain"
+        next(e for e in w.entries if e["id"] == ids[0]).update(state="done", unread=True)
         w.draw_list()
         self.settle()
         rows = {sid: w.recents.itemWidget(w.recents.show_rows[sid]) for sid in ids}
@@ -397,17 +465,25 @@ class Interface(td.DesktopFixture):
             point = QPointF(5, 5)
             QApplication.sendEvent(rows[ids[1]], QEnterEvent(point, point, point) if hovered else QEvent(kind))
             self.assertEqual(more.icon().isNull(), not hovered)
+            self.assertEqual(rows[ids[1]].slot.width(), rows[ids[1]].SLOT if hovered else 0)  # no dot, no gap
+            self.hover(rows[ids[0]], hovered)
+            self.assertEqual(rows[ids[0]].dot.isHidden(), hovered)
+            self.assertEqual(rows[ids[0]].more.icon().isNull(), not hovered)
+            self.assertEqual(rows[ids[0]].slot.width(), rows[ids[0]].SLOT)
         w.recents.setCurrentItem(w.recents.show_rows[ids[1]])
+        self.assertTrue(more.icon().isNull())  # being open is no reason to show the menu
+        w.recents.hold(ids[1], True)
         self.assertFalse(more.icon().isNull())
-        w.recents.setCurrentItem(w.recents.show_rows[ids[0]])
-        self.assertTrue(more.icon().isNull())
+        w.recents.hold(ids[1], False)
+        w.draw_list()  # nothing new: the rows stay, so a title that slides by goes on
+        self.assertIs(w.recents.itemWidget(w.recents.show_rows[ids[1]]), rows[ids[1]])
         self.assertNotIn("결과 확인 필요", [x.text() for x in rows[ids[1]].findChildren(QLabel)])
         self.assertIn("결과 확인 필요", w.recents.show_rows[ids[1]].data(Qt.ItemDataRole.AccessibleTextRole))
         title = next(x for x in rows[ids[1]].findChildren(QLabel) if x.objectName() == "navText")
-        self.assertTrue(title.text().endswith("…"))
+        self.assertEqual(title.text(), w.entries[0]["title"])
         self.assertEqual(title.accessibleName(), w.entries[0]["title"])
         for row in rows.values():
-            self.assertTrue(row.rect().contains(row.more.geometry()))
+            self.assertTrue(row.rect().contains(row.slot.geometry()))
 
     def test_answer_actions_follow_the_last_line_without_clipping_or_a_hidden_scroll(self):
         w = self.launch("codex")
@@ -449,7 +525,7 @@ class Interface(td.DesktopFixture):
         w.save(lambda d: edit_preferences(d, font_size=21))
         self.settle()
         self.assertGreater(short.bubble.width(), before)
-        copies = [b for b in w.thread_view.findChildren(QPushButton) if b.toolTip() == "본문 복사"]
+        copies = [b for b in w.thread_view.findChildren(QPushButton) if b.accessibleName() == "본문 복사"]
         copied = []
         with mock.patch("nexus_desktop.widgets.QApplication.clipboard") as board:
             board.return_value.setText.side_effect = copied.append

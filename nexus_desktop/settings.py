@@ -158,6 +158,7 @@ def change_access_mode(owner, mode, *, save_default=None):
     if not can_change() or mode not in modes.ACCESS_NAMES:
         return False
     previous = modes.default_for(owner) if persistent else modes.mode_for(owner)
+    chosen = (session.next_access or access).mode(owner.cfg, folder)
     if previous == mode and (persistent or (access.override is not None and session.next_access is None)):
         return True
     confirmed = False
@@ -180,10 +181,16 @@ def change_access_mode(owner, mode, *, save_default=None):
             choice = modes.SessionAccess(scope)
             choice.select(mode, folder, confirmed=confirmed, expected=identity)
             session.defer_access(choice, journal)
+            if chosen != mode:
+                owner.chat.note_choice("access", mode)
+            owner.chat.keep_choices()
             owner.clear_permissions()
             owner.refresh_access()
             return True
         session.access.select(mode, folder, confirmed=confirmed, expected=identity)
+        if chosen != mode:
+            owner.chat.note_choice("access", mode)
+        owner.chat.keep_choices()
     except ConfigError as exc:
         QMessageBox.warning(owner, ui("설정을 저장하지 못했습니다"), notice(str(exc)))
         return False
@@ -643,7 +650,7 @@ class Settings(QFrame):
         self.tool_mode = select(choices(modes.ACCESS_NAMES.items()), modes.default_for(self.owner), 172)
         self.tool_mode.activated.connect(self.change_access)
         layout.addWidget(detail_row(ui("프로젝트 기본 권한"), PathText(self.owner.session.cwd), self.tool_mode))
-        layout.addWidget(caption(ui("새 대화와 다시 여는 대화에 적용됩니다. 입력창 아래 권한이나 /permissions에서 선택한 값은 그 대화에서 우선합니다.")))
+        layout.addWidget(caption(ui("새 대화와 권한을 따로 고르지 않은 대화에 적용됩니다. 입력창 아래 권한이나 /permissions에서 고른 값은 그 대화에 저장되며 우선합니다.")))
         if self.owner.session.access.override is not None:
             layout.addWidget(caption(ui("현재 세션 · {mode}", mode=ui(modes.ACCESS_NAMES[modes.mode_for(self.owner)])), "strong"))
         self.access_info = section("")

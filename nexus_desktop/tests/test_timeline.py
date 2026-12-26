@@ -96,7 +96,7 @@ class Timeline(DesktopFixture):
         bundle, change, ran = (work.inner.itemAt(i).widget() for i in range(3))
         self.assertIsInstance(bundle, Bundle)
         self.assertEqual(self.shown(bundle), ["파일 1개 읽음 · 검색 1회"])
-        self.assertEqual(self.shown(ran), ["명령 2개 실행", "실패 1개"])  # finished commands are quiet
+        self.assertEqual(self.shown(ran), ["명령 2개 실행"])  # finished commands are quiet, and a failed one shows inside
         self.assertEqual((change.plus.text(), change.minus.text(), change.opened), ("+1", "−1", True))
         self.assertIn("- b", change.findChild(CodeView).toPlainText())
         self.assertTrue(w.chat.plan_view.isVisible())
@@ -140,7 +140,7 @@ class Timeline(DesktopFixture):
                 work = self.feed(provider, *(steps.Step(str(n), kind, f"s{n}", "failed" if n == 3 else "ok")
                                              for n, kind in enumerate(kinds)))
                 self.assertEqual(work.inner.count(), 1)
-                self.assertEqual(self.shown(work), ["명령 3개 실행 · 파일 1개 읽음 · 검색 1회 · 웹 확인 1회 · 도구 1회 사용", "실패 1개"])
+                self.assertEqual(self.shown(work), ["명령 3개 실행 · 파일 1개 읽음 · 검색 1회 · 웹 확인 1회 · 도구 1회 사용"])
                 self.feed(provider, steps.Step("e", "edit", "a.py", "ok", diff=[["+", 1, "x"]], added=1), steps.Step("z", "command", "last", "ok"))
                 self.assertEqual(work.inner.count(), 3)
                 self.assertTrue(work.lines["e"].findChild(CodeView).isVisible())
@@ -209,6 +209,25 @@ class Timeline(DesktopFixture):
         group.head.click()
         first = group.rows["a"]
         self.assertEqual((first.verb.text(), first.note.text()), ("실행 안 함", "거부됨"))
+
+    def test_green_and_red_tell_how_a_command_and_a_helper_ended(self):
+        def look(line):
+            return line.symbol.property("artname"), line.symbol.property("artcolor"), line.note.objectName()
+
+        good, bad = steps.Step("a", "command", "one", "ok"), steps.Step("b", "command", "two", "failed", code=2)
+        group = Bundle("codex", [s.snapshot() for s in (good, bad, steps.Step("c", "read", "a.py", "ok"))])
+        self.assertEqual((look(group), group.note.text()), (("layers", "muted", "small"), ""))
+        group.expand(True)
+        self.assertEqual([look(group.rows[i]) for i in "abc"],
+                         [("terminal", "good", "small"), ("terminal", "bad", "navBad"), ("file", "muted", "small")])
+        self.assertEqual(group.rows["b"].note.text(), "실패 · 코드 2")
+        for ok, mark in ((True, ("check", "good", "small")), (False, ("close", "bad", "navBad"))):
+            helper = HelperWork("claude", "코드 작성")
+            for step in (good, bad):
+                helper.add(step.snapshot())
+            helper.finish({"ok": ok, "elapsed": 5, "reason": "", "files": 0})
+            self.assertEqual(look(helper.head), mark)
+            self.assertNotIn("실패", str(helper.head.note.text()))
 
     def test_steps_return_with_a_stored_conversation(self):
         self.state(codex={"events": [*command("a", "python app.py", "x" * 9_000), *said("m", "Note"), *CHANGE], "text": "Done"})

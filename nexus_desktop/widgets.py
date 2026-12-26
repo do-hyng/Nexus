@@ -3,15 +3,15 @@ from __future__ import annotations
 
 import math
 
-from PySide6.QtCore import QEvent, QPoint, Qt, QTimer, Signal
-from PySide6.QtGui import (QColor, QDesktopServices, QFont, QFontMetricsF, QTextBlockFormat, QTextCharFormat, QTextCursor,
+from PySide6.QtCore import QEvent, QPoint, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import (QColor, QCursor, QDesktopServices, QFont, QFontMetricsF, QTextBlockFormat, QTextCharFormat, QTextCursor,
                            QTextDocument, QTextFormat, QTextFrameFormat, QTextOption)
 from PySide6.QtWidgets import (QApplication, QFrame, QGraphicsDropShadowEffect, QGridLayout, QMenu, QPlainTextEdit,
-                               QSizePolicy, QTextBrowser, QMessageBox, QProgressBar)
+                               QSizePolicy, QTextBrowser, QTextEdit, QMessageBox, QProgressBar)
 from nexus_desktop.locales.interface import bind, joined, ui
 from nexus_terminal import providers
 from .engine import effort_label, effort_routes, main_choice, model_options, model_title, model_used, strings
-from . import modes
+from . import links, modes
 from .commands import CommandMenu, permission_description
 from .details import Details
 from nexus_terminal.providers import LABELS
@@ -22,6 +22,8 @@ from .visuals import (C, Combo, Elided, Page, SubMenu, box, button, frame, icon,
 
 class Editor(QPlainTextEdit):
     submitted = Signal()
+    hurried = Signal()
+    recalled = Signal()
     focused = Signal(bool)
     layout_changed = Signal()
 
@@ -33,6 +35,7 @@ class Editor(QPlainTextEdit):
         self.setFrameShape(QFrame.Shape.NoFrame)
         bind(self, "accessibleName", ui("작업 요청 입력"))
         self.key = "enter"
+        self.holding = False  # a message waits for its turn, and Up brings it back
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setWordWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
@@ -73,9 +76,14 @@ class Editor(QPlainTextEdit):
             if not e.modifiers() & (Qt.KeyboardModifier.ShiftModifier | Qt.KeyboardModifier.AltModifier):
                 if self.key == "enter" or ctrl:
                     if not e.isAutoRepeat():
-                        self.submitted.emit()
+                        now = ctrl and (self.key == "enter" or not self.toPlainText().strip())
+                        (self.hurried if now else self.submitted).emit()
                     e.accept()
                     return
+        if self.holding and e.key() == Qt.Key.Key_Up and not self.composing and not self.toPlainText():
+            self.recalled.emit()
+            e.accept()
+            return
         super().keyPressEvent(e)
 
     def focusInEvent(self, e):
@@ -442,8 +450,6 @@ class Composer(QFrame):
             self.submitted.emit()
 
     def enable_run(self, state, *, reply_to=None):
-        for ctrl in (self.provider, self.effort, self.access):
-            ctrl.setEnabled(state == "idle")
         self.state, self.reply_to = state, reply_to
         self.update_action()
         self.schedule_reflow()
@@ -473,8 +479,8 @@ class Composer(QFrame):
 CODE_FONTS = ["Cascadia Mono", "Consolas", "Noto Sans KR", "Malgun Gothic"]
 
 
-def typeset(document, spacing):
-    """Open the Hangul line spacing and set code and tables apart. Copy still uses the original text."""
+def typeset(document, spacing, web=True):
+    """Open the Hangul line spacing and set links, code and tables apart. Copy still uses the original text."""
     cursor = QTextCursor(document)
     cursor.beginEditBlock()
     document.setIndentWidth(24)
@@ -502,6 +508,7 @@ def typeset(document, spacing):
                 change.setBottomMargin(3)
         cursor.mergeBlockFormat(change)
         spans = [(block.position(), block.length() - 1)] if code else []
+        targets, tails = [], []
         if table and table.cellAt(block.position()).row() == 0:
             heading = QTextCharFormat()
             heading.setFontWeight(QFont.Weight.DemiBold)
@@ -518,12 +525,43 @@ def typeset(document, spacing):
                 part = pieces.fragment()
                 if part.isValid() and part.charFormat().fontFixedPitch():
                     spans.append((part.position(), part.length()))
+                if part.isValid() and part.charFormat().isAnchor():
+                    href, size = part.charFormat().anchorHref(), part.length()
+                    if part.text() == href:  # Markdown takes the full stop after an address along
+                        href = href.rstrip(".,;:!?*_~")
+                        tails.append((part.position() + len(href), size - len(href)))
+                        size = len(href)
+                    targets.append((part.position(), size, links.place_removed(href)))
                 pieces += 1
+            if web:
+                words, known = block.text(), [(start, start + size) for start, size, _ in targets]
+                for start, end in links.addresses(words):
+                    first, last = block.position() + start, block.position() + end
+                    if not any(first < stop and last > begin for begin, stop in known):
+                        targets.append((first, last - first, words[start:end]))
         for start, size in spans:
             ink = QTextCharFormat()
             ink.setFontFamilies(CODE_FONTS)
             if not code:
                 ink.setBackground(QColor(C.alt))
+            cursor.setPosition(start)
+            cursor.setPosition(start + size, QTextCursor.MoveMode.KeepAnchor)
+            cursor.mergeCharFormat(ink)
+        for start, size in filter(lambda tail: tail[1], tails):
+            ink = QTextCharFormat()
+            ink.setAnchor(False)
+            ink.setAnchorHref("")
+            ink.setForeground(QColor(C.text))
+            cursor.setPosition(start)
+            cursor.setPosition(start + size, QTextCursor.MoveMode.KeepAnchor)
+            cursor.mergeCharFormat(ink)
+        for start, size, address in targets:
+            ink = QTextCharFormat()
+            ink.setForeground(QColor(C.link))
+            ink.setFontUnderline(False)
+            ink.setFontWeight(QFont.Weight.DemiBold)
+            ink.setAnchor(True)
+            ink.setAnchorHref(address)
             cursor.setPosition(start)
             cursor.setPosition(start + size, QTextCursor.MoveMode.KeepAnchor)
             cursor.mergeCharFormat(ink)
@@ -574,8 +612,53 @@ class TextView(QTextBrowser):
         bind(self, "accessibleName", ui("보낸 요청") if user else ui("답변 본문"))
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.anchorClicked.connect(self.follow)
+        self.lit = None
         self.update_text(size)
         self.document().documentLayout().documentSizeChanged.connect(self.height_for_text)
+
+    def mouseMoveEvent(self, event):
+        super().mouseMoveEvent(event)
+        self.light(event.position().toPoint())
+
+    def leaveEvent(self, event):
+        super().leaveEvent(event)
+        self.light(None)
+
+    def light(self, point):
+        """Underline the link below the pointer. A selection on top leaves the document as it is."""
+        href = self.anchorAt(point) if point is not None else ""
+        lit = self.link_range(self.cursorForPosition(point), href) if href else None
+        if lit == self.lit:
+            return
+        self.lit, marks = lit, []
+        if lit:
+            mark = QTextEdit.ExtraSelection()
+            cursor = QTextCursor(self.document())
+            cursor.setPosition(lit[0])
+            cursor.setPosition(lit[1], QTextCursor.MoveMode.KeepAnchor)
+            ink = QTextCharFormat()
+            ink.setUnderlineStyle(QTextCharFormat.UnderlineStyle.DashUnderline)
+            ink.setUnderlineColor(QColor(C.link))
+            mark.cursor, mark.format = cursor, ink
+            marks.append(mark)
+        self.setExtraSelections(marks)
+
+    @staticmethod
+    def link_range(cursor, href):
+        """A link with bold words in it consists of several pieces."""
+        where, start, end = cursor.position(), None, None
+        pieces = cursor.block().begin()
+        while not pieces.atEnd():
+            part = pieces.fragment()
+            if part.charFormat().isAnchor() and part.charFormat().anchorHref() == href:
+                start = part.position() if start is None else start
+                end = part.position() + part.length()
+            elif start is not None:
+                if start <= where <= end:
+                    break
+                start = None
+            pieces += 1
+        return (start, end) if start is not None and start <= where <= end else None
 
     def viewportEvent(self, event):
         return event.type() == QEvent.Type.ToolTip or super().viewportEvent(event)  # a link can bring its own
@@ -585,14 +668,15 @@ class TextView(QTextBrowser):
         font = self.font()
         font.setPixelSize(pixels)
         self.document().setDefaultFont(font)
-        self.natural = None
+        self.natural = self.lit = None
+        self.setExtraSelections([])
         if self.user:
             self.setPlainText(self.raw)
         else:
             flags = (QTextDocument.MarkdownFeature.MarkdownDialectGitHub |
                      QTextDocument.MarkdownFeature.MarkdownNoHTML)
             self.document().setMarkdown(self.raw, flags)
-        typeset(self.document(), 135 if self.user else 150)
+        typeset(self.document(), 135 if self.user else 150, not self.user)
         self.height_for_text()
         self.resized.emit()
 
@@ -640,15 +724,38 @@ class TextView(QTextBrowser):
 
     def follow(self, url):
         if url.scheme() in ("http", "https") and url.host() and not url.userInfo():
-            if QMessageBox.question(self, ui("외부 링크"), ui("브라우저에서 다음 주소를 열까요?\n") + url.toDisplayString(),
+            # An address on this PC is a page the user just had made. Others show where they lead first.
+            if url.host().lower() in links.HERE or QMessageBox.question(self, ui("외부 링크"), ui("브라우저에서 다음 주소를 열까요?\n") + url.toDisplayString(),
                                     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                                     QMessageBox.StandardButton.No) == QMessageBox.StandardButton.Yes:
                 QDesktopServices.openUrl(url)
+            return
+        session = getattr(getattr(self.window(), "chat", None), "session", None)
+        path = links.local_file(url.toString(), (session.workdir, session.cwd)) if session else None
+        if path:
+            self.offer(path)
         else:
-            QApplication.clipboard().setText(url.toDisplayString())
-            tell = getattr(self.window(), "tell", None)
-            if tell:
-                tell(ui("경로를 복사했습니다."), False)
+            self.copy_path(url.toDisplayString())
+
+    def copy_path(self, text):
+        QApplication.clipboard().setText(text)
+        tell = getattr(self.window(), "tell", None)
+        if tell:
+            tell(ui("경로를 복사했습니다."), False)
+
+    def file_menu(self, path):
+        menu = popup(QMenu(self))
+        if links.can_open(path):
+            menu.addAction(icon("open"), ui("열기")).triggered.connect(
+                lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(path))))
+        menu.addAction(icon("folder"), ui("폴더에서 보기")).triggered.connect(lambda: links.reveal(path))
+        menu.addAction(icon("copy"), ui("경로 복사")).triggered.connect(lambda: self.copy_path(str(path)))
+        return menu
+
+    def offer(self, path):
+        menu = self.file_menu(path)
+        menu.aboutToHide.connect(menu.deleteLater)
+        menu.popup(QCursor.pos() if self.underMouse() else self.viewport().mapToGlobal(self.cursorRect().bottomLeft()))
 
 
 def copy_button(answer):
@@ -669,7 +776,9 @@ class Request(QFrame):
     def __init__(self, answer, size):
         super().__init__()
         self.setObjectName("message")
-        lay = row(self, spacing=4)
+        whole = box(self, spacing=4)
+        lay = row(spacing=4)
+        whole.addLayout(lay)
         lay.addStretch()
         lay.addWidget(copy_button(answer), 0, Qt.AlignmentFlag.AlignBottom)
         self.bubble = frame("bubble")
@@ -677,21 +786,20 @@ class Request(QFrame):
         self.view = TextView(answer.get("text", ""), size, True)
         self.view.resized.connect(self.fit)
         inside.addWidget(self.view)
-        self.delivery = label("", "small")
-        self.delivery.setAlignment(Qt.AlignmentFlag.AlignRight)
-        self.delivery.hide()
-        inside.addWidget(self.delivery)
         lay.addWidget(self.bubble)
+        self.delivery = label("", "small")  # under the bubble, since these aren't the user's words
+        self.delivery.setAlignment(Qt.AlignmentFlag.AlignRight)
+        self.delivery.setContentsMargins(0, 0, 4, 0)
+        self.delivery.hide()
+        whole.addWidget(self.delivery)
 
     def set_delivery(self, note=""):
         bind(self.delivery, "text", note)
         self.delivery.setVisible(bool(note))
-        self.fit()
 
     def fit(self):
         limit = max(120, int(self.width() * .8) - 32)
-        status = 0 if self.delivery.isHidden() else self.delivery.sizeHint().width()
-        self.bubble.setFixedWidth(min(limit, max(24, status, self.view.natural_width())) + 32)
+        self.bubble.setFixedWidth(min(limit, max(24, self.view.natural_width())) + 32)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -831,7 +939,7 @@ class Activity(QFrame):
         state = self.open.pop(key, None)
         if state:
             bind(state, "text", text)
-            set_role(state, "navWarn" if style == "warning" else style)
+            set_role(state, "navBad" if style == "warning" else style)
 
     def count(self, answer):
         self.answers.append(answer)

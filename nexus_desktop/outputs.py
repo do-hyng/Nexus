@@ -810,7 +810,7 @@ class Removal:
                     if any(current.get(path) != allowed[path] for path in paths):
                         raise ConfigError("확인한 파일이 변경됐습니다. 대화와 파일을 유지했습니다.")
                 db.execute("PRAGMA secure_delete=ON")
-                for table in ("inbox", "desktop_turns", "desktop_outputs", "desktop_folders", "desktop_unread"):
+                for table in ("inbox", "desktop_turns", "desktop_outputs", "desktop_folders", "desktop_unread", "desktop_choices"):
                     if exists(db, table):
                         db.execute(f"DELETE FROM {table} WHERE sid=?", (sid,))
                 if sid in state.threads:

@@ -258,9 +258,9 @@ class CommandTests(td.DesktopFixture):
                 labels = " ".join(lab.text() for lab in box.findChildren(QLabel))
                 if language == "en":
                     self.assertNotRegex(labels, "[가-힣]" if "내 프로젝트" not in labels else "세션|위험|기본값")
-                    self.assertIn("New and reopened chats" if persistent else "Only for this session", labels)
+                    self.assertIn("chats without their own choice" if persistent else "Only for this chat", labels)
                 else:
-                    self.assertIn("다시 여는 대화" if persistent else "현재 세션에서만", labels)
+                    self.assertIn("따로 고르지 않은 대화" if persistent else "이 대화에만", labels)
                 held = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Return, Qt.KeyboardModifier.NoModifier,
                                  "\r", True, 1)
                 td.QT.sendEvent(box.allow, held)
@@ -279,7 +279,7 @@ class CommandTests(td.DesktopFixture):
         self.assertFalse(box.isVisible() or box.confirmed)
         box.deleteLater()
 
-    def test_session_mode_survives_turns_but_not_switches_reopen_or_other_windows(self):
+    def test_a_chat_keeps_its_mode_and_never_passes_it_on(self):
         w = self.launch("codex")
         settings = Settings(w, ACCESS)
         settings.tool_mode.pick("manual")
@@ -308,8 +308,8 @@ class CommandTests(td.DesktopFixture):
         self.pick("read")
         w.restore(sid)
         self.idle()
-        self.assertEqual(modes.mode_for(w), "manual")
-        self.assertIsNone(w.session.access.override)
+        self.assertEqual(modes.mode_for(w), "read")
+        self.pick("manual")
         self.send("Edit after opening the same chat")
         self.idle()
         worker = w.session.pool.hot["codex"]

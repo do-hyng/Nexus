@@ -3,7 +3,7 @@ import json
 import os
 from unittest import mock
 
-from nexus_terminal import app, planner, providers
+from nexus_terminal import app, planner, providers, team
 from nexus_terminal.config import ConfigStore
 from nexus_terminal.tests.test_nexus_terminal import Base
 
@@ -57,7 +57,7 @@ class ModelPolicy(Base):
             {"slug": "hidden", "visibility": "hide", "supported_reasoning_levels": [{"effort": "high"}]}]}))
         self.assertEqual(models[1].efforts, ("medium", "high", "ultra", "persistent", "new-level"))
         for key in ("ultra", "persistent", "new-level"):
-            plan = planner.make_plan("질문", ["codex"], lambda _: models, {}, effort=key, difficulty="normal")
+            plan = team.make_plan("질문", self.store.load(), ["codex"], lambda _: models, effort=key)
             self.assertEqual((plan.stages[0].model, plan.stages[0].effort), ("gpt-new", key))
         for allowed in (["gpt-small"], ["hidden"], ["gpt-unavailable"], []):
             with self.assertRaises(ValueError):
@@ -65,35 +65,39 @@ class ModelPolicy(Base):
         self.assertEqual(providers.pick_model("codex", models, "quality", "xhigh", allowed=["gpt-new"]),
                          ("gpt-new", "high"))
 
-    def test_automatic_manual_and_role_routing_enforce_all_three_lists(self):
+    def test_the_main_agent_and_every_helper_enforce_all_three_lists(self):
         catalogs = {p: providers.catalog(p, str(self.project)) for p in ("codex", "claude", "agy")}
         allowed = {"codex": "gpt-mini", "claude": "claude-opus-9-9", "agy": "claude-opus-9"}
-        prefs = {p: {"allowed_models": [model]} for p, model in allowed.items()}
-        for strategy in planner.ROUTES:
-            for difficulty in planner.LEVELS:
-                plan = planner.make_plan("코드 구현하고 검토 후 README 작성해줘", list(prefs),
-                                         catalogs.__getitem__, prefs, strategy=strategy, difficulty=difficulty,
-                                         roles={"code": "claude", "review": "codex", "docs": "agy"})
-                self.assertEqual({stage.provider for stage in plan.stages}, set(allowed))
-                for stage in plan.stages:
-                    self.assertTrue(providers.model_allowed(stage.provider, stage.model, [allowed[stage.provider]]))
+        cfg = self.store.load()
+        for p, model in allowed.items():
+            cfg["providers"][p].update(enabled=True, allowed_models=[model])
+        for p in allowed:
+            stages = [team.make_plan("질문", cfg, list(allowed), catalogs.__getitem__, provider=p).stages[0]]
+            for role in team.HELPERS:
+                team.set_helper(cfg, role, provider=p)
+                stages += [team.helper_stage(cfg, role, level, list(allowed), catalogs.__getitem__, main="codex", write=True)
+                           for level in team.LEVELS]
+            for stage in stages:
+                self.assertEqual(stage.provider, p)
+                self.assertTrue(providers.model_allowed(p, stage.model, [allowed[p]]))
         for p, bad in (("codex", "gpt-top"), ("claude", "sonnet"), ("agy", "gemini-9-pro-low")):
             with self.assertRaises(planner.PlanError):
-                planner.make_plan("질문", list(prefs), catalogs.__getitem__, prefs, provider=p, model=bad)
+                team.make_plan("질문", cfg, list(allowed), catalogs.__getitem__, provider=p, model=bad)
         self.assertFalse(self.turns())
 
     def test_unsupported_or_malformed_list_is_never_unrestricted(self):
         for value in (None, "all", [None], {}, ["gpt-top", "--bad"], []):
             self.store.update(lambda d: d["providers"]["codex"].update(enabled=True, allowed_models=value))
             self.assertEqual(self.store.load()["providers"]["codex"]["allowed_models"], [])
-            self.assertNotEqual(self.cli("plan", "질문", "--provider", "codex")[0], 0)
+            self.assertNotEqual(self.cli("run", "질문", "--provider", "codex")[0], 0)
         self.assertFalse(self.turns())
 
     def test_restricting_after_plan_blocks_both_dispatch_and_resume(self):
         self.store.update(lambda d: d["providers"]["codex"].update(enabled=True))
         session = app.Session(self.store, str(self.project))
         self.addCleanup(session.close)
-        plan = session.plan("질문", provider="codex", model="gpt-top", effort="persistent")
+        plan = team.make_plan("질문", self.store.load(), ["codex"], session.catalog, provider="codex", model="gpt-top",
+                              effort="persistent")
         session.last_options = {"provider": "codex", "model": "gpt-top", "effort": "persistent"}
         self.store.update(lambda d: d["providers"]["codex"].update(allowed_models=["gpt-mini"]))
         self.assertEqual(session.execute(plan), app.FAILED)
@@ -102,5 +106,4 @@ class ModelPolicy(Base):
         second.restore(session.journal.sid)
         self.assertEqual(second.pending[0].stages[0].effort, "persistent")
         self.assertEqual(second.execute(*second.pending), app.FAILED)
-        self.assertNotEqual(self.cli("model", "codex", "gpt-top")[0], 0)
         self.assertFalse(self.turns())

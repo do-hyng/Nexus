@@ -1,31 +1,61 @@
 """Antigravity's ACP interface for local, per-tool decisions in an interactive host."""
 from __future__ import annotations
 
+from contextlib import suppress
 import json
+import os
 from pathlib import Path
+import re
 
 from . import __version__, approvals, providers
+from .config import base_dir
+from .sessions import digest, path_key
 from .transport import Interrupted
 
 
-def arguments(exe, stage, cwd, *, native=False):
-    # Retain the same per-process settings as print mode. No edits to the user's CLI config.
-    base, _, _ = providers.build("agy", exe, model=stage.model, effort=stage.effort, cwd=cwd,
-                                 write=stage.write, web=stage.web, prompt="")
-    args = base[base.index("--settings"):]
-    settings = json.loads(args[1])
+def home(stage, cwd):
+    """A client folder that belongs to Nexus, one per project and set of rights.
+
+    `agy acp` ignores --settings, --mode, --model and --effort. It reads the rules from the
+    settings file of its own folder only. The user's folder keeps the user's own rules.
+    """
+    folder = base_dir() / "agy" / digest(json.dumps([path_key(cwd), stage.write, stage.web]))[:20]
+    settings = providers.agy_settings(cwd, write=stage.write, web=stage.web)
     if stage.write:
-        rules = settings["permissions"]
-        rules["deny"].remove("command(*)")
-        if native:
-            # Auto evaluates commands itself. A blanket ask rule overrides
-            # the evaluator, while a blanket allow would skip it altogether.
-            args[args.index("--mode") + 1] = "auto"
-            args.append("--sandbox")
-        else:
-            rules["ask"] = ["command(*)"]
-    args[1] = json.dumps(settings, ensure_ascii=False)
-    return [*exe, *args, "acp", "--disable-telemetry"]
+        # Commands follow the session mode: reviewed by the client in auto, asked otherwise.
+        settings["permissions"]["deny"].remove("command(*)")
+    client = folder / "antigravity-cli"
+    client.mkdir(parents=True, exist_ok=True, mode=0o700)
+    _save(client / "settings.json", json.dumps(settings, ensure_ascii=False, indent=1).encode("utf-8"))
+    with suppress(OSError):  # the user's standing instructions still apply
+        notes = Path.home() / ".gemini" / "GEMINI.md"
+        _save(folder / "GEMINI.md", notes.read_bytes() if notes.is_file() else b"")
+    return folder
+
+
+def _save(path, data):
+    old = path.read_bytes() if path.is_file() else b""
+    if old != data:
+        fresh = path.with_name(f"{path.name}.{os.getpid()}-{os.urandom(4).hex()}")
+        try:
+            fresh.write_bytes(data)
+            os.replace(fresh, path)
+        finally:
+            fresh.unlink(missing_ok=True)
+
+
+def arguments(exe, stage, cwd, *, native=False):
+    return [*exe, "acp", "--gemini-dir", str(home(stage, cwd)), *(["--sandbox"] if native and stage.write else []),
+            "--disable-telemetry"]
+
+
+def _local(path):
+    """ACP names a finished file as /C:/folder/file."""
+    return path[1:] if isinstance(path, str) and re.match(r"/[A-Za-z]:/", path) else path
+
+
+# The client ends its turn without a word once a request is declined.
+DECLINED = "승인하지 않은 요청이 있어 여기서 멈췄습니다. 이어서 할 일을 알려 주세요."
 
 
 def _outcome(option=None):
@@ -131,26 +161,28 @@ class Antigravity:
         self.worker = worker
         self.counter = 0
 
-    def accepts_mode(self, mode):
+    def modes(self):
+        """Session modes this run may use, the wanted one first. Some accounts are not offered auto."""
         w = self.worker
-        return (mode == "default" or w.stage.write and (
-            mode == "accept-edits" or mode == "auto" and w.interactive
-            and getattr(w, "native_review", False) is True))
+        if not w.stage.write:
+            return ("default",)
+        auto = w.interactive and getattr(w, "native_review", False) is True
+        return (("auto",) if auto else ()) + ("accept-edits", "default")
+
+    def accepts_mode(self, mode):
+        return mode in self.modes()
 
     def call(self, clock, method, params, *, collector=None, additions=None):
         self.counter += 1
         w = self.worker
         w.pipe.send({"jsonrpc": "2.0", "id": self.counter, "method": method, "params": params})
         pending, answered = {}, set()
-        published = 0
-
         def publish():
-            # Chunks have no message ID. Join them before presenting a public
-            # update, without touching the aggregate used for the final answer.
-            nonlocal published
-            if collector and published < len(collector.text):
-                collector.message(collector.text[published:])
-                published = len(collector.text)
+            # A tool or permission request is an actual boundary in the ACP
+            # stream. A period or a pause in the network is not.
+            if collector and collector.published < len(collector.text):
+                if collector.message(collector.text[collector.published:]):
+                    collector.published = len(collector.text)
 
         while True:
             if additions is not None:
@@ -160,8 +192,6 @@ class Antigravity:
                     clock.progress(f"Antigravity가 추가 요청 {len(extra)}건을 다음 차례에 처리합니다.")
             msg = clock.receive(w.pipe)
             if not msg:
-                if collector and collector.text.endswith((".", "!", "?", "。", "！", "？", "\n")):
-                    publish()
                 continue
             name, rid = msg.get("method"), msg.get("id")
             if name:
@@ -174,6 +204,8 @@ class Antigravity:
                     self.reply(rid, name, body, collector, pending, answered, clock)
                 elif name == "session/update" and collector is not None and body.get("sessionId") == w.remote:
                     update = body.get("update") or {}
+                    if update.get("sessionUpdate") in ("tool_call", "agent_thought_chunk", "agent_message_chunk"):
+                        w.bound = True
                     if update.get("sessionUpdate") in ("tool_call", "tool_call_update", "agent_thought_chunk"):
                         publish()
                     self.update(update, collector, pending)
@@ -210,7 +242,9 @@ class Antigravity:
                 isinstance(item, dict) and item.get("kind") == "allow_once"
                 and item.get("optionId") == outcome["optionId"] for item in choices)
             if not granted:
-                collector.deny("Antigravity")
+                call = body.get("toolCall") if isinstance(body.get("toolCall"), dict) else {}
+                title = call.get("title") or pending.get(str(call.get("toolCallId")), {}).get("title")
+                collector.deny(title if isinstance(title, str) and title.strip() else "Antigravity")
         w.pipe.send(reply)
 
     def configure(self, clock, result):
@@ -225,12 +259,14 @@ class Antigravity:
                                  {"sessionId": w.remote, "configId": key, "value": value})
             return _model_options(response)
 
+        # Every session opens in "default", which asks before each edit.
         mode = options.get("mode", {}).get("currentValue", modes.get("currentModeId"))
-        if not self.accepts_mode(mode):
-            if "default" in _values(options.get("mode", {})):
-                options = set_option("mode", "default")
-            else:
-                raise Interrupted("permission", "Antigravity의 권한 모드를 확인할 수 없습니다.")
+        offered = set(_values(options.get("mode", {})))
+        pick = next((m for m in self.modes() if m == mode or m in offered), None)
+        if pick and pick != mode:
+            options = set_option("mode", pick)
+        elif not pick and not self.accepts_mode(mode):
+            raise Interrupted("permission", "Antigravity의 권한 모드를 확인할 수 없습니다.")
         current = options.get("model", {}).get("currentValue", legacy.get("currentModelId"))
         if wanted and current not in (wanted, family):
             candidates = set(_values(options.get("model", {})))
@@ -297,6 +333,12 @@ class Antigravity:
             content = update.get("content") or {}
             if content.get("type") == "text" and isinstance(content.get("text"), str):
                 col.text += content["text"]
+                col.steps.rest()
+                col.draft(col.text[col.published:].lstrip(), fresh=True)
+        elif kind == "agent_thought_chunk":
+            content = update.get("content") or {}
+            if content.get("type") == "text" and isinstance(content.get("text"), str):
+                col.steps.think(content["text"])
         elif kind == "config_option_update":
             self.validate(_model_options(update))
         elif kind == "current_mode_update":
@@ -309,20 +351,21 @@ class Antigravity:
                 return
             tool = pending.setdefault(ident, {})
             tool.update({k: v for k, v in update.items() if v is not None})
-            if tool.get("status") in (None, "pending", "in_progress"):
+            col.steps.agy(tool)
+            if tool.get("status") in (None, "pending", "in_progress") or tool.get("kind") == "execute":
                 col.activity(tool.get("kind"))
             if tool.get("status") != "completed" or tool.get("kind") not in ("edit", "move"):
                 return
             for loc in tool.get("locations") or []:
                 if isinstance(loc, dict):
-                    col.touch(loc.get("path"))
+                    col.touch(_local(loc.get("path")))
             for part in tool.get("content") or []:
                 if isinstance(part, dict) and part.get("type") == "diff":
-                    col.touch(part.get("path"))
+                    col.touch(_local(part.get("path")))
             args = tool.get("rawInput") or {}
             if isinstance(args, dict):
                 for key in ("TargetFile", "file_path", "target_file"):
-                    col.touch(args.get(key))
+                    col.touch(_local(args.get(key)))
 
     def turn(self, prompt, clock, col):
         w = self.worker
@@ -335,7 +378,8 @@ class Antigravity:
             result = self.call(clock, "session/prompt", {"sessionId": w.remote,
                                "prompt": [{"type": "text", "text": prompt}]}, collector=col, additions=later)
         except KeyboardInterrupt:
-            w.pipe.send({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": w.remote}})
+            w.pipe.interrupt({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": w.remote}},
+                             lambda e: (e.get("result") or {}).get("stopReason") == "cancelled")
             raise
         if result.get("sessionId", w.remote) != w.remote:
             raise Interrupted("session", "Antigravity 대화가 일치하지 않습니다.")
@@ -343,7 +387,12 @@ class Antigravity:
             col.check_model(result["modelId"])
         col.done = True
         col.success = result.get("stopReason") == "end_turn"
+        if col.success and col.published and col.text[col.published:].strip():
+            # Do not send the same progress text back in a subsequent handoff.
+            col.text = col.text[col.published:]
         col.usage = _usage(result)
+        if col.success and col.denials and not col.text.strip():
+            col.text = DECLINED
         if not col.success:
             col.error = str(result.get("stopReason") or "Antigravity ACP 작업이 끝나지 않았습니다.")
         return later

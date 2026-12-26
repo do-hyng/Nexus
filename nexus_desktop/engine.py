@@ -1,8 +1,10 @@
 """Serial work lane, short background lookups, and private desktop history."""
 from __future__ import annotations
 
+import contextlib
 import copy
 import os
+import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -10,43 +12,36 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, Signal, Slot, Qt
 
-from nexus_terminal import app, planner, providers
+from nexus_terminal import app, planner, providers, team, workspace
+from nexus_terminal.agy_acp import DECLINED
+from nexus_terminal.approvals import ToolRequest
 from nexus_terminal.config import ConfigError, ConfigStore, PROVIDERS
-from nexus_terminal.sessions import Journal, seal, unseal
+from nexus_terminal.steps import COMMAND, EDIT, READ, compact
+from nexus_terminal.sessions import Journal, seal, unseal, unpack
+from nexus_terminal.lead import Lead, key_for as main_key
 from nexus_terminal.textutil import clean, one_line, redact
-from nexus_terminal.workers import key_for
-from .library import SidebarState
+from nexus_terminal.transport import Interrupted
+from nexus_terminal.crew import Crew
+from .library import SidebarState, exists as exists_table
 from .locales import CATALOGS, DEFAULT, Strings
 from .locales.interface import ui
 from .locales.notifications import notice
-from .outputs import Capture, Ineligible, reported_path
-from . import exports
+from .outputs import Capture, Ineligible
+from . import modes, questions
+
+STEPS_KEPT = 200  # per request, so that a stored conversation stays small
 
 DEFAULTS = {
     "folder": "", "restore": False, "history": True, "remember_folder": True,
     "theme": "light", "send_key": "enter", "timeout": 60, "show_activity": True,
     "font_size": 15, "recent": [], "language": DEFAULT,
-    "export_mode": "ask", "ask_read":True,"ask_write":True,"ask_command":True,"ask_network":True,
 }
 CHOICES = {"theme": ("system", "dark", "light"), "send_key": ("enter", "ctrl")}
-CHOICES.update(export_mode=("ask","trusted","block"))
 CHOICES["language"] = ("auto", *CATALOGS)
 
 
 def strings(data):
     return Strings(preferences(data)["language"])
-
-
-def permission_switches(config):
-    # A native reviewer can decide before Nexus sees an approval request.
-    # With any category disabled, keep the host in charge of extra access.
-    stored = config.get("desktop", {})
-    return tuple(isinstance(stored, dict) and stored.get("ask_" + key, True) is True
-                 for key in exports.PROMPTS)
-
-
-def session_access(config, folder, access):
-    return access.mode(config, folder), permission_switches(config)
 
 
 def preferences(data):
@@ -106,18 +101,29 @@ def ui_error(error):
     return notice(redact(msg)[:1800])
 
 
-def display_verdict(text):
-    return planner.show_verdict(text, passed=ui("판정: 통과"), changes=ui("판정: 수정 필요"))
+_REVIEW_END = re.compile(r"(?im)^[ \t*#\x60]*NEXUS_VERDICT:[ \t]*(PASS|CHANGES|UNKNOWN)[ \t*\x60]*\Z")
 
 
-STOPPED_TURN = "[Nexus] 사용자가 중단한 요청입니다. 명시적으로 요청하기 전에는 재개하지 마세요."
+def display_answer(record):
+    """Keep the assistant's own words. The review control line belongs to the run log."""
+    if record.get("role") not in ("변경 검토", "문서 검토", planner.FINAL_CHECK):
+        return record
+    text = record["text"].rstrip()
+    match = _REVIEW_END.search(text)
+    if not match or text[:match.start()].count("\x60\x60\x60") % 2:
+        return record
+    return {**record, "text": text[:match.start()].rstrip(), "verdict": match[1].upper()}
+
+
+def usage_record(answer):
+    return {k: answer[k] for k in ("role", "provider", "model", "usage")}
 
 
 def turn_record(stage, result, elapsed):
-    return {"role": stage.role, "provider": stage.provider, "model": result.model or stage.model,
+    return display_answer({"role": stage.role, "provider": stage.provider, "model": result.model or stage.model,
             "effort": stage.effort, "usage": dict(result.usage), "files": list(result.files),
             "denials": list(result.denials), "elapsed": round(elapsed, 2),
-            "text": display_verdict(clean(result.text)), "ok": result.ok}
+            "text": str(ui(DECLINED)) if result.text == DECLINED else clean(result.text), "ok": result.ok})
 
 
 class Archive:
@@ -138,24 +144,18 @@ class Archive:
             db.execute("INSERT OR REPLACE INTO desktop_turns VALUES(?,?,?)",
                        (journal.sid, journal.rounds, seal(row)))
 
-    @staticmethod
-    def record_copy(journal, revision, text, saved):
-        """Keep local chat actions out of worker prompts and native turn counters."""
-        with journal.connect(True) as db:
-            if not Archive.exists(db):
-                return
-            args = (journal.sid, journal.rounds, revision)
-            row = db.execute("""SELECT t.body FROM desktop_turns t JOIN sessions s ON t.sid=s.id
-                                WHERE t.sid=? AND t.round=? AND s.rev=?""", args).fetchone()
-            if not row:
-                return
-            turn = unseal(row[0])
-            turn.setdefault("copies", []).append([text, saved])
-            db.execute("UPDATE desktop_turns SET body=? WHERE sid=? AND round=?",
-                       (seal(turn), journal.sid, journal.rounds))
-
     def list(self):
         return self.index()[0]
+
+    def mark_unread(self, sid, revision, unread):
+        """An older window must never acknowledge or re-mark a more recent answer."""
+        with self.journal.connect(True) as db:
+            if unread:
+                db.execute("CREATE TABLE IF NOT EXISTS desktop_unread (sid TEXT PRIMARY KEY, rev INTEGER NOT NULL)")
+                db.execute("""INSERT OR REPLACE INTO desktop_unread
+                              SELECT id, rev FROM sessions WHERE id=? AND rev=?""", (sid, revision))
+            elif exists_table(db, "desktop_unread"):
+                db.execute("DELETE FROM desktop_unread WHERE sid=? AND rev<=?", (sid, revision))
 
     def index(self):
         sessions = self.journal.sessions()
@@ -163,9 +163,21 @@ class Archive:
             return [], SidebarState()
         with self.journal.connect() as db:
             has_history = self.exists(db)
+            unread = (dict(db.execute("""SELECT u.sid, u.rev FROM desktop_unread u
+                                          JOIN sessions s ON s.id=u.sid AND s.rev=u.rev"""))
+                      if exists_table(db, "desktop_unread") else {})
             state = SidebarState.load(db, self.journal.scope)
             for row in sessions:
                 sid = row["id"]
+                if row["state"] == "waiting":
+                    try:
+                        stored = db.execute("SELECT data FROM sessions WHERE id=?", (sid,)).fetchone()
+                        if stored and questions.legacy(unpack(unseal(stored[0]))):
+                            row["state"] = "done"
+                    except ConfigError:
+                        pass
+                if sid in unread:
+                    row["unread"] = unread[sid]
                 if state.threads.get(sid, {}).get("title"):
                     continue
                 label = ""
@@ -203,20 +215,15 @@ class Archive:
         start = journal.rounds - len(session.history) + 1
         for index, (q, a) in enumerate(session.history, start):
             if index not in turns:
-                turns[index] = ({"request": q, "answers": [], "stopped": True} if a == STOPPED_TURN else
+                turns[index] = ({"request": q, "answers": [], "stopped": True} if a == app.STOPPED_TURN else
                                 {"request": q, "answers": [{"role": "저장된 요약", "text": a}]})
         missing |= len(turns) < journal.rounds
         if session.pending:
             plan, _, results = session.pending
-            turns[journal.rounds + 1] = {"request": plan.request,
-                                          "answers": [{**r, "text": display_verdict(r["text"])} for r in results]}
+            answers, events = questions.transcript(plan, results)
+            turns[journal.rounds + 1] = {"request": questions.original_request(plan), "events": events, "helpers": plan.spent,
+                                         "answers": [display_answer(r) for r in answers]}
         return [turns[n] for n in sorted(turns)], missing
-
-
-class DesktopInput:
-    """All additions enter through Journal.enqueue, never stdin or a shell."""
-    def read(self, warn):
-        return ()
 
 
 class Ticket:
@@ -231,188 +238,393 @@ class Ticket:
         self.event.set()
 
 
+class InputTicket:
+    """One live request on the calling worker. It cannot grant file access."""
+    def __init__(self, stage, question, n, count):
+        self.request = question
+        self.question = {"role": stage.role, "provider": stage.provider, "model": stage.model,
+                         "effort": stage.effort, "text": question.display(), "ok": True,
+                         "files": [], "denials": []}
+        self.current, self.count = n, count
+        self.event = threading.Event()
+        self.answer = None
+
+    def reply(self, values):
+        if not self.event.is_set():
+            self.answer = values
+            self.event.set()
+
+
 class DesktopSession(app.Session):
+    leases = None
+
+    def writer_guard(self):
+        if self.leases and self.journal.output:
+            return self.leases.share(self.cwd)
+        return super().writer_guard()
+
     def __init__(self, store, folder, emit):
+        self.crew = None
+        self._asking = threading.Lock()
         super().__init__(store, folder)
         self.send_event = emit
-        self.live_input = DesktopInput()
+        self._access_lock = threading.Lock()
         self.cancel = threading.Event()
         self.cancelled = self.cancel.is_set
         self.pool.on_message = self.public_message
-        self.pool.on_activity = lambda provider, action: self.send_event(
-            "activity", {"provider": provider, "action": action})
-        self._clear_outputs()
+        self.pool.on_input = self.ask_user
+        self.pool.on_step = self.show_step
+        self.pool.on_draft = lambda provider, text: self.send_event("draft", {"provider": provider, "text": text})
+        self.pool.on_activity = self.tool_activity
+        self._clear_turn()
 
     def reset(self, cwd=None):
         super().reset(cwd)
-        self._clear_outputs()
+        self._clear_turn()
 
-    def _clear_outputs(self):
-        self.access = exports.SessionAccess(self.journal.scope)
-        self.pool.approval = self.pool.validate_access = None
+    def close(self):
+        super().close()
+        self.stop_helpers()
+
+    def stop_helpers(self):
+        if self.crew:
+            self.crew.finish()
+            self.crew = None
+
+    def _clear_turn(self):
+        with self._access_lock:
+            self.access = modes.SessionAccess(self.journal.scope)
+            self.next_access = None
+        self.pool.approval = self.pool.validate_access = self.pool.lead = None
         self.pool.full_access = self.pool.native_review = False
         self.manual_stop = False
         self.updates = []
         self.original_request = ""
+        self.stopped_reason = ""
         self.chat_events = []
+        self._earlier_turn = None
+        self.helper_files, self.unsure_files, self.helper_usage = [], [], []
+        self.step_log = {}
+        self.planned_mode = None
+        self.told_tools = False
         self.chat_model = None
         self.chat_effort = None
         self.capture = []
         self.preserve = False
         self.tracker = None
-        self.export_to = ""
-        self.export_files = []
         self.created_this_run = set()
-        self.export_disabled = False
-        self.suggested_place = ""
-        self.stopped_place = ""
-        self.confirm_export = False
 
-    def confirm(self, request):
-        def allowed():
-            cfg=self.config()
-            mode, switches = session_access(cfg, self.cwd, self.access)
-            enabled = dict(zip(exports.PROMPTS, switches))
-            return (mode in exports.PROMPT_MODES and request.categories
-                    and all(enabled.get(p) for p in request.categories))
-        if not allowed():
-            self.send_event("progress",{"text":"설정에 따라 추가 권한을 거부했습니다."})
+    def defer_access(self, selected, journal):
+        """Do not mutate the permission object an in-flight worker is validating."""
+        with self._access_lock:
+            if self.journal is not journal or selected.scope != journal.scope:
+                raise ConfigError("승인할 폴더가 바뀌었습니다. 다시 확인하세요.")
+            self.next_access = selected if selected.override != self.access.mode(self.config(), self.cwd) else None
+
+    def apply_next_access(self):
+        with self._access_lock:
+            if self.next_access is None:
+                return False
+            self.access, self.next_access = self.next_access, None
+            return True
+
+    @contextlib.contextmanager
+    def asking(self, stopped):
+        """Several agents may need the user at once. Show one question at a time."""
+        while not self._asking.acquire(timeout=.1):
+            if stopped():
+                raise KeyboardInterrupt
+        try:
+            yield
+        finally:
+            self._asking.release()
+
+    def confirm(self, request, pool=None, stopped=None):
+        stopped = stopped or self.cancel.is_set
+        try:
+            with self.asking(stopped):
+                return self._confirm(request, pool or self.pool, stopped)
+        except KeyboardInterrupt:
             return False
-        worker = self.pool.hot.get(request.provider)
+
+    def _confirm(self, request, pool, stopped):
+        def allowed():
+            mode = self.access.mode(self.config(), self.cwd)
+            if self.pool.full_access:
+                # Claude may still require a one-off decision in full access
+                # mode. The CLI remains responsible for hard denials.
+                return bool(mode == "full" and request.provider == "claude" and not request.for_turn
+                            and self.pool.validate_access and self.pool.validate_access())
+            return mode in modes.PROMPT_MODES and bool(request.categories)
+        if not allowed():
+            self.send_event("progress", {"text": "설정에 따라 추가 권한을 거부했습니다."})
+            return False
+        worker = pool.hot.get(request.provider)
         identity = self.journal.accounts.get(request.provider)
         repeat_key = None
-        if (request.repeat_id and not request.for_turn and worker and worker.remote and identity
+        if (not self.pool.full_access and request.repeat_id and not request.for_turn and worker and worker.remote and identity
                 and self.journal.sid):
             repeat_key = (self.journal.sid, request.provider, identity, worker.remote, worker.key,
-                          worker.cwd, request.repeat_id)
+                          worker.stage.model, worker.cwd, request.repeat_id)
         ticket = Ticket(request, repeat_key)
         self.send_event("permission", ticket)
         while not ticket.event.wait(.1):
-            if self.cancel.is_set():
+            if stopped():
+                self.send_event("withdrawn", ticket)
                 return False
-        return ticket.approved and not self.cancel.is_set() and allowed()
+        return ticket.approved and not stopped() and allowed()
 
-    def _delivery_note(self, *, brief=False):
-        if self.export_to:
-            if brief:
-                return ("[Nexus 저장 처리] 외부 조회·쓰기 금지. 현재 폴더에 완성하고 상대 경로를 알린다. "
-                        "앱이 승인 후 복사한다.")
-            return ("[Nexus 저장 처리] 외부 폴더에 저장하는 단계는 사용자의 승인에 따라 Nexus 앱이 직접 수행한다. "
-                    "파일은 현재 작업 폴더 안에서 완성하고 결과 파일의 상대 경로를 알린다. "
-                    "바탕화면이나 외부 경로를 조회하거나 그곳에 직접 쓰려 하지 않는다. "
-                    "검토는 프로젝트 안에서 결과물과 사용 흐름을 확인한다. "
-                    "외부 복사는 앱의 후속 단계이므로 완료나 검토 실패로 간주하지 않는다.")
-        if self.export_disabled:
-            return "[Nexus 파일 권한] 외부 폴더에 저장하지 않는다. 작업 폴더에서만 결과를 만든다."
-        return ""
+    def ask_user(self, provider, request, n, count):
+        with self.asking(self.cancel.is_set):
+            return self._ask_user(provider, request, n, count)
 
+    def _ask_user(self, provider, request, n, count):
+        plan, index, results = self.pending
+        stage = plan.stages[index]
+        worker = self.pool.hot.get(provider)
+        if (not worker or provider != stage.provider or not worker.remote or self.cancel.is_set()):
+            raise KeyboardInterrupt
+        self.updates.clear()
+        ticket = InputTicket(stage, request, n, count)
+        self.capture.append(ticket.question)
+        self.send_event("inquiry", ticket)
+        while not ticket.event.wait(.1):
+            if self.cancel.is_set():
+                raise KeyboardInterrupt
+            if worker.pipe.proc.poll() is not None:
+                raise Interrupted("unfinished", "질문에 대한 답변을 확인할 수 없습니다.")
+        if not ticket.answer or self.cancel.is_set():
+            raise KeyboardInterrupt
+        answer = "\n".join(ticket.answer)
+        self.chat_events.append((len(self.capture), "", answer))
+        plan.dialog.append(dict(at=len(results), question=ticket.question, answer=answer, multiple=request.multiple))
+        if self.pool.validate_access and not self.pool.validate_access():
+            raise Interrupted("permission", "작업 권한이 변경됐습니다. 실행 계획을 다시 확인하세요.")
+        self._save_job("running", route=stage.role)
+        return ticket.answer
+
+    def tool_activity(self, provider, action, helper=None):
+        if action != "other":
+            self.send_event("activity", {"provider": provider, "action": action, "helper": helper})
+
+    def show_step(self, provider, step, job=None):
+        """Show what an agent does right now, and keep a short record of it with the conversation."""
+        now = time.monotonic()
+        key = (job.id if job else "", step["id"])
+        since, kept = self.step_log.setdefault(key, (now, {}))
+        step["seconds"] = round(now - since, 1)
+        step["title"] = self.short_title(step)
+        data = {"provider": provider, "helper": job.id if job else "", "role": job.stage.role if job else ""}
+        if not kept and len(self.step_log) <= STEPS_KEPT:
+            self.chat_events.append((len(self.capture), "step", kept))
+        kept.update(data, step=compact(step))
+        self.send_event("step", {**data, "step": step})
+
+    def short_title(self, step):
+        """Paths inside the project read better without the project in front of them."""
+        base, title = self.workdir, step["title"]
+        if step["kind"] in (READ, EDIT):
+            names = []
+            for name in title.split(", "):
+                with contextlib.suppress(ValueError):  # another drive
+                    inside = os.path.relpath(os.path.join(base, name.lstrip("/") if re.match(r"/[A-Za-z]:", name) else name), base)
+                    name = name if inside.startswith("..") else inside
+                names.append(name)
+            return ", ".join(names)
+        if step["kind"] == COMMAND:
+            # The clients often enter the project first, although they are in it already.
+            moved = re.match(r"""(?:Set-Location|cd)\s+(?:-LiteralPath\s+)?(['"]?)(.+?)\1\s*(?:;|&&)\s*(?=\S)""", title)
+            if moved and os.path.normcase(os.path.normpath(moved[2])) == os.path.normcase(os.path.normpath(base)):
+                return title[moved.end():]
+        return title
+
+    # --- helpers ------------------------------------------------------------
+    def begin_helper(self, raw, clock, worker):
+        """Check the main agent's tool call. A helper never holds more access than the main agent."""
+        cfg = self.config()
+        lead = worker.stage
+        calls, background = team.arguments(raw)
+        parts = []
+        for call in calls:
+            try:
+                stage = team.helper_stage(cfg, call["role"], call["level"], self.enabled(cfg), self.catalog,
+                                          main=lead.provider, write=lead.write and worker.can_write)
+            except planner.PlanError as exc:
+                raise planner.PlanError(f"{call['role']}: {exc}\nNothing was started. Do this part yourself.") from exc
+            call["ask"] = stage.write and worker.asks_edits
+            call["reviewed"] = worker.reviewed
+            parts.append((stage, call))
+        return parts, background
+
+    def run_helper(self, job):
+        """One hand-off, in its own thread and with its own client process."""
+        stage, call = job.stage, job.call
+        stopped = lambda: job.stop.is_set() or self.cancel.is_set()  # noqa: E731
+        folder = str(workspace.check(Path(self.cwd), self.journal.output))
+        status = providers.probe(stage.provider, folder)
+        if not status.ready:
+            return job.finish(False, f"{providers.LABELS[stage.provider]}: {status.detail}\nDo this part yourself.")
+
+        def approve(request, pool=None):
+            """The wait is the user's. Say so in the window and, if it takes long, to the main agent."""
+            job.asking = time.monotonic()
+            self.tool_activity(stage.provider, "asking", job.id)
+            try:
+                return self.confirm(request, pool, stopped)
+            finally:
+                job.asking = 0
+                self.tool_activity(stage.provider, "working", job.id)
+
+        if call["ask"] and not approve(ToolRequest(stage.provider, "delegate", folder, call["task"], "", ("tool",))):
+            return job.finish(False, "The user declined this hand-off. Do not repeat it. Continue yourself.")
+
+        def prepare(pool):
+            pool.approval = lambda request: approve(request, pool)
+            if stage.provider == "agy" and stage.kind == "research":
+                pool.approval = None  # print mode: fixed read-only rules, and its own subagents need no questions
+            pool.validate_access = self.pool.validate_access
+            # A reviewer stays read-only even when the main agent may do anything.
+            pool.full_access = self.pool.full_access and stage.write
+            pool.native_review = call["reviewed"]
+            pool.on_activity = lambda provider, action: self.tool_activity(provider, action, job.id)
+            pool.on_step = lambda provider, step: self.show_step(provider, step, job)
+
+        seat = self.crew.seat(stage, prepare)
+        started = time.monotonic()
+        try:
+            result = seat.pool.run(
+                stage, folder, seat.journal, status, team.helper_prompt(stage, call, folder),
+                progress=lambda text: self.send_event("progress", {"text": text, "provider": stage.provider}),
+                timeout=self.timeout, take=lambda close: [], checkpoint=lambda: None, cancelled=stopped)
+        finally:
+            seat.busy = False
+        elapsed = time.monotonic() - started
+        call["limits"] = result.limits
+        call["answer"] = answer = {**turn_record(stage, result, elapsed), "text": ""}
+        if result.ok:
+            return job.finish(True, team.report(stage, result, elapsed), answer["files"])
+        advice = providers.ADVICE.get(result.kind, "")
+        # Without a cause of its own the general explanation is all there is to show.
+        answer["reason"] = redact(result.detail if result.kind == "unfinished" and result.detail else advice)[:300]
+        reason = f"{advice} {result.detail}".strip()
+        warning = ("\nSome files may already have changed. Check them before deciding what is left, and do not send the "
+                   "same work again." if result.started and stage.write else "")
+        job.finish(False, f"{providers.LABELS[stage.provider]} did not finish: {reason}{warning}", answer["files"])
+
+    def helper_changed(self, job):
+        """Runs on whichever thread moved the job. The window only receives a snapshot."""
+        data = {"id": job.id, "stage": job.stage, "state": job.state}
+        answer = job.call.get("answer")
+        if job.state == "done" and answer:
+            data.update(answer=answer, limits=job.call["limits"])
+            # A failed helper cannot vouch for a file. Its files are listed, but never preselected.
+            files = self.helper_files if answer["ok"] else self.unsure_files
+            files.extend(f for f in answer["files"] if f not in files)
+            self.helper_usage.append(usage_record(answer))
+            self.chat_events.append((len(self.capture), "helper", {
+                "helper": job.id, "provider": job.stage.provider, "role": job.stage.role, "ok": answer["ok"],
+                "elapsed": answer["elapsed"], "reason": answer.get("reason", ""),
+                "files": len(answer["files"])}))
+        self.send_event("helper", data)
+
+    # --- one turn -----------------------------------------------------------
     def _prompt(self, plan, i, results):
-        text=super()._prompt(plan,i,results)
-        brief = plan.stages[i].role == planner.FOLLOW_UP and plan.stages[i].write and not results
-        if self.journal.output and brief:
-            text = "임시 파일·캡처·브라우저 프로필은 NEXUS_WORKER_TEMP 안에만 둔다. 상위 경로 생성 금지.\n" + text
-        elif self.journal.output and plan.stages[i].write:
-            text = ("[Nexus 임시 파일] 검증용 스크립트·캡처·브라우저 프로필은 NEXUS_WORKER_TEMP 환경 변수가 "
-                    "있으면 그 경로 아래에만 둔다. 상위 경로를 임의로 만들지 않는다. 요청한 결과물은 현재 폴더에 둔다.\n"
-                    + text)
-        if self.pool.full_access and plan.stages[i].write and not self.export_to and not self.export_disabled:
-            text=text.replace("프로젝트 폴더 안의 파일만 수정할 수 있다. 요청과 무관한 파일은 건드리지 않는다.",
-                              "사용자가 지정한 외부 위치도 작업할 수 있다. 요청과 무관한 파일은 건드리지 않는다.",1)
-        elif (self.pool.approval and plan.stages[i].write and plan.stages[i].provider in ("claude","codex")
-              and not self.export_to and not self.export_disabled):
-            text=text.replace("프로젝트 폴더 안의 파일만 수정할 수 있다.",
-                              "프로젝트 폴더 안에서 작업한다. 사용자가 직접 지정한 외부 파일을 수정해야 한다면 "
-                              "공식 도구의 승인 절차를 먼저 거친다. 승인 없이 외부 파일을 수정하지 않는다.",1)
-        note=self._delivery_note(brief=brief)
-        return (note+"\n\n"+text) if note else text
-
-    def _take(self, plan, i, close):
-        messages=super()._take(plan,i,close)
-        note=self._delivery_note()
-        return [*messages[:-1],messages[-1]+"\n"+note] if note and messages else messages
+        text = super()._prompt(plan, i, results)
+        fresh = self.journal.links.get(self.pool.link_key(plan.stages[i]), {}).get("round", 0) <= self.journal.rounds
+        return text + questions.context(plan.dialog) if plan.dialog and fresh else text
 
     def public_message(self, provider, text):
         """Mirror public prose to the GUI only. Never put previews into handoffs or usage."""
-        if self.cancel.is_set() or not self.pending or len(self.updates) >= 24:
+        if self.cancel.is_set() or not self.pending or len(self.updates) >= 256:
             return
         plan, index, _ = self.pending
-        if provider != plan.stages[index].provider or len(text) > 6000:
+        if provider != plan.stages[index].provider or len(text) > planner.MAX_REQUEST:
             return
         text = redact(text).strip()
-        if not text or "NEXUS_VERDICT:" in text.upper() or text in self.updates:
+        if not text:
             return
         self.updates.append(text)
         self.chat_events.append((len(self.capture), provider, text))
         self.send_event("message", {"provider": provider, "text": text})
+        return True
 
-    def settle_messages(self, keep=()):
-        # An empty provider identifies the user's own follow-up. Keep its
-        # position independently of any previews merged into the final text.
-        self.chat_events = [row for row in self.chat_events
-                            if row[0] < len(self.capture) or not row[1] or row[2] in keep]
-        self.updates = []
+    def settle_messages(self, data):
+        """Match protocol echoes only. A repeated phrase is not a duplicate message."""
+        answer = data["answer"]
+        body = answer["text"]
+        if self.updates and self.updates[-1] == redact(body).strip():
+            # Claude's final assistant block can also arrive as a result event.
+            # Remove that single echo, never an earlier explanation or user turn.
+            for i in range(len(self.chat_events) - 1, -1, -1):
+                if self.chat_events[i][1] == answer["provider"] and self.chat_events[i][2] == self.updates[-1]:
+                    self.chat_events.pop(i)
+                    data["echo"] = True
+                    break
+        self.updates.clear()
 
     def _stopped(self, plan, index, reason, uncertain):
         if not self.manual_stop or not self.cancel.is_set():
+            plan.stop_reason = redact(reason)[:1400]
             return super()._stopped(plan, index, reason, uncertain)
         self.end_turn(plan, index)
         return app.CANCELLED
 
-    def finish_paused(self):
-        """Let older interrupted chats take a new message without retrying a step."""
+    def _restore_transcript(self, plan, results):
+        answers, self.chat_events = questions.transcript(plan, results)
+        self.capture = [display_answer(r) for r in answers]
+        self.helper_usage = list(plan.spent)
+
+    def finish_paused(self, *, silent=False):
+        """Let interrupted chats take a new message without retrying a step."""
         if not self.pending:
             raise ConfigError("이어갈 단계가 없습니다.")
         plan, index, results = self.pending
         with self.journal.own():
             self.preserve = preferences(self.config())["history"]
-            self.original_request, self.chat_events = plan.request, []
-            self.capture = [{**r, "text": display_verdict(r["text"])} for r in results]
-            self.end_turn(plan, index)
+            self.original_request = questions.original_request(plan)
+            self._restore_transcript(plan, results)
+            self.end_turn(plan, index, silent=silent)
 
-    def end_turn(self, plan, index):
+    def end_turn(self, plan, index, *, silent=False):
         """Finish a user-stopped turn under the existing session lease, with no retry job."""
         journal = self.journal
         # Close before draining. A racing enqueue must either be accounted for or fail.
         waiting = journal.incoming(close=True)
-        step = plan.stages[index]
-        self.pool.close(step.provider, force=True)
-        # A restored job may have run with a different permission mode.
-        for full, native in ((False, False), (True, False), (False, True)):
-            journal.links.pop(key_for(step, full, native), None)
-        # Remember the role that was actually working, never the interrupted
-        # command or its permissions. A new turn still needs a new user message.
-        author = next((s for s in reversed(plan.stages[:index + 1])
-                       if s.write and s.kind in ("code", "docs")), None)
-        if author:
-            journal.last_writer = author.kind
-        # Only a location the user named can be offered again. Don't carry
-        # forward an arbitrary path, one-off grant, or an excluded destination.
-        place = exports.requested(plan.request) if author and self.export_to else ""
-        self.stopped_place = place if place and exports.places().get(place) == self.export_to else ""
-        self.export_to = ""
-        self.history = planner.remember(self.history, plan.request, STOPPED_TURN)
+        self.pool.close(plan.stages[index].provider, force=True)
+        self.stop_helpers()
+        self.history = planner.remember(self.history, plan.request, app.STOPPED_TURN)
+        if plan.stages[index].addition:
+            # The client never saw these messages. Let the next one bring a recap of this turn.
+            for link in journal.links.values():
+                link["round"] = min(link["round"], journal.rounds)
         self.last_request = plan.request
         self.chat_events.extend((len(self.capture), "", text) for seq, text in waiting
                                 if seq > journal.recovered_seq)
         self.pending = None
         self.last_options = {}
         journal.rounds += 1
+        self.stopped_reason = plan.stop_reason
         self._save_job("paused", consume=waiting[-1][0] if waiting else 0)
-        self.send_event("ended", {"sid": journal.sid})
+        if not silent:
+            self.send_event("ended", {"sid": journal.sid})
 
     def notify(self, event, **data):
-        if event == "redirect":
-            self.settle_messages()
-        if event in ("accepted", "redirect"):
+        if event == "checkpoint" and self._earlier_turn is not None and data["state"] == "ready":
+            # Merely opening the chat never writes a record. Keep the old
+            # answer intact when the user actually sends the next message.
+            if self.preserve:
+                try:
+                    Archive.record(self.journal, self._earlier_turn)
+                except ConfigError:
+                    self.send_event("warning", {"text": "전체 기록을 저장하지 못했습니다. 복구용 세션은 저장됐습니다."})
+            self._earlier_turn = None
+        if event == "accepted":
             self.chat_events.extend((len(self.capture), "", text) for text in data["messages"])
-        if event in ("accepted","redirect") and not self.export_disabled:
-            for message in data.get("messages",[]):
-                if dest := exports.requested(message):
-                    self.export_to=exports.places().get(dest,"")
-                elif exports.cancelled(message):
-                    self.export_to=""
         if event == "stage":
             self.updates = []
+            self.step_log = {}
+            self.helper_files, self.unsure_files = [], []
+            self.helper_usage = list(self.pending[0].spent) if self.pending else []
             self.tracker = None
             if data["stage"].write:
                 try:
@@ -421,13 +633,13 @@ class DesktopSession(app.Session):
                     self.send_event("warning", {"text": "생성 파일을 추적할 수 없어 이번 단계의 파일은 자동 선택하지 않습니다."})
         if event == "result":
             data["answer"] = turn_record(data["stage"], data["result"], data["elapsed"])
-            if self.updates and (data["result"].ok or self.manual_stop and self.cancel.is_set()):
-                final = " ".join(redact(data["answer"]["text"]).split())
-                data["updates"] = [s for s in self.updates if " ".join(s.split()) not in final]
-            self.settle_messages(data.get("updates", ()))
+            self.settle_messages(data)
             if self.tracker:
                 try:
-                    self.export_files.extend(self.tracker.finish(data["answer"]) or [])
+                    answer = data["answer"]
+                    self.tracker.finish({**answer, "files": [*answer["files"], *self.helper_files, *self.unsure_files],
+                                         "unsure": [f for f in self.unsure_files
+                                                    if f not in answer["files"] and f not in self.helper_files]})
                     self.created_this_run.update(self.tracker.created)
                 except (ConfigError, Ineligible, OSError, RuntimeError, ValueError, TypeError, KeyError):
                     self.send_event("warning", {"text": "파일 생성 기록을 저장하지 못했습니다. 파일은 보호됩니다."})
@@ -435,12 +647,17 @@ class DesktopSession(app.Session):
                     self.tracker = None
             if data["result"].ok:
                 self.capture.append(data["answer"])
+            elif self.pending:
+                # A turn that ends early used its tokens as well. Reopening the chat still has to show them.
+                self.helper_usage.append(usage_record(data["answer"]))
+                self.pending[0].spent = list(self.helper_usage)
         ended = event == "checkpoint" and data["state"] == "paused" and self.pending is None
-        if event == "checkpoint" and (data["state"] in ("done", "issues") or ended) and self.preserve:
+        if event == "checkpoint" and (data["state"] == "done" or ended) and self.preserve:
             try:
                 Archive.record(self.journal, {"request": self.original_request, "answers": self.capture,
                                               "events": self.chat_events, "stopped": ended,
-                                              "stopped_place": self.stopped_place if ended else "",
+                                              "helpers": self.helper_usage,
+                                              "stop_reason": self.stopped_reason if ended else "",
                                               "chat_model": self.chat_model,
                                               "chat_effort": self.chat_effort,
                                               "output_root": Path(self.workdir).relative_to(self.cwd).as_posix(),
@@ -450,124 +667,69 @@ class DesktopSession(app.Session):
         self.send_event(event, data)
 
     def prepare(self, text, options):
-        self.suggested_place = ""
-        data = self.config()
-        plan = self.plan(text, previous=self.journal.last_writer, **options)
-        if (plan.stages[0].role == planner.FOLLOW_UP and not self.pending
-                and preferences(data)["export_mode"] != "block"):
-            if self.journal.state == "paused":
-                self.suggested_place = self.stopped_place
-            elif planner.remake(text):
-                self.suggested_place = exports.previous_place(self.journal, self.history, data)
-        return plan
-
-    def run_locations(self, plan, layout, destination, *, retry=False):
-        """Resolve app-only options without creating files or authorizing a copy."""
-        if not plan.writes:
-            return {}
-        result = {}
-        if self.journal.can_choose and not retry:
-            path = Path(self.cwd)
-            direct = ("참고 파일 경로\n" in plan.request or "Attached file paths\n" in plan.request or
-                      any(hint in plan.request.casefold() for hint in
-                          ("기존 프로젝트", "기존 파일", "현재 프로젝트", "이 프로젝트", "이 저장소",
-                           "이 코드", "in this repo", "in this project", "existing project",
-                           "existing file", "current project")) or
-                      any((path / name).exists() for name in
-                          (".git", "pyproject.toml", "package.json", "Cargo.toml", "go.mod",
-                           "pom.xml", "index.html")))
-            if layout == "new" or layout is None and not direct:
-                result["new_output"] = self.new_output()
-
+        """Resolve the main agent only. What the request needs is the agent's decision."""
         cfg = self.config()
-        mode = preferences(cfg)["export_mode"]
-        if destination == "" or mode == "block" or exports.cancelled(plan.request):
-            return {**result, "local_only": True}
-        if destination is None:
-            label = exports.requested(plan.request)
-            if not label and not retry and self.suggested_place:
-                label = self.suggested_place
-                # A previous destination is a suggestion, even in a trusted folder.
-                result["confirm_export"] = True
-            if not label:
-                return result
-            destination = exports.places().get(label)
-            if not destination:
-                raise ConfigError("요청한 저장 위치를 찾지 못했습니다. 요청 옵션에서 저장 폴더를 선택하세요.")
-        if Path(destination) == Path(self.cwd):
-            return {**result, "local_only": True}
-        if mode == "trusted" and not exports.trusted(cfg, self.journal.scope, destination):
-            plan.notes.append("허용한 저장 위치가 아니어서 작업 폴더에만 저장합니다.")
-            return {**result, "local_only": True}
-        result["destination"] = destination
-        return result
+        self.planned_mode = self.access.mode(cfg, self.cwd)
+        return team.make_plan(text, cfg, self.enabled(cfg), self.catalog, access=self.planned_mode, **options)
 
-    def execute_gui(self, plan, options, retry=False, confirmed=False, destination="", approved_mode="ask",
-                    new_output=None, local_only=False, confirm_export=False):
-        cfg=self.config()
+    def execute_gui(self, plan, options, retry=False, confirmed=False, approved_mode="auto"):
+        cfg = self.config()
         prefs = preferences(cfg)
         access = self.access
-        mode, switches = session_access(cfg, self.cwd, access)
-        if plan.writes and (mode!=approved_mode or mode=="read"):
+        mode = access.mode(cfg, self.cwd)
+        if mode != approved_mode or (mode != "read") != plan.writes:
             raise ConfigError("현재 권한으로 변경 작업을 실행할 수 없습니다. 설정 → 권한을 확인하세요.")
-        self.pool.approval = self.confirm if mode in exports.PROMPT_MODES else None
-        self.pool.native_review = mode == "ask" and all(switches)
-        self.pool.full_access = mode == "full" and plan.writes
-        self.pool.validate_access = lambda: self.access is access and session_access(
-            self.config(), self.cwd, access) == (mode, switches)
-        self.export_disabled = prefs["export_mode"]=="block" or local_only
-        self.confirm_export = confirm_export
-        self.export_to = destination if plan.writes and not self.export_disabled else ""
-        self.export_files = []
+        stage = plan.stages[0]
+        enabled = self.enabled(cfg)
+        self.pool.full_access = mode == "full"
+        self.pool.native_review = mode == "auto"
+        self.pool.approval = self.confirm if mode in (*modes.PROMPT_MODES, "full") else None
+        self.pool.validate_access = lambda: self.access is access and access.mode(self.config(), self.cwd) == mode
+        self.crew = Crew(self.workdir, self.journal, self.begin_helper, self.run_helper, self.helper_changed,
+                         waiting=lambda idle: self.send_event("waiting", {"idle": idle}), parallel=team.parallel(cfg))
+        tools, rules = team.tools(cfg, enabled, stage.provider), team.rules(cfg, enabled, stage.provider)
+        if tools and stage.provider == "codex" and not self.journal.links.get(main_key("codex"), {}).get("tools", True):
+            # Codex cannot add tools to a conversation that started without them.
+            tools, rules = (), ""
+            if not self.told_tools:
+                self.told_tools = True
+                self.send_event("warning", {"text": "이 Codex 대화는 도우미 없이 시작했습니다. 도우미는 새 대화부터 사용할 수 있습니다."})
+        self.pool.lead = Lead(mode, tools, rules, self.crew)
         self.created_this_run.clear()
         self.timeout = prefs["timeout"] * 60
         self.preserve = prefs["history"]
         self.last_options = dict(options)
         self.last_request = plan.request
-        self.original_request, self.chat_events = plan.request, []
-        if retry:
-            if not self.pending:
-                raise ConfigError("이어갈 단계가 없습니다.")
-            _, index, results = self.pending
-        else:
-            if self.pending:
-                raise ConfigError("이어갈 단계가 있습니다. 먼저 이어서 실행하거나 새 대화를 열어 주세요.")
-            index, results = 0, []
-        self.capture = [{**r, "text": display_verdict(r["text"])} for r in results]
-        if retry:
-            for r in results:
-                for name in r.get("files", []):
-                    try:
-                        self.export_files.append(reported_path(Path(self.cwd), Path(self.workdir), name))
-                    except (Ineligible, ValueError):
-                        continue
-        outcome = self.execute(plan, index, results, confirm_unknown=confirmed, new_output=new_output)
-        if confirm_export and not self.export_files:
-            # An answer without a changed file is not a request to copy old work.
-            self.export_to = ""
-        return outcome
+        self.original_request = questions.original_request(plan)
+        plan.stop_reason = ""
+        if retry != bool(self.pending):
+            raise ConfigError("이어갈 단계가 없습니다." if retry else
+                              "이어갈 단계가 있습니다. 먼저 이어서 실행하거나 새 대화를 열어 주세요.")
+        index, results = self.pending[1:] if retry else (0, [])
+        self._restore_transcript(plan, results)
+        try:
+            return self.execute(plan, index, results, confirm_unknown=confirmed)
+        finally:
+            self.stop_helpers()
 
     def open_saved(self, sid):
         self.restore(sid)
         turns, missing = Archive.read(self)
-        self.stopped_place = ""
-        if not self.pending and turns and self.journal.state == "paused" and turns[-1].get("stopped"):
-            self.stopped_place = turns[-1].get("stopped_place", "")
-        # Earlier desktop builds lost the role on Stop. A recorded output
-        # folder proves this chat had a writer. Recover only its role from a
-        # saved user request, never permissions or a command from a reply.
-        if not self.pending and self.journal.output and not self.journal.last_writer:
-            root = Path(self.workdir).relative_to(self.cwd).as_posix()
-            for turn in reversed(turns[-4:]):
-                if turn.get("output_root") != root:
-                    break
-                if turn.get("stopped") is True and "stopped_place" not in turn:
-                    kinds, _ = planner.classify(turn.get("request", ""))
-                    if "code" in kinds:
-                        self.journal.last_writer = "code"
-                    break
-                if any(a.get("role") != "답변" for a in turn["answers"]):
-                    break
+        if self.pending and questions.legacy(self.pending):
+            # Earlier versions split a request into fixed steps. Keep what was
+            # said and let the main agent answer the next message instead.
+            plan, _, results = self.pending
+            waiting = plan.waiting
+            last = waiting["question"]["text"] if waiting else results[-1]["text"] if results else app.STOPPED_TURN
+            self.history = planner.remember(self.history, plan.request, planner.show_verdict(last))
+            if turns:
+                self._earlier_turn = turns[-1]
+                if not waiting:
+                    turns[-1]["stopped"] = True
+            self.journal.rounds += 1
+            self.journal.state = "done"
+            self.pending = None
+            self.last_options = {}
         return turns, missing
 
     def maintain(self, who):
@@ -587,7 +749,7 @@ class DesktopSession(app.Session):
 
 
 class Dispatch(QObject):
-    """Keep all mutable CLI state on one worker. Only queued signals reach Qt widgets."""
+    """Serialize library changes, isolate each chat's CLI state and deliver results on Qt."""
     event = Signal(str, object)
     completed = Signal(int, object, object)
 
@@ -600,7 +762,7 @@ class Dispatch(QObject):
         self.closed = False
         self.completed.connect(self.deliver, Qt.ConnectionType.QueuedConnection)
 
-    def submit(self, action, done, info=False):
+    def submit(self, action, done, info=False, *, lane=None):
         if self.closed:
             return
         self.counter += 1
@@ -621,7 +783,7 @@ class Dispatch(QObject):
                 except RuntimeError:
                     pass
 
-        (self.info if info else self.lane).submit(run)
+        (self.info if info else lane or self.lane).submit(run)
 
     @Slot(int, object, object)
     def deliver(self, job, result, error):
@@ -629,13 +791,13 @@ class Dispatch(QObject):
         if callback and not self.closed:
             callback(result, error)
 
-    def shutdown(self, close_session=None):
+    def shutdown(self):
         self.closed = True
         self.callbacks.clear()
         self.info.shutdown(wait=False, cancel_futures=True)
-        if close_session:
-            self.lane.submit(close_session)
-        self.lane.shutdown(wait=False, cancel_futures=not close_session)
+        # A just-finished answer or a just-opened chat can still have a pending
+        # read marker. Drain ordered library work even when its UI has closed.
+        self.lane.shutdown(wait=False)
 
 
 def available_models(name, folder, store_path):
@@ -685,6 +847,18 @@ def effort_routes(cfg, catalogs, choice=(None, None)):
     return {key: tuple(routes[key]) for key in providers.ordered_efforts(routes)}
 
 
+def effort_label(key):
+    return "XHigh" if key == "xhigh" else key.capitalize()
+
+
+def main_choice(cfg, choice=(None, None)):
+    """What a composer selection resolves to, or the selection itself when nothing is ready."""
+    try:
+        return team.selection(cfg, [p for p in PROVIDERS if cfg["providers"][p]["enabled"]], *choice)[:2]
+    except planner.PlanError:
+        return tuple(choice)
+
+
 def client_name(name):
     return "Claude Code" if name == "claude" else providers.LABELS[name]
 
@@ -702,17 +876,3 @@ def model_title(name, models, value):
     if name == "claude" and title.endswith(" (버전 미확인)"):
         title = title.removesuffix(" (버전 미확인)") + ui(" (버전 미확인)")
     return f"{client_name(name)} · {title}"
-
-
-def normalize_model(name, selected, effort, models, allowed=None):
-    if name not in PROVIDERS:
-        raise ConfigError("서비스를 확인하세요.")
-    if not selected:
-        if effort:
-            providers.pick_model(name, models, "balanced", "medium", None, effort, allowed=allowed)
-        return None, effort
-    from nexus_terminal.config import MODEL_NAME
-    if not MODEL_NAME.fullmatch(selected):
-        raise ConfigError("모델 식별자를 확인하세요.")
-    providers.pick_model(name, models, "balanced", "medium", selected, effort, allowed=allowed)
-    return selected, effort

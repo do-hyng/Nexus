@@ -8,7 +8,7 @@ from PySide6.QtWidgets import QApplication, QPlainTextEdit
 from nexus_desktop.locales.interface import ui
 from nexus_terminal.providers import LABELS, cache_stats
 from nexus_terminal.textutil import redact
-from .visuals import Dialog, Page, box, button, frame, label, row, scroll
+from .visuals import Dialog, Page, box, button, frame, label, row, scroll, service_label
 
 
 class Details(Dialog):
@@ -21,7 +21,7 @@ class Details(Dialog):
         name = answer["provider"]
         layout = box(self, (26, 22, 26, 20), 13)
         head = row(spacing=9)
-        head.addWidget(label(LABELS[name], "head"))
+        head.addWidget(service_label(name, role="head"))
         head.addWidget(label(ui(answer["role"]), "medium"))
         head.addStretch()
         if answer.get("elapsed") is not None:

@@ -44,6 +44,7 @@ def verify(folder: Path, tag: str) -> dict[str, str]:
     with zipfile.ZipFile(folder / portable) as z:
         required = {
             "Nexus/Nexus.exe",
+            "Nexus/_internal/nexus_desktop/README.md",
             "Nexus/_internal/nexus_desktop/README.ko.md",
             "Nexus/_internal/notices/Nexus.md",
             "Nexus/_internal/notices/Third-party.txt",
@@ -85,11 +86,11 @@ def verify(folder: Path, tag: str) -> dict[str, str]:
             "Bundled Nexus license differs from the source",
         )
         require(z.read("Nexus/Nexus.exe")[:2] == b"MZ", "Invalid executable")
-        require(
-            z.read("Nexus/_internal/nexus_desktop/README.ko.md")
-            == (ROOT / "nexus_desktop/README.ko.md").read_bytes(),
-            "Embedded guide differs from the source",
-        )
+        for guide in ("README.md", "README.ko.md"):
+            require(
+                z.read("Nexus/_internal/nexus_desktop/" + guide) == (ROOT / "nexus_desktop" / guide).read_bytes(),
+                "Embedded guide differs from the source",
+            )
     return hashes
 
 

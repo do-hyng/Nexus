@@ -13,20 +13,18 @@ import os
 import platform
 import re
 import sys
+import time
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import process
 from .config import EFFORT_NAME, EFFORTS as RANK
+from .steps import Steps
 from .textutil import clean, one_line, redact
 
 LABELS = {"codex": "Codex", "claude": "Claude", "agy": "Antigravity"}
-ALIASES = {
-    "codex": "codex", "코덱스": "codex", "gpt": "codex",
-    "claude": "claude", "클로드": "claude",
-    "agy": "agy", "antigravity": "agy", "반중력": "agy", "안티그래비티": "agy", "gemini": "agy",
-}
 _AGY_LEVEL = re.compile(r"(.+)-(" + "|".join(RANK) + r")$")
 CLAUDE_MODELS = ("opus", "sonnet", "haiku", "fable")
 CLAUDE_EFFORTS = ("low", "medium", "high", "xhigh", "max")
@@ -189,7 +187,7 @@ def probe(provider: str, cwd: str) -> Status:
     if code is None:
         return Status(provider, "unknown", "연결 상태 확인 시간이 초과되었습니다")
     low = text.lower()
-    need = Status(provider, "login", f"로그인이 필요합니다 (login {provider})")
+    need = Status(provider, "login", "로그인이 필요합니다")
     paid = Status(provider, "paid", "구독이 아닌 API 키/종량제 인증이라 사용하지 않습니다")
     ready = Status(provider, "ready", "구독 계정 연결됨")
     if provider == "claude":
@@ -227,10 +225,6 @@ def probe(provider: str, cwd: str) -> Status:
 
 def login(provider: str, cwd: str) -> int:
     return process.foreground(command(provider) + _LOGIN[provider], cwd, child_env())
-
-
-def open_ui(provider: str, cwd: str) -> int:
-    return process.foreground(command(provider), cwd, child_env())
 
 
 # --- updates ----------------------------------------------------------------
@@ -515,7 +509,7 @@ def _resolve_model(provider: str, models: list[Model], tier: str, effort: str,
         if want_model:
             chosen = next((m for m in models if m.name == want_model), None)
             if not chosen:
-                raise ValueError(f"Codex 모델 목록에 없습니다: {want_model} (자동 선택으로 바꾸기: model codex auto)")
+                raise ValueError(f"Codex 모델 목록에 없습니다: {want_model}")
         elif tier == "economy":
             chosen = next((m for m in current if _SMALL.search(m.note + " " + m.name)), current[-1])
         elif tier == "balanced":
@@ -533,7 +527,7 @@ def _resolve_model(provider: str, models: list[Model], tier: str, effort: str,
             return exact.name, exact.efforts[0] if exact.efforts else None
         family = [m for m in models if m.family == want_model]
         if not family:
-            raise ValueError(f"Antigravity 모델 목록에 없습니다: {want_model} (자동 선택으로 바꾸기: model agy auto)")
+            raise ValueError(f"Antigravity 모델 목록에 없습니다: {want_model}")
     else:
         own = [m for m in models if _agy_auto(m)]
         if not own:
@@ -562,6 +556,86 @@ def in_git(cwd: str) -> bool:
     return any((p / ".git").exists() for p in (Path(cwd), *Path(cwd).parents))
 
 
+def claude_settings() -> dict:
+    """Keep the subscription login and the chosen model. Everything else stays with the user's settings."""
+    return {
+        "fallbackModel": [], "switchModelsOnFlag": False, "apiKeyHelper": "",
+        "env": {"ANTHROPIC_API_KEY": "", "ANTHROPIC_AUTH_TOKEN": "",
+                "ANTHROPIC_BASE_URL": "https://api.anthropic.com", "CLAUDE_CODE_USE_BEDROCK": "0",
+                "CLAUDE_CODE_USE_VERTEX": "0", "CLAUDE_CODE_USE_FOUNDRY": "0"},
+    }
+
+
+_SECRET = re.compile(r"\.env(\..+)?|.+\.(pem|key)", re.I)
+_SAMPLE = re.compile(r"\.env\.(example|sample|template|dist)", re.I)
+_BULKY = {"node_modules", ".venv", "venv", "__pycache__", ".tox", ".cache"}
+
+
+def secret_paths(cwd, seconds=2.0, room=14_000) -> list[str]:
+    """Repository data and secret files, nearest first.
+
+    Antigravity matches exact paths only. A pattern such as **/.env is accepted and never applies.
+    """
+    root = Path(os.path.abspath(cwd)).as_posix().rstrip("/")
+    found = [f"{root}/.git", f"{root}/.env"]
+    room -= sum(map(len, found))
+    folders, limit = deque([root]), time.monotonic() + seconds
+    while folders and time.monotonic() < limit:
+        folder = folders.popleft()
+        try:
+            with os.scandir(folder) as entries:
+                for entry in entries:
+                    path = f"{folder}/{entry.name}"
+                    folded = entry.name.casefold()
+                    inside = entry.is_dir(follow_symlinks=False) and not entry.is_junction()
+                    if folded == ".git" or not inside and _SECRET.fullmatch(folded) and not _SAMPLE.fullmatch(folded):
+                        if path not in found:
+                            room -= len(path)
+                            if room < 0:
+                                return found
+                            found.append(path)
+                    elif inside and folded not in _BULKY:
+                        folders.append(path)
+        except OSError:
+            continue
+    return found
+
+
+def project_files(cwd, count=400, room=12_000, seconds=1.0) -> tuple[list[str], bool]:
+    """Relative paths, nearest first, and whether some are missing. Secrets and bulky folders are left out."""
+    root, found = Path(os.path.abspath(cwd)), []
+    folders, limit = deque([""]), time.monotonic() + seconds
+    while folders:
+        folder = folders.popleft()
+        try:
+            with os.scandir(root / folder) as entries:
+                for entry in sorted(entries, key=lambda e: e.name.casefold()):
+                    path, folded = f"{folder}{entry.name}", entry.name.casefold()
+                    if entry.is_symlink() or entry.is_junction() or folded == ".git":
+                        continue
+                    if entry.is_dir():
+                        if folded not in _BULKY:
+                            folders.append(path + "/")
+                    elif _SAMPLE.fullmatch(folded) or not _SECRET.fullmatch(folded):
+                        room -= len(path) + 1
+                        if room < 0 or len(found) >= count or time.monotonic() > limit:
+                            return found, True
+                        found.append(path)
+        except OSError:
+            continue
+    return found, False
+
+
+def agy_settings(cwd, *, write, web) -> dict:
+    root = Path(os.path.abspath(cwd)).as_posix().rstrip("/")
+    allow = [f"read_file({root})"] + ([f"write_file({root})"] if write else []) + (["read_url(*)"] if web else [])
+    # Denying a read also denies the write.
+    deny = ["command(*)", "execute_url(*)", "mcp(*)"] + ([] if write else ["write_file(*)"]) \
+        + ([] if web else ["read_url(*)"]) + [f"read_file({path})" for path in secret_paths(cwd)]
+    return {"useG1Credits": False, "modelProvider": "", "toolPermission": "request-review",
+            "allowNonWorkspaceAccess": False, "permissions": {"allow": allow, "deny": deny}}
+
+
 def build(provider: str, exe: list[str], *, model: str | None, effort: str | None, write: bool, web: bool,
           cwd: str, prompt: str) -> tuple[list[str], bytes, bool]:
     """Return (argv, stdin payload, keep stdin open). The prompt never appears in argv."""
@@ -584,31 +658,19 @@ def build(provider: str, exe: list[str], *, model: str | None, effort: str | Non
         tools = ["Read", "Glob", "Grep"] + (["Edit", "Write", "Bash", "PowerShell"] if write else []) \
             + (["WebSearch", "WebFetch"] if web else [])
         blocked = [f"{shell}({name} *)" for shell in ("Bash", "PowerShell") for name in _OTHER_CLIS]
-        settings = {
-            "fallbackModel": [], "switchModelsOnFlag": False, "apiKeyHelper": "",
-            "env": {"ANTHROPIC_API_KEY": "", "ANTHROPIC_AUTH_TOKEN": "",
-                    "ANTHROPIC_BASE_URL": "https://api.anthropic.com", "CLAUDE_CODE_USE_BEDROCK": "0",
-                    "CLAUDE_CODE_USE_VERTEX": "0", "CLAUDE_CODE_USE_FOUNDRY": "0"},
-        }
         argv = exe + ["-p", "--output-format", "stream-json", "--verbose", "--no-session-persistence",
                       "--permission-mode", "acceptEdits" if write else "manual",
                       "--permission-prompts", "none", "--disable-slash-commands", "--strict-mcp-config",
                       "--tools", ",".join(tools), "--disallowedTools", ",".join(blocked)]
         if web:
             argv += ["--allowedTools", "WebSearch,WebFetch"]
-        argv += ["--settings", json.dumps(settings)]
+        argv += ["--settings", json.dumps(claude_settings())]
         if model:
             argv += ["--model", model]
         if effort:
             argv += ["--effort", effort]
         return argv, prompt.encode("utf-8"), False
-    root = Path(cwd).as_posix().rstrip("/") + "/**"
-    secret = (".git/**", "**/.git/**", ".env", ".env.*", "**/.env", "**/.env.*", "**/*.pem", "**/*.key")
-    allow = [f"read_file({root})"] + ([f"write_file({root})"] if write else []) + (["read_url(*)"] if web else [])
-    deny = ["command(*)", "execute_url(*)", "mcp(*)"] + ([] if write else ["write_file(*)"]) \
-        + ([] if web else ["read_url(*)"]) + [f"{op}_file({s})" for s in secret for op in ("read", "write")]
-    settings = {"useG1Credits": False, "modelProvider": "", "toolPermission": "request-review",
-                "allowNonWorkspaceAccess": False, "permissions": {"allow": allow, "deny": deny}}
+    settings = agy_settings(cwd, write=write, web=web)
     argv = exe + ["--input-format", "stream-json", "--output-format", "stream-json",
                   "--settings", json.dumps(settings, ensure_ascii=False)]
     if write:
@@ -632,9 +694,9 @@ _KINDS = (
 )
 ADVICE = {
     "quota": "사용 한도에 도달했습니다. 초기화 뒤 다시 시도하거나, 직접 다른 서비스를 선택하세요",
-    "auth": "로그인이 만료되었거나 필요합니다. login 으로 다시 연결하세요",
+    "auth": "로그인이 만료되었거나 필요합니다. 설정의 서비스 연결에서 다시 로그인하세요",
     "model": "이 계정에서 선택한 모델을 쓸 수 없습니다. 모델을 바꿔 주세요",
-    "permission": "권한이 차단되었습니다. 필요하면 open 으로 공식 CLI를 열어 직접 승인하세요",
+    "permission": "권한이 차단되었습니다. 대화의 권한 설정을 확인하세요",
     "network": "네트워크 또는 서비스 연결 문제입니다",
     "paid": "유료 결제 또는 API 키 사용이 감지되어 중단했습니다",
     "switched": "선택하지 않은 모델로 바뀌어 중단했습니다",
@@ -642,7 +704,7 @@ ADVICE = {
     "cancel": "사용자가 취소했습니다",
     "missing": "공식 CLI를 실행할 수 없습니다",
     "unfinished": "완료 신호 없이 끝나 결과를 확정할 수 없습니다",
-    "session": "세션을 확인할 수 없어 중단했습니다. 기존 연결을 확인하거나 /새대화 로 시작하세요",
+    "session": "세션을 확인할 수 없어 중단했습니다. 기존 연결을 확인하거나 새 대화로 시작하세요",
     "error": "공식 CLI가 오류를 보고했습니다",
 }
 
@@ -696,15 +758,44 @@ class Collector:
     actual_model: str | None = None
     usage: dict = field(default_factory=dict)
     limits: dict = field(default_factory=dict, repr=False)
-    on_message: Callable[[str, str], None] | None = field(default=None, repr=False)
+    on_message: Callable[[str, str], bool | None] | None = field(default=None, repr=False)
+    writing: str = field(default="", init=False, repr=False)  # the message Codex is writing
+    published: int = field(default=0, init=False, repr=False)
+    shown: str = field(default="", init=False, repr=False)  # last text the host displayed on its own
     on_activity: Callable[[str, str], None] | None = field(default=None, repr=False)
+    on_step: Callable[[str, dict], None] | None = field(default=None, repr=False)
+    on_draft: Callable[[str, str], None] | None = field(default=None, repr=False)
+    on_touch: Callable[[str], None] | None = field(default=None, repr=False)
     _responses: dict[int, str] = field(default_factory=dict, init=False, repr=False)
     _activity: str = field(default="", init=False, repr=False)
+    _drafts: str = field(default="", init=False, repr=False)
+    _drafted: float = field(default=0, init=False, repr=False)
+    _writes: dict[str, str] = field(default_factory=dict, init=False, repr=False)
 
-    def message(self, text: object) -> None:
+    def __post_init__(self):
+        self.steps = Steps(self.provider, self._step)
+
+    def _step(self, provider, step):
+        if self.on_step and not self.fatal:
+            self.on_step(provider, step)
+
+    def draft(self, more, *, fresh=False):
+        """Text the client is still writing. The window replaces it with the finished message."""
+        self._drafts = more if fresh else self._drafts + more
+        now = time.monotonic()
+        # Hold back the word being written: half a key would not be recognised as one.
+        ready = self._drafts[:len(self._drafts) - len(re.search(r"\S*\Z", self._drafts)[0])]
+        if self.on_draft and not self.fatal and ready.strip() and now - self._drafted >= .12:
+            self._drafted = now
+            self.on_draft(self.provider, redact(ready))
+
+    def message(self, text: object) -> bool:
         """Only user-facing assistant text goes here. Diagnostics stay on the progress channel."""
         if self.on_message and not self.fatal and isinstance(text, str) and text.strip():
-            self.on_message(self.provider, text)
+            if self.on_message(self.provider, text) is True:
+                self.shown = text.strip()
+                return True
+        return False
 
     def activity(self, tool: object) -> None:
         """An action category, never its arguments, output, or free-form name."""
@@ -713,14 +804,24 @@ class Collector:
         name = tool.lower()
         if name in ("read", "view_file", "list_dir", "glob", "grep", "search", "grep_search"):
             category = "read"
-        elif name in ("write", "edit", "move", "multiedit", "write_to_file", "file_change", "replace_file_content"):
+        elif name in ("write", "edit", "notebookedit", "move", "multiedit", "write_to_file", "file_change", "replace_file_content"):
             category = "write"
         elif name in ("bash", "powershell", "command_execution", "execute", "run_command"):
             category = "command"
         elif name in ("web_search", "websearch", "webfetch", "fetch", "search_web"):
             category = "web"
         else:
-            return
+            category = "other"
+        self.report(category)
+
+    def composing(self, tool: object) -> None:
+        """The client is still writing the arguments of a call. A long file can take a while."""
+        category = {"Bash": "compose_command", "PowerShell": "compose_command", "Write": "compose_file", "Edit": "compose_file",
+                    "NotebookEdit": "compose_file"}.get(tool if isinstance(tool, str) else "")
+        if category and self.on_activity and not self.fatal:
+            self.report(category)
+
+    def report(self, category: str) -> None:
         if category != self._activity:
             self._activity = category
             self.on_activity(self.provider, category)
@@ -736,8 +837,11 @@ class Collector:
             self.say(f"권한 차단: {what}")
 
     def touch(self, path: object) -> None:
-        if isinstance(path, str) and path and path not in self.files:
-            self.files.append(path)
+        if isinstance(path, str) and path:
+            if self.on_touch:
+                self.on_touch(path)
+            if path not in self.files:
+                self.files.append(path)
 
     def feed(self, line: str) -> None:
         try:
@@ -771,7 +875,7 @@ class Collector:
             item = ev["item"]
             what = item.get("type") or item.get("item_type")
             finished = kind == "item.completed"
-            if not finished:
+            if not finished and what not in ("agent_message", "assistant_message", "reasoning", "plan"):
                 self.activity(what)
             if what in ("agent_message", "assistant_message") and finished:
                 phase = item.get("phase")
@@ -780,6 +884,7 @@ class Collector:
                 if phase in (None, "commentary"):
                     self.message(item.get("text"))
             elif what == "command_execution":
+                self.activity(what)
                 if not finished:
                     self.say(f"명령 실행: {item.get('command', '')}")
                 elif item.get("status") == "declined" or (item.get("exit_code") not in (None, 0)
@@ -815,6 +920,22 @@ class Collector:
                 self.fatal = ("paid", "API 키 인증")
                 return
             self.check_model(ev.get("model"))
+        elif kind == "stream_event":
+            part = ev.get("event") if isinstance(ev.get("event"), dict) else {}
+            delta = part.get("delta") if isinstance(part.get("delta"), dict) else {}
+            if ev.get("parent_tool_use_id"):
+                return
+            if part.get("type") == "content_block_start":
+                self._drafts = ""
+                block = part.get("content_block") if isinstance(part.get("content_block"), dict) else {}
+                if block.get("type") == "tool_use":
+                    self.steps.rest()
+                    self.composing(block.get("name"))
+            elif delta.get("type") == "text_delta" and isinstance(delta.get("text"), str):
+                self.steps.rest()
+                self.draft(delta["text"])
+            elif delta.get("type") == "thinking_delta" and isinstance(delta.get("thinking"), str):
+                self.steps.think(delta["thinking"])
         elif kind == "assistant":
             msg = ev["message"]
             if not ev.get("parent_tool_use_id"):
@@ -828,12 +949,22 @@ class Collector:
                 if block.get("type") == "tool_use":
                     if not ev.get("parent_tool_use_id") and not ev.get("isReplay") and not ev.get("isSidechain"):
                         self.activity(block.get("name"))
+                        self.steps.claude_call(block)
                     args = block.get("input") or {}
                     target = next((args[k] for k in ("file_path", "path", "pattern", "command", "query", "url")
                                    if isinstance(args.get(k), str)), "")
-                    if block.get("name") in ("Edit", "Write"):
-                        self.touch(args.get("file_path"))
+                    if block.get("name") in ("Edit", "Write") and isinstance(args.get("file_path"), str):
+                        self._writes[str(block.get("id"))] = args["file_path"]
                     self.say(f"{block.get('name')}: {target}")
+        elif kind == "user" and not ev.get("isReplay"):
+            # A call is only an attempt. The file belongs to this turn once the client confirms the change.
+            content = (ev.get("message") or {}).get("content")
+            for block in content if isinstance(content, list) else ():
+                if isinstance(block, dict) and block.get("type") == "tool_result":
+                    self.steps.claude_result(block, ev.get("tool_use_result"))
+                    path = self._writes.pop(str(block.get("tool_use_id")), None)
+                    if path and block.get("is_error") is not True:
+                        self.touch(path)
         elif kind == "rate_limit_event":
             info = ev.get("rate_limit_info") or {}
             if not isinstance(info, dict):
@@ -854,10 +985,10 @@ class Collector:
             self.success = ev.get("subtype") == "success" and ev.get("is_error") is not True
             text = ev.get("result") if isinstance(ev.get("result"), str) else ""
             for denied in ev.get("permission_denials") or []:
+                if denied.get("tool_name") == "AskUserQuestion":
+                    continue  # a question that was not shown is no blocked action
                 args = denied.get("tool_input") or {}
                 target = args.get("file_path") or args.get("command") or args.get("url") or ""
-                if args.get("file_path") in self.files:
-                    self.files.remove(args["file_path"])
                 self.deny(f"{denied.get('tool_name')} {target}")
             if self.success:
                 self.text = text
@@ -879,8 +1010,8 @@ class Collector:
                     # from a different index must never enter this buffer.
                     delta = body.get("text_delta")
                     before = self._responses.get(index, "")
-                    if isinstance(delta, str) and len(before) <= 6000:
-                        self._responses[index] = before + delta[:6001-len(before)]
+                    if isinstance(delta, str) and len(before) <= 50_000:
+                        self._responses[index] = before + delta[:50_001-len(before)]
                     if body.get("state") == "DONE":
                         self.message(self._responses.pop(index, ""))
                 return
@@ -889,6 +1020,7 @@ class Collector:
             if not tool:
                 return
             state = str(body.get("state") or "").upper()
+            self.steps.agy_print(body)
             if state == "ACTIVE" and not body.get("subagent_info"):
                 self.activity(tool)
             err = info.get("error") or body.get("error")
@@ -901,10 +1033,10 @@ class Collector:
                 if re.search(r"write|edit|replace|create", str(tool), re.I):
                     # Version-dependent events can include the written path or
                     # just the tool name. Keep the placeholder for the latter.
-                    args = info.get("arguments") or info.get("input") or info.get("args")
+                    args = info.get("parameters") or info.get("arguments") or info.get("input") or info.get("args")
                     fields = (args, info, body)
                     filename = next((source[key] for source in fields if isinstance(source, dict)
-                                     for key in ("file_path", "target_file", "TargetFile", "path")
+                                     for key in ("Path", "file_path", "target_file", "TargetFile", "path")
                                      if isinstance(source.get(key), str) and source[key].strip()), None)
                     self.touch(filename or f"({tool})")
                 self.say(f"도구 완료: {tool}")
@@ -973,7 +1105,3 @@ def assessed(col: Collector, out: process.Outcome, write: bool) -> Result:
     else:
         res.ok, res.kind, res.text = True, "ok", clean(col.text).strip()
     return res
-
-
-def resolve_name(text: str) -> str | None:
-    return ALIASES.get(text.strip().lower())

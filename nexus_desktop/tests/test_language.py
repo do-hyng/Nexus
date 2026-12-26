@@ -7,7 +7,7 @@ from unittest import TestCase, mock
 from PySide6.QtCore import QPoint, Qt
 from PySide6.QtGui import QColor, QFont, QFontDatabase, QFontMetricsF, QPalette
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QLabel, QPushButton, QScrollArea
+from PySide6.QtWidgets import QLabel
 
 from nexus_desktop.engine import edit_preferences, preferences, strings
 from nexus_desktop.locales import resolve
@@ -15,10 +15,10 @@ from nexus_desktop.locales.interface import activate, language
 from nexus_desktop.locales.interface_en import TEXT
 from nexus_desktop.locales.notifications import notice
 from nexus_desktop.permission_ui import ToolPrompt
-from nexus_desktop.settings import Settings
+from nexus_desktop.settings import AGENTS, Settings
 from nexus_desktop.tests import test_desktop as td
 from nexus_desktop.theme import C
-from nexus_desktop.widgets import RequestOptions
+
 from nexus_terminal.config import ConfigStore
 
 
@@ -43,7 +43,7 @@ class InterfaceCopy(TestCase):
         activate("en")
         self.assertEqual(notice("구독 계정 연결됨"), "Connected with a subscription")
         self.assertEqual(notice("결과물 폴더 · 새 대화"), "Output folder · 새 대화")
-        self.assertEqual(notice("Codex 제외: 로그인이 필요합니다 (login codex)"),
+        self.assertEqual(notice("Codex 제외: 로그인이 필요합니다"),
                          "  Codex · Sign in to connect this account.")
 
 
@@ -81,7 +81,8 @@ class Languages(td.DesktopFixture):
         w.search.setText("설정")
         w.overrides = {"kind": "code", "strategy": "balanced"}
         original = w.cfg["providers"]
-        d = self.panel(Settings(w, 5))
+        w.open_settings(3)
+        d = w.settings
         self.assertEqual(d.title.text(), "Display and input")
         self.assertEqual(d.language.currentData(), "en")
         self.assertFalse(hasattr(d, "permission_language"))
@@ -90,7 +91,7 @@ class Languages(td.DesktopFixture):
             self.select(d, code)
             self.assertEqual(language(), code)
             self.assertEqual(d.title.text(), tab)
-            self.assertEqual(d.stack.currentIndex(), 5)
+            self.assertEqual(d.stack.currentIndex(), 3)
             self.assertEqual(strings(w.cfg)("deny"), deny)
             self.assertEqual(w.composer.provider.choice(), ("codex", "gpt-top"))
             self.assertEqual(w.composer.effort.currentData(), "persistent")
@@ -102,7 +103,7 @@ class Languages(td.DesktopFixture):
         self.assertEqual(w.search.placeholderText(), "대화와 그룹 검색")
         self.assertEqual(w.settings_button.text().strip(), "설정")
         self.assertFalse(self.turns())
-        d.accept()
+        w.close_settings()
         w.composer.editor.clear()
         w.close()
         self.assertEqual(self.launch(language=None).settings_button.text().strip(), "설정")
@@ -112,8 +113,9 @@ class Languages(td.DesktopFixture):
         w.resize(935, 630)
         for code in ("en", "ko"):
             w.save(lambda cfg: edit_preferences(cfg, language=code))
-            d = self.panel(Settings(w))
-            d.resize(d.minimumSize())
+            w.open_settings()
+            d = w.settings
+            QTest.qWait(45)
             tab_widths = set()
             for page in range(d.stack.count()):
                 d.go(page)
@@ -130,28 +132,14 @@ class Languages(td.DesktopFixture):
                     if text.isVisible() and text.wordWrap():
                         self.assertGreaterEqual(text.height(), text.heightForWidth(text.width()), text.text())
             self.assertEqual(len(tab_widths), 1)
-            d.go(1)
+            d.go(AGENTS)
             QTest.qWait(40)
-            card_widths = {(model.width(), effort.width()) for _, model, effort, _, _ in d.models.values()}
-            self.assertEqual(len(card_widths), 1)
-            d.close()
-            for name in (None, "codex"):
-                w.composer.provider.pick(name)
-                opts = self.panel(RequestOptions(w))
-                area = opts.findChild(QScrollArea)
-                self.assertEqual(area.horizontalScrollBar().maximum(), 0)
-                fields = [*opts.prefs.values(), *opts.roles.values(), opts.layout_choice]
-                left = {f.mapTo(opts, QPoint()).x() for f in fields}
-                self.assertEqual(len(left), 1)
-                self.assertEqual(len({f.width() for f in fields}), 1)
-                dest = opts.destination
-                self.assertIn(dest.combo.mapTo(opts, QPoint()).x(), left)
-                browse = dest.findChild(QPushButton)
-                self.assertEqual(browse.mapTo(opts, QPoint()).x() + browse.width(),
-                                 fields[0].mapTo(opts, QPoint()).x() + fields[0].width())
-                actions = [b for b in opts.findChildren(QPushButton) if b.objectName() in ("outline", "primary")]
-                self.assertEqual(len({b.height() for b in actions}), 1)
-                opts.close()
+            pickers = [d.main_agent, *(picker for _, picker, _ in d.roles.values())]
+            for key in ("provider", "model", "effort"):
+                boxes = [p.boxes[key] for p in pickers]
+                self.assertEqual(len({b.mapTo(d, QPoint()).x() for b in boxes}), 1)
+                self.assertEqual(len({(b.width(), b.height()) for b in boxes}), 1)
+            w.close_settings()
 
     def test_composer_follows_the_available_column_in_both_languages(self):
         w = self.launch("codex", "claude", "agy")
@@ -170,11 +158,11 @@ class Languages(td.DesktopFixture):
                         left = x - (w.nav.width() if w.nav.isVisible() else 0)
                         right = w.width() - x - c.width() - (w.activity.width() if chat else 0)
                         self.assertLessEqual(abs(left - right), 1)
-                        controls = (c.options, c.provider, c.effort, c.access)
+                        controls = (c.provider, c.effort, c.access)
                         self.assertEqual(len({(b.y(), b.height()) for b in controls}), 1)
                         for first, second in zip(controls, controls[1:]):
                             self.assertLess(first.geometry().right(), second.x())
-                        for picker in controls[1:]:
+                        for picker in controls:
                             advance = QFontMetricsF(picker.font(), picker).horizontalAdvance(picker.display_text())
                             self.assertAlmostEqual(picker.width() - advance, picker.RESERVED, delta=1)
         self.assertFalse(self.turns())
@@ -192,7 +180,7 @@ class Languages(td.DesktopFixture):
             c.provider.describe()
             c.effort.pick("persistent")
             self.assertEqual(c.effort.currentData(), "persistent")
-            c.access.pick("block")
+            c.access.pick("manual")
             c.access.activated.emit(c.access.currentIndex())
             for width in (935, 1170, 1920):
                 w.resize(width, 680)
@@ -207,7 +195,7 @@ class Languages(td.DesktopFixture):
 
     def test_failed_switch_keeps_active_language(self):
         w = self.launch(language=None)
-        d = self.panel(Settings(w, 5))
+        d = self.panel(Settings(w, 3))
         with mock.patch.object(w, "save", return_value=False):
             self.select(d, "ko")
         self.assertEqual(language(), "en")
@@ -220,7 +208,7 @@ class Languages(td.DesktopFixture):
         w = self.launch("claude", language=None)
         for code, theme, title in (("en", "light", "Deny"), ("ko", "dark", "거부")):
             w.save(lambda cfg: edit_preferences(cfg, language=code, theme=theme))
-            self.send("Check the time", "code", difficulty="easy")
+            self.send("Check the time")
             card = self.inline(ToolPrompt)
             self.assertEqual(card.no.text(), title)
             self.assertEqual(card.no.objectName(), "deny")
@@ -229,6 +217,8 @@ class Languages(td.DesktopFixture):
             self.assertEqual(card.no.palette().color(QPalette.ColorRole.ButtonText), QColor(C.bad))
             card.no.click()
             self.idle()
-        replies = [b.text() for b in w.thread_view.findChildren(QLabel) if "Claude · " in b.text()]
+        labels = w.thread_view.findChildren(QLabel)
+        self.assertEqual(sum(b.objectName() == "muted" and b.property("service") == "claude" for b in labels), 2)
+        replies = [b.text() for b in labels]
         self.assertTrue(any("거부" in text for text in replies), replies)
         self.assertFalse(any("Denied" in text for text in replies), replies)

@@ -6,14 +6,15 @@ import time
 from datetime import datetime
 
 from PySide6.QtCore import QPoint, Qt, QTimer
-from PySide6.QtWidgets import QFrame, QMenu, QProgressBar, QWidget
+from PySide6.QtGui import QColor
+from PySide6.QtWidgets import QFrame, QGraphicsDropShadowEffect, QMenu, QProgressBar, QWidget
 
 from nexus_desktop.locales.interface import bind, ui
-from nexus_terminal import providers
+from nexus_terminal import providers, team
 from nexus_terminal.config import ConfigStore, PROVIDERS
 from nexus_terminal.providers import LABELS
 from . import usage
-from .visuals import Elided, box, button, frame, label, popup, row, set_role
+from .visuals import Elided, box, button, frame, label, popup, row, service_label, set_role
 
 REFRESH_SECONDS = 300
 RETRY_SECONDS = 60
@@ -89,12 +90,12 @@ class UsageCard(QFrame):
     def __init__(self, name):
         super().__init__()
         self.name = name
-        self.setObjectName("card")
+        self.setObjectName("usageCard")
         self.setFixedHeight(116)
         self.setMinimumWidth(164)
-        layout = box(self, (13, 9, 13, 10), 4)
+        layout = box(self, (14, 10, 14, 10), 5)
         head = row(spacing=6)
-        self.title = label(LABELS[name], "strong")
+        self.title = service_label(name)
         self.title.setFixedHeight(24)
         head.addWidget(self.title)
         head.addStretch()
@@ -111,6 +112,7 @@ class UsageCard(QFrame):
         layout.addLayout(head)
         self.meters = [Meter(), Meter()]
         for meter in self.meters:
+            meter.bar.setProperty("service", name)
             layout.addWidget(meter, 1)
         self.count = label("", "head")
         self.scope = label("", "small")
@@ -197,9 +199,14 @@ class UsagePanel(QWidget):
         bind(self, "accessibleName", ui("연결된 AI 사용량"))
         self.setAttribute(Qt.WidgetAttribute.WA_NoMouseReplay)
         surface = frame("usagePopup")
-        box(self).addWidget(surface)
-        body = box(surface, (14, 10, 14, 14), 8)
-        top = row(spacing=5)
+        box(self, 9).addWidget(surface)
+        shadow = QGraphicsDropShadowEffect(surface)
+        shadow.setBlurRadius(16)
+        shadow.setOffset(0, 2)
+        shadow.setColor(QColor(0, 0, 0, 34))
+        surface.setGraphicsEffect(shadow)
+        body = box(surface, (12, 10, 12, 12), 9)
+        top = row(margin=(4, 0, 0, 0), spacing=5)
         self.heading = label(ui("남은 한도"), "strong")
         top.addWidget(self.heading)
         self.reload = button("", "icon", "refresh", ui("남은 한도 새로고침"), 15, "muted")
@@ -217,7 +224,7 @@ class UsagePanel(QWidget):
         close.clicked.connect(self.close)
         top.addWidget(close)
         body.addLayout(top)
-        cards = row(spacing=10)
+        cards = row(spacing=9)
         self.cards = {}
         for name in PROVIDERS:
             self.cards[name] = UsageCard(name)
@@ -238,11 +245,14 @@ class UsagePanel(QWidget):
 
     def position(self):
         anchor = self.owner.usage_button
-        below = anchor.mapToGlobal(QPoint(0, anchor.height() + 5))
+        below = anchor.mapToGlobal(QPoint(0, anchor.height()))
         screen = anchor.screen().availableGeometry()
         count = sum(not card.isHidden() for card in self.cards.values())
-        width = min((376, 440, 570, 760)[count], screen.width() - 16)
-        self.setFixedSize(width, 182 if count else 61)
+        # A single service still needs room for the localized stale-balance
+        # legend and the connection control. Recalculate when either changes.
+        hint = self.layout().sizeHint()
+        width = min(max((402, 462, 610, 782)[count], hint.width()), screen.width() - 16)
+        self.setFixedSize(width, hint.height())
         left = min(self.owner.mapToGlobal(QPoint(self.owner.width() - 14, 0)).x(), screen.right() - 8) - width
         top = min(below.y(), screen.bottom() - self.height() - 8)
         self.move(max(screen.left() + 8, left), max(screen.top() + 8, top))
@@ -252,8 +262,12 @@ class UsagePanel(QWidget):
             self.close()
             return
         self.sync()
-        self.position()
         self.show()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        # The layout only knows the visible cards after Qt shows its children.
+        self.position()
 
     def keyPressEvent(self, event):
         if event.key() == Qt.Key.Key_Escape:
@@ -373,7 +387,9 @@ class UsagePanel(QWidget):
                     and (force or due or expired)):
                 self.request(name, force)
             cfg = owner.cfg["providers"][name]
-            model = cfg["model"] or (cfg.get("allowed_models") or [""])[0]
+            chosen = next((c["model"] for c in (team.main_choice(owner.cfg), *(team.helper_choice(owner.cfg, r) for r in team.HELPERS))
+                           if c["provider"] == name and c["model"]), None)
+            model = chosen or cfg["model"] or (cfg.get("allowed_models") or [""])[0]
             preferred = model.split("-")[0].lower() if name == "agy" else ""
             card.refresh(valid, self.tokens.get(name), name in self.pending, preferred, name in self.stale)
             card.show()
@@ -385,6 +401,6 @@ class UsagePanel(QWidget):
         self.reload.setEnabled(not self.pending and not owner.fetching and not owner.updating)
         self.reload.setToolTip(ui("잔량 조회 중…") if self.pending else ui("연결된 AI 잔량 새로고침"))
         self.manage.setVisible(len(ready) < len(PROVIDERS))
-        self.manage.setEnabled(owner.can_navigate())
+        self.manage.setEnabled(owner.can_navigate() and not owner.has_work())
         if self.isVisible():
             self.position()

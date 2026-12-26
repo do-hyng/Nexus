@@ -2,6 +2,28 @@
 
 [Releases and downloads](https://github.com/do-hyng/Nexus/releases) · [Release procedure](docs/RELEASING.md)
 
+## [v0.2.0](docs/releases/v0.2.0.md) · 2026-12-26
+
+- Choose one main AI. It receives your message as written and works with its own client’s tools and connections. Codex leads by default.
+- Let the main AI hand code, documents, research or a review to another service. Set each role to **When needed**, **Always** or **Never**, with its own model and effort. Research and review helpers are read-only.
+- Run independent parts side by side. The main AI keeps working while helpers run, and every report reaches it before the turn ends. One helper changes files at a time. **Work side by side** turns this off.
+- Pick from four permission modes: **Auto** (default), **Ask for approval**, **Read-only** and **Full access**. Settings shows what each one means for each AI. Changing the mode or model keeps the conversation.
+- Run several chats. Green means running, amber means a task needs your answer or approval, and blue marks an unread result. Chats in the same folder take turns.
+- See the work in the chat as it happens: commands with their results, files read and searched, changed lines, to-do lists, thought summaries and the answer as it is written. Steps in a row share one line that you can open, and each helper has a block of its own in the chat. The running status is part of the chat as well.
+- See when a helper is waiting for your approval and why one stopped. The main AI is told as well, so it doesn’t treat a waiting helper as stuck.
+- Answer questions in chat with the arrow keys and Enter or type a reply. Stop a task and carry on with your next message. **Stop** also ends programs that Windows keeps apart from the task, such as Python from the Microsoft Store.
+- Tell the services apart by color in chats, **Usage** and **Settings**: green for Codex, orange for Claude, blue for Antigravity.
+- Work directly in the folder you open. Chats from earlier versions keep their own result folders.
+- Open settings and the user guide inside the main window. The main AI, helpers and allowed models share one page.
+- Removed the fixed plan, automatic review steps, per-message task options, strategies, default models per service, copying files from the app and the command-line interface.
+
+<details>
+<summary>한국어</summary>
+
+메인 AI를 하나 고르면 메시지를 쓴 그대로 받아 해당 공식 클라이언트의 도구와 연결로 작업합니다. 기본은 Codex입니다. 메인 AI는 코드, 문서, 조사, 검토를 다른 서비스에 맡길 수 있고 역할마다 맡기는 방식, 모델과 추론 강도를 정할 수 있습니다. 조사와 검토 도우미는 읽기 전용입니다. 서로 영향을 주지 않는 일은 메인 AI와 도우미가 동시에 진행하며, 파일을 바꾸는 도우미는 한 번에 하나만 일합니다. **동시에 작업**을 끄면 차례대로 실행합니다. 도우미가 승인을 기다리는지, 왜 멈췄는지 대화에서 볼 수 있습니다. 명령과 결과, 읽고 검색한 파일, 바뀐 줄, 할 일 목록, 생각 요약, 작성 중인 답변이 대화에 실시간으로 표시되고 대화와 함께 저장됩니다. 이어지는 작업은 펼쳐 볼 수 있는 한 줄로 묶입니다. 도우미가 하는 일은 도우미마다 대화 안의 블록 하나로 보이며, 작업 중 표시도 대화 안에 있습니다. 권한은 자동(기본), 직접 승인, 읽기 전용, 전체 허용 네 가지이며 설정에서 AI별 동작을 볼 수 있습니다. 모델이나 권한을 바꿔도 대화는 이어집니다. 여러 대화를 열 수 있고 같은 폴더의 대화는 차례대로 실행합니다. 선택한 폴더에서 바로 작업하며 이전 버전 대화의 전용 폴더는 그대로 씁니다. 설정과 사용 가이드는 앱 화면 안에서 열리며 메인 AI, 도우미, 사용할 모델을 한 페이지에서 정합니다. 고정된 작업 단계, 자동 검토 단계, 요청 옵션, 실행 전략, 서비스별 기본 모델, 앱의 파일 복사 기능과 터미널 명령은 없앴습니다. Codex는 초록, Claude는 주황, Antigravity는 파랑으로 대화와 사용량, 설정에서 구분합니다.
+
+</details>
+
 ## [v0.1.1](docs/releases/v0.1.1.md) · 2026-12-25
 
 - Use **Settings → Permissions** to save a project default, or use **Permissions** below the message box or `/permissions` to change the current session. All five modes are available in each menu. Click the confirmation button or press Enter to enable full access. Press Esc to cancel.

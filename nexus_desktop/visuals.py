@@ -5,15 +5,16 @@ from functools import lru_cache
 from math import ceil
 import sys
 
-from PySide6.QtCore import QPointF, QRectF, Qt, QSize
-from PySide6.QtGui import (QColor, QFont, QFontMetricsF, QIcon, QPainter, QPainterPath, QPalette,
-                           QPen, QPixmap, QRegion, QTextOption)
+from PySide6.QtCore import QPointF, QRectF, Qt, QSize, QTimer
+from PySide6.QtGui import (QColor, QFont, QFontMetricsF, QIcon, QPainter, QPalette,
+                           QPen, QPixmap, QTextOption)
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (QAbstractButton, QApplication, QComboBox, QDialog, QFrame, QHBoxLayout,
-                               QLabel, QMenu, QPushButton, QScrollArea, QSizePolicy, QSpinBox, QStyle,
-                               QStyledItemDelegate, QStyleOptionButton, QStyleOptionComboBox, QStylePainter,
+                               QLabel, QMenu, QProxyStyle, QPushButton, QScrollArea, QSizePolicy, QSpinBox, QStyle,
+                               QStyledItemDelegate, QStyleOptionComboBox, QStylePainter,
                                QTextBrowser, QVBoxLayout, QWidget)
 
+from nexus_terminal.providers import LABELS
 from .locales.interface import bind
 from .theme import C, sheet, tone
 
@@ -31,14 +32,15 @@ PATHS = {
     "folderAdd": "M3 6V5q0-1 1-1h5l2 2h9q1 0 1 1v12q0 1-1 1H4q-1 0-1-1ZM9 13h6M12 10v6",
     "plus": "M12 5v14M5 12h14", "close": "M6 6l12 12M18 6L6 18",
     "check": "M4.5 12.5l5 5L20 6.5", "search": "M18 10a7.5 7.5 0 1 1-15 0a7.5 7.5 0 1 1 15 0M15.5 15.5L21 21",
-    "down": "M6 9l6 6 6-6", "right": "M9 6l6 6-6 6", "back": "M20 12H4m7 7-7-7 7-7",
+    "down": "M6 9l6 6 6-6", "up": "M6 15l6-6 6 6", "right": "M9 6l6 6-6 6", "back": "M20 12H4m7 7-7-7 7-7",
     "expand": "M4 10V4h6m4 0h6v6m0 4v6h-6M4 14v6h6",
     "folder": "M3 7V5q0-1 1-1h5l2 2h9q1 0 1 1v11q0 2-2 2H5q-2 0-2-2ZM3 9h18",
     "panel": "M5 4h14q2 0 2 2v12q0 2-2 2H5q-2 0-2-2V6q0-2 2-2ZM15 4v16",
     "menu": "M4 6h16M4 12h16M4 18h16",
     "settings": "M10 2h4l.6 2.5L17 6l2.5-.7 2.1 3.5-1.9 1.8v2.8l1.9 1.8-2.1 3.5L17 18l-2.4 1.5L14 22h-4l-.6-2.5L7 18l-2.5.7-2.1-3.5 1.9-1.8v-2.8L2.4 8.8l2.1-3.5L7 6l2.4-1.5ZM15.5 12a3.5 3.5 0 1 1-7 0a3.5 3.5 0 1 1 7 0",
     "sliders": "M3 6h4m4 0h10M3 12h10m4 0h4M3 18h3m4 0h11M11 6a2 2 0 1 1-4 0 2 2 0 0 1 4 0M17 12a2 2 0 1 1-4 0 2 2 0 0 1 4 0M10 18a2 2 0 1 1-4 0 2 2 0 0 1 4 0",
-    "arrow": "M12 20V4M5 11l7-7 7 7", "stop": "M6 6h12v12H6Z",
+    "arrow": "M12 20V4M5 11l7-7 7 7", "stop": "M7 5h10q2 0 2 2v10q0 2-2 2H7q-2 0-2-2V7q0-2 2-2Z",
+    "globe": "M22 12a10 10 0 1 0-20 0a10 10 0 1 0 20 0M2 12h20M12 2C6.5 7 6.5 17 12 22C17.5 17 17.5 7 12 2Z",
     "chat": "M20.5 13.5a5 5 0 0 1-5 5H9l-5 3v-4a5 5 0 0 1-1.5-3.5V8a5 5 0 0 1 5-5h8a5 5 0 0 1 5 5ZM7 9h9m-9 4h5",
     "history": "M3 11a9 9 0 1 1 2 7M3 5v6h6m3-4v5l3 2",
     "clock": "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M12 6v6l3 2",
@@ -46,6 +48,7 @@ PATHS = {
     "bolt": "M14 2L4 14h7l-1 8 10-12h-7Z",
     "branch": "M12 8v4M5 16v-4h14v4M15 5a3 3 0 1 1-6 0a3 3 0 0 1 6 0M8 19a3 3 0 1 1-6 0a3 3 0 0 1 6 0M22 19a3 3 0 1 1-6 0a3 3 0 0 1 6 0",
     "info": "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M12 11v6M12 7.5v.2",
+    "warning": "M10.3 4.1a2 2 0 0 1 3.4 0l8 13.8a2 2 0 0 1-1.7 3H4a2 2 0 0 1-1.7-3ZM12 9v5m0 3v.2",
     "spark": "M10 3L12.3 10 19 12l-6.7 2L10 21l-2.3-7L1 12l6.7-2ZM19 2v6M16 5h6",
     "link": "M9 12l6-6a4 4 0 1 1 6 6l-8 8A6 6 0 1 1 5 12l9-9m3 6-8 8a2 2 0 1 1-3-3l7-7",
     "copy": "M10 8h9q2 0 2 2v9q0 2-2 2h-9q-2 0-2-2v-9q0-2 2-2ZM15 5V4q0-1-1-1H5q-2 0-2 2v9q0 2 2 2",
@@ -61,25 +64,42 @@ PATHS = {
     "monitor": "M5 4h14q2 0 2 2v9q0 2-2 2H5q-2 0-2-2V6q0-2 2-2ZM9 21h6m-3-4v4",
     "database": "M4 6a8 3 0 1 0 16 0a8 3 0 1 0-16 0v12a8 3 0 1 0 16 0V6M4 12a8 3 0 1 0 16 0",
     "book": "M12 6Q7 3 2 5v14q5-2 10 1 5-3 10-1V5q-5-2-10 1v14",
+    "list": "M9 6h12M9 12h12M9 18h12M4 6h.1M4 12h.1M4 18h.1",
+    "circle": "M18 12a6 6 0 1 1-12 0 6 6 0 1 1 12 0",
     "play": "M6 4v16l14-8Z",
 }
 
 
 @lru_cache(maxsize=350)
-def art(name, size, color=""):
+def art(name, size, color="", ratio=3):
+    """Use the screen's own ratio when painting directly, so that thin lines stay sharp."""
     if name == "logo":
         svg = MARK
     else:
+        ink = color or "#545C73"
+        fill, stroke = (ink, "none") if name == "stop" else ("none", ink)
         svg = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">'
-               f'<path fill="none" stroke="{color or "#545C73"}" stroke-width="1.8" stroke-linecap="round" '
+               f'<path fill="{fill}" stroke="{stroke}" stroke-width="1.8" stroke-linecap="round" '
                f'stroke-linejoin="round" d="{PATHS[name]}"/></svg>')
-    out = QPixmap(size * 3, size * 3)
+    side = round(size * ratio)
+    out = QPixmap(side, side)
     out.fill(Qt.GlobalColor.transparent)
     painter = QPainter(out)
     QSvgRenderer(svg.encode()).render(painter)
     painter.end()
-    out.setDevicePixelRatio(3)
+    out.setDevicePixelRatio(ratio)
     return out
+
+
+def draw_art(painter, rect, name, size, color, align=Qt.AlignmentFlag.AlignCenter):
+    """Align artwork to a rectangle. Unlike drawItemPixmap, this never crops what is larger than it."""
+    spot = QStyle.alignedRect(Qt.LayoutDirection.LeftToRight, align, QSize(size, size), rect)
+    painter.drawPixmap(spot.topLeft(), art(name, size, color, painter.device().devicePixelRatioF()))
+
+
+class Picture(QLabel):
+    def paintEvent(self, event):
+        draw_art(QPainter(self), self.rect(), self.property("artname"), self.width(), tone(self.property("artcolor")))
 
 
 def icon(name, size=18, color=None):
@@ -107,7 +127,7 @@ def brand_icon():
 
 def pic(name, size=20, color=None):
     """Artwork label. Pass a palette name as color so it follows theme changes."""
-    w = QLabel()
+    w = Picture()
     w.setFixedSize(size, size)
     w.setProperty("artname", name)
     recolor(w, color)
@@ -194,6 +214,65 @@ class SubMenu(QMenu):
         self.move(target.topLeft())
 
 
+class ActivityRing(QWidget):
+    """Only animate the visible page. A decision freezes the ring on amber."""
+    def __init__(self):
+        super().__init__()
+        self.setFixedSize(16, 16)
+        self.setProperty("artcolor", "muted")
+        self.angle = 0
+        self.service = None
+        self.spinning = self.waiting = False
+        self.timer = QTimer(self)
+        self.timer.setInterval(80)
+        self.timer.timeout.connect(self.advance)
+
+    def set_service(self, provider):
+        self.service = provider
+        self.update()
+
+    def set_state(self, spinning, waiting):
+        self.spinning, self.waiting = spinning, waiting
+        self.sync()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.sync()
+
+    def hideEvent(self, event):
+        self.timer.stop()
+        super().hideEvent(event)
+
+    def sync(self):
+        if self.isVisible() and self.spinning and not self.waiting:
+            if not self.timer.isActive():
+                self.timer.start()
+        else:
+            self.timer.stop()
+        self.update()
+
+    def advance(self):
+        self.angle = (self.angle + 24) % 360
+        self.update()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.translate(QRectF(self.rect()).center())
+        if self.waiting:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(C.waiting))
+            painter.drawEllipse(QPointF(), 4, 4)
+            return
+        ring = QRectF(-5, -5, 10, 10)
+        painter.setPen(QPen(QColor(C.line), 1.8))
+        painter.drawEllipse(ring)
+        arc = QPen(QColor(tone(self.service, "muted")), 1.8)
+        arc.setCapStyle(Qt.PenCapStyle.RoundCap)
+        painter.setPen(arc)
+        painter.drawArc(ring, -self.angle * 16, 126 * 16 if self.spinning else 360 * 16)
+
+
 class Elided(QLabel):
     """A single line that shortens with its column and keeps the whole text accessible."""
     def __init__(self, text="", role="normal"):
@@ -228,6 +307,13 @@ def label(text, role="normal", wrap=False):
     return w
 
 
+def service_label(provider, text=None, role="strong", wrap=False):
+    """Text about one service, in that service's color."""
+    w = label(LABELS.get(provider, "Nexus") if text is None else text, role, wrap)
+    w.setProperty("service", provider)
+    return w
+
+
 class PathText(QTextBrowser):
     """Wrap unbroken folder names visually without inserting characters into copies."""
     def __init__(self, path, role="desc"):
@@ -259,70 +345,32 @@ def file_label(text, role="normal"):
     return label(text, role, True)
 
 
-def _label_bounds(widget, text):
-    """Measure visible glyphs once per label, including Korean fallback fonts."""
-    font = widget.font()
-    if getattr(widget, "_label_key", None) != (font, text):
-        path = QPainterPath()
-        path.addText(QPointF(), font, text)
-        widget._label_bounds = (QFontMetricsF(font, widget).tightBoundingRect(text)
-                                if path.isEmpty() else path.boundingRect())
-        widget._label_key = (font, text)
-    return widget._label_bounds
+class KeyboardFocus:
+    """Keep real focus for shortcuts, but show focus rings only for keyboard navigation."""
+
+    def _show_keyboard_focus(self, show):
+        if bool(self.property("keyboardFocus")) != show:
+            self.setProperty("keyboardFocus", show)
+            restyle(self)
+
+    def focusInEvent(self, event):
+        reason = event.reason()
+        if reason not in (Qt.FocusReason.PopupFocusReason, Qt.FocusReason.ActiveWindowFocusReason):
+            self._show_keyboard_focus(reason in (Qt.FocusReason.TabFocusReason, Qt.FocusReason.BacktabFocusReason,
+                                                 Qt.FocusReason.ShortcutFocusReason))
+        super().focusInEvent(event)
+
+    def mousePressEvent(self, event):
+        # Clicking the already focused control does not send another FocusIn.
+        self._show_keyboard_focus(False)
+        super().mousePressEvent(event)
+
+    def has_keyboard_focus(self):
+        return self.hasFocus() and bool(self.property("keyboardFocus"))
 
 
-@lru_cache(maxsize=64)
-def _symbol_inset(symbol, size):
-    """Transparent edges of our square SVG icons don't count as visible padding."""
-    image = art(symbol, size)
-    return QRegion(image.mask()).boundingRect().left() / image.devicePixelRatioF()
-
-
-class Button(QPushButton):
-    """Keep the native button states and center the visible label, including fallback fonts."""
-
-    def paintEvent(self, event):
-        if not self.text().strip():
-            return super().paintEvent(event)
-        painter = QStylePainter(self)
-        opt = QStyleOptionButton()
-        self.initStyleOption(opt)
-        painter.drawControl(QStyle.ControlElement.CE_PushButtonBevel, opt)
-        metrics = QFontMetricsF(self.font(), self)
-        opt.text = opt.text.strip()
-        area = self.style().subElementRect(QStyle.SubElement.SE_PushButtonContents, opt, self)
-        text = opt.text.replace("&&", "&")
-        ink = _label_bounds(self, text)
-        group = area
-        if not opt.icon.isNull():
-            # Navigation rows share a left edge. Elsewhere align the whole visible
-            # icon and label, regardless of font, translation or window width.
-            nav = self.objectName() in ("nav", "settingsItem")
-            trailing = opt.direction == Qt.LayoutDirection.RightToLeft
-            icon_space = opt.iconSize.width() + (10 if nav else 6)
-            if not nav:
-                width = ceil(metrics.horizontalAdvance(text))
-                size = QSize(width + icon_space, area.height())
-                group = QStyle.alignedRect(opt.direction, Qt.AlignmentFlag.AlignCenter, size, area)
-                inset = _symbol_inset(self.property("symbol"), opt.iconSize.width())
-                visible = (QRectF(group).adjusted(ink.left(), 0, -inset, 0) if trailing else
-                           QRectF(group).adjusted(inset, 0, ink.right() - width, 0))
-                painter.translate(QRectF(area).center().x() - visible.center().x(), 0)
-            target = QStyle.alignedRect(opt.direction, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-                                        opt.iconSize, group)
-            opt.icon.paint(painter, target, Qt.AlignmentFlag.AlignCenter,
-                           QIcon.Mode.Normal if self.isEnabled() else QIcon.Mode.Disabled)
-            opt.icon = QIcon()
-            if trailing:
-                group.adjust(0, 0, -icon_space, 0)
-            else:
-                group.adjust(icon_space, 0, 0, 0)
-        # Qt centers the font's line box. Its baseline can leave Hangul or letters
-        # with descenders noticeably below the icon, even with symmetric padding.
-        line_center = (metrics.descent() - metrics.ascent()) / 2
-        painter.translate(0, line_center - ink.center().y())
-        opt.rect = group
-        painter.drawControl(QStyle.ControlElement.CE_PushButtonLabel, opt)
+class Button(KeyboardFocus, QPushButton):
+    """The style centers the icon and label. Navigation rows set text-align in the sheet."""
 
 
 def button(text="", style="soft", symbol=None, tip="", size=17, color=None):
@@ -366,17 +414,6 @@ def row(parent=None, margin=0, spacing=0):
     return box(parent, margin, spacing, True)
 
 
-def option_row(title, field):
-    """Use one label column, including the row with a folder picker."""
-    layout = row(spacing=10)
-    caption = label(title, "medium", True)
-    caption.setFixedWidth(128)
-    caption.setBuddy(field)
-    layout.addWidget(caption)
-    layout.addWidget(field, 1)
-    return layout
-
-
 class Page(QWidget):
     """Scrolled content. Wrapped labels must report their height at the real width, not a narrow guess."""
     def minimumSizeHint(self):
@@ -392,7 +429,7 @@ def scroll(content):
     return area
 
 
-class Switch(QAbstractButton):
+class Switch(KeyboardFocus, QAbstractButton):
     def __init__(self, title="", checked=False):
         super().__init__()
         self.setFixedSize(40, 24)
@@ -411,13 +448,18 @@ class Switch(QAbstractButton):
         p.drawRoundedRect(QRectF(3, 3, 34, 18), 9, 9)
         p.setBrush(QColor(C.on_primary if self.isChecked() else "#ffffff"))
         p.drawEllipse(QPointF(26 if self.isChecked() else 14, 12), 7, 7)
-        if self.hasFocus():
+        if self.has_keyboard_focus():
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.setPen(QPen(QColor(C.focus), 1.4))
             p.drawRoundedRect(QRectF(.8, .8, 38.4, 22.4), 11.2, 11.2)
 
 
-class Combo(QComboBox):
+def plain_key(event):
+    """A key without Ctrl, Alt or Shift. The number pad reports a modifier of its own."""
+    return not event.modifiers() & ~Qt.KeyboardModifier.KeypadModifier
+
+
+class Combo(KeyboardFocus, QComboBox):
     # The chevron occupies the central eight units of the 14-unit artwork.
     ARROW = 8
     GAP = 7
@@ -442,11 +484,18 @@ class Combo(QComboBox):
     def display_text(self):
         return self.currentText()
 
+    def service(self):
+        """The service this selection belongs to, if the control is about services."""
+        return None
+
+    def warning_width(self):
+        return self.fontMetrics().height() + self.GAP if self.property("fullAccess") else 0
+
     def sizeHint(self):
         if not self.compact:
             return super().sizeHint()
         width = ceil(QFontMetricsF(self.font(), self).horizontalAdvance(self.display_text()))
-        return QSize(width + self.RESERVED, self.minimumHeight())
+        return QSize(width + self.RESERVED + self.warning_width(), self.minimumHeight())
 
     def fit_label(self, limit):
         self.ensurePolished()
@@ -483,27 +532,33 @@ class Combo(QComboBox):
         opt = QStyleOptionComboBox()
         self.initStyleOption(opt)
         p.drawComplexControl(QStyle.ComplexControl.CC_ComboBox, opt)
-        metrics = QFontMetricsF(self.font(), self)
-        available = self.width() - (self.RESERVED if self.compact else 40)
-        text = metrics.elidedText(opt.currentText, Qt.TextElideMode.ElideRight, max(0, available))
-        ink = _label_bounds(self, text)
-        group = QRectF(self.rect())
+        center = Qt.AlignmentFlag.AlignCenter
+        middle = Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft
+        metrics = self.fontMetrics()
+        leading = self.warning_width()
+        text = metrics.elidedText(opt.currentText, Qt.TextElideMode.ElideRight,
+                                  max(0, self.width() - self.RESERVED - leading))
+        group = self.rect().adjusted(self.INSET, 0, -self.INSET, 0)
         if self.compact:
-            # Align the *pair*, so short choices don't leave a large hole before the arrow.
-            group.setWidth(ink.width() + self.GAP + self.ARROW)
-            group.moveCenter(QRectF(self.rect()).center())
-        else:
-            group.adjust(12, 0, -12, 0)
+            # The warning, label and chevron are centered as one group.
+            width = leading + metrics.horizontalAdvance(text) + self.GAP + self.ARROW
+            group = QStyle.alignedRect(self.layoutDirection(), center, QSize(width, self.height()), self.rect())
         active = opt.state & (QStyle.StateFlag.State_MouseOver | QStyle.StateFlag.State_On)
-        color = C.sub if self.compact and not active else C.text
-        full = self.property("fullAccess")
-        if full:
-            color = C.bad
-        p.setPen(QColor(color if self.isEnabled() or full else C.muted))
-        p.drawText(QPointF(group.left() - ink.left(), group.center().y() - ink.center().y()), text)
-        arrow = QRectF(0, 0, 14, 14)
-        arrow.moveCenter(QPointF(group.right() - self.ARROW / 2, group.center().y()))
-        p.drawPixmap(arrow.topLeft(), art("down", 14, C.bad if full else C.sub if self.isEnabled() else C.edge))
+        color = C.bad if leading else C.sub if self.compact and not active else C.text
+        if self.service():
+            color = tone(self.service() + "_text")
+        if leading:
+            draw_art(p, group, "warning", metrics.height(), C.bad, middle)
+        p.setPen(QColor(color if self.isEnabled() or leading else C.muted))
+        # Center the letters themselves. The font's line box has more room above them and would leave the arrow high.
+        letters = QFontMetricsF(self.font(), self).tightBoundingRect("가")
+        # Glyphs sit on whole device pixels. Rounding the baseline up instead of down keeps them level with the arrow.
+        ratio = self.devicePixelRatioF()
+        base = ceil((QRectF(group).center().y() - letters.center().y()) * ratio - .01) / ratio
+        p.drawText(QPointF(group.left() + leading, base), text)
+        arrow = QStyle.alignedRect(self.layoutDirection(), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight,
+                                   QSize(self.ARROW, self.height()), group)
+        draw_art(p, arrow, "down", 14, C.sub if self.isEnabled() else C.edge)
 
 
 class Spin(QSpinBox):
@@ -511,20 +566,35 @@ class Spin(QSpinBox):
         super().paintEvent(event)
         p = QPainter(self)
         ink = C.sub if self.isEnabled() else C.edge
-        p.drawPixmap(self.width() - 21, self.height() // 2 + 1, art("down", 12, ink))
-        p.translate(self.width() - 15, self.height() // 2 - 7)
-        p.rotate(180)
-        p.drawPixmap(-6, -6, art("down", 12, ink))
+        side = self.rect().adjusted(self.width() - 21, 0, -9, 0)
+        half = self.height() // 2
+        draw_art(p, side.adjusted(0, 2, 0, -half), "up", 12, ink)
+        draw_art(p, side.adjusted(0, half, 0, -2), "down", 12, ink)
+
+
+class NexusStyle(QProxyStyle):
+    def polish(self, target):
+        # Set the native window flags before Qt creates the tooltip handle.
+        # Windows needs a frameless window for transparent, antialiased corners.
+        if isinstance(target, QWidget) and target.windowType() == Qt.WindowType.ToolTip:
+            popup(target)
+            target.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        return super().polish(target)
 
 
 def apply_style(app, theme="light"):
+    if sys.platform == "win32":
+        # QRollEffect creates its own opaque, rectangular HWND before polish.
+        # Keep Qt's native delays and placement, but skip that extra window.
+        app.setEffectEnabled(Qt.UIEffect.UI_AnimateTooltip, False)
+        app.setEffectEnabled(Qt.UIEffect.UI_FadeTooltip, False)
     hints = app.styleHints()
     scheme = {"dark": Qt.ColorScheme.Dark, "light": Qt.ColorScheme.Light}.get(theme, Qt.ColorScheme.Unknown)
     if hasattr(hints, "setColorScheme"):  # Native captions and system dialogs match the chosen theme.
         hints.setColorScheme(scheme)
     dark = theme == "dark" or (theme == "system" and hints.colorScheme() == Qt.ColorScheme.Dark)
     C.set(dark)
-    app.setStyle("Fusion")
+    app.setStyle(NexusStyle("Fusion"))
     font = QFont()
     font.setFamilies(["Segoe UI Variable Text", "Noto Sans KR", "Malgun Gothic"])
     font.setPixelSize(14)

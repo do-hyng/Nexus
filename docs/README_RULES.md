@@ -6,7 +6,7 @@
 2. Explain the product and supported platform in two sentences. Put a stable release link before the screenshot. Say which language the app actually displays. List future features separately.
 3. Show the app with a disposable sample project. Use meaningful alt text. Label simulated data. Never publish account names, real chats, provider identifiers, private file paths or full command logs.
 4. Give a first task someone can repeat. Show what ships in the download, which client they must install, how sign-in works and what happens when they approve a change.
-5. Distinguish app exports, native tool approvals and full access. Describe what happens to user files during deletion, update and uninstall.
+5. Distinguish the four permission modes, native tool approvals and full access. Describe what happens to user files during deletion, update and uninstall.
 6. Verify commands against the packaged interface or source tree. Link setup, troubleshooting, contribution and release details instead of duplicating them. Document limits and unsigned downloads. Do not claim a measured speedup without a linked reproducible test.
 7. Before review run `python scripts/check_repository.py`. Open both READMEs in GitHub, check links and update the changelog, app guide and release notes when affected.
 8. Keep the product name **Nexus**. For a new version, update the installer, ZIP and checksum links in both languages and the release badge in `docs/images/version.svg`. Use the same tag as the release title, for example `Nexus v0.1.0`. Run `python scripts/run_tests.py release` to check the examples and download paths.

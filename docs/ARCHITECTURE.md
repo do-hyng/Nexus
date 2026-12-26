@@ -1,88 +1,108 @@
 # Architecture
 
-English · [한국어](#한국어) · [Example run](../README.md#how-it-works)
+English · [한국어](#한국어) · [How it works](../README.md#how-it-works)
 
-## From skill to shared engine
+## One main AI
 
-The Nexus skill coordinated work inside Codex. It assigned implementation to Claude Code and research and documentation to Antigravity. Codex verified the result, fixed defects and applied the documents.
+The Windows app runs one main AI per chat. It receives the user's message unchanged and works through its official client. Nexus adds three things: the subscription sign-in check, the saved link to the client's conversation and, for Codex and Claude Code, two tools: `delegate` calls a helper and `collect` reads the reports.
 
-The app and the command-line interface share the **local Nexus engine**. It selects the clients and coordinates each step. Codex is now one of the selectable clients. The planner can use one, two or three services. In a reviewed plan, the writer owns corrections and the reviewer has read-only access. The documentation step can write files when the plan allows it. The Windows package contains the engine and runs independently of the skill.
-
-## Components
+The **local Nexus engine** in `nexus_terminal` runs the clients and keeps the history. It ships inside the Windows package and has no command-line interface of its own.
 
 ```mermaid
 flowchart TD
-    UI["App · Qt"] --> P["Local planner"]
-    T["Terminal"] --> P
-    P --> A["Check plan and permissions"]
-    A --> S["Session · run one stage"]
-    U["Follow-up"] --> Q["Project inbox"] --> S
-    S <--> J[("Project journal")]
-    S --> W{"Select one CLI worker"}
-    W --> C["Codex · app-server"]
-    W --> L["Claude Code · stream-json"]
-    W --> G["Antigravity · ACP or stream-json"]
-    C --> R["Record result and decide next step"]
-    L --> R
-    G --> R
-    R -->|More work| S
-    R -->|Finished or stopped| F["Show results and remaining issues"]
+    UI["App · Qt"] --> E["Chat engine"]
+    E <--> J[("Encrypted journal")]
+    E --> M{"Main AI"}
+    M --> C["Codex · app-server"]
+    M --> L["Claude Code · stream-json"]
+    M --> G["Antigravity · ACP"]
+    C -->|helper tool| N["Check role, model and access"]
+    L -->|helper tool| N
+    N --> H["Helpers, each in its own client session"]
+    H -->|short report| N
+    N -->|tool result| M
 ```
 
-The three branches are alternatives. A single execution thread advances the plan in order. A separate pool handles short status and model lookups while Qt stays responsive. A project lock prevents two Nexus writing plans from editing the same folder at once.
+## A turn
 
-When a file task finishes or the user stops it, the app saves the writing role in the encrypted conversation checkpoint. Stopping closes the interrupted client session. The next message carries conversation context without replaying a command or granting permission. A follow-up with an omitted object can continue that role when sent. Explicit task choices, read-only restrictions and model allowlists still apply. The client key includes service, role, model, effort and permissions. A matching native session receives the new request and any missed recent turns. The app does not use a second model to resolve the reference. Local copies use the selected file and verified destination without changing AI history.
+1. **Choose.** A service or model picked below the message box wins. Next come the saved main AI and finally Auto, which uses a standard model at medium effort. The model allowlist applies to every path. Model and status lookups run on a separate pool so Qt stays responsive.
+2. **Take the folder.** A writing chat locks its folder. Another writing chat in the same folder waits and can be cancelled before it starts. Read-only chats skip the lock.
+3. **Send.** The original message and attachment paths go to the client. Codex and Claude Code continue their native conversation when the model or permission changes. If the user switches services, the new main AI gets a short recap of the turns it missed.
+4. **Hand over.** The main AI calls the helper tool with up to four parts, each with a role, a difficulty and instructions. Nexus picks the service, model and effort from the role settings, or matches the model tier to the difficulty on Auto. Each helper runs in its own thread and client process. The tool call is answered when the report is ready, or at once for a background hand-off that `collect` reads later. Meanwhile the main AI's connection stays open, so follow-ups, approvals and further calls get through. Time spent waiting for a helper doesn't count against the main AI's timeout. Antigravity has no such tools and works alone.
+5. **Finish.** The journal stores the answer, reported files and token usage. Nothing is reviewed, copied or repeated automatically.
 
-### Permission boundaries
+Follow-ups reach Codex and Claude Code during the turn and Antigravity after it. Native questions go to the chat, and the answer returns to the request that asked. They are separate from tool approvals. Codex can also ask inside a message and keep working. Nexus shows the same question card and sends the answer as the next input of that turn, or as a new turn if it has ended. A helper that asks this way is told to decide for itself.
 
-Nexus saves one default per project under **Settings → Permissions**. The **Permissions** menu below the message box and `/permissions` both set an in-memory choice for the current session. Neither sends a message to a service. Switching chats, changing projects or closing the app clears this choice. All three clients use the same selection. Changing modes clears repeat approvals and closes the previous workers. Full access requires a separate confirmation for the selected scope. Reviews stay read-only.
+Stop cancels the current chat's work. The next message continues the conversation and doesn't replay the interrupted command. If Codex reports an archived session before a turn begins, Nexus leaves it archived and starts a new one with a recap. An error after the turn starts never triggers that fallback.
 
-With **Approve for me** and all categories enabled, the app requests the client’s own reviewer for file tasks. Codex uses `auto_review` with its workspace sandbox, Claude Code uses `auto` with host prompts and Antigravity uses `auto` with its sandbox and ACP. Clients can resolve requests without prompting. Their policies differ. A service may decline an action outright or ask the user to decide. Nexus never answers a new prompt by guessing whether a command is safe.
+## Showing the work
 
-Disabling a category switches additional requests back to host review. The app denies disabled categories. It keeps read-only checks, normal writing, native review and full access in separate sessions. Copying a file to a user-selected folder has a separate approval path.
+`nexus_terminal.steps` turns what each client already reports into one kind of record: a read, search, edit, command, web lookup, thought summary, to-do list or other tool. It asks the clients for nothing extra except Claude Code's partial messages, which carry the answer as it is written and use no additional tokens. `nexus_desktop.timeline` draws the records.
 
-### Decisions during a run
+- **One layout for three clients.** Everything between two file changes shares a line. A running command adds the last three lines of its output, and only an edit shows its content without being opened. The clients differ in what they group, so this is Nexus's own rule. A search that ends with exit code 1 found nothing, as in Codex's published source. An edit without a result from the client is never counted as a change.
+- **Helpers.** A helper is one block at the place where it started. The journal keeps its steps under its id and one record of how it ended.
+- **Privacy.** The text of a file that was read is never shown or stored, only its line count. Everything else passes the same filter as other output, and the word being written is held back until it is complete, so half a key can't slip through.
+- **Limits.** The screen keeps 12,000 characters of output and 400 changed lines per step. The encrypted journal keeps 2,000 characters, 80 lines and 200 steps per request. A stored record with an unknown shape is skipped.
+- **Separate from the result.** Steps never reach a model, a recap or a helper's report.
 
-1. **Plan locally.** The planner uses the request, difficulty and strategy to choose stages. It checks readiness and model options through the relevant clients. Choosing a single provider applies to the entire request. Otherwise, per-request role overrides take precedence over saved roles and automatic preferences. A manual assignment must be available.
-2. **Run on send.** The app uses the current session’s permissions. Sending a request does not authorize additional access. The app displays supported permission requests, file copy approvals and uncertain retries in the chat. The terminal keeps its own approval flow. A worker talks to the client's own CLI. Later stages can see the request, excerpts of prior results, reported file changes and blocked actions. The client controls its own account and usage reporting.
-3. **Review when planned.** A clear pass skips the conditional fix and recheck. A request for changes gives the writer one correction and the reviewer one recheck. A blocked or inconclusive review stops automatic correction. A failed recheck stops subsequent stages, including documentation. A review verdict alone does not prove that tests ran.
-4. **Handle follow-ups.** Nexus records additional instructions in the project inbox. Codex and Claude Code can take input during a turn. Antigravity receives pending input after the current response. During review, an approved writer can take over to apply the addition before a fresh review. Read-only requests cannot grant themselves write access.
-5. **Resume carefully.** A session can be reused when the project, account, service, role, model, effort and access match. A new worker can receive up to four summarized exchanges. The app displays public assistant updates separately from technical logs and keeps them out of the next worker’s prompt. Stop closes the inbox, retires the interrupted client session and leaves the chat open. An unexpected interruption preserves a recovery checkpoint. The user can inspect the files and retry or end the task.
+## Lookups by Antigravity
+
+A research helper runs without command access. Antigravity lists and searches folders through commands, so its prompt carries up to 400 relative paths instead. Secret files, links and bulky folders are left out. The main AI is told to name the likely files.
+
+## Helpers side by side
+
+`crew.Crew` lives for one turn of the main AI and holds the rules in one place.
+
+- **Limits.** Two Antigravity helpers, one Claude and one Codex. One helper that changes files at a time. A review waits for earlier helpers whose files overlap with its own. A queued helper tells the main AI why it waits.
+- **Files.** A background helper that changes files must name them, otherwise the main AI waits for it. Claude Code asks Nexus before each edit through a `PreToolUse` hook, and an edit to a file held by a helper is refused. Codex has no such hook. Nexus compares the changes both report and names files changed by both. Changes made through a shell command may be missed by both checks.
+- **Cost.** A turn can start six helpers and one review; further calls are refused. No review, test run or document step is added automatically. One call starts every independent part and returns all reports, so parallel work adds one step to the main AI instead of one per helper. Open work with the same role, instructions and files is joined, not repeated. Helpers of the same service continue their conversation within the turn.
+- **Outdated readings.** A report names files that changed while the helper was reading them.
+- **Delivery.** Before the turn ends, Nexus waits for every helper and passes on reports the main AI hasn't read. A follow-up from the user ends the wait, not the helper.
+- **Stopping.** Stop, a failed main turn or closing the chat stops every helper. An unfinished helper is never started again automatically, and files it already changed stay.
+- **Questions.** Approval requests from several clients appear one at a time. If a helper waits 20 seconds for the user, the main AI's open call returns once and says that the helper is waiting, not stuck.
+- **Research.** A research helper has read and web access only. Antigravity runs it with fixed rules instead of per-tool approval and may use its own research subagents.
+
+## Permission boundaries
+
+Nexus saves one default per project. The **Permissions** menu and `/permissions` set an in-memory choice for one chat. New and reopened chats start with the default, which is Auto until the user changes it. A change applies from the next message and cannot approve an open request.
+
+| Mode | Codex | Claude Code | Antigravity |
+| --- | --- | --- | --- |
+| Auto (default) | Workspace sandbox, `on-request`, `auto_review` | `auto` | `auto` with sandbox |
+| Ask for approval | Workspace sandbox, `on-request`, asks the user | `manual` | Edits in the folder, asks for each command |
+| Read-only | Read-only sandbox, never asks | `plan` | File reads and web only |
+| Full access | No sandbox, never asks | `bypassPermissions` | Approves every request, keeps the deny rules |
+
+Nexus passes the mode to each client at the start, so the user's own client settings don't decide it. Antigravity's ACP server ignores command-line settings and opens every session in a mode that asks each time. Nexus therefore gives it a separate client folder with the deny rules and sets the mode after the session opens. Those rules match exact paths only, so Nexus lists the protected files in the folder before each client starts. The scan has a time and size limit. If Claude Code reports a wider mode than the chosen one, Nexus stops the turn. Full access needs a separate confirmation for the selected scope. It applies to the main AI and to helpers that write. Research and review helpers stay read-only in every mode. A helper can't write when the main AI is read-only. When Claude Code asks before editing, a writing helper needs approval as well.
 
 | Area | Main code | What to preserve |
 | --- | --- | --- |
 | App and dispatch | [window](../nexus_desktop/window.py), [engine](../nexus_desktop/engine.py) | Keep UI updates on the Qt thread. |
-| Routing and execution | [planner](../nexus_terminal/planner.py), [session](../nexus_terminal/app.py), [workers](../nexus_terminal/workers.py) | Keep assignments explicit and serialize writes. |
+| Main AI and helpers | [team](../nexus_terminal/team.py), [lead](../nexus_terminal/lead.py), [crew](../nexus_terminal/crew.py), [workers](../nexus_terminal/workers.py) | Pass the message unchanged. Never give a helper more access than the main AI. |
+| Turn and session | [planner](../nexus_terminal/planner.py), [session](../nexus_terminal/app.py) | Keep chats from earlier versions readable and serialize writes. |
+| Permission choice | [modes](../nexus_desktop/modes.py), [lead](../nexus_terminal/lead.py) | Keep the project default and the choice for one chat separate. |
 | Client protocols | [providers](../nexus_terminal/providers.py), [Codex RPC](../nexus_terminal/codex_rpc.py), [Antigravity ACP](../nexus_terminal/agy_acp.py), [approvals](../nexus_terminal/approvals.py) | Match replies to a request and reject unsupported grants. |
-| Working directory | [workspace](../nexus_terminal/workspace.py), [worker scratch](../nexus_terminal/scratch.py) | Associate history with the selected workspace, verify the selected output folder and reserve a temporary directory per worker. |
+| Working directory | [workspace](../nexus_terminal/workspace.py), [worker scratch](../nexus_terminal/scratch.py) | Associate history with the opened folder, verify the result folder of older chats and reserve a temporary directory per worker. |
 | History | [journal](../nexus_terminal/sessions.py), [library](../nexus_desktop/library.py) | Keep project records separate and recover without implicit replay. |
 | Usage | [quota readers](../nexus_desktop/usage.py), [Claude Code](../nexus_desktop/claude_quota.py), [usage panel](../nexus_desktop/usage_panel.py) | Query the three connected clients in the background. Claude Code 2.1.358+ runs its local `/usage` command outside the project. Newer task events take priority over a pending reading. Keep balances separate from token counts. |
-| Files | [outputs](../nexus_desktop/outputs.py), [exports](../nexus_desktop/exports.py) | Recheck ownership and content before copying or recycling. |
+| Files | [outputs](../nexus_desktop/outputs.py), [chat deletion](../nexus_desktop/organize.py) | Recheck ownership and content before recycling. |
 
 ## 한국어
 
-오른쪽 위 **사용량**은 연결된 세 서비스의 한도를 백그라운드에서 조회합니다. Claude Code 2.1.358 이상은 프로젝트 밖에서 내장 `/usage` 명령을 실행하며, 조회 중 새로 받은 작업별 한도 정보를 우선합니다. 앱에서 집계한 토큰으로 계정 잔량을 추정하지 않습니다.
+[작동 원리](../README.ko.md#작동-원리)
 
-[캘린더 예제와 실행 순서](../README.ko.md#작동-원리)
+Windows 앱은 대화마다 메인 AI 하나를 실행합니다. 메인 AI는 사용자의 메시지를 바꾸지 않고 받아 공식 클라이언트로 작업합니다. Nexus가 더하는 것은 구독 로그인 확인, 클라이언트 대화와의 연결 정보, 그리고 Codex와 Claude Code가 도우미를 부르는 도구 하나입니다. `nexus_terminal`에 있는 **로컬 Nexus 엔진**이 클라이언트를 실행하고 기록을 보관합니다. 엔진은 Windows 패키지에 들어 있으며 별도의 터미널 명령은 없습니다.
 
-기존 Nexus 스킬은 Codex가 작업을 조율했습니다. Claude Code가 구현을, Antigravity가 조사와 문서 초안을 맡고 Codex가 검증·오류 수정·문서 반영을 담당했습니다.
+1. **선택** — 입력창 아래에서 고른 서비스와 모델, 저장한 메인 AI 설정, 자동 순으로 적용합니다. 자동은 보통급 모델에 medium 강도를 씁니다. 모델 허용 목록은 모든 경우에 적용합니다.
+2. **폴더 확보** — 파일을 바꿀 수 있는 대화는 폴더를 잠급니다. 같은 폴더의 다른 대화는 차례를 기다리며 시작 전에 취소할 수 있습니다. 읽기 전용 대화는 기다리지 않습니다.
+3. **전송** — 원문과 첨부 경로를 전달합니다. 모델이나 권한을 바꿔도 Codex와 Claude Code의 대화는 이어집니다. 서비스를 바꾸면 새 메인 AI에 빠진 대화의 짧은 요약을 전달합니다.
+4. **맡기기** — 메인 AI가 역할, 난이도, 지시문을 담아 도구를 호출합니다. Nexus는 역할 설정에 따라 서비스, 모델, 추론 강도를 정하고 자동이면 난이도에 맞는 등급을 고릅니다. 도우미의 보고가 도구 결과로 돌아갑니다. 도우미가 일한 시간은 메인 AI의 제한 시간에 넣지 않습니다. Antigravity는 이 도구 없이 혼자 작업합니다.
+5. **완료** — 답변, 보고된 파일, 토큰 사용량을 저장합니다. 검토, 파일 복사, 재실행을 자동으로 하지 않습니다.
 
-현재는 앱과 터미널이 공유하는 **로컬 Nexus 엔진**이 실행 순서를 관리합니다. Codex도 선택 가능한 서비스 중 하나입니다. 검토자는 읽기 전용으로 확인하고 수정은 작성자가 맡습니다. 문서 담당은 승인된 범위에서 파일을 직접 작성할 수 있습니다. 앱에 실행 엔진이 포함돼 있어 기존 스킬을 설치할 필요가 없습니다.
+추가 요청은 Codex와 Claude Code에는 작업 도중에, Antigravity에는 응답이 끝난 뒤 전달합니다. 실행 중 질문의 답은 질문한 요청에 돌려주며 도구 승인과 구분합니다. Codex가 메시지 안에서 질문하면 같은 질문 카드로 보여 주고 답을 그 작업의 다음 입력으로 보냅니다. 도우미가 이렇게 물으면 스스로 정하라고 알립니다. 도우미가 사용자를 20초 넘게 기다리면 메인 AI에 멈춘 것이 아니라고 한 번 알립니다. 중단하면 현재 대화의 작업만 취소하고, 다음 메시지가 중단된 명령을 다시 실행하지 않습니다. 작업 시작 전에 Codex가 보관된 세션이라고 알리면 보관 상태를 유지하고 요약과 함께 새 세션을 엽니다.
 
-대화 기록은 선택한 작업 공간에 연결합니다. 첫 파일 작업에서 정한 하위 폴더는 대화에 저장하며 다시 열 때 폴더의 식별 정보까지 대조합니다. 작업 프로세스별 임시 경로는 개별 잠금으로 보호하고 실행이 끝났거나 중단된 것으로 확인된 항목만 정리합니다.
+**작업 과정 표시** — `nexus_terminal.steps`가 세 클라이언트의 보고를 읽기, 검색, 수정, 명령, 웹 확인, 생각 요약, 할 일 같은 한 가지 기록으로 바꾸고 `nexus_desktop.timeline`이 그립니다. 묶는 방식과 미리보기는 클라이언트마다 다릅니다. Codex는 공개된 터미널 소스를, 소스를 공개하지 않는 Claude Code와 Antigravity는 실제 출력과 변경 기록을 따랐습니다. 읽은 파일은 내용 대신 줄 수만 다루고, 작성 중인 단어는 끝날 때까지 표시하지 않아 키의 일부가 보이지 않게 합니다. 화면에는 단계마다 출력 12,000자와 변경 400줄까지, 저장 기록에는 2,000자와 80줄, 요청마다 200단계까지 남깁니다. 이 기록은 모델이나 도우미 보고에 전달하지 않으며, Claude Code의 작성 중 메시지를 받는 것 외에 추가로 요청하는 것이 없습니다.
 
-파일 작업을 마치거나 사용자가 직접 중단하면 암호화된 대화 기록에 작성 역할을 남깁니다. 중단된 클라이언트 세션은 닫고 다음 메시지에 필요한 문맥을 전달합니다. 이전 명령을 다시 실행하거나 권한을 물려주지 않습니다. 같은 대화에서 대상을 생략하고 요청해도 해당 역할로 이어갑니다. 직접 지정한 작업 유형, 읽기 전용 권한과 모델 허용 목록은 그대로 적용합니다. 서비스·역할·모델·추론 강도·권한이 맞는 세션에는 새 요청과 중간에 빠진 최근 문답만 전달합니다. 해석을 위한 추가 모델 호출은 없고 파일 복사 기록은 AI 대화에 포함하지 않습니다.
+권한 기본값은 프로젝트별로 저장하며 처음에는 자동입니다. 입력창 아래 메뉴와 `/permissions`는 한 대화의 권한만 메모리에 보관합니다. 변경은 다음 메시지부터 적용하고 이미 열린 요청을 승인하지 않습니다. 모드별 실행 설정은 위 표와 같습니다. Antigravity는 ACP에서 실행 옵션을 무시하므로 차단 규칙을 담은 전용 폴더로 실행하고, 세션이 열린 뒤 권한을 설정합니다. 규칙은 정확한 경로에만 적용되어 시작 전에 보호할 파일 목록을 만듭니다. Claude Code가 선택한 권한보다 넓게 시작되면 멈춥니다. 전체 허용은 선택한 범위마다 따로 확인합니다. 조사와 검토 도우미는 모든 모드에서 읽기 전용입니다. 메인 AI가 읽기 전용이면 파일을 바꾸는 도우미를 거부합니다. Claude Code가 파일을 고치기 전에 묻는 상태라면 파일을 바꾸는 도우미도 승인을 받습니다.
 
-**설정 → 권한**에서 프로젝트별 기본값을 저장합니다. 입력창 아래 **권한** 메뉴와 `/permissions`는 현재 세션의 권한을 메모리에만 보관합니다. 이 선택은 세 서비스에 공통으로 적용되며 AI에 메시지를 보내지 않습니다. 대화나 프로젝트를 바꾸거나 앱을 닫으면 기본값으로 돌아갑니다. 권한 모드를 변경하면 반복 승인과 기존 실행 연결을 해제합니다. 전체 허용은 선택한 범위에 대해 별도 확인을 거칩니다. 검토 단계는 읽기 전용을 유지합니다.
-
-**자동 검토**에서 모든 항목이 켜져 있으면 파일 작업에 서비스 자체 자동 검토를 요청합니다. Codex는 작업 공간 샌드박스와 `auto_review`, Claude Code는 `auto`와 호스트 승인, Antigravity는 `auto`와 샌드박스·ACP를 사용합니다. 서비스에 따라 묻지 않고 실행하거나 차단할 수 있습니다. 직접 확인이 필요한 요청은 대화에 표시합니다.
-
-항목을 하나라도 끄면 추가 권한은 앱에서 확인하며 끈 항목은 거부합니다. 읽기 전용, 일반 작성, 자동 검토, 전체 허용 세션은 분리합니다. 외부 폴더에 사본을 저장할 때는 별도 권한을 확인합니다.
-
-위 구조도에서 세 갈래는 선택 가능한 경로입니다. 작업은 한 단계씩 진행하고, 로그인 상태와 모델 목록 조회는 별도로 처리합니다. 같은 폴더에 파일을 쓰는 두 Nexus 작업이 겹치지 않도록 프로젝트에 잠금을 겁니다.
-
-1. **계획** — 요청·난이도·전략에 맞춰 필요한 단계를 고릅니다. 서비스 하나를 지정하면 전체 요청에 적용합니다. 그 외에는 이번 요청의 역할 설정, 저장한 역할 설정, 자동 배정 순으로 적용합니다. 직접 지정한 서비스를 쓸 수 없으면 실행을 멈춥니다.
-2. **전송과 실행** — 앱은 요청을 보내면 현재 세션 권한으로 작업을 시작합니다. 전송만으로 권한을 확대하지 않습니다. 지원되는 추가 권한 요청, 사본 저장 승인과 결과가 불확실한 단계의 재실행 확인은 대화 안에 표시합니다. 터미널은 기존 승인 절차를 유지합니다. 각 단계에서 선택한 공식 CLI를 실행합니다. 다음 담당자에게 요청문, 앞 단계 결과 일부, 변경 파일과 차단된 동작을 전달할 수 있습니다. 계정과 사용량 보고는 각 CLI가 관리합니다.
-3. **검토** — 검토가 포함된 계획에서 통과하면 수정과 재검토는 건너뜁니다. 수정이 필요하면 작성자가 한 차례 고치고 검토자가 다시 확인합니다. 검토가 막히거나 판정이 불분명하면 자동 수정은 중단합니다. 재검토를 통과하지 못하면 뒤의 문서 작업도 멈춥니다. 실제 테스트 실행 여부는 검토 판정과 별도로 확인해야 합니다.
-4. **추가 요청** — 프로젝트별 대기열에 저장합니다. Codex와 Claude Code는 작업 도중에도 받을 수 있고 Antigravity는 응답이 끝난 뒤 받습니다. 검토 중에는 기존 작성자가 추가 요청을 반영한 뒤 새로 검토합니다. 읽기 전용 요청이 자동으로 쓰기 권한을 얻지는 않습니다.
-5. **복구** — 프로젝트·계정·서비스·역할·모델·추론 강도·권한이 맞으면 세션을 재사용할 수 있습니다. 새 담당자에게는 최근 최대 네 차례의 대화 요약을 전달할 수 있습니다. 앱은 공개된 중간 설명을 실행 기록과 구분해 표시하며 다음 담당자에게 별도로 보내지 않습니다. 사용자가 **중단**을 누르면 추가 요청 대기열과 해당 작업의 연결을 닫고 같은 대화에서 다음 메시지를 받습니다. 예기치 않게 연결이 끊기면 복구 기록을 남깁니다. 파일을 확인한 뒤 재시도하거나 작업을 종료할 수 있습니다.
+**사용량**은 연결된 세 서비스의 한도를 백그라운드에서 조회합니다. Claude Code 2.1.358 이상은 프로젝트 밖에서 내장 `/usage` 명령을 실행하며, 앱에서 집계한 토큰으로 계정 잔량을 추정하지 않습니다.

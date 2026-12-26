@@ -6,10 +6,9 @@ from dataclasses import dataclass
 from PySide6.QtCore import QEvent, Qt, Signal
 from PySide6.QtWidgets import QFrame, QSizePolicy
 
-from . import exports
-from .engine import session_access
+from . import modes
 from .locales.interface import ui
-from .visuals import Dialog, Elided, Page, box, button, label, pic, row, scroll
+from .visuals import Dialog, Elided, Page, box, button, label, pic, plain_key, row, scroll
 
 
 @dataclass(frozen=True)
@@ -86,7 +85,7 @@ class CommandMenu(QFrame):
 
     def eventFilter(self, watched, event):
         if (event.type() != QEvent.Type.KeyPress or self.isHidden() or not self.choices
-                or self.editor.composing or event.modifiers() or self.editor.isReadOnly()):
+                or self.editor.composing or not plain_key(event) or self.editor.isReadOnly()):
             return False
         key = event.key()
         if key == Qt.Key.Key_Escape:
@@ -96,33 +95,35 @@ class CommandMenu(QFrame):
         elif key == Qt.Key.Key_Tab:
             self.editor.selectAll()
             self.editor.insertPlainText(self.current())
+        elif key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            # A command runs with Enter, whichever key sends a message.
+            if not event.isAutoRepeat():
+                self.requested.emit(self.current())
         else:
             return False
         return True
 
 
 DESCRIPTIONS = {
-    "manual": "추가 권한이 필요하면 대화에서 직접 승인하거나 거부해요.",
-    "ask": "서비스가 먼저 검토하고 직접 확인이 필요할 때만 물어요.",
+    "auto": "묻지 않고 진행하고, 위험할 수 있는 일은 각 AI가 먼저 판단해요. 꼭 필요할 때만 물어요.",
+    "manual": "추가 권한이 필요한 일은 대화에서 직접 승인하거나 거부해요.",
+    "read": "파일을 읽고 질문에 답하거나 계획을 세워요. 파일을 변경하지 않아요.",
     "full": "확인 없이 프로젝트 밖의 파일을 변경하거나 명령을 실행할 수 있어요.",
-    "read": "파일을 읽고 질문에 답해요. 파일을 변경하거나 사본을 저장하지 않아요.",
-    "block": "프로젝트 안에서 작업하고 추가 권한 요청은 자동으로 거부해요.",
 }
 
 
-def permission_description(mode, switches):
-    if mode == "ask" and not all(switches):
-        return ui("꺼진 권한이 있어 자동 검토가 중지됐어요. 나머지 요청은 직접 승인해요.")
+def permission_description(mode):
     return ui(DESCRIPTIONS[mode])
 
 
 class PermissionPicker(Dialog):
-    """Five shared session modes. This dialog only selects, it never grants access."""
+    """Shared session modes. This dialog only selects, it never grants access."""
     def __init__(self, owner):
         super().__init__(owner)
         self.mode = None
-        default = exports.default_for(owner)
-        self.current, switches = session_access(owner.cfg, owner.session.cwd, owner.session.access)
+        default = modes.default_for(owner)
+        selection = owner.session.next_access or owner.session.access
+        self.current = selection.mode(owner.cfg, owner.session.cwd)
         self.options = {}
         self.setWindowTitle(ui("세션 권한"))
         screen = owner.screen().availableGeometry()
@@ -137,11 +138,14 @@ class PermissionPicker(Dialog):
         scope = Elided(owner.session.cwd, "medium")
         scope.setToolTip(owner.session.cwd)
         outer.addWidget(scope)
-        outer.addWidget(label(ui("Codex, Claude, Antigravity에 함께 적용됩니다. 대화를 전환하면 프로젝트 기본값으로 돌아갑니다."), "desc", True))
+        explanation = (ui("지금 선택한 권한은 이번 작업이 끝나면 이 대화에 적용돼요.")
+                       if owner.state in ("running", "stopping") else
+                       ui("이 대화의 메인 AI와 도우미에 함께 적용됩니다. 새 대화는 프로젝트 기본 권한으로 시작합니다."))
+        outer.addWidget(label(explanation, "desc", True))
         page = Page()
         options = box(page, (1, 1, 4, 1), 3)
-        for pos, (mode, name) in enumerate(exports.ACCESS_NAMES.items(), 1):
-            description = permission_description(mode, switches)
+        for pos, (mode, name) in enumerate(modes.ACCESS_NAMES.items(), 1):
+            description = permission_description(mode)
             item = button("", "permissionOption")
             item.setCheckable(True)
             item.setChecked(mode == self.current)
@@ -168,6 +172,7 @@ class PermissionPicker(Dialog):
         outer.addWidget(self.area, 1)
         footer = row(spacing=8)
         self.settings = button(ui("권한 설정 열기"), "flat", "sliders", size=15)
+        self.settings.setEnabled(owner.can_navigate() and not owner.has_work())
         self.settings.clicked.connect(lambda: self.choose("settings"))
         footer.addWidget(self.settings)
         footer.addStretch()
@@ -182,12 +187,12 @@ class PermissionPicker(Dialog):
         self.accept()
 
     def eventFilter(self, watched, event):
-        if event.type() == QEvent.Type.KeyPress and not event.modifiers():
+        if event.type() == QEvent.Type.KeyPress and plain_key(event):
             keys = list(self.options.values())
             if event.key() in (Qt.Key.Key_Up, Qt.Key.Key_Down):
                 delta = 1 if event.key() == Qt.Key.Key_Down else -1
                 target = keys[(keys.index(watched) + delta) % len(keys)]
-                target.setFocus()
+                target.setFocus(Qt.FocusReason.TabFocusReason if delta > 0 else Qt.FocusReason.BacktabFocusReason)
                 self.area.ensureWidgetVisible(target)
                 return True
             if event.key() in (Qt.Key.Key_Enter, Qt.Key.Key_Return):
@@ -197,7 +202,7 @@ class PermissionPicker(Dialog):
         return super().eventFilter(watched, event)
 
     def keyPressEvent(self, event):
-        if not event.modifiers() and Qt.Key.Key_1 <= event.key() < Qt.Key.Key_1 + len(self.options):
+        if plain_key(event) and Qt.Key.Key_1 <= event.key() < Qt.Key.Key_1 + len(self.options):
             if not event.isAutoRepeat():
                 self.choose(list(self.options)[event.key() - Qt.Key.Key_1])
             event.accept()

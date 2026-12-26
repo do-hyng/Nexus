@@ -5,7 +5,7 @@ Use the public repository `do-hyng/Nexus`. Use **Nexus** for the product name, r
 ## Before merging
 
 1. Verify both Git URLs, the upstream owner, the public profile and the GitHub noreply identity for local and web commits. Install the reviewed privacy hook using [the contribution guide](../CONTRIBUTING.md). Do not import another repository's commits.
-2. Update `nexus_desktop/__init__.py`, both embedded guides (English and Korean), both READMEs as needed, `CHANGELOG.md` and `docs/releases/vX.Y.Z.md`. The terminal has its own version. Keep release notes in English with optional Korean details.
+2. Update `nexus_desktop/__init__.py`, both embedded guides (English and Korean), both READMEs as needed, `CHANGELOG.md` and `docs/releases/vX.Y.Z.md`. Keep release notes in English with optional Korean details.
 3. Test from a clean Windows x64 environment with Python 3.13. Use a fresh output directory.
 
 ```powershell

@@ -119,6 +119,19 @@ class LimitParsing(unittest.TestCase):
 
 
 class UsageInterface(td.DesktopFixture):
+    def test_one_service_has_room_for_a_stale_legend_and_the_connection_button(self):
+        w = self.launch("codex", language="en")
+        panel = w.usage
+        panel.limits["codex"] = [usage.Limit("주간", 72, int(time.time()) + 3600)]
+        panel.due["codex"] = time.monotonic() + 120
+        panel.stale.add("codex")
+        panel.open_usage()
+        td.QTest.qWait(30)
+        for label in (panel.heading, panel.legend, panel.manage):
+            self.assertTrue(label.isVisible())
+            self.assertGreaterEqual(label.width(), label.sizeHint().width())
+        panel.close()
+
     def test_claude_startup_manual_and_background_lookups_without_work(self):
         (self.bin / "claude.version").write_text("2.1.358")
         w = self.launch("claude")
@@ -194,6 +207,9 @@ class UsageInterface(td.DesktopFixture):
                 QTest.qWait(40)
                 self.assertTrue(panel.isVisible())
                 self.assertEqual(panel.grab().toImage().pixelColor(20, 24).alpha(), 255)
+                self.assertEqual(panel.grab().toImage().pixelColor(0, 0).alpha(), 0)
+                for card in panel.cards.values():
+                    self.assertTrue(panel.rect().contains(card.mapTo(panel, card.rect().bottomRight())))
                 weekly = panel.cards["codex"].meters[0]
                 self.assertEqual(weekly.value.text(), "80%")
                 self.assertEqual(weekly.bar.value(), 800)
@@ -281,7 +297,7 @@ class UsageInterface(td.DesktopFixture):
         self.state(claude={"limit_events": [{"rateLimitType": "five_hour", "utilization": 0.21,
                                              "resetsAt": int(time.time()) + 5000}]})
         w = self.launch("claude")
-        self.send("답변 요청", "question")
+        self.send("답변 요청")
         self.idle()
         self.assertEqual(len(self.turns()), 1)
         self.assertEqual(w.usage.cards["claude"].meters[0].value.text(), "79%")

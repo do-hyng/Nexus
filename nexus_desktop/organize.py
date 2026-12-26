@@ -12,10 +12,10 @@ from nexus_desktop.locales.interface import count_ui, ui
 from nexus_terminal.config import ConfigError
 from .library import title_of
 from .outputs import MISSING, OBSERVED
-from .visuals import C, Dialog, Page, PathText, art, box, button, file_label, frame, label, line, pic, row, scroll
+from .visuals import C, Dialog, KeyboardFocus, Page, PathText, box, button, draw_art, file_label, frame, label, line, pic, row, scroll
 
 
-class Check(QCheckBox):
+class Check(KeyboardFocus, QCheckBox):
     def __init__(self):
         super().__init__()
         self.setFixedSize(22, 22)
@@ -27,15 +27,15 @@ class Check(QCheckBox):
         pen = QPainter(self)
         pen.setRenderHint(QPainter.RenderHint.Antialiasing)
         checked = self.isEnabled() and self.isChecked()
-        color = C.primary if checked else C.focus if self.hasFocus() else C.muted if self.isEnabled() else C.edge
+        color = C.primary if checked else C.focus if self.has_keyboard_focus() else C.muted if self.isEnabled() else C.edge
         pen.setPen(QPen(QColor(color), 1.6))
         pen.setBrush(QColor(C.primary if checked else C.page if self.isEnabled() else C.alt))
         pen.drawRoundedRect(QRectF(2, 2, 18, 18), 5, 5)
         if checked:
-            pen.drawPixmap(3, 3, art("check", 16, C.on_primary))
+            draw_art(pen, self.rect(), "check", 16, C.on_primary)
 
 
-class Choice(QRadioButton):
+class Choice(KeyboardFocus, QRadioButton):
     def sizeHint(self):
         return QSize(33+self.fontMetrics().horizontalAdvance(self.text()), 27)
 
@@ -45,7 +45,7 @@ class Choice(QRadioButton):
     def paintEvent(self, event):
         pen = QPainter(self)
         pen.setRenderHint(QPainter.RenderHint.Antialiasing)
-        color = C.accent if self.isChecked() or self.hasFocus() else C.muted if self.isEnabled() else C.edge
+        color = C.accent if self.isChecked() or self.has_keyboard_focus() else C.muted if self.isEnabled() else C.edge
         pen.setPen(QPen(QColor(color), 1.6))
         top = self.height()/2 - 9
         pen.drawEllipse(QRectF(2, top, 18, 18))
@@ -213,8 +213,8 @@ class DeleteDialog(Dialog):
         body = box(content, (0, 0, 6, 0), 12)
         outer.addWidget(scroll(content), 1)
         body.addWidget(file_label(title, "strong"))
-        body.addWidget(label(ui("Nexus 앱과 터미널에서 삭제한 대화는 복구할 수 없습니다. 각 AI 서비스의 자체 기록은 유지됩니다."), "desc", True))
-        if preview.state in ("uncertain", "running", "ready", "paused") or preview.pending:
+        body.addWidget(label(ui("Nexus에서 삭제한 대화는 복구할 수 없습니다. 각 AI 서비스의 자체 기록은 유지됩니다."), "desc", True))
+        if preview.state in ("uncertain", "running", "ready", "paused", "waiting") or preview.pending:
             body.addWidget(label(ui("중단된 단계와 대기 중인 추가 요청도 함께 지워집니다."), "warning", True))
         body.addWidget(line())
         self.only = Choice(ui("대화만 삭제하고 파일은 유지"))

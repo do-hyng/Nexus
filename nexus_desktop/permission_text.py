@@ -7,6 +7,8 @@ import re
 import unicodedata
 from urllib.parse import urlsplit
 
+from nexus_terminal.providers import LABELS
+
 
 @dataclass(frozen=True)
 class Explanation:
@@ -121,7 +123,7 @@ def explain(request, t):
         }.items():
             args[field] = next((raw[k] for k in aliases if isinstance(raw.get(k), str)), "")
     categories = tuple(dict.fromkeys(request.categories))
-    scope = " · ".join(t(k) for k in categories if k in ("command", "read", "write", "network"))
+    scope = " · ".join(t(k) for k in categories if k in ("command", "read", "write", "network", "tool"))
     question, purpose, caution = "cmdQuestion", "commandUnknown", ""
     pairs = []
     description = args.get("description") or request.reason
@@ -142,6 +144,11 @@ def explain(request, t):
         pairs.extend(_command_files(cmd))
         if purpose == "scriptRun" and {"readFiles", "writeFiles"} <= {label for label, _ in pairs}:
             purpose = "scriptFiles"
+    elif request.title == "delegate" and categories == ("tool",):
+        question, purpose = "delegateQuestion", "delegateNote"
+    elif "tool" in categories:
+        question, purpose = "toolQuestion", "toolNote"
+        pairs.append(("toolName", request.title))
     elif request.title == "WebSearch":
         question, purpose = "webQuestion", "searchNote"
         pairs.append(("query", args.get("query")))
@@ -187,5 +194,5 @@ def explain(request, t):
         if isinstance(value, str) and value.strip():
             grouped.setdefault(key, []).append(value)
     targets = tuple((t(k), _targets(values, t)) for k, values in grouped.items())
-    return Explanation(scope or t("ask"), t(question), t(purpose), targets,
+    return Explanation(scope or t("ask"), t(question, client=LABELS[request.provider]), t(purpose), targets,
                        t(caution) if caution else "", _plain(description, 145))

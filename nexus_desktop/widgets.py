@@ -1,26 +1,23 @@
-"""Native workspace widgets for the start screen, conversation and request options."""
+"""Native workspace widgets for the start screen and conversation."""
 from __future__ import annotations
 
 import math
 
-from PySide6.QtCore import QPoint, Qt, QTimer, Signal
-from PySide6.QtGui import (QColor, QDesktopServices, QFont, QTextBlockFormat, QTextCharFormat, QTextCursor,
+from PySide6.QtCore import QEvent, QPoint, Qt, QTimer, Signal
+from PySide6.QtGui import (QColor, QDesktopServices, QFont, QFontMetricsF, QTextBlockFormat, QTextCharFormat, QTextCursor,
                            QTextDocument, QTextFormat, QTextFrameFormat, QTextOption)
 from PySide6.QtWidgets import (QApplication, QFrame, QGraphicsDropShadowEffect, QGridLayout, QMenu, QPlainTextEdit,
                                QSizePolicy, QTextBrowser, QMessageBox, QProgressBar)
-from nexus_desktop.locales.interface import bind, choices as localized_choices, joined, ui
-from nexus_terminal import providers, planner
-from nexus_terminal.app import ROLE_TITLES
-from .engine import effort_routes, model_options, model_title, selected_key, preferences, strings
-from . import exports
+from nexus_desktop.locales.interface import bind, joined, ui
+from nexus_terminal import providers
+from .engine import effort_label, effort_routes, main_choice, model_options, model_title, strings
+from . import modes
 from .commands import CommandMenu, permission_description
-from .permission_ui import Location
 from .details import Details
 from nexus_terminal.providers import LABELS
 from nexus_terminal.config import PROVIDERS
-from .visuals import (C, Combo, Dialog, Elided, Page, SubMenu, box, button, frame, icon, label, line, popup, restyle,
-                      option_row, row, scroll, set_role, wipe)
-from .settings import STRATEGIES
+from .visuals import (C, Combo, Elided, Page, SubMenu, box, button, frame, icon, label, line, popup, restyle,
+                      row, scroll, service_label, set_role, symbol_icon, wipe)
 
 
 class Editor(QPlainTextEdit):
@@ -91,7 +88,7 @@ class Editor(QPlainTextEdit):
 
 
 class ChatModel(Combo):
-    """Select a service default or a specific allowed model without changing global settings."""
+    """Follow the main AI in settings, or select a specific allowed model for this chat."""
 
     opening = Signal()
     refreshed = Signal()
@@ -101,11 +98,15 @@ class ChatModel(Combo):
     def __init__(self):
         super().__init__([], None, True)
         self.menu = None
+        self.main = None
         self.t = strings({})
         self.currentIndexChanged.connect(self.describe)
 
     def choice(self):
         return (self.currentData(), self.currentData(self.MODEL))
+
+    def service(self):
+        return self.currentData() or self.main
 
     def describe(self):
         self.setToolTip(self.currentText())
@@ -124,12 +125,15 @@ class ChatModel(Combo):
         self.t = t = strings(cfg)
         self.setAccessibleName(t("model"))
         wanted = selected if selected is not None else self.choice()
-        items = [(None, None, t("autoModel"))]
+        self.main = main = main_choice(cfg)[0]
+        items = [(None, None, " · ".join(filter(None, (t("autoModel"), LABELS.get(main)))))]
         for provider in PROVIDERS:
             settings = cfg["providers"][provider]
             if not settings["enabled"]:
                 continue
-            items.append((provider, None, LABELS[provider]))
+            if wanted == (provider, None):
+                # Chats from before 0.2.0 can hold a service without a model. Keep it, but don't offer it.
+                items.append((provider, None, LABELS[provider]))
             models = providers.permitted_models(provider, catalogs.get(provider, []), settings.get("allowed_models"))
             for key in model_options(provider, models):
                 items.append((provider, key, model_title(provider, models, key)))
@@ -182,15 +186,13 @@ class ChatModel(Combo):
                 if self.itemData(i) != service or self.itemData(i, self.UNAVAILABLE):
                     continue
                 model = self.itemData(i, self.MODEL)
-                title = self.itemText(i).partition(" · ")[2]
-                choices[service, model] = (title or model) if model else self.t("serviceDefault")
+                if model:
+                    choices[service, model] = self.itemText(i).partition(" · ")[2] or model
             parent.setEnabled(bool(choices))
-            parent.setChecked(self.choice() in choices)
+            parent.setChecked(self.currentData() == service)
             # An in-flight lookup may finish during a hover. Keep old rows in
             # place under the pointer and append newly discovered models.
             for action in sub.actions():
-                if action.isSeparator():
-                    continue
                 key = tuple(action.data())
                 text = choices.pop(key, None)
                 action.setEnabled(text is not None)
@@ -199,8 +201,6 @@ class ChatModel(Combo):
                     action.setText(text.replace("&", "&&"))
             for key, text in choices.items():
                 self.option(sub, text, key)
-                if key[1] is None:
-                    sub.addSeparator()
 
     def showPopup(self):
         if self.menu is not None or not self.isEnabled():
@@ -248,10 +248,6 @@ class ChatModel(Combo):
         super().keyPressEvent(event)
 
 
-def effort_label(key):
-    return "XHigh" if key == "xhigh" else key.capitalize()
-
-
 class ChatEffort(Combo):
     """Reasoning effort for this conversation. Automatic follows Nexus settings."""
 
@@ -269,7 +265,7 @@ class ChatEffort(Combo):
     def populate(self, cfg, catalogs, choice, *, switched=False, restore=None):
         self.t = strings(cfg)
         self.setAccessibleName(self.t("effort"))
-        self.routes = effort_routes(cfg, catalogs, choice)
+        self.routes = effort_routes(cfg, catalogs, main_choice(cfg, choice))
         selected = restore or self.currentData()
         rows = [(None, self.t("autoEffortLabel")), *((key, effort_label(key)) for key in self.routes)]
         if selected and selected not in self.routes:
@@ -312,22 +308,21 @@ class ChatPermissions(Combo):
         mode = self.currentData()
         if mode is None:
             return ""
-        short = {"ask": "자동", "manual": "수동"}.get(mode, exports.ACCESS_NAMES[mode])
-        return ui("권한 · {mode}", mode=ui(short))
+        return ui("권한 · {mode}", mode=ui(modes.ACCESS_NAMES[mode]))
 
     def initStyleOption(self, option):
         super().initStyleOption(option)
         option.currentText = self.display_text()
 
-    def populate(self, mode, default, switches):
+    def populate(self, mode, default):
         rows = [(key, ui("{mode} · 기본값", mode=ui(name)) if key == default else ui(name))
-                for key, name in exports.ACCESS_NAMES.items()]
+                for key, name in modes.ACCESS_NAMES.items()]
         self.set_items(rows, mode)
         self.setAccessibleName(ui("세션 권한"))
-        for index, key in enumerate(exports.ACCESS_NAMES):
-            self.setItemData(index, permission_description(key, switches), Qt.ItemDataRole.ToolTipRole)
-        self.setToolTip(ui("현재 세션 · {mode}", mode=ui(exports.ACCESS_NAMES[mode])) + "\n"
-                        + permission_description(mode, switches))
+        for index, key in enumerate(modes.ACCESS_NAMES):
+            self.setItemData(index, permission_description(key), Qt.ItemDataRole.ToolTipRole)
+        self.setToolTip(ui("현재 세션 · {mode}", mode=ui(modes.ACCESS_NAMES[mode])) + "\n"
+                        + permission_description(mode))
         if self.property("fullAccess") != (mode == "full"):
             self.setProperty("fullAccess", mode == "full")
             restyle(self)
@@ -374,15 +369,11 @@ class Composer(QFrame):
         self.editor.focused.connect(self.highlight)
         self.editor.setPlaceholderText(ui("원하는 작업을 입력하세요"))
         self.grid.addWidget(self.editor, 1, 1)
-        self.stop = button(ui("중단"), "outline", "stop", ui("현재 단계 중단"), 13, "bad")
-        self.stop.setFixedHeight(36)
-        self.stop.clicked.connect(self.stopped)
-        self.stop.hide()
-        self.grid.addWidget(self.stop, 1, 2)
         self.send = button("", "send", "arrow", ui("요청 보내기"), 19)
         self.send.setFixedSize(36, 36)
-        self.send.clicked.connect(self.submitted)
-        self.grid.addWidget(self.send, 1, 3)
+        self.send.clicked.connect(self.activate_action)
+        self.send.installEventFilter(self)
+        self.grid.addWidget(self.send, 1, 2)
         shadow = QGraphicsDropShadowEffect(self.surface)
         shadow.setBlurRadius(18)
         shadow.setOffset(0, 2)
@@ -392,8 +383,6 @@ class Composer(QFrame):
         self.controls = frame("composerControls")
         layout.addWidget(self.controls)
         tools = row(self.controls, (5, 0, 5, 0), 4)
-        self.options = button(ui("요청 옵션"), "flat", "sliders", ui("유형, 난이도, 실행 전략, 모델과 작업·저장 위치 지정"), 15)
-        tools.addWidget(self.options)
         tools.addStretch()
         self.provider = ChatModel()
         self.provider.activated.connect(self.service_change)
@@ -408,6 +397,8 @@ class Composer(QFrame):
         self.reflow.setSingleShot(True)
         self.reflow.timeout.connect(self.fit_editor)
         self.editor.textChanged.connect(self.schedule_reflow)
+        self.editor.textChanged.connect(self.update_action)
+        self.state, self.reply_to = "idle", None
         self.editor.layout_changed.connect(self.schedule_reflow)
         self.editor.document().documentLayout().documentSizeChanged.connect(self.schedule_reflow)
 
@@ -423,7 +414,7 @@ class Composer(QFrame):
             # A wrapped line may fit once the buttons move down. Only collapse when
             # the same text would also fit between them, or it would keep oscillating.
             space = self.editor.viewport().width() - 2 * doc.documentMargin() - 2
-            for control in (self.add, self.stop, self.send):
+            for control in (self.add, self.send):
                 if not control.isHidden():
                     space -= control.width() + self.grid.horizontalSpacing()
             expanded = paragraph.lineAt(0).horizontalAdvance() > space
@@ -432,7 +423,7 @@ class Composer(QFrame):
         self.expanded = expanded
         self.grid.removeWidget(self.editor)
         if expanded:
-            self.grid.addWidget(self.editor, 0, 0, 1, 4)
+            self.grid.addWidget(self.editor, 0, 0, 1, 3)
         else:
             self.grid.addWidget(self.editor, 1, 1)
         self.surface.setProperty("expanded", expanded)
@@ -442,157 +433,48 @@ class Composer(QFrame):
         self.surface.setProperty("active", focused)
         restyle(self.surface)
 
-    def enable_run(self, state, accept):
-        busy = state != "idle"
-        for ctrl in (self.provider, self.effort, self.access, self.options):
-            ctrl.setEnabled(not busy)
-        self.stop.setVisible(state in ("running", "stopping", "planning"))
-        self.stop.setEnabled(state not in ("stopping",))
+    def eventFilter(self, watched, event):
+        # A second click on Send must not interrupt the task it just started.
+        if watched is self.send and event.type() == QEvent.Type.MouseButtonDblClick:
+            return True
+        return super().eventFilter(watched, event)
+
+    def activate_action(self):
+        # Enter in the editor always submits. Only an explicit Stop click cancels.
+        if self.send.property("symbol") == "stop":
+            self.stopped.emit()
+        else:
+            self.submitted.emit()
+
+    def enable_run(self, state, *, reply_to=None):
+        for ctrl in (self.provider, self.effort, self.access):
+            ctrl.setEnabled(state == "idle")
+        self.state, self.reply_to = state, reply_to
+        self.update_action()
         self.schedule_reflow()
-        self.send.setEnabled(not busy or state == "running" and accept)
-        self.send.setToolTip(ui("추가 요청 보내기") if busy else ui("요청 보내기 · 현재 권한으로 바로 실행"))
         self.editor.setPlaceholderText(ui("작업 중 반영할 내용을 입력하세요") if state == "running" else ui("원하는 작업을 입력하세요"))
 
-
-class RequestOptions(Dialog):
-    def __init__(self, owner):
-        super().__init__(owner)
-        self.setWindowTitle(ui("이번 요청 옵션"))
-        self.setMinimumWidth(498)
-        outer = box(self, (24, 21, 24, 19), 12)
-        outer.addWidget(label(ui("이번 요청 옵션"), "title"))
-        outer.addWidget(label(strings(owner.cfg)("optionInfo"), "desc", True))
-        fields = Page()
-        lay = box(fields, (0, 2, 8, 2), 11)
-        self.prefs = {}
-        self.roles = {}
-        opts = owner.overrides
-        for key, name, choices in (
-            ("kind", ui("작업 유형"), list(planner.KINDS.items())),
-            ("difficulty", ui("난이도"), list(planner.LEVELS.items())),
-            ("strategy", ui("실행 전략"), STRATEGIES),
-        ):
-            self.add_option(lay, key, name, localized_choices(choices), opts.get(key))
-        provider = owner.composer.provider.currentData()
-        if provider:
-            self.add_option(lay, "model", ui("모델"), [], None)
-            self.add_option(lay, "effort", ui("추론 강도"), [], opts.get("effort"))
-            self.provider = provider
-            self.saved_options = opts.copy()
-            self.refresh_models(provider)
-            owner.providerChanged.connect(self.refresh_models)
-            self.prefs["model"].activated.connect(lambda: self.levels(self.prefs["effort"].currentData()))
+    def update_action(self):
+        state, reply_to = self.state, self.reply_to
+        # A typed answer is sent. Without one the button still stops the task that asks.
+        stop = (state in ("planning", "queued", "running", "stopping")
+                and not (reply_to and self.editor.toPlainText().strip()))
+        symbol = "stop" if stop else "arrow"
+        if self.send.property("symbol") != symbol:
+            # A state transition between mouse-down and mouse-up cancels the click.
+            self.send.setDown(False)
+            self.send.setProperty("symbol", symbol)
+            self.send.setIcon(symbol_icon(self.send))
+        self.send.setEnabled(state in ("idle", "running", "planning", "queued"))
+        if stop:
+            tip = ui("작업 중단 및 기록 저장 중") if state == "stopping" else ui("현재 작업 중단")
+        elif reply_to:
+            tip = ui("{client}에게 답변하기", client=reply_to)
         else:
-            lay.addWidget(line())
-            lay.addWidget(label(ui("이번 요청의 역할 배정"), "strong"))
-            for role, title in ROLE_TITLES.items():
-                default = LABELS.get(owner.cfg["roles"][role], ui("자동"))
-                choices = [("_default", ui("기본 설정 · ") + default), (None, ui("자동 배정"))]
-                choices.extend((p, LABELS[p]) for p in PROVIDERS if owner.enabled(p))
-                saved = opts.get("assign", {}).get(role, "_default")
-                combo = Combo(choices, saved)
-                combo.setAccessibleName(ui(title))
-                lay.addLayout(option_row(ui(title), combo))
-                self.roles[role] = combo
-            lay.addWidget(label(ui("추론 강도를 직접 고르면 해당 강도를 지원하는 서비스로만 자동 배정됩니다."), "hint", True))
-        self.layout_choice = None
-        self.destination = None
-        if exports.mode_for(owner) != "read":
-            lay.addWidget(line())
-            if owner.session.journal.can_choose:
-                self.layout_choice = Combo([
-                    (None, ui("자동 선택")), ("new", ui("대화별 결과물 폴더 자동 생성")),
-                    ("direct", ui("현재 폴더에서 직접 작업")),
-                ], opts.get("layout"))
-                self.layout_choice.setAccessibleName(ui("이번 요청의 작업 위치"))
-                lay.addLayout(option_row(ui("작업 위치"), self.layout_choice))
-                lay.addWidget(label(ui("자동 선택은 새 작업에 대화별 폴더를 만들고, 기존 프로젝트나 첨부 파일은 현재 폴더에서 엽니다."),
-                                    "small", True))
-            else:
-                lay.addWidget(label(ui("작업 위치   ") + owner.session.workdir, "small", True))
-            if preferences(owner.cfg)["export_mode"] != "block":
-                self.destination = Location(owner, automatic=True)
-                if "destination" in opts:
-                    self.destination.restore(opts["destination"])
-                lay.addWidget(self.destination)
-        # Keep actions reachable when five role selectors exceed a compact window.
-        lay.addStretch()
-        outer.addWidget(scroll(fields), 1)
-        controls = row(margin=(0, 0, 8, 0), spacing=10)
-        clear = button(ui("초기화"), "link", "refresh")
-        def reset():
-            for combo in [*self.prefs.values(), *self.roles.values()]:
-                combo.setCurrentIndex(0)
-            if self.layout_choice:
-                self.layout_choice.pick(None)
-            if self.destination:
-                self.destination.combo.pick(None)
-            if provider:
-                self.saved_options.clear()
-                self.levels(None)
-        clear.clicked.connect(reset)
-        controls.addWidget(clear)
-        cancel = button(ui("취소"), "outline")
-        cancel.clicked.connect(self.reject)
-        submit = button(ui("적용"), "primary")
-        submit.clicked.connect(self.accept)
-        controls.addStretch()
-        controls.addWidget(cancel)
-        controls.addWidget(submit)
-        outer.addLayout(controls)
-        self.ensurePolished()
-        width = 546
-        available = min(owner.height() - 32, owner.screen().availableGeometry().height() - 70)
-        chrome = outer.sizeHint().height() - outer.itemAt(2).sizeHint().height()
-        height = lay.totalHeightForWidth(width - 56) + chrome + 3
-        self.resize(width, min(max(380, available), max(380, height)))
-
-    def refresh_models(self, provider):
-        if provider != self.provider:
-            return
-        owner = self.parentWidget()
-        pref = owner.cfg["providers"][provider]
-        models = providers.permitted_models(provider, owner.catalogs.get(provider, []), pref.get("allowed_models"))
-        self.options = model_options(provider, models)
-        pinned = owner.composer.provider.choice()[1]
-        self.default_model = selected_key(provider, models, pinned or pref["model"])
-        combo = self.prefs["model"]
-        wanted = combo.currentData() or self.saved_options.get("model")
-        effort = self.prefs["effort"].currentData() or self.saved_options.get("effort")
-        choices = [(key, model_title(provider, models, key)) for key in self.options]
-        busy = provider in owner.fetching
-        base = model_title(provider, models, pinned) if pinned else ui("기본 설정 사용")
-        combo.set_items([(None, ui("확인 중…") if busy else base), *choices], selected_key(provider, models, wanted))
-        combo.setEnabled(not busy and bool(choices))
-        if not busy:
-            self.saved_options.clear()
-        self.levels(effort)
-
-    def levels(self, current):
-        choice = self.prefs["model"].currentData()
-        name = choice or self.default_model
-        valid = self.options.get(name, ()) if name else providers.ordered_efforts(
-            v for row in self.options.values() for v in row)
-        fallback = ui("강도 자동") if choice else ui("대화 설정 사용")
-        self.prefs["effort"].set_items([(None, fallback), *[(k, effort_label(k)) for k in valid]], current)
-        self.prefs["effort"].setEnabled(self.prefs["model"].isEnabled() and bool(valid))
-
-    def add_option(self, layout, key, name, items, selected):
-        combo = Combo([(None, ui("기본 설정 사용")), *items], selected)
-        combo.setAccessibleName(name)
-        layout.addLayout(option_row(name, combo))
-        self.prefs[key] = combo
-
-    def values(self):
-        values = {k: v.currentData() for k, v in self.prefs.items() if v.currentData()}
-        roles = {k: v.currentData() for k, v in self.roles.items() if v.currentData() != "_default"}
-        if roles:
-            values["assign"] = roles
-        if self.layout_choice and self.layout_choice.currentData():
-            values["layout"] = self.layout_choice.currentData()
-        if self.destination and self.destination.combo.currentData() is not None:
-            values["destination"] = self.destination.value()
-        return values
+            tip = ui("요청 보내기 · 현재 권한으로 바로 실행")
+        if self.send.toolTip() != tip:
+            bind(self.send, "toolTip", tip)
+            bind(self.send, "accessibleName", tip)
 
 
 CODE_FONTS = ["Cascadia Mono", "Consolas", "Noto Sans KR", "Malgun Gothic"]
@@ -682,6 +564,7 @@ def typeset(document, spacing):
 class TextView(QTextBrowser):
     """Permit formatted local text, never remote images or automatic URL navigation."""
     resized = Signal()
+    LIMIT = 1800  # A taller answer scrolls by itself.
 
     def __init__(self, text, size, user=False):
         super().__init__()
@@ -694,6 +577,7 @@ class TextView(QTextBrowser):
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setWordWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
         self.document().setDocumentMargin(1)
+        self.verticalScrollBar().rangeChanged.connect(self._limit_scroll)
         bind(self, "accessibleName", ui("보낸 요청") if user else ui("답변 본문"))
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.anchorClicked.connect(self.follow)
@@ -705,6 +589,7 @@ class TextView(QTextBrowser):
         font = self.font()
         font.setPixelSize(pixels)
         self.document().setDefaultFont(font)
+        self.natural = None
         if self.user:
             self.setPlainText(self.raw)
         else:
@@ -716,20 +601,40 @@ class TextView(QTextBrowser):
         self.resized.emit()
 
     def natural_width(self):
-        """Width the text would take without wrapping."""
-        probe = QTextDocument()
-        probe.setDefaultFont(self.document().defaultFont())
-        probe.setDocumentMargin(self.document().documentMargin())
-        probe.setPlainText(self.raw)
-        return math.ceil(probe.idealWidth()) + 2
+        """Width the text would take without wrapping.
+
+        Measured from the font. A scratch QTextDocument here ran on every resize, and creating
+        one now and then crashed the process inside PySide.
+        """
+        if self.natural is None:
+            option, font = QTextOption(), QFontMetricsF(self.document().defaultFont())
+            widest = max(font.horizontalAdvance(line, option) for line in self.raw.split("\n"))
+            self.natural = math.ceil(widest + 2 * self.document().documentMargin()) + 2
+        return self.natural
 
     def loadResource(self, kind, url):
         return None
 
+    def _limit_scroll(self, minimum, maximum):
+        # Do not scroll into the unused leading when dragging across a short
+        # answer. Long answers still have their own scroll bar.
+        if maximum > minimum and self.document().size().height() + 2 <= self.LIMIT:
+            self.verticalScrollBar().setRange(0, 0)
+
     def height_for_text(self):
-        height = math.ceil(self.document().size().height()) + 2
-        self.setFixedHeight(max(24, min(height, 1800)))
-        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded if height > 1800
+        doc = self.document()
+        height = math.ceil(doc.size().height()) + 2
+        if not self.user and height < self.LIMIT:
+            # Qt includes the leading for a hypothetical next line in the
+            # document height. End the body at the last rendered line instead.
+            # Frames and tables own their padding and must not be cropped.
+            end = doc.lastBlock()
+            if end.isValid() and end.text() and QTextCursor(end).currentFrame() == doc.rootFrame():
+                bounds = doc.documentLayout().blockBoundingRect(end)
+                if bounds.isValid():
+                    height = min(height, math.ceil(bounds.bottom() + doc.documentMargin()) + 2)
+        self.setFixedHeight(max(24, min(height, self.LIMIT)))
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded if height > self.LIMIT
                                         else Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
 
     def resizeEvent(self, event):
@@ -796,15 +701,15 @@ class Request(QFrame):
 
 
 def update_message(provider, text, size):
-    """A public update is selectable, plain text, without a second answer footer."""
+    """A public update reads like an answer, without a second answer footer."""
     panel = frame("message")
     layout = box(panel, 0, 4)
     heading = row(spacing=8)
-    heading.addWidget(label(LABELS[provider], "strong"))
+    heading.addWidget(service_label(provider))
     heading.addWidget(label(ui("진행 상황"), "desc"))
     heading.addStretch()
     layout.addLayout(heading)
-    view = TextView(text, size, user=True)
+    view = TextView(text.strip(), size)
     bind(view, "accessibleName", ui("진행 상황"))
     layout.addWidget(view)
     return panel
@@ -814,16 +719,17 @@ def message(answer, size, user=False, folder=None):
     if user:
         return Request(answer, size)
     panel = frame("message")
-    lay = box(panel, 0, 7)
+    lay = box(panel, 0, 4)
     head = row(spacing=8)
     p = answer.get("provider")
-    head.addWidget(label(LABELS.get(p, "Nexus"), "strong"))
+    head.addWidget(service_label(p))
     head.addWidget(label(ui(answer.get("role", "답변")), "desc"))
     head.addStretch()
     lay.addLayout(head)
-    lay.addWidget(TextView(answer.get("text", ""), size))
+    panel.body = TextView(answer.get("text", ""), size)
+    lay.addWidget(panel.body)
     if answer.get("denials"):
-        lay.addWidget(label(ui("실행 권한이 제한됐습니다. ") + " / ".join(answer["denials"][:3]), "warning", True))
+        lay.addWidget(label(ui("도구 실행이 거부된 기록이 있어요. 해당 요청은 상세에서 확인하세요."), "warning", True))
     foot = row(spacing=2)
     foot.addWidget(copy_button(answer))
     if folder and p in PROVIDERS:
@@ -900,7 +806,7 @@ class Activity(QFrame):
         self.reset()
 
     def reset(self):
-        self.current = None
+        self.open = {}
         self.answers = []
         self.logs.clear()
         bind(self.phase, "text", ui("대기 중"))
@@ -912,20 +818,22 @@ class Activity(QFrame):
         for value in self.counts:
             value.setText("—")
 
-    def step(self, stage, status="진행 중"):
+    def step(self, stage, status="진행 중", key="main"):
         r = row(spacing=9)
         title = ui("{client} · {role}", client=LABELS[stage.provider], role=ui(stage.role))
-        r.addWidget(label(title, "desc", True), 1)
-        self.current = label(ui(status), "accent" if status == "진행 중" else "small")
-        r.addWidget(self.current)
+        r.addWidget(service_label(stage.provider, role="desc"))
+        r.addWidget(label(ui(stage.role), "desc", True), 1)
+        state = label(ui(status), "accent" if status == "진행 중" else "small")
+        self.open[key] = state
+        r.addWidget(state)
         self.steps.insertLayout(self.steps.count()-1, r)
         self.logs.appendPlainText(f"• {title}")
 
-    def finish_step(self, text, style="ok"):
-        if self.current:
-            bind(self.current, "text", text)
-            set_role(self.current, "navWarn" if style == "warning" else style)
-            self.current = None
+    def finish_step(self, text, style="ok", key="main"):
+        state = self.open.pop(key, None)
+        if state:
+            bind(state, "text", text)
+            set_role(state, "navWarn" if style == "warning" else style)
 
     def count(self, answer):
         self.answers.append(answer)

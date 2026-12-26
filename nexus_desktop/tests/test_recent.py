@@ -180,7 +180,7 @@ class RecentTests(td.DesktopFixture):
                 return Result(True,text="작업 완료 [설명서](guide.md)",files=[str(output), "source.py","existing.txt"])
             return Result(True,text="ok")
         with patch.object(w.session.pool, "run", side_effect=write):
-            self.send("코드 작성", "code", difficulty="easy", layout="direct")
+            self.send("코드 작성")
             self.idle()
         sid = w.active_id
         self.assertIsNotNone(sid)

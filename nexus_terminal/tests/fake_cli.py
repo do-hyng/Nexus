@@ -22,7 +22,7 @@ def log(**extra):
     os.makedirs(folder, exist_ok=True)
     path = os.path.join(folder, f"{time.time_ns()}-{os.getpid()}.json")
     with open(path + ".tmp", "x", encoding="utf-8") as fh:
-        fh.write(json.dumps({"name": NAME, "args": ARGS, "cwd": os.getcwd(), "env": sorted(os.environ), **extra}) + "\n")
+        fh.write(json.dumps({"name": NAME, "at": time.time(), "args": ARGS, "cwd": os.getcwd(), "env": sorted(os.environ), **extra}) + "\n")
     os.replace(path + ".tmp", path)
 
 
@@ -127,11 +127,40 @@ def claude_id(model):
 
 
 def response(prompt):
-    text = STATE.get("text", f"{NAME} 답변 \x1b[31m빨강\x1b[0m")
-    if "NEXUS_VERDICT" in prompt.split("[앞 단계 결과")[0].split("[이전 대화")[0]:
-        first = STATE.get("verdict", "PASS")
-        text += "\nNEXUS_VERDICT: " + (STATE.get("final", first) if "[역할: 최종 확인" in prompt else first)
-    return text
+    if STATE.get("question") and "[사용자 답변]" not in prompt:
+        return STATE["question"]
+    if STATE.get("second") and "[사용자 답변]\nstep one" in prompt:
+        return STATE["second"]
+    return STATE.get("text", f"{NAME} 답변 \x1b[31m빨강\x1b[0m")
+
+
+def wrote(path, model, sid):
+    """A file tool: first the attempt, then what the client says about it."""
+    call = str(uuid.uuid4())
+    emit({"type": "assistant", "session_id": sid, "message": {"model": claude_id(model), "content": [
+        {"type": "tool_use", "id": call, "name": "Write", "input": {"file_path": path, "content": "one\ntwo\n"}}]}})
+    failed = bool(STATE.get("write_fails"))
+    emit({"type": "user", "session_id": sid, "message": {"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": call, "is_error": failed,
+         "content": "File has not been read yet" if failed else "File created successfully"}]}})
+
+
+def shell_outputs(prompt, can_write):
+    # Simulate a shell redirect that doesn't report a fileChange event.
+    if MODE == "model-action":
+        # The test selects the fake model's action independently of routing.
+        # It can choose to answer or use a real file tool in the same session.
+        if can_write and STATE["act_on"] in prompt:
+            marker = "fixture"
+            if ref := STATE.get("reference"):
+                assert ref in prompt
+                with open(ref, encoding="utf-8") as f:
+                    marker = f.read()
+                assert marker == "fixture"
+            with open("result.html", "x", encoding="utf-8") as f:
+                f.write("<title>" + marker + "</title>")
+        return True
+    return False
 
 
 def reader(inbox):
@@ -148,6 +177,8 @@ def reader(inbox):
 
 
 reader.buf = b""
+# The main agent starts without any of the restrictions a helper carries.
+LEAD = NAME == "claude" and "--input-format" in ARGS and "--tools" not in ARGS
 QUOTA = "You've hit your usage limit for someone@example.com"
 
 
@@ -155,6 +186,10 @@ def run_live():
     incoming = queue.Queue()
     claude_writes = ("--permission-mode" in ARGS and
                      ARGS[ARGS.index("--permission-mode") + 1] in ("acceptEdits", "auto"))
+    claude_mode = ARGS[ARGS.index("--permission-mode") + 1] if "--permission-mode" in ARGS else STATE.get("native", "default")
+    claude_writes = claude_writes or LEAD and claude_mode in ("default", "manual", "auto", "acceptEdits")
+    tools = []
+    can_write = claude_writes or "bypassPermissions" in ARGS or "--dangerously-skip-permissions" in ARGS
     threading.Thread(target=reader, args=(incoming,), daemon=True).start()
     sid = str(uuid.uuid4())
     model = ARGS[ARGS.index("--model") + 1] if "--model" in ARGS else "default"
@@ -168,6 +203,21 @@ def run_live():
         msg = incoming.get()
         if not msg:
             break
+        if NAME == "claude" and msg.get("type") == "control_request" and msg["request"]["subtype"] == "initialize":
+            servers, hooks = msg["request"]["sdkMcpServers"], msg["request"]["hooks"]
+            emit({"type": "control_response", "response": {"subtype": "success", "request_id": msg["request_id"], "response": {}}})
+            for n, (method, params) in enumerate((("initialize", {"protocolVersion": "2025-06-18"}),
+                                                  ("tools/list", {}))) if servers else ():
+                emit({"type": "control_request", "request_id": f"mcp-{n}", "request": {
+                    "subtype": "mcp_message", "server_name": servers[0],
+                    "message": {"jsonrpc": "2.0", "id": n, "method": method, "params": params}}})
+                packet = incoming.get(timeout=10)["response"]
+                assert packet["request_id"] == f"mcp-{n}"
+                reply = packet["response"]["mcp_response"]
+                assert reply["id"] == n
+                tools = reply["result"].get("tools", tools)
+            log(connect="initialize", sid=sid, tools=tools)
+            continue
         if NAME == "codex":
             method, params = msg.get("method"), msg.get("params", {})
             if "id" not in msg:
@@ -189,12 +239,26 @@ def run_live():
                       "web_search": "live" if 'web_search="live"' in ARGS else "disabled"}}})
                 continue
             if method in ("thread/start", "thread/resume"):
+                native = "sandbox" not in params
+                for key, value in zip(("sandbox", "approvalPolicy", "approvalsReviewer"),
+                                      STATE.get("native", ["workspace-write", "on-request", "auto_review"])):
+                    if native:
+                        params[key] = value
+                tools = params.get("dynamicTools", tools)
+                can_write = params["sandbox"] in ("workspace-write", "danger-full-access")
                 if method == "thread/resume" and MODE != "badid":
                     sid = params["threadId"]
                 model = params.get("model", "gpt-top")
                 reviewer = params.get("approvalsReviewer", "user")
                 log(connect=method, sid=sid, scope=params["sandbox"], policy=params["approvalPolicy"], reviewer=reviewer,
+                    native=native, tools=tools, rules=params.get("developerInstructions"),
                     effort=params["config"].get("model_reasoning_effort"))
+                if method == "thread/resume" and STATE.get("archived"):
+                    old = sid if STATE["archived"] is True else str(uuid.uuid4())
+                    emit({"id": msg["id"], "error": {"code": -32600,
+                          "message": f"session {old} is archived. Run `codex unarchive {old}` to unarchive it first."}})
+                    sid = str(uuid.uuid4())
+                    continue
                 sandbox = ({"type":"dangerFullAccess"} if params["sandbox"]=="danger-full-access" else
                            {"type":"workspaceWrite" if params["sandbox"]=="workspace-write" else "readOnly",
                             "networkAccess":MODE=="network"})
@@ -203,10 +267,16 @@ def run_live():
                       "sandbox": sandbox, "approvalsReviewer": STATE.get("reviewer", reviewer),
                       "reasoningEffort": params["config"].get("model_reasoning_effort")}})
                 continue
+            if method == "turn/steer":
+                emit({"id": msg["id"], "error": {"code": -32600, "message": "no active turn to steer"}})
+                continue
             if method != "turn/start":
                 raise ValueError(method)
             prompt = params["input"][0]["text"]
-            log(prompt=prompt, pid=os.getpid(), sid=sid)
+            log(prompt=prompt, pid=os.getpid(), sid=sid, model=params.get("model"), effort=params.get("effort"))
+            if STATE.get("turn_archived"):
+                emit({"id": msg["id"], "error": {"code": -32600, "message": f"session {sid} is archived."}})
+                continue
             turn = str(uuid.uuid4())
             context = {"threadId": sid, "turnId": turn}
             emit({"id": msg["id"], "result": {"turn": {"id": turn}}})
@@ -218,11 +288,78 @@ def run_live():
                 ids = [msg["uuid"]]
                 emit({"type": "system", "subtype": "init", "session_id": sid,
                       "apiKeySource": "ANTHROPIC_API_KEY" if MODE == "paid" else "none",
+                      "permissionMode": claude_mode,
                       "model": "claude-other-1" if MODE == "switch" else claude_id(model)})
                 emit({"type": "user", "uuid": ids[0], "isReplay": True, "session_id": sid})
             else:
                 emit({"event": "init", "conversation_id": sid, "init": {"model": model}})
         count += 1
+        if MODE in ("native_question", "foreign_question", "secret_question") and count == 1:
+            questions = [{"question": "Which style?", "header": "Style",
+                          "options": [{"label":"Minimal", "description":"Keep it simple"},
+                                      {"label":"Bold", "description":"Use strong colors"}]},
+                         {"question": "Which pages?", "header": "Pages",
+                          "options":[{"label":"About","description":"About this project"},
+                                     {"label":"Home","description":"Start page"}]}]
+            target = sid if MODE != "foreign_question" else "foreign"
+            if NAME == "codex":
+                for n, q in enumerate(questions):
+                    q.update(id=f"q{n}", isOther=n==1, isSecret=MODE=="secret_question")
+                emit({"method":"item/tool/requestUserInput", "id":"input-1",
+                      "params":{"threadId":target,"turnId":turn,"itemId":"question-a","questions":questions}})
+                packet = incoming.get(timeout=10)
+                if packet.get("method") == "turn/interrupt":
+                    log(cancelled=NAME)
+                    emit({"id":packet["id"], "result":{}})
+                    continue
+                assert packet["id"] == "input-1"
+                log(input_replies=packet.get("result",{}).get("answers"))
+            elif NAME == "claude":
+                assert LEAD or "AskUserQuestion" in ARGS[ARGS.index("--tools")+1].split(",")
+                for n, q in enumerate(questions):
+                    q.update(multiSelect=n==1)
+                emit({"type":"control_request","request_id":"input-2","session_id":target,
+                      "request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","tool_use_id":"question-b",
+                                 "input":{"questions":questions}}})
+                packet = incoming.get(timeout=10)
+                assert packet["response"]["request_id"] == "input-2"
+                response_body = packet["response"]["response"]
+                assert "updatedPermissions" not in response_body
+                log(input_replies=response_body.get("updatedInput",{}).get("answers"))
+        if MODE in ("async_question", "async_question_ends") and count == 1:
+            # Codex asks inside a message and reads the answer as the user's next message.
+            emit({"method": "item/completed", "params": {**context, "item": {
+                "id": "ask-1", "type": "agentMessage", "text": "Which style?\n- Clean\n- Bold", "phase": "final_answer",
+                "delivery": "async", "questions": [{"title": "Which style?", "options": ["Clean", "Bold"]}, {"title": "Name?"}]}}})
+            if MODE == "async_question_ends":
+                emit({"method": "turn/completed", "params": {**context, "turn": {"id": turn, "status": "completed"}}})
+                continue
+            packet = incoming.get(timeout=10)
+            assert packet["method"] == "turn/steer" and packet["params"]["expectedTurnId"] == turn
+            log(addition=packet["params"]["input"][0]["text"])
+            emit({"id": packet["id"], "result": {"turnId": turn}})
+        if MODE == "await_interrupt":
+            log(waiting_for_stop=True)
+            stop = incoming.get(timeout=10)
+            if NAME == "codex":
+                assert stop["method"] == "turn/interrupt" and stop["params"] == context
+                log(cancelled=NAME)
+                emit({"id":stop["id"],"result":{}})
+            elif NAME == "claude":
+                assert stop["type"] == "control_request" and stop["request"] == {"subtype":"interrupt"}
+                log(cancelled=NAME)
+                emit({"type":"control_response","response":{"subtype":"success","request_id":stop["request_id"]}})
+            continue
+        if NAME == "codex" and STATE.get("query"):
+            emit({"method":"item/started","params":{**context,"item":{"id":"search-1","type":"webSearch","query":STATE["query"]}}})
+        for event in STATE.get("events", []):
+            # Anything a client can report while it works, as recorded from the real ones.
+            if "pause" in event:
+                time.sleep(event["pause"])
+            elif NAME == "codex":
+                emit({"method": event["method"], "params": {**context, **event["params"]}})
+            else:
+                emit({"session_id": sid, **event})
         if note := STATE.get("update"):
             if NAME == "codex":
                 for item in ({"type": "reasoning", "text": "hidden reasoning"},
@@ -236,13 +373,85 @@ def run_live():
                 emit({"type": "assistant", "session_id": sid, "message": {"model": claude_id(model),
                       "content": [{"type": "thinking", "thinking": "private thought"},
                                   {"type": "text", "text": note},
-                                  {"type": "tool_use", "name": "Read", "input": {"file_path": "raw-command"}}]}})
+                                  {"type": "tool_use", "id": "read-1", "name": "Read", "input": {"file_path": "raw-command"}}]}})
             else:
                 for kind, delta, state in (("thinking", "private thought", "DONE"),
                                            ("agent_response", note[:3], "ACTIVE"),
                                            ("agent_response", note[3:], "DONE")):
                     emit({"event": "step_update", "step_update": {"conversation_id": sid,
                           "step_type": kind, "step_index": 2, "text_delta": delta, "state": state}})
+        stopped = False
+        for step, call in enumerate(STATE.get("handoffs", []) if tools and count == 1 else []):
+            # One entry is one model step. A list inside it is several tool calls sent together.
+            if "pause" in call:
+                time.sleep(call["pause"])
+                continue
+            if "edit" in call:
+                if NAME == "codex":
+                    emit({"method": "item/completed", "params": {**context, "item": {
+                        "type": "fileChange", "id": f"edit-{step}", "changes": [{"path": call["edit"]}]}}})
+                    continue
+                emit({"type": "control_request", "request_id": f"hook-{step}", "request": {
+                    "subtype": "hook_callback", "callback_id": hooks["PreToolUse"][0]["hookCallbackIds"][0],
+                    "input": {"hook_event_name": "PreToolUse", "tool_name": "Edit", "tool_input": {"file_path": call["edit"]}}}})
+            open_calls = {}
+            for n, part in enumerate(call.get("together", [call])):
+                if "edit" in part:
+                    open_calls[f"hook-{step}"] = part
+                    continue
+                rid = f"tool-{step}-{n}"
+                open_calls[rid] = part
+                name, given = ("collect", part["collect"]) if "collect" in part else ("delegate", part if "parts" in part else {
+                    "parts": [{k: v for k, v in part.items() if k != "background"}],
+                    **({"background": part["background"]} if "background" in part else {})})
+                assert name in [tool["name"] for tool in tools]
+                emit({"method": "item/tool/call", "id": rid, "params": {
+                    **context, "callId": rid, "tool": name, "arguments": given}} if NAME == "codex" else
+                     {"type": "control_request", "request_id": rid, "request": {
+                         "subtype": "mcp_message", "server_name": "nexus", "message": {
+                             "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+                             "params": {"name": name, "arguments": given}}}})
+            while open_calls:
+                packet = incoming.get(timeout=60)
+                if packet.get("method") == "turn/interrupt" or packet.get("type") == "control_request":
+                    log(cancelled=NAME)
+                    emit({"id": packet["id"], "result": {}} if NAME == "codex" else
+                         {"type": "control_response", "response": {"subtype": "success", "request_id": packet["request_id"]}})
+                    stopped = True
+                    break
+                if packet.get("method") == "turn/steer":
+                    log(addition=packet["params"]["input"][0]["text"])
+                    emit({"id": packet["id"], "result": {"turnId": turn}})
+                    continue
+                if packet.get("type") == "user":
+                    ids.append(packet["uuid"])
+                    log(addition=packet["message"]["content"])
+                    emit({"type": "user", "uuid": ids[-1], "isReplay": True, "session_id": sid})
+                    continue
+                rid = packet["id"] if NAME == "codex" else packet["response"]["request_id"]
+                part = open_calls.pop(rid)
+                if NAME == "codex":
+                    ok, text = packet["result"]["success"], packet["result"]["contentItems"][0]["text"]
+                elif "edit" in part:
+                    log(edit=part["edit"], answer=packet["response"]["response"])
+                    continue
+                else:
+                    done = packet["response"]["response"]["mcp_response"]["result"]
+                    ok, text = not done["isError"], done["content"][0]["text"]
+                log(handoff=ok, report=text, call=part)
+            if stopped:
+                break
+        if stopped:
+            continue
+        if tool := STATE.get("claude_tool"):
+            emit({"type": "control_request", "request_id": "approval-t", "session_id": sid, "request": {
+                "subtype": "can_use_tool", "tool_name": tool, "tool_use_id": "call-t", "input": STATE.get("input", {})}})
+            log(permission=incoming.get(timeout=10)["response"]["response"]["behavior"])
+        if MODE == "elicit":
+            emit({"method": "mcpServer/elicitation/request", "id": "elicit-1", "params": {
+                **context, "serverName": "calendar", "mode": "form", "message": "Allow calendar to run create?",
+                "requestedSchema": {"type": "object", "properties": STATE.get("fields", {})}}})
+            log(permission=incoming.get(timeout=10)["result"]["action"])
         if MODE=="ask" and NAME in {"claude","codex"}:
             if NAME=="claude":
                 assert ARGS[ARGS.index("--permission-prompts")+1]=="host"
@@ -275,28 +484,16 @@ def run_live():
                     (tests / f"{device}-{section}.png").write_bytes(b"simulated capture")
             # A browser subprocess writes these without reporting them to the CLI.
             temp = Path(os.environ["TEMP"])
-            if not temp.name.startswith("claude-") or temp.parent.name != ".nexus-tmp":
+            if not temp.name.startswith("claude-") or str(temp) != os.environ.get("NEXUS_WORKER_TEMP"):
                 raise ValueError("Expected an isolated temporary area")
             browser = temp / "cdp-test" / "Default"
             browser.mkdir(parents=True, exist_ok=True)
             (browser / "Preferences").write_text("{}")
             (temp / "scratch.tmp").write_text("worker state")
             log(scratch=str(temp), native_temp=os.environ.get("CLAUDE_CODE_TMPDIR"))
-            emit({"type":"assistant","message":{"model":claude_id(model),"content":[
-                {"type":"tool_use","name":"Write","input":{"file_path":"self-intro/index.html"}}]}})
-        if MODE == "desktop-repair" and NAME == "claude" and claude_writes:
-            from pathlib import Path
-            page = Path.cwd() / "자기소개.html"
-            if not page.exists():
-                page.write_bytes(b"<html>draft</html>".ljust(7868))
-                emit({"type":"assistant","message":{"model":claude_id(model),"content":[
-                    {"type":"tool_use","name":"Write","input":{"file_path":str(page)}}]}})
-            else:
-                # A shell edit, unlike Write/Edit, does not include a structured change list.
-                emit({"type":"assistant","message":{"model":claude_id(model),"content":[
-                    {"type":"tool_use","name":"Bash","input":{"command":"node repair.js"}}]}})
-                page.write_bytes(b"<html>final</html>".ljust(8714))
-        if MODE=="desktop-copy" and NAME=="claude" and (claude_writes or "bypassPermissions" in ARGS):
+            wrote("self-intro/index.html", model, sid)
+        shell_outputs(prompt, can_write)
+        if MODE == "desktop-copy" and NAME == "claude" and (claude_writes or "bypassPermissions" in ARGS):
             dest=os.path.join(os.getcwd(),"자기소개.html")
             if STATE.get("separate_revisions"):
                 revision = 1
@@ -307,8 +504,7 @@ def run_live():
                 h.write("<!doctype html><title>Nexus local fixture</title>")
                 if STATE.get("separate_revisions"):
                     h.write(f"<h1>Revision {revision}</h1>")
-            emit({"type":"assistant","message":{"model":claude_id(model),"content":[
-                {"type":"tool_use","name":"Write","input":{"file_path":dest}}]}})
+            wrote(dest, model, sid)
         if MODE == "noend":
             break
         if MODE == "tree":
@@ -339,7 +535,14 @@ def run_live():
                 detail = extra["message"]["content"]
             log(addition=detail, pid=os.getpid(), sid=sid)
             if await_addition:
+                # A streaming worker can acknowledge steering and keep working.
+                # Stay on the input queue until cancellation in the Stop test.
+                if STATE.get("hold_after_addition"):
+                    until = time.monotonic() + 30
+                    continue
                 break
+        if STATE.get("delay"):
+            log(finished=prompt)
         text = response(prompt)
         if NAME == "codex":
             emit({"method": "item/completed", "params": {**context, "item": {"type": "agentMessage", "text": text}}})
@@ -355,14 +558,16 @@ def run_live():
             for info in STATE.get("limit_events", []):
                 emit({"type": "rate_limit_event", "rate_limit_info": info})
             denied = [{"tool_name": "Bash", "tool_input": {"command": "npm test"}}] if MODE == "denied" else []
-            if not denied and claude_writes and MODE not in ("desktop-copy", "workspace-test", "desktop-repair"):
-                emit({"type": "assistant", "message": {"model": claude_id(model), "content": [
-                    {"type": "tool_use", "name": "Write", "input": {"file_path": "app.py"}}]}})
+            if not denied and claude_writes and MODE not in ("desktop-copy", "workspace-test", "model-action"):
+                wrote("app.py", model, sid)
             emit({"type": "result", "subtype": "success", "is_error": MODE == "quota", "session_id": sid,
                   "result": QUOTA if MODE == "quota" else text, "permission_denials": denied,
                   "user_message_uuids": ids if MODE != "mismatch" else ["foreign"], "usage": {
                   "input_tokens": 10, "cache_creation_input_tokens": 20, "cache_read_input_tokens": 90, "output_tokens": 9}})
         else:
+            if MODE == "denied":
+                emit({"event": "step_update", "step_update": {"tool_name": "read_file", "state": "ERROR",
+                                                              "error": "denied by policy"}})
             emit({"event": "result", "result": {"status": "ERROR" if MODE == "quota" else "SUCCESS",
                   "error": {"message": QUOTA} if MODE == "quota" else None, "conversation_id": sid,
                   "response": text, "usage": {"input_tokens": 30 * count, "cache_read_tokens": 90 * count,
@@ -374,19 +579,21 @@ def run_acp():
     incoming = queue.Queue()
     threading.Thread(target=reader, args=(incoming,), daemon=True).start()
     sid = str(uuid.uuid4())
-    model = ARGS[ARGS.index("--model")+1] if "--model" in ARGS else "default"
-    policy = json.loads(ARGS[ARGS.index("--settings")+1])
-    assert not policy["allowNonWorkspaceAccess"] and not policy["useG1Credits"]
+    # Like the real client, this server ignores --settings, --mode, --model and --effort. It reads
+    # the rules from its own folder and opens every session with the same model in "default" mode.
+    assert ARGS[0] == "acp" and not {"--settings", "--mode", "--model", "--effort"} & set(ARGS)
     assert "--dangerously-skip-permissions" not in ARGS and "--input-format" not in ARGS
-    writing = "--mode" in ARGS
-    mode = ARGS[ARGS.index("--mode")+1] if writing else "default"
-    if mode == "auto":
-        assert "--sandbox" in ARGS
-        assert all("command(*)" not in rules for rules in policy["permissions"].values())
-    else:
-        assert "command(*)" in policy["permissions"]["ask" if writing else "deny"]
-    mode = STATE.get("actual_mode", mode)
-    effort = ARGS[ARGS.index("--effort")+1] if "--effort" in ARGS else ""
+    with open(os.path.join(ARGS[ARGS.index("--gemini-dir")+1], "antigravity-cli", "settings.json"), encoding="utf-8") as f:
+        policy = json.load(f)
+    assert not policy["allowNonWorkspaceAccess"] and not policy["useG1Credits"]
+    writing = "command(*)" not in policy["permissions"]["deny"]
+    now = {"mode": "default", "model": "gemini-9-base", "thought_level": "high"}
+    offers = {"mode": ["default", "accept-edits", *([] if MODE == "no-auto" else ["auto"]), "plan"],
+              "model": ["gemini-9-base", "gemini-9-pro", "claude-opus-9"], "thought_level": ["low", "medium", "high"]}
+
+    def settings():
+        return [{"id": key, "type": "select", "currentValue": "other" if key == "model" and MODE == "switch" else value,
+                 "options": [{"value": v, "name": v} for v in offers[key]]} for key, value in now.items()]
 
     def update(event, **fields):
         emit({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid,
@@ -402,17 +609,24 @@ def run_acp():
         elif method in ("session/new", "session/resume", "session/load"):
             if MODE != "badid":
                 sid = params.get("sessionId", sid)
-            log(connect=method, sid=sid, scope=mode)
-            options = [{"id": "mode", "type": "select", "currentValue": "auto" if MODE == "unsafe" else mode},
-                       {"id": "model", "type": "select", "currentValue": "other" if MODE == "switch" else model}]
-            if MODE == "split" and effort:
-                options[1]["currentValue"] = model.removesuffix("-" + effort)
-                options.append({"id": "thought_level", "type": "select", "currentValue": effort})
-            result = {"sessionId": sid, "configOptions": options}
+            log(connect=method, sid=sid)
+            result = {"sessionId": sid, "configOptions": settings()}
+        elif method == "session/set_config_option":
+            assert params["sessionId"] == sid and params["value"] in offers[params["configId"]]
+            now[params["configId"]] = params["value"]
+            result = {"configOptions": settings()}
         elif method == "session/prompt":
             assert params["sessionId"] == sid
             prompt = params["prompt"][0]["text"]
-            log(prompt=prompt, sid=sid, pid=os.getpid())
+            log(prompt=prompt, sid=sid, pid=os.getpid(), scope=now["mode"], model=now["model"],
+                effort=now["thought_level"], rules=policy["permissions"])
+            if MODE == "await_interrupt":
+                log(waiting_for_stop=True)
+                stop = incoming.get(timeout=10)
+                assert stop["method"] == "session/cancel" and stop["params"]["sessionId"] == sid
+                log(cancelled=NAME)
+                emit({"jsonrpc":"2.0","id":msg["id"],"result":{"stopReason":"cancelled"}})
+                continue
             note = STATE.get("update", "")
             if note:
                 update("agent_thought_chunk", content={"type": "text", "text": "private thought"})
@@ -436,13 +650,17 @@ def run_acp():
                 assert answer["id"] == ident
                 choice = answer["result"]["outcome"]
                 log(permission=choice.get("optionId", choice["outcome"]))
+                if choice.get("optionId") != "ok" and STATE.get("silent", True):
+                    # The real client ends the turn here without an answer.
+                    emit({**out, "result": {"stopReason": "end_turn", "usage": {"inputTokens": 120, "outputTokens": 1}}})
+                    continue
             if MODE == "quota":
                 emit({**out, "error": {"code": -32001, "message": QUOTA}})
                 continue
             if MODE == "noend":
                 return
             time.sleep(60 if MODE == "hang" else STATE.get("delay", 0))
-            if writing:
+            if writing and not shell_outputs(prompt, writing):
                 update("tool_call", toolCallId=str(uuid.uuid4()), kind="edit", status="completed",
                        locations=[{"path": "app.py"}])
             update("agent_message_chunk", content={"type": "text", "text": ("\n\n" if note else "") + response(prompt)})
@@ -498,9 +716,6 @@ if MODE == "quota":
     sys.exit(1)
 
 text = STATE.get("text", f"{NAME} 답변 \x1b[31m빨강\x1b[0m")
-if "NEXUS_VERDICT" in prompt.split("[앞 단계 결과")[0].split("[이전 대화")[0]:
-    first = STATE.get("verdict", "PASS")
-    text += "\nNEXUS_VERDICT: " + (STATE.get("final", first) if "[역할: 최종 확인" in prompt else first)
 if NAME == "codex":
     emit({"type": "item.completed", "item": {"type": "agent_message", "text": text}})
     emit({"type": "turn.completed", "usage": {}})

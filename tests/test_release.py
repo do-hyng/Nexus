@@ -9,7 +9,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import check_repository  # noqa: E402
 import publish  # noqa: E402
-from nexus_terminal import planner  # noqa: E402
+from nexus_terminal import team  # noqa: E402
 from pre_push_check import scan_text  # noqa: E402
 from verify_release import verify  # noqa: E402
 
@@ -27,22 +27,23 @@ class Policies(unittest.TestCase):
                     self.assertIn(prefix + filename, guide)
 
     def test_first_task_in_each_readme_matches_the_diagram(self):
-        for name in ("README.md", "README.ko.md"):
+        cfg = {"providers": {name: {"enabled": True} for name in team.PROVIDERS}}
+        clients = {"Codex": "codex", "Claude Code": "claude", "Antigravity": "agy"}
+        for name, labels in (("README.md", ("Main AI · {} by default", "Code", "Documents")),
+                             ("README.ko.md", ("메인 AI · 기본은 {}", "코드", "문서"))):
             with self.subTest(guide=name):
-                lines = (ROOT / name).read_text(encoding="utf8").splitlines()
-                task = next((s[2:] for s in lines if s.startswith("> ") and " README.md" in s), None)
+                guide = (ROOT / name).read_text(encoding="utf8")
+                task = next((s[2:] for s in guide.splitlines() if s.startswith("> ") and " README.md" in s), None)
                 self.assertIsNotNone(task, "Missing example request for the calendar app and README")
-                plan = planner.make_plan(task, ["codex", "claude", "agy"], lambda _: [], {})
-                self.assertEqual(
-                    [(s.kind, s.provider, s.write, s.only_if_issues) for s in plan.stages],
-                    [
-                        ("code", "claude", True, False),
-                        ("review", "codex", False, False),
-                        ("code", "claude", True, True),
-                        ("review", "codex", False, True),
-                        ("docs", "agy", True, False),
-                    ],
-                )
+                diagram = guide.split("```mermaid", 1)[1].split("```", 1)[0]
+                main, code, docs = labels
+                names = {value: key for key, value in clients.items()}
+                plan = team.make_plan(task, cfg, list(team.PROVIDERS), lambda _: [])
+                self.assertEqual(len(plan.stages), 1)
+                self.assertIn(f'["{main.format(names[plan.stages[0].provider])}"]', diagram)
+                for label, role in ((code, "code"), (docs, "docs")):
+                    helper = team.helper_choice(cfg, role)["provider"]
+                    self.assertIn(f'["{label} · {names[helper]}"]', diagram)
 
     def test_number_must_be_real_and_final(self):
         self.assertEqual(publish.number_from_subject("feat: add the app (#42)"), 42)

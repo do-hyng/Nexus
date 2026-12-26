@@ -18,7 +18,7 @@ class ModelAccess(Dialog):
         self.resize(548, min(680, owner.screen().availableGeometry().height() - 72))
         body = box(self, (24, 22, 24, 19), 11)
         body.addWidget(label(self.windowTitle(), "title"))
-        body.addWidget(label(ui("체크한 모델만 자동 배정과 직접 선택에 사용합니다. 추론 강도는 모델 설정에서 고를 수 있습니다."), "desc", True))
+        body.addWidget(label(ui("체크한 모델만 자동 배정과 직접 선택에 사용합니다. 추론 강도는 입력창 아래에서 고릅니다."), "desc", True))
         if name == "agy":
             body.addWidget(label(ui("여기서 선택한 Claude도 Antigravity 계정으로 실행합니다. 오케스트레이터의 내부 모델은 Google이 관리합니다."), "desc", True))
         rule = row(spacing=10)

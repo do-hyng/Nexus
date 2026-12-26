@@ -1,4 +1,5 @@
 """Offline interaction tests for the two-level model picker."""
+import threading
 import time
 from unittest.mock import patch
 
@@ -9,7 +10,7 @@ from PySide6.QtTest import QTest
 from nexus_desktop.engine import edit_preferences
 from nexus_desktop.tests.test_desktop import DesktopFixture, QT
 from nexus_desktop.visuals import popup
-from nexus_terminal import app, providers
+from nexus_terminal import app, providers, team
 from nexus_terminal.config import PROVIDERS
 
 
@@ -53,13 +54,13 @@ class ModelPicker(DesktopFixture):
         for name in ("Claude", "Antigravity", "Codex"):
             sub = self.hover(name)
             self.assertTrue(all(a.icon().isNull() for a in sub.actions()))
-            self.assertEqual(sub.actions()[0].text(), "기본 설정 사용")
+            self.assertTrue(all(a.data()[1] for a in sub.actions()), name)
             self.assertEqual(p.choice(), (None, None))
         chosen = next(a for a in sub.actions() if a.data() == ("codex", "gpt-mini"))
         self.click(sub, chosen)
         self.assertEqual(p.choice(), ("codex", "gpt-mini"))
         self.assertEqual(before, self.calls())
-        self.send("간단한 질문", "question")
+        self.send("간단한 질문")
         self.idle()
         self.assertEqual(len(self.turns()), 1)
         self.assertEqual(w.activity.answers[-1]["provider"], "codex")
@@ -77,15 +78,45 @@ class ModelPicker(DesktopFixture):
         sub = root.actions()[2].menu()
         self.wait(sub.isVisible, 3)
         QTest.keyClick(sub, Qt.Key.Key_Return)
-        self.assertEqual(p.choice(), ("claude", None))
+        first = p.choice()
+        self.assertEqual(first[0], "claude")
+        self.assertTrue(first[1])
         p.showPopup()
         QTest.keyClick(p.menu, Qt.Key.Key_Escape)
-        self.assertEqual(p.choice(), ("claude", None))
+        self.assertEqual(p.choice(), first)
         p.showPopup()
         self.click(p.menu, p.menu.actions()[0])
         self.assertEqual(p.choice(), (None, None))
         self.assertEqual(w.composer.editor.toPlainText(), "초안 유지")
         self.assertFalse(self.turns())
+
+    def test_auto_follows_the_main_agent_saved_in_settings(self):
+        w = self.launch_picker("codex", "claude")
+        for name, model, effort in (("codex", "gpt-top", "high"), ("claude", "claude-opus-9-9", "low")):
+            w.save(lambda d: team.set_main(d, provider=name, model=model, effort=effort))
+            self.assertEqual(self.picker.choice(), (None, None))
+            self.assertEqual(self.picker.service(), name)
+            self.send("간단한 질문")
+            self.idle()
+            answer = w.activity.answers[-1]
+            self.assertEqual((answer["provider"], answer["model"], answer["effort"]), (name, model, effort))
+
+    def test_a_chat_saved_with_only_a_service_still_runs_there(self):
+        w = self.launch_picker("codex", "claude")
+        p = self.picker
+        p.populate(w.cfg, w.catalogs, ("claude", None))
+        self.assertEqual((p.choice(), p.currentText()), (("claude", None), "Claude"))
+        p.showPopup()
+        parent = p.menu.actions()[2]
+        self.assertTrue(parent.isChecked())
+        self.assertTrue(all(a.data()[1] and not a.isChecked() for a in parent.menu().actions()))
+        p.hidePopup()
+        self.send("간단한 질문")
+        self.idle()
+        self.assertEqual([t["name"] for t in self.turns()], ["claude"])
+        p.select_choice((None, None))
+        w.refresh_services()
+        self.assertNotIn(("claude", None), [(p.itemData(i), p.itemData(i, p.MODEL)) for i in range(p.count())])
 
     def test_child_menu_clears_parent_at_both_screen_edges(self):
         w = self.launch_picker(*PROVIDERS)
@@ -131,6 +162,7 @@ class ModelPicker(DesktopFixture):
         w = self.launch_picker(*PROVIDERS)
         p = self.picker
         p.pick("claude")
+        kept = p.choice()
         future = {"codex": "gpt-next", "claude": "claude-new", "agy": "gemini-next"}
         def lookup(name, *_):
             models = w.catalogs[name] + [providers.Model(future[name], ("medium", "high")),
@@ -151,17 +183,53 @@ class ModelPicker(DesktopFixture):
                 keys = [a.data() for a in parent.menu().actions() if a.isEnabled()]
                 self.assertIn((service, future[service]), keys)
                 self.assertNotIn((service, "test-hidden"), keys)
-            self.assertEqual(p.choice(), ("claude", None))
+            self.assertEqual(p.choice(), kept)
             codex = self.hover("Codex")
             old = next(a for a in codex.actions() if a.data() == ("codex", "gpt-next"))
             w.save(lambda d: d["providers"]["codex"].update(allowed_models=["gpt-top"]))
             self.assertFalse(old.isEnabled())
             p.select_choice(("codex", "gpt-next"))
-            self.assertEqual(p.choice(), ("claude", None))
+            self.assertEqual(p.choice(), kept)
             p.hidePopup()
             p.showPopup()
             codex = p.menu.actions()[1].menu()
-            self.assertEqual([a.data() for a in codex.actions() if not a.isSeparator()],
-                             [("codex", None), ("codex", "gpt-top")])
+            self.assertEqual([a.data() for a in codex.actions()], [("codex", "gpt-top")])
             self.assertEqual(read.call_count, 3)
             self.assertFalse(self.turns())
+
+    def test_a_new_folder_keeps_the_models_usable_while_connections_are_checked(self):
+        for busy in (False, True):
+            with self.subTest(busy=busy):
+                self.send_in_a_new_folder(busy)
+
+    def send_in_a_new_folder(self, busy):
+        self.state(codex={"delay": 6 if busy else 0})
+        w = self.launch(*PROVIDERS)
+        first = w.chat
+        if busy:  # the window then opens a second chat instead of reusing this one
+            self.send("오래 걸리는 작업", provider="codex")
+            self.wait(lambda: self.turns("codex"))
+        other = self.project.parent / f"other project {busy}"
+        other.mkdir()
+        before = {name: list(models) for name, models in w.catalogs.items()}
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+        with patch("nexus_desktop.window.available_models", side_effect=lambda name, *_: (
+                gate.wait(10), (w.states[name], before[name], time.monotonic()))[1]):
+            w.new(folder=str(other))
+            self.wait(lambda: w.state == "idle" and w.session.cwd == str(other.resolve()))
+            self.assertTrue(w.fetching)
+            self.assertEqual(w.catalogs, before)
+            self.send("한 줄로 답해줘", provider="claude", model="claude-opus-9-9")
+            self.wait(lambda: self.turns("claude"))
+            self.assertFalse(w.notice.isVisible(), w.notice_label.text())
+            self.assertEqual(w.chat is first, not busy)
+            if busy:
+                self.assertEqual(first.state, "running")
+            w.switch_chat(first)
+            self.assertEqual(w.catalogs, before)
+            gate.set()
+            self.wait(lambda: not w.has_work() and not w.bus.callbacks)
+        self.assertIn("claude-opus-9-9", self.turns("claude")[-1]["args"])
+        self.assertEqual(w.catalogs, before)
+        w.close()

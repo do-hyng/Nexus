@@ -1,7 +1,7 @@
 """Per-user choices. Only toggles and preferences are stored, never credentials.
 
 Every change is one locked read-modify-write followed by an atomic replace, so
-two terminals changing different settings cannot lose each other's change.
+two windows changing different settings cannot lose each other's change.
 """
 from __future__ import annotations
 
@@ -17,8 +17,6 @@ from pathlib import Path
 
 VERSION = 1
 PROVIDERS = ("codex", "claude", "agy")
-ROLES = ("code", "review", "docs", "research", "question")
-STRATEGIES = ("auto", "economy", "fast", "balanced", "quality")
 EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent")
 EFFORT_NAME = re.compile(r"[a-z][a-z0-9_-]{0,31}")
 MODEL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/\[\]-]{0,99}")
@@ -43,9 +41,7 @@ def default_path() -> Path:
 def defaults() -> dict:
     return {
         "version": VERSION,
-        "strategy": "auto",
         "updates": "off",
-        "roles": dict.fromkeys(ROLES),  # None = automatic
         "providers": {p: {"enabled": False, "model": None, "effort": None} for p in PROVIDERS},
     }
 
@@ -90,26 +86,11 @@ def _normalize(raw: object) -> tuple[dict, list[str]]:
     data, bad = defaults(), []
     # Unknown keys may belong to a newer build: carry them through.
     data.update({k: v for k, v in raw.items() if k not in data})
-    strategy = raw.get("strategy", "auto")
-    if strategy in STRATEGIES:
-        data["strategy"] = strategy
-    else:
-        bad.append("strategy")
     if raw.get("updates", "off") in ("auto", "off"):
         data["updates"] = raw.get("updates", "off")
     else:
         data["updates"] = "off"  # unclear choice: do not install anything
         bad.append("updates")
-    roles = raw.get("roles", {})
-    if isinstance(roles, dict):
-        data["roles"].update({k: v for k, v in roles.items() if k not in ROLES})
-        for name in ROLES:
-            if roles.get(name) is None or roles[name] in PROVIDERS:
-                data["roles"][name] = roles.get(name)
-            else:
-                bad.append(f"roles.{name}")
-    else:
-        bad.append("roles")
     providers = raw.get("providers", {})
     if not isinstance(providers, dict):
         return data, bad + ["providers"]

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import deque
+from contextlib import ExitStack
 from dataclasses import dataclass
 import hashlib
 import os
@@ -280,6 +281,7 @@ class Capture:
         self.actual = workspace.check(self.root, journal.output)
         self.created_this_run = set(created_this_run)
         self.created = set()
+        self.copy_evidence = {}
         with journal.connect() as db:
             self.owned = ledger(db, journal.scope, journal.sid)
         self.unchanged = set()
@@ -383,7 +385,7 @@ class Capture:
             payload = seal({"sid": j.sid, "scope": j.scope, "created": folders})
             db.execute("INSERT OR REPLACE INTO desktop_folders VALUES(?,?)", (j.sid, payload))
 
-    def _evidence(self, rel, direct):
+    def _evidence(self, rel, direct, unsure=False):
         key = key_of(rel)
         previous = self.owned.get(key)
         if previous and "signature" not in previous:
@@ -402,7 +404,10 @@ class Capture:
             if not direct and not previous and info.st_mtime_ns < self.start:
                 raise Ineligible(UNCERTAIN)
             manual = previous.get("manual", "") if previous else "" if direct else INDIRECT
-            return {"name": rel, "signature": signature(self.root, rel), "manual": manual}
+            mark = signature(self.root, rel)
+            if unsure and previous and list(mark) != list(previous["signature"]):
+                manual = INDIRECT  # changed meanwhile, and nobody can say by whom
+            return {"name": rel, "signature": mark, "manual": manual}
         except Ineligible as exc:
             return {"name": rel, "blocked": str(exc)}
 
@@ -485,13 +490,15 @@ class Capture:
         workspace.check(self.root, self.journal.output)
         explicit = {}
         hints = {}
-        observed = set()
+        observed, unsure = set(), set()
         for path in answer.get("files", []):
             if not isinstance(path, str) or (path.startswith("(") and path.endswith(")")):
                 continue
             try:
                 rel = reported_path(self.root, self.actual, path)
                 explicit[key_of(rel)] = rel
+                if path in answer.get("unsure", ()):
+                    unsure.add(key_of(rel))
             except Ineligible:
                 continue
         if answer.get("ok"):
@@ -534,7 +541,8 @@ class Capture:
                 continue
         changes = {}
         for key, rel in {**hints, **explicit}.items():
-            changes[key] = self._evidence(rel, key in explicit and bool(answer.get("ok")))
+            changes[key] = self._evidence(rel, key in explicit and key not in unsure and bool(answer.get("ok")),
+                                          key in unsure)
             if (key in observed and changes[key].get("manual") == INDIRECT and self.journal.output
                     and _screenshot(Path(rel))):
                 changes[key]["manual"] = OBSERVED
@@ -559,6 +567,27 @@ class Capture:
             if successful:
                 self.created = {k for k in explicit if k not in self.owned
                                 and changes[k].get("signature") and not changes[k].get("manual")}
+                # A shell command may have no structured write event. A new file
+                # in this chat's private output can prove a copy for this turn,
+                # never ownership for deletion. Do not trust a path in prose.
+                end = _file_clock_ns()
+                for key, entry in changes.items():
+                    mark = entry.get("signature")
+                    if mark:
+                        entry["turn"] = j.rounds + 1
+                    if not mark or not mark[1] or not mark[2]:
+                        continue
+                    path = self.root / entry["name"]
+                    if (not path.is_relative_to(self.actual) or path.name.startswith(".")
+                            or _screenshot(path.relative_to(self.actual))):
+                        continue
+                    direct = key in self.created or (key in self.created_this_run and not entry.get("manual"))
+                    observed_new = (j.output and key in observed and key not in self.owned
+                                    and entry.get("manual") == INDIRECT and path.parent == self.actual
+                                    and self.start <= mark[3] <= end
+                                    and (not mark[4] or self.start <= mark[4] <= end))
+                    if direct or observed_new:
+                        self.copy_evidence[entry["name"]] = tuple(mark)
             self.owned.update(changes)
             _store(db, j.scope, j.sid, self.owned)
         return [v["name"] for v in changes.values() if v.get("signature")]
@@ -571,9 +600,6 @@ class Candidate:
     reason: str = ""
     manual: bool = False
     external: bool = False
-    # An unchanged file identity with different content can be offered for
-    # explicit copying. Never make it eligible for automatic export or removal.
-    copy_mark: tuple = ()
 
     @property
     def enabled(self):
@@ -671,14 +697,13 @@ def _candidate(root, entry):
             return Candidate(name, reason=entry["blocked"])
         stamp = signature(root, name)
         if stamp != entry.get("signature"):
-            copyable = (not entry.get("exported") and _same_object(entry.get("signature"), stamp))
-            return Candidate(name, reason=MODIFIED, copy_mark=tuple(stamp) if copyable else ())
+            return Candidate(name, reason=MODIFIED)
         if entry.get("exported"):
             return Candidate(name, tuple(stamp), "Nexus가 외부 폴더에 저장한 사본 · 직접 선택", True, True)
         message = entry.get("manual")
         return Candidate(name, tuple(stamp), message or "이 대화에서 새로 만든 파일", bool(message))
     except Ineligible as exc:
-        return Candidate(name, reason=str(exc))
+        return Candidate(name, reason=str(exc), external=bool(entry.get("exported")))
 
 
 def recycle(path):
@@ -717,7 +742,7 @@ class Removal:
                              key=lambda f: (not f.enabled, f.manual, f.name.casefold())))
         return files, old
 
-    def preview(self, sid, *, for_export=False):
+    def preview(self, sid):
         j = self.journal
         try:
             with file_lock(j._lock(sid), 0), j.connect() as db:
@@ -725,22 +750,25 @@ class Removal:
                 prefix = ""
                 try:
                     layout = unseal(row["data"]).get("output")
-                    if for_export:
-                        # History remains removable even if its folder is gone.
-                        workspace.check(local_root(self.folder), layout)
                     if layout is not None:
                         prefix = workspace.validated_layout(layout)["name"] + "/output/"
                     files, old = self._files(db, sid, row)
-                except (ConfigError, Ineligible, ValueError, AttributeError, TypeError, KeyError, OSError) as exc:
-                    if for_export:
-                        if isinstance(exc, ConfigError):
-                            raise
-                        raise ConfigError("이 대화의 원본 위치와 파일 기록을 확인할 수 없습니다.") from None
+                except (ConfigError, Ineligible, ValueError, AttributeError, TypeError, KeyError, OSError):
                     files = (Candidate("파일 목록 확인 불가", reason="생성 기록을 확인할 수 없어 보호합니다."),)
                     old = False
                 return Preview(j.scope, sid, row["rev"], state.version, files, row["state"], pending, old, prefix)
         except TimeoutError:
             raise ConfigError("진행 중인 대화입니다. 작업이 끝난 뒤 다시 시도하세요.") from None
+
+    def _leases(self, paths):
+        """Every folder in which another window could be working on one of these files."""
+        if not paths:
+            return []
+        root = Path(os.path.realpath(self.folder))
+        folders = {root, *root.parents}
+        for name in paths:
+            folders.update((root / name).parents)
+        return sorted({workspace_lock(folder) for folder in folders})
 
     def commit(self, plan, selected=()):
         j = self.journal
@@ -749,11 +777,12 @@ class Removal:
         allowed = {item.name: item for item in plan.files if item.enabled}
         if plan.scope != j.scope or not paths <= allowed.keys():
             raise ConfigError("삭제하려는 대상이 확인한 목록과 다릅니다.")
-        from contextlib import nullcontext
-        project = file_lock(workspace_lock(self.folder), 0) if paths else nullcontext()
+        held = self._leases(paths)
         sent = 0
         try:
-            with project, file_lock(j._lock(sid), 0), j.connect(True) as db:
+            with ExitStack() as leases, file_lock(j._lock(sid), 0), j.connect(True) as db:
+                for path in held:
+                    leases.enter_context(file_lock(path, 0))
                 row, state, pending = self._state(db, sid)
                 state.check(plan.version)
                 if plan.rev != row["rev"] or pending != plan.pending:
@@ -766,7 +795,7 @@ class Removal:
                     if any(current.get(path) != allowed[path] for path in paths):
                         raise ConfigError("확인한 파일이 변경됐습니다. 대화와 파일을 유지했습니다.")
                 db.execute("PRAGMA secure_delete=ON")
-                for table in ("inbox", "desktop_turns", "desktop_outputs", "desktop_folders"):
+                for table in ("inbox", "desktop_turns", "desktop_outputs", "desktop_folders", "desktop_unread"):
                     if exists(db, table):
                         db.execute(f"DELETE FROM {table} WHERE sid=?", (sid,))
                 if sid in state.threads:

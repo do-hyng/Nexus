@@ -39,10 +39,66 @@ def _kernel():
         k.QueryFullProcessImageNameW.argtypes = [w.HANDLE, w.DWORD, w.LPWSTR, ctypes.POINTER(w.DWORD)]
         k.TerminateJobObject.argtypes = [w.HANDLE, w.UINT]
         k.CloseHandle.argtypes = [w.HANDLE]
+        k.CreateToolhelp32Snapshot.argtypes, k.CreateToolhelp32Snapshot.restype = [w.DWORD, w.DWORD], w.HANDLE
+        k.Process32FirstW.argtypes = k.Process32NextW.argtypes = [w.HANDLE, ctypes.c_void_p]
+        k.GetProcessTimes.argtypes = [w.HANDLE, *[ctypes.POINTER(ctypes.c_uint64)] * 4]
+        k.TerminateProcess.argtypes = [w.HANDLE, w.UINT]
         nt = ctypes.WinDLL("ntdll")
         nt.NtResumeProcess.argtypes, nt.NtResumeProcess.restype = [w.HANDLE], ctypes.c_long
         _api = (ctypes, k, nt, Extended)
     return _api
+
+
+def _born(handle):
+    """When a process started, or None once it has ended."""
+    ctypes, k, _, _ = _kernel()
+    start, end, a, b = (ctypes.c_uint64() for _ in range(4))
+    if not k.GetProcessTimes(handle, *map(ctypes.byref, (start, end, a, b))) or end.value:
+        return None
+    return start.value
+
+
+def _descendants(pid):
+    """Numbers and open handles of a process and everything that ``pid`` started, directly or not.
+
+    Windows starts Store apps, such as its Python, outside the job of their caller.
+    A process counts only if its parent still runs and is older, because Windows
+    reuses process numbers.
+    """
+    ctypes, k, _, _ = _kernel()
+    from ctypes import wintypes as w
+
+    class Entry(ctypes.Structure):
+        _fields_ = [("size", w.DWORD), ("usage", w.DWORD), ("pid", w.DWORD), ("heap", ctypes.c_size_t),
+                    ("module", w.DWORD), ("threads", w.DWORD), ("parent", w.DWORD), ("base", w.LONG),
+                    ("flags", w.DWORD), ("name", w.WCHAR * 260)]
+
+    children, entry = {}, Entry()
+    entry.size = ctypes.sizeof(entry)
+    snapshot = k.CreateToolhelp32Snapshot(2, 0)
+    if snapshot in (None, ctypes.c_void_p(-1).value):
+        return []
+    try:
+        more = k.Process32FirstW(snapshot, ctypes.byref(entry))
+        while more:
+            children.setdefault(entry.parent, []).append(entry.pid)
+            more = k.Process32NextW(snapshot, ctypes.byref(entry))
+    finally:
+        k.CloseHandle(snapshot)
+    root = k.OpenProcess(0x1001, False, pid)  # PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION
+    found, seen = [(pid, root)] if root else [], {pid, os.getpid()}
+    for parent, handle in found:  # grows while it is walked
+        since = _born(handle)
+        for child in children.get(parent, ()) if since else ():
+            if child in seen:
+                continue
+            seen.add(child)
+            opened = k.OpenProcess(0x1001, False, child)
+            if opened and (_born(opened) or 0) >= since:
+                found.append((child, opened))
+            elif opened:
+                k.CloseHandle(opened)
+    return found
 
 
 class Child:
@@ -114,7 +170,12 @@ class Child:
 
     def kill(self) -> None:
         if WINDOWS and self.job:
-            _kernel()[1].TerminateJobObject(self.job, 1)
+            kernel = _kernel()[1]
+            outside = _descendants(self.proc.pid) if self.proc.poll() is None else []
+            kernel.TerminateJobObject(self.job, 1)
+            for _, handle in outside:
+                kernel.TerminateProcess(handle, 1)
+                kernel.CloseHandle(handle)
         elif not WINDOWS:
             with contextlib.suppress(OSError):
                 os.killpg(self.proc.pid, signal.SIGKILL)

@@ -3,15 +3,15 @@ import time
 from unittest.mock import patch
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QDialog, QMessageBox, QScrollArea
+from PySide6.QtWidgets import QMessageBox, QScrollArea
 from PySide6.QtTest import QTest
 
 from nexus_desktop.model_access import ModelAccess
-from nexus_desktop.settings import Settings
+from nexus_desktop.settings import AGENTS, Settings
 from nexus_desktop.tests.test_desktop import DesktopFixture
 from nexus_desktop.tests.test_recent import intercept
-from nexus_desktop.widgets import RequestOptions
-from nexus_terminal import app, providers
+
+from nexus_terminal import app, providers, team
 from nexus_terminal.config import ConfigStore
 
 
@@ -36,69 +36,66 @@ class ModelAccessTests(DesktopFixture):
             dialog.apply.click()
             return dialog.result()
         with intercept(ModelAccess, edit, "settings"):
-            settings.model_access[name].click()
+            settings.model_access[name][0].click()
         self.idle()
 
     def test_separate_provider_choices_are_persistent_and_used_by_the_workers(self):
         w = self.launch("codex", "claude", "agy")
-        settings = Settings(w, 1)
+        settings = Settings(w, AGENTS)
         cases = (("codex", "gpt-top", "persistent", "Codex · GPT Top", "gpt-top"),
                  ("claude", "claude-opus-9-9", "high", "Claude Code · Opus 9.9", "claude-opus-9-9"),
                  ("agy", "claude-opus-9", "high", "Antigravity · Claude Opus 9", "claude-opus-9-high"))
         for name, model, effort, title, actual in cases:
             self.restrict(settings, name, model)
-            combo, levels = settings.models[name][1:3]
+            choose(settings.main_agent.boxes["provider"], name)
+            combo, levels = settings.main_agent.boxes["model"], settings.main_agent.boxes["effort"]
             self.assertEqual(keys(combo), [None, model])
             self.assertEqual(combo.itemText(1), title)
             choose(combo, model)
             choose(levels, effort)
-            w.composer.provider.pick(name)
-            options = RequestOptions(w)
-            self.assertEqual(keys(options.prefs["model"]), [None, model])
-            self.assertEqual(options.prefs["model"].itemText(1), title)
-            self.assertIn(effort, keys(options.prefs["effort"]))
-            options.deleteLater()
-            self.send("간단한 질문", "question")
+            w.composer.provider.select_choice((None, None))
+            self.assertEqual(self.offered(name), [model])
+            self.assertIn(effort, keys(w.composer.effort))
+            self.send("간단한 질문")
             self.idle()
             answer = w.activity.answers[-1]
             self.assertEqual((answer["provider"], answer["model"], answer["effort"]), (name, actual, effort))
         saved = ConfigStore(self.config).load()
         for name, model, effort, *_ in cases:
-            entry = saved["providers"][name]
-            self.assertEqual((entry["allowed_models"], entry["model"], entry["effort"]), ([model], model, effort))
+            self.assertEqual(saved["providers"][name]["allowed_models"], [model])
+        self.assertEqual(saved["main"], {"provider": name, "model": model, "effort": effort})
         settings.close()
         self.assertEqual([row["name"] for row in self.turns()], ["codex", "claude", "agy"])
 
-    def test_manual_effort_is_scoped_to_the_model_and_can_be_reset(self):
-        w = self.launch("codex")
-        settings = Settings(w, 1)
-        combo, levels = settings.models["codex"][1:3]
-        choose(combo, "gpt-top")
-        self.assertIn("ultra", keys(levels))
-        choose(levels, "persistent")
-        w.composer.provider.pick("codex")
-        one = RequestOptions(w)
-        choose(one.prefs["model"], "gpt-mini")
-        self.assertEqual(keys(one.prefs["effort"]), [None, "low", "medium"])
-        self.assertNotEqual(w.session.prepare("질문", dict(provider="codex", **one.values())).stages[0].effort,
-                            "persistent")
-        one.close()
+    def test_a_choice_left_out_of_the_new_list_returns_to_automatic_only_after_asking(self):
+        w = self.launch("codex", "claude")
+        w.save(lambda d: (team.set_main(d, provider="codex", model="gpt-top", effort="persistent"),
+                          team.set_helper(d, "review", provider="codex", model="gpt-top", effort="high"),
+                          team.set_helper(d, "docs", provider="claude", model="claude-opus-9-9", effort="high")))
+        settings = Settings(w, AGENTS)
+        w.composer.provider.select_choice(("codex", "gpt-mini"))
+        self.assertEqual(keys(w.composer.effort), [None, "low", "medium"])
+        self.assertNotEqual(w.session.prepare("질문", dict(provider="codex", model="gpt-mini")).stages[0].effort, "persistent")
         with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No):
             self.restrict(settings, "codex", "gpt-mini")
         self.assertNotIn("allowed_models", w.cfg["providers"]["codex"])
-        self.restrict(settings, "codex", "gpt-mini")
-        self.assertIsNone(combo.currentData())
-        self.assertEqual(keys(levels), [None, "low", "medium"])
-        self.assertIsNone(w.cfg["providers"]["codex"]["effort"])
+        self.assertEqual(team.main_choice(w.cfg)["model"], "gpt-top")
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
+            self.restrict(settings, "codex", "gpt-mini")
+        self.assertEqual(team.main_choice(w.cfg), {"provider": "codex", "model": None, "effort": None})
+        self.assertEqual(settings.main_agent.value(), {"provider": "codex", "model": None, "effort": None})
+        self.assertEqual(keys(settings.main_agent.boxes["effort"]), [None, "low", "medium"])
+        review, docs = (team.helper_choice(w.cfg, role) for role in ("review", "docs"))
+        self.assertEqual((review["provider"], review["model"], review["effort"]), ("codex", None, None))
+        self.assertEqual((docs["model"], docs["effort"]), ("claude-opus-9-9", "high"))
         settings.close()
 
     def test_refresh_adds_new_choices_without_granting_access(self):
         w = self.launch("codex")
-        settings = Settings(w, 1)
+        settings = Settings(w, AGENTS)
         self.restrict(settings, "codex", "gpt-top")
         initial = w.catalogs["codex"]
-        w.composer.provider.pick("codex")
-        options = RequestOptions(w)
+        w.composer.provider.select_choice(("codex", "gpt-top"))
         future = [providers.Model("gpt-next", ("new-level",)), providers.Model("gpt-top", ("medium", "extended"))]
         with patch("nexus_desktop.window.available_models",
                    return_value=(w.states["codex"], future, time.monotonic())) as lookup:
@@ -109,9 +106,9 @@ class ModelAccessTests(DesktopFixture):
             self.idle()
             lookup.assert_called_once()
         self.assertIsNot(w.catalogs["codex"], initial)
-        self.assertEqual(keys(settings.models["codex"][1]), [None, "gpt-top"])
-        self.assertEqual(keys(options.prefs["model"]), [None, "gpt-top"])
-        self.assertEqual(keys(options.prefs["effort"]), [None, "medium", "extended"])
+        self.assertIn("1/2", settings.model_access["codex"][1].text())
+        self.assertEqual(self.offered("codex"), ["gpt-top"])
+        self.assertEqual(keys(w.composer.effort), [None, "medium", "extended"])
         dialog = ModelAccess(settings, "codex", w.catalogs["codex"], ["gpt-top"])
         dialog.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
         dialog.resize(466, 390)
@@ -128,5 +125,8 @@ class ModelAccessTests(DesktopFixture):
         dialog.reject()
         self.assertEqual(w.cfg["providers"]["codex"]["allowed_models"], ["gpt-top"])
         self.assertFalse(self.turns())
-        options.close()
         settings.close()
+
+    def offered(self, name):
+        picker = self.win.composer.provider
+        return [picker.itemData(i, picker.MODEL) for i in range(picker.count()) if picker.itemData(i) == name]

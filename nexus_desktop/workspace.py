@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import threading
 import time
 
 from PySide6.QtCore import QEasingCurve, QPropertyAnimation, Qt, QTimer, QUrl, Signal
@@ -22,7 +23,7 @@ from . import modes, questions
 from .question_ui import ChoicePanel
 from .visuals import (ActivityRing, Elided, box, button, fit_window, frame, icon, label, line, pic, popup, row, scroll, service_label,
                       set_role, tint_titlebar, tone, wipe)
-from .engine import Archive, effort_label, preferences, strings
+from .engine import Archive, effort_label, preferences, same_choice, strings
 from .recent import RecentList
 from .timeline import ACTIONS, FEW, Draft, HelperWork, Notes, PlanView, Work
 from .widgets import Activity, Composer, Request, message, update_message
@@ -31,37 +32,87 @@ from .role_panel import RolePanel
 
 CENTER = Qt.AlignmentFlag.AlignHCenter
 SAVE_AGAIN = 5_000  # ms until a choice that could not be stored is written once more
-UNKNOWN = object()  # nothing is known to be stored
 
 
 class ChoiceWriter:
-    """Stores what was picked for a chat. A failed write is repeated, also when the user has moved on to another chat."""
+    """Stores what was picked for a chat, and knows what is not stored yet.
+
+    A failed write is repeated, also when the user has moved on to another chat. It then only replaces
+    what this window last saw on disk: a value that differs was picked in another window since.
+    """
     def __init__(self, host):
-        self.host, self.latest, self.failed = host, {}, {}
+        self.host, self.lock = host, threading.Lock()  # the lock is only for worker threads
+        self.stored = {}  # by chat: what is on disk, as far as this window knows
+        self.wanted = {}  # by chat: where it goes, all choices, and a mark for each one not known to be stored
+        # A mark is a list. A worker fills it as soon as that pick is stored or given up, before the window hears of it.
+        self.failed = set()
 
     def write(self, archive, sid, choices, picked):
-        """``picked`` holds what was just changed and the value stored before. The next message brings failed ones along."""
-        failed = {name: value for name, value in self.failed.pop(sid, {}).items() if name not in picked}
-        if picked or failed:
-            self.latest[sid] = choices
-            self.submit(archive, sid, choices, picked, failed)
+        """``picked`` names what was just changed. Earlier ones that are not stored yet go along."""
+        marks = {name: mark for name, mark in (self.wanted[sid][2] if sid in self.wanted else {}).items() if not mark}
+        marks.update((name, []) for name in picked)
+        if marks:
+            self.wanted[sid] = archive, choices, marks
+            self.submit(sid, picked)
 
-    def submit(self, archive, sid, choices, picked, failed, again=True):
+    def submit(self, sid, picked=(), again=True):
+        archive, choices, marks = self.wanted[sid]
+
+        def action():
+            with self.lock:
+                left = {name: mark for name, mark in marks.items() if not mark}
+                if not left:
+                    return
+                known = self.stored.get(sid) or {}
+                self.stored[sid] = archive.keep_choices(sid, choices, left,
+                                                        {name: known.get(name) for name in left if name not in picked})
+                for mark in left.values():
+                    mark.append(True)
+
         def done(_, error):
-            if not error:
-                return
-            # A newer pick of the same kind has its own write.
-            left = {name: value for name, value in {**failed, **picked}.items() if self.latest[sid][name] == choices[name]}
-            self.failed[sid] = {**left, **self.failed.get(sid, {})}
-            self.host.show_error(_, error)
-            if again:
-                QTimer.singleShot(SAVE_AGAIN, self.host, lambda: self.repeat(archive, sid))
+            if error:
+                self.failed.add(sid)
+                self.host.show_error(_, error)
+                if again:
+                    QTimer.singleShot(SAVE_AGAIN, self.host, lambda: self.repeat(sid))
+            elif sid in self.wanted:
+                where, latest, left = self.wanted[sid]
+                self.settle(sid, where, latest, {name: mark for name, mark in left.items() if marks.get(name) is not mark})
 
-        self.host.bus.submit(lambda: archive.keep_choices(sid, choices, {*picked, *failed}, failed), done)
+        self.host.bus.submit(action, done)
 
-    def repeat(self, archive, sid):
-        if failed := self.failed.pop(sid, None):
-            self.submit(archive, sid, self.latest[sid], {}, failed, again=False)
+    def settle(self, sid, archive, choices, marks):
+        if marks:
+            self.wanted[sid] = archive, choices, marks
+        else:
+            self.wanted.pop(sid, None)
+            self.failed.discard(sid)
+
+    def repeat(self, sid):
+        if sid in self.wanted:
+            self.submit(sid, again=False)
+
+    def flush(self):
+        """The last chance before the window closes."""
+        for sid in list(self.wanted):
+            self.submit(sid, again=False)
+
+    def read(self, session):
+        """The choices of a chat that opens. What was picked here counts, also while it is not stored yet."""
+        sid = session.journal.sid
+        with self.lock:
+            found, known = Archive.choices(session), self.stored.get(sid) or {}
+            self.stored[sid] = found
+            if sid not in self.wanted:
+                return found
+            archive, choices, marks = self.wanted[sid]
+            left = {name: mark for name, mark in marks.items()
+                    if not mark and same_choice(name, found.get(name), known.get(name))}
+            for name in marks.keys() - left.keys():
+                marks[name].append(True)
+            marks = left
+            self.settle(sid, archive, choices, marks)
+            return {**choices, **found, **{name: choices[name] for name in marks}} if marks else found
 
 
 class DeletionNotice(QFrame):
@@ -407,7 +458,7 @@ class ConversationView(QWidget):
             return
         picked = self.picked_choices()
         known = self.kept[1] if self.kept and self.kept[0] == sid else {}
-        changed = {name: known.get(name, UNKNOWN) for name, value in picked.items() if known.get(name, UNKNOWN) != value}
+        changed = [name for name, value in picked.items() if name not in known or known[name] != value]
         self.kept = sid, picked
         self.host.choice_writer.write(Archive(self.host.store.path, session.cwd), sid,
                                       {**picked, "access": (session.next_access or session.access).stored()}, changed)

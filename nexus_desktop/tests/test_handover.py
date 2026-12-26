@@ -10,10 +10,13 @@ from PySide6.QtWidgets import QLabel
 
 from nexus_desktop import handover
 from nexus_desktop.engine import Archive, edit_preferences
+from nexus_desktop.outputs import _legacy_candidates
 from nexus_desktop.tests.test_desktop import DesktopFixture
 from nexus_desktop.tests.test_helpers import CODE
+from nexus_desktop.widgets import TextView
 from nexus_terminal import app
 from nexus_terminal.config import PROVIDERS, ConfigError
+from nexus_terminal.sessions import Journal
 
 
 class Recap(unittest.TestCase):
@@ -222,6 +225,98 @@ class Switching(DesktopFixture):
         with w.session.journal.connect() as db:
             self.assertEqual(db.execute("SELECT count(*) FROM desktop_turns WHERE sid='deleted chat'").fetchone()[0], 0)
 
+    def test_a_long_answer_survives_when_the_end_of_the_task_is_not_saved(self):
+        answer = "가나다라 " * 600
+        save = Journal.save
+
+        def fail(journal, state, *args, **more):
+            if state == "done":
+                raise ConfigError("x")
+            return save(journal, state, *args, **more)
+
+        for then in ("go on", "restart"):
+            with self.subTest(then=then):
+                self.state(codex={"text": answer})
+                w = self.launch("codex", "claude")
+                with patch.object(Journal, "save", fail):
+                    self.send("첫 질문", provider="codex")
+                    self.idle()
+                sid = w.active_id
+                if then == "restart":
+                    w.close()
+                    w = self.launch()
+                    w.restore(sid)
+                    self.idle()
+                    self.assertIsNone(w.session.pending)
+                self.state()
+                self.send("이어서", provider="claude")
+                self.idle()
+                self.assertEqual(self.last("claude").count("가나다라"), 600)
+                for n in range(4):
+                    self.send(f"질문 {n}")
+                    self.idle()
+                turns, missing = Archive.read(w.session)
+                self.assertEqual((len(turns), missing), (6, False))
+                self.assertEqual(turns[0]["answers"][0]["text"].strip(), answer.strip())
+                w.close()
+
+    def test_an_update_without_an_answer_goes_along(self):
+        for keep in (True, False):
+            with self.subTest(keep=keep):
+                self.state(codex={"text": "", "update": "고쳤습니다."})
+                w = self.launch("codex", "claude")
+                w.save(lambda d, k=keep: edit_preferences(d, history=k))
+                self.idle()
+                self.send("버튼 고쳐줘", provider="codex")
+                self.idle()
+                self.state()
+                self.send("이어서", provider="claude")
+                self.idle()
+                self.assertEqual(self.last("claude").count("고쳤습니다."), 1)
+                w.close()
+
+    def test_a_failed_attempt_is_shown_and_told_once(self):
+        for restart in (False, True):
+            for retry in (False, True):
+                with self.subTest(restart=restart, retry=retry):
+                    before = len(self.turns("codex"))
+                    self.state(codex={"text": "화면 구조를 잡았습니다.", "delay": 2, "mode": "quota"})
+                    w = self.launch("codex", "claude")
+                    self.send("페이지 만들어줘", provider="codex")
+                    self.wait(lambda: w.accept and len(self.turns("codex")) > before)
+                    self.send("색은 파란색으로")
+                    self.idle()
+                    sid = w.active_id
+                    if restart:
+                        w.close()
+                        w = self.launch()
+                        w.restore(sid)
+                        self.idle()
+                    self.assertEqual(self.shown(w, "화면 구조를 잡았습니다."), 1)
+                    with w.session.journal.connect() as db:  # deleting the chat must not take it for one from an older version
+                        self.assertFalse(_legacy_candidates(db, Path(w.session.cwd), sid, {"updated": 0}, {}))
+                    self.state(codex={"text": ""})
+                    if retry:
+                        w.chat.retry()
+                        self.wait(lambda: w.prompt is not None or w.state == "idle")
+                        if w.prompt is not None:
+                            w.prompt.yes.click()
+                        self.idle()
+                        self.assertTrue(w.activity.phase.text().startswith("답변 없이 끝남"), w.activity.phase.text())
+                    self.send("이어서", provider="claude")
+                    self.idle()
+                    prompt = self.last("claude")
+                    self.assertEqual((prompt.count("색은 파란색으로"), prompt.count("화면 구조를 잡았습니다.")), (1, 1), prompt)
+                    w.close()
+                    w = self.launch()
+                    w.restore(sid)
+                    self.idle()
+                    self.assertEqual((self.shown(w, "화면 구조를 잡았습니다."), self.shown(w, "색은 파란색으로")), (1, 1))
+                    w.close()
+
+    def shown(self, w, text):
+        return sum(v.toPlainText().count(text) for v in w.thread_view.findChildren(TextView))
+
     def test_answers_to_questions_go_along_without_a_full_record(self):
         for keep in (True, False):
             with self.subTest(keep=keep):
@@ -242,7 +337,11 @@ class Switching(DesktopFixture):
                 w.close()
 
     def test_no_answer_is_neither_success_nor_failure(self):
-        w = self.launch("codex", "claude")
+        self.state(agy={"text": ""})
+        w = self.launch("codex", "claude", "agy")
+        self.send("질문", provider="agy")
+        self.idle()
+        self.assertTrue(w.activity.phase.text().startswith("답변 없이 끝남"), w.activity.phase.text())
         for state, shown in (({"text": ""}, "답변 없이 끝남"), ({"text": "", "update": "고쳤습니다."}, "작업 완료"),
                              ({"mode": "quota"}, "작업 중단"), ({"text": "네"}, "작업 완료")):
             with self.subTest(state):

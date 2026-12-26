@@ -61,9 +61,10 @@ def readable(text, *, request=False):
 def unanswered(turn):
     """The AI finished properly but said nothing at all. It may still have changed files, so nothing is repeated."""
     answers = [a for a in turn.get("answers") or () if isinstance(a, dict)]
+    start = turn.get("attempt") if isinstance(turn.get("attempt"), int) else 0  # what a failed attempt said before is no answer
     return bool(answers and not turn.get("stopped") and not str(answers[-1].get("text") or "").strip()
                 and not answers[-1].get("denials")
-                and not any(len(e) == 3 and e[1] in PROVIDERS for e in turn.get("events") or ()))
+                and not any(len(e) == 3 and e[1] in PROVIDERS for e in (turn.get("events") or ())[start:]))
 
 
 def settled(dialog):

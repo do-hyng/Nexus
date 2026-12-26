@@ -2,6 +2,22 @@
 
 [Releases and downloads](https://github.com/do-hyng/Nexus/releases) · [Release procedure](docs/RELEASING.md)
 
+## [v0.2.7](docs/releases/v0.2.7.md) · 2026-12-26
+
+- The permission you picked last is kept even if saving fails several times, you reopen the chat or you close Nexus. In v0.2.6 a chat could go back to an earlier permission, including full access.
+- A long answer stays complete if the end of the task can’t be saved.
+- If an AI only leaves a progress update, the next AI gets it. Messages added to a failed task are passed on once.
+- What an AI did before a task failed is still there after you restart Nexus.
+- Antigravity and repeated tasks also say **Finished without an answer**.
+- Nexus closes right away while a very long chat is opening.
+
+<details>
+<summary>한국어</summary>
+
+저장이 여러 번 실패하거나 대화를 다시 열거나 Nexus를 닫아도 마지막에 고른 권한이 유지됩니다. v0.2.6에서는 전체 허용을 포함한 이전 권한으로 돌아갈 수 있었습니다. 작업 완료를 저장하지 못해도 긴 답변이 모두 남습니다. AI가 중간 메시지만 남기면 다음 AI가 그 내용을 전달받고, 실패한 작업에 추가한 메시지는 한 번만 전달됩니다. 작업이 실패하기 전까지 한 일은 Nexus를 다시 켜도 보입니다. Antigravity와 재시도한 작업도 답이 없으면 **답변 없이 끝남**으로 표시합니다. 아주 긴 대화를 여는 중에도 Nexus가 바로 닫힙니다.
+
+</details>
+
 ## [v0.2.6](docs/releases/v0.2.6.md) · 2026-12-26
 
 - A permission you change during a task applies to your next message. That message now waits for the task to end instead of joining it with the old permission.

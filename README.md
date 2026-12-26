@@ -8,13 +8,13 @@
 
 **Codex, Claude Code and Antigravity in one Windows app, with one main AI you choose.**
 
-<a href="https://github.com/do-hyng/Nexus/releases/download/v0.2.6/Nexus-v0.2.6-Setup.msi"><img src="docs/images/windows.svg" height="50" alt="Windows installer" /></a> &nbsp; <a href="https://github.com/do-hyng/Nexus/releases/download/v0.2.6/Nexus-v0.2.6-portable-x64.zip"><img src="docs/images/portable.svg" height="50" alt="Portable ZIP" /></a>
+<a href="https://github.com/do-hyng/Nexus/releases/download/v0.2.7/Nexus-v0.2.7-Setup.msi"><img src="docs/images/windows.svg" height="50" alt="Windows installer" /></a> &nbsp; <a href="https://github.com/do-hyng/Nexus/releases/download/v0.2.7/Nexus-v0.2.7-portable-x64.zip"><img src="docs/images/portable.svg" height="50" alt="Portable ZIP" /></a>
 
-Windows x64 &nbsp;·&nbsp; English and Korean &nbsp;·&nbsp; Unsigned downloads &nbsp;·&nbsp; [SHA-256](https://github.com/do-hyng/Nexus/releases/download/v0.2.6/SHA256SUMS.txt)
+Windows x64 &nbsp;·&nbsp; English and Korean &nbsp;·&nbsp; Unsigned downloads &nbsp;·&nbsp; [SHA-256](https://github.com/do-hyng/Nexus/releases/download/v0.2.7/SHA256SUMS.txt)
 
-[![Nexus v0.2.6](docs/images/version.svg)](https://github.com/do-hyng/Nexus/releases/latest) [![Windows CI](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml) [![Installation and use only](docs/images/usage.svg)](LICENSE.md)
+[![Nexus v0.2.7](docs/images/version.svg)](https://github.com/do-hyng/Nexus/releases/latest) [![Windows CI](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml) [![Installation and use only](docs/images/usage.svg)](LICENSE.md)
 
-**[Quick start](#quick-start) · [How it works](#how-it-works) · [Controls](#controls) · [User guide](nexus_desktop/README.md) · [Release notes](docs/releases/v0.2.6.md)**
+**[Quick start](#quick-start) · [How it works](#how-it-works) · [Controls](#controls) · [User guide](nexus_desktop/README.md) · [Release notes](docs/releases/v0.2.7.md)**
 
 </div>
 

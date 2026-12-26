@@ -218,7 +218,7 @@ class Antigravity:
                 error = msg.get("error") or {}
                 kind = providers.classify_error(str(error.get("message", "")))
                 raise Interrupted(kind if kind != "error" else "unfinished",
-                                  f"Antigravity ACP {method} 요청에 실패했습니다. ({error.get('code', '')})")
+                                  f"Antigravity ACP {method} 요청에 실패했습니다. ({error.get('code') or 'error'})")
             if not isinstance(msg.get("result"), dict):
                 raise Interrupted("unfinished", "Antigravity ACP 응답을 확인하지 못했습니다.")
             return msg["result"]

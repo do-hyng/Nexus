@@ -139,13 +139,14 @@ class NativeCodex(codex_rpc.Codex):
         if w.remote != previous:
             w.has_tools = team.offered(lead.tools)
             w.untitled = True
+            w.told_rules = lead.rules
         elif lead.rules != w.told_rules:
             # Codex reads developerInstructions when a conversation starts and ignores new ones when it continues.
             # What a conversation from before 0.2.3 was told is unknown, so it hears the current rules once.
-            with suppress(Refused):  # an older Codex can't be told. The conversation still goes on.
+            with suppress(Refused):  # the conversation still goes on, and the next connection tries again
                 self.call(clock, "thread/inject_items", {"threadId": w.remote, "items": [{"type": "message", "role": "developer",
                           "content": [{"type": "input_text", "text": team.changed_rules(lead.rules)}]}]})
-        w.told_rules = lead.rules
+                w.told_rules = lead.rules
         w.initialized = True
 
     def turn(self, prompt, clock, col):

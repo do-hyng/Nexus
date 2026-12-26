@@ -569,7 +569,7 @@ class Conversation(ConversationView):
                 self.stopped_marker(error or ui("실행할 수 없습니다. 같은 폴더에서 다른 작업이 진행 중인지 확인해 주세요."))
         elif any(a.get("denials") for a in pane.answers):
             desc = ui("일부 실행 제한")
-        elif questions.unanswered({"answers": self.session.capture, "events": self.session.chat_events}):
+        elif questions.unanswered(self.session.turn_body(False)):
             desc = ui("답변 없이 끝남")
             self.unanswered_marker()
         else:
@@ -1319,14 +1319,14 @@ class Window(Workspace):
 
         def draw(parts, done):
             """A long conversation takes a while. In between, the window keeps answering."""
+            if self.closing:  # nobody will read the rest
+                self.set_state("idle")
+                return
             until = time.monotonic() + SLICE
             try:
                 for _ in parts:
                     if time.monotonic() > until:
                         QTimer.singleShot(0, lambda: draw(parts, done))
-                        return
-                    if self.closing:  # nobody will read the rest
-                        self.set_state("idle")
                         return
             except BaseException:
                 self.chat.thread_area.setUpdatesEnabled(True)
@@ -1366,6 +1366,7 @@ class Window(Workspace):
             self.composer.editor.setFocus()
             self.bottom()
 
+        self.session.read_choices = self.choice_writer.read
         self.chat.run_job(lambda: self.session.open_saved(sid), finish)
 
     def draw_turns(self, turns):
@@ -1566,6 +1567,7 @@ class Window(Workspace):
                 QTimer.singleShot(0, self.close)
             return
         self.closing = True
+        self.choice_writer.flush()
         self.catalog_clock.stop()
         self.usage.clock.stop()
         self.usage.close()

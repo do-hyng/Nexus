@@ -114,7 +114,10 @@ class Wording(unittest.TestCase):
             parts = {id(v) for n in ast.walk(tree) if isinstance(n, ast.JoinedStr) for v in n.values}
             for node in ast.walk(tree):
                 if isinstance(node, ast.JoinedStr):
-                    text = "".join(v.value if isinstance(v, ast.Constant) else "7" for v in node.values)
+                    text = "".join(v.value if isinstance(v, ast.Constant) else
+                                   # A part may bring its own words, like `name or "기본 모델"`.
+                                   next((c.value for c in ast.walk(v) if isinstance(c, ast.Constant) and isinstance(c.value, str)
+                                         and HANGUL.search(c.value)), "7") for v in node.values)
                 elif isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in parts:
                     text = node.value
                 else:

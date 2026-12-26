@@ -41,6 +41,10 @@ class Session:
     def notify(self, event: str, **data):
         """Structured events for the window. A session without one needs no listener."""
 
+    def last_words(self):
+        """What the AI said during a turn that ended without an answer."""
+        return ""
+
     def progress(self, text):
         self.notify("progress", text=text)
 
@@ -257,7 +261,7 @@ class Session:
             code = self._stopped(plan, i, reason, unknown)
             return CANCELLED if res.kind == "cancel" else code
         self.pending = None
-        self.history = planner.remember_turn(self.history, plan, res.text)
+        self.history = planner.remember_turn(self.history, plan, res.text or self.last_words())
         return OK
 
     def _stopped(self, plan: Plan, index: int, reason: str, uncertain: bool) -> int:

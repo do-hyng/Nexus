@@ -374,8 +374,12 @@ class Delegation(DesktopFixture):
         with mock.patch.object(codex_rpc.Codex, "call", refuse):
             self.send("둘")
             self.idle()
-        self.assertEqual((len(asked), w.session.pending, w.session.journal.rounds), (1, None, 2))
-        self.assertEqual(self.turns("codex")[-1]["prompt"], "둘")
+            self.assertEqual((len(asked), w.session.pending, w.session.journal.rounds), (1, None, 2))
+            self.assertEqual(self.turns("codex")[-1]["prompt"], "둘")
+            w.session.pool.close("codex")
+            self.send("셋")  # it was not told yet, so the next connection tries again
+            self.idle()
+        self.assertEqual(len(asked), 2)
 
     def test_helper_line_survives_reopening(self):
         self.state(codex={"handoffs": [CODE]})

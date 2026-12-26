@@ -55,12 +55,13 @@ def _helper(data):
 
 
 def progress(turn, size=1_800):
-    """What a turn left behind, apart from its answer: files, helpers and, if it was cut off, how far it came."""
+    """What a turn left behind, apart from its answer: files, helpers and, without an answer, how far it came."""
     helpers = [h for h in _events(turn, "helper") if isinstance(h, dict)]
     files = [f for a in turn.get("answers") or () if isinstance(a, dict) for f in a.get("files") or ()]
     files += [*(turn.get("files") or ()), *(f for h in helpers for f in h.get("changed") or ())]
     lines = []
-    if turn.get("stopped"):
+    answers = [a for a in turn.get("answers") or () if isinstance(a, dict)]
+    if turn.get("stopped") or answers and not str(answers[-1].get("text") or "").strip():
         said = [e[2] for e in turn.get("events") or () if len(e) == 3 and e[1] in PROVIDERS and isinstance(e[2], str)]
         if said:
             lines.append("Last progress:\n" + clip_middle("\n".join(said[-3:]), size))

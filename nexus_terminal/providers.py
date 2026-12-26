@@ -742,7 +742,7 @@ def cache_stats(provider, usage):
             "percent": round(cached / total * 100, 2)}
 
 
-_TITLE = re.compile(r"\A\s*<title>([^<>]{1,200})</title>[ \t]*\n?\s*")
+_TITLE = re.compile(r"\A\s*<title>([^\n]{1,200}?)</title>[ \t]*\n?\s*")
 
 
 def split_title(text):

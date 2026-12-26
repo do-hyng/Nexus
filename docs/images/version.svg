@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="104" height="20" viewBox="0 0 104 20">
-  <title>release · v0.2.5</title>
+  <title>release · v0.2.6</title>
   <clipPath id="edge"><rect width="104" height="20" rx="4"/></clipPath>
   <g clip-path="url(#edge)">
     <rect width="104" height="20" fill="#48505a"/>
@@ -7,6 +7,6 @@
   </g>
   <g font-family="Verdana, Arial, sans-serif" font-size="11" fill="#fff" text-anchor="middle">
     <text x="27" y="14">release</text>
-    <text x="79" y="14">v0.2.5</text>
+    <text x="79" y="14">v0.2.6</text>
   </g>
 </svg>

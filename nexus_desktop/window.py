@@ -33,7 +33,7 @@ from .outputs import Removal, recycle
 from .visuals import apply_style, icon, set_role
 from .timeline import CodeView, HelperWork, duration
 from .widgets import TextView
-from .workspace import ConversationView, Workspace
+from .workspace import ChoiceWriter, ConversationView, Workspace
 from .writers import Writers
 
 SLICE = .012  # seconds of drawing before the window answers again
@@ -554,7 +554,7 @@ class Conversation(ConversationView):
         self.accept = False
         self.settle_updates()
         for number, item in self.followups.items():
-            item.set_delivery("" if number in self.received else ui("전송 중지됨"))
+            item.set_delivery("" if number in self.received else ui("전송 중지됨") if error else ui("다음 메시지에 함께 전달"))
         self.followups.clear()
         self.drop_helpers()
         seconds = time.monotonic()-self.launch_time
@@ -569,6 +569,9 @@ class Conversation(ConversationView):
                 self.stopped_marker(error or ui("실행할 수 없습니다. 같은 폴더에서 다른 작업이 진행 중인지 확인해 주세요."))
         elif any(a.get("denials") for a in pane.answers):
             desc = ui("일부 실행 제한")
+        elif questions.unanswered({"answers": self.session.capture, "events": self.session.chat_events}):
+            desc = ui("답변 없이 끝남")
+            self.unanswered_marker()
         else:
             desc = ui("작업 완료")
         if code == app.OK:
@@ -608,6 +611,7 @@ class Window(Workspace):
         self.bus = Dispatch(self)
         self.bus.submit(scratch.sweep, lambda *_: None, info=True)
         self.writers = Writers()
+        self.choice_writer = ChoiceWriter(self)
         self.updating = self.closing = False
         self.states, self.catalogs = {}, {}
         self.fetching, self.login_procs, self.lookups = set(), {}, {}
@@ -1319,7 +1323,10 @@ class Window(Workspace):
             try:
                 for _ in parts:
                     if time.monotonic() > until:
-                        QTimer.singleShot(0, lambda: self.closing or draw(parts, done))
+                        QTimer.singleShot(0, lambda: draw(parts, done))
+                        return
+                    if self.closing:  # nobody will read the rest
+                        self.set_state("idle")
                         return
             except BaseException:
                 self.chat.thread_area.setUpdatesEnabled(True)
@@ -1349,11 +1356,12 @@ class Window(Workspace):
                 self.chat.stopped_marker(notice(reason) if reason else ui("이전 작업이 중단됐어요. 새 메시지를 보낼 수 있어요."))
             bind(self.activity.phase, "text", ui("저장된 작업"))
             self.activity.logs.appendPlainText(ui("저장된 대화를 열었습니다. 다시 실행한 단계는 없습니다."))
+            self.chat.opened()
             self.set_state("idle")
             if self.session.journal.state == "issues":
                 self.tell(ui("이 작업은 최종 검토를 통과하지 못했습니다. 남은 문제를 확인하세요."))
-            if stored and "model" not in stored:
-                self.tell(ui("이 대화의 권한 기록을 읽을 수 없어 읽기 전용으로 열었습니다."))
+            if self.session.access_lost:
+                self.tell(ui("저장된 권한을 사용할 수 없어 읽기 전용으로 열었습니다."))
             self.reload_list()
             self.composer.editor.setFocus()
             self.bottom()
@@ -1365,7 +1373,7 @@ class Window(Workspace):
         for turn in turns:
             for picked in turn.get("picked") or ():
                 self.draw_event("picked", picked)
-            self.append_message({"text": questions.readable(turn["request"])}, True)
+            self.append_message({"text": questions.readable(turn["request"], request=True)}, True)
             events = {}
             for index, provider, text in turn.get("events", ()):
                 events.setdefault(index, []).append((provider, text))
@@ -1389,6 +1397,8 @@ class Window(Workspace):
             self.chat.drop_helpers()
             if turn.get("stopped"):
                 self.chat.stopped_marker(notice(turn.get("stop_reason", "")))
+            elif questions.unanswered(turn):
+                self.chat.unanswered_marker()
             for request, saved in turn.get("copies", []):  # written by versions before 0.2.0
                 saved = saved if isinstance(saved, list) else [saved]
                 self.append_message({"text": str(request)}, True)

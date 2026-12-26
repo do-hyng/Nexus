@@ -1,4 +1,6 @@
 """Fixed text for an AI is in English. The user's own words go along unchanged."""
+import ast
+from pathlib import Path
 import re
 import unittest
 from types import SimpleNamespace
@@ -6,6 +8,7 @@ from types import SimpleNamespace
 from nexus_desktop import handover, questions
 from nexus_desktop.engine import Archive
 from nexus_desktop.locales.interface import activate, ui
+from nexus_desktop.locales.notifications import english
 from nexus_desktop.tests.test_desktop import DesktopFixture
 from nexus_terminal import agy_acp, app, approvals, inquiries, lead, planner, steps, team, textutil
 from nexus_terminal.config import PROVIDERS, defaults
@@ -25,7 +28,7 @@ class Wording(unittest.TestCase):
         cfg = defaults()
         for name in PROVIDERS:
             cfg["providers"][name]["enabled"] = True
-        for text in (lead.TITLE, app.CONTINUE, app.STOPPED_TURN, approvals.DECLINED, inquiries.ASK_IN_TEXT, team.changed_rules(""),
+        for text in (lead.TITLE, lead.READ_ONLY, app.CONTINUE, app.STOPPED_TURN, approvals.DECLINED, inquiries.ASK_IN_TEXT, team.changed_rules(""),
                      Worker.follow(None, ["x"]), str(team.tools(cfg, PROVIDERS, "claude")), str(team.tools(cfg, PROVIDERS, "codex"))):
             self.english(text)
         for role in team.HELPERS:
@@ -99,9 +102,43 @@ class Wording(unittest.TestCase):
         self.assertEqual(questions.readable(old), shown)
         self.assertIsNone(re.search("추가 요청|사용자 답변|결과|생략", shown))
         self.assertEqual(questions.readable("말 중간의 [결과] 는 그대로"), "말 중간의 [결과] 는 그대로")
+        own = "로그\n[결과]\n[Result]\nok"  # the user's own lines in a request
+        self.assertEqual(questions.readable(own, request=True), own)
+        self.assertEqual(questions.readable("a\n\n[작업 중 추가 요청]\nb", request=True), f"a\n\n{planner.ADDED}\nb")
+
+    def test_every_engine_message_has_an_english_text(self):
+        """They reach the main AI as well, for example with a helper that failed."""
+        known = {app.STOPPED_TURNS[0], steps._REFUSED.pattern}
+        for file in sorted(Path(app.__file__).parent.glob("*.py")):
+            tree = ast.parse(file.read_text("utf-8"))
+            parts = {id(v) for n in ast.walk(tree) if isinstance(n, ast.JoinedStr) for v in n.values}
+            for node in ast.walk(tree):
+                if isinstance(node, ast.JoinedStr):
+                    text = "".join(v.value if isinstance(v, ast.Constant) else "7" for v in node.values)
+                elif isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in parts:
+                    text = node.value
+                else:
+                    continue
+                if text not in known and "액세스가? 거부" not in text:
+                    self.assertIsNone(HANGUL.search(english(text)), f"{file.name}:{node.lineno} {text}")
 
 
 class Sent(DesktopFixture):
+    def test_claude_answers_in_a_read_only_chat_instead_of_planning(self):
+        w = self.launch("claude")
+        for mode in ("read", "auto"):
+            w.composer.access.pick(mode)
+            w.composer.access.activated.emit(w.composer.access.currentIndex())
+            self.idle()
+            self.send("Question")
+            self.idle()
+            args = self.turns("claude")[-1]["args"]
+            rules = args[args.index("--append-system-prompt") + 1]
+            self.assertEqual(args[args.index("--permission-mode") + 1], "plan" if mode == "read" else "auto")  # still enforced
+            self.assertEqual("ExitPlanMode" in args, mode == "read")
+            self.assertEqual(lead.READ_ONLY in rules, mode == "read")
+            self.assertIn(lead.TITLE, rules)
+
     def test_every_client_gets_the_same_words_and_english_around_them(self):
         w = self.launch(*PROVIDERS)
         self.state(**{who: {"text": "ok"} for who in PROVIDERS})

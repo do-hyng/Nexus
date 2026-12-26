@@ -2,6 +2,22 @@
 
 [Releases and downloads](https://github.com/do-hyng/Nexus/releases) · [Release procedure](docs/RELEASING.md)
 
+## [v0.2.6](docs/releases/v0.2.6.md) · 2026-12-26
+
+- A permission you change during a task applies to your next message. That message now waits for the task to end instead of joining it with the old permission.
+- Permissions are saved reliably with two windows open and after a failed save.
+- In read-only chats Claude answers directly instead of asking for a plan to be approved. It still can’t change files.
+- A message you send right before **Stop** goes along with your next one. Failed attempts and long answers stay in the chat record.
+- If an AI ends without a word, the chat says **Finished without an answer** instead of **Task complete**.
+- Nexus closes while a long chat is still opening.
+
+<details>
+<summary>한국어</summary>
+
+작업 중에 바꾼 권한은 다음 메시지에 적용됩니다. 그 메시지는 이전 권한으로 진행 중인 작업에 들어가지 않고 작업이 끝날 때까지 기다립니다. 창을 두 개 열거나 저장에 한 번 실패해도 권한이 제대로 저장됩니다. 읽기 전용 대화에서 Claude는 계획 승인을 요청하지 않고 바로 답하며, 파일은 여전히 바꿀 수 없습니다. **중단** 직전에 보낸 메시지는 다음 메시지와 함께 전달됩니다. 실패한 작업의 과정과 긴 답변도 대화 기록에 남습니다. AI가 아무 말 없이 끝내면 **작업 완료** 대신 **답변 없이 끝남**으로 표시합니다. 긴 대화를 여는 중에도 Nexus를 닫을 수 있습니다.
+
+</details>
+
 ## [v0.2.5](docs/releases/v0.2.5.md) · 2026-12-26
 
 - A waiting message always keeps the permission you picked. If Nexus can’t save its record during a task, the message goes back to the input box instead of starting with the project’s default permission.

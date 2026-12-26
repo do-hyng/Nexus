@@ -13,6 +13,7 @@ from nexus_terminal.steps import PLAN, restored
 from nexus_terminal.team import HELPERS, OWN_WORK
 from nexus_terminal.textutil import clip_middle, one_line
 from .locales.notifications import english
+from .questions import unanswered
 
 BUDGET = 16_500  # characters for all missed turns together
 SIZES = ((2_000, 3_500), *((800, 1_500),) * 3)  # request and answer, newest first
@@ -98,6 +99,8 @@ def _turn(turn, sizes):
     if turn.get("stopped"):
         reason = "stopped by the user" if turn.get("by_user") else one_line(english(str(turn.get("stop_reason") or "")), 200)
         lines.append(f"Status: {who + ' was' if who else 'the task was'} cut off before the end" + (f" ({reason})" if reason else ""))
+    elif unanswered(turn):
+        lines.append(f"Status: {who or 'the AI'} finished without an answer")
     lines.append(clip_middle(turn.get("progress") or progress(turn, reply // 2), reply))
     return "\n".join(filter(None, lines))
 

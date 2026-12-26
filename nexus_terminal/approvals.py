@@ -63,6 +63,10 @@ def _present(clock, provider, title, cwd, params, reason, categories, *, for_tur
     )
 
 
+# steps.py recognizes this text, so that the window shows the step as declined.
+DECLINED = "The user did not approve this action. Do not repeat the same request."
+
+
 def claude_reply(ev, worker, clock):
     data = ev.get("request")
     rid = ev.get("request_id")
@@ -120,7 +124,7 @@ def claude_reply(ev, worker, clock):
         else:
             response = {
                 "behavior": "deny",
-                "message": "사용자가 이 작업을 승인하지 않았습니다. 같은 요청을 반복하지 마세요.",
+                "message": DECLINED,
             }
         if _valid_id(data.get("tool_use_id")):
             response["toolUseID"] = data["tool_use_id"]

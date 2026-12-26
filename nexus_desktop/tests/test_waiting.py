@@ -1,14 +1,17 @@
 """A message for another AI waits for the running task, or stops it with Ctrl+Enter."""
 import time
 import unittest
+from unittest.mock import patch
 
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
 
 from nexus_desktop import modes
-from nexus_desktop.engine import edit_preferences
+from nexus_desktop.engine import DesktopSession, edit_preferences
 from nexus_desktop.tests.test_desktop import DesktopFixture
-from nexus_desktop.widgets import TextView
+from nexus_desktop.widgets import Request, TextView
+from nexus_terminal.config import ConfigError
+from nexus_terminal.sessions import Journal
 
 CTRL = Qt.KeyboardModifier.ControlModifier
 
@@ -81,7 +84,7 @@ class Waiting(DesktopFixture):
                 self.assertLess(time.monotonic() - begun, 15)
                 prompt = self.turns("claude")[-1]["prompt"]
                 self.assertIn("첫 작업", prompt)
-                self.assertIn("끝나기 전에 중단됨", prompt)
+                self.assertIn("cut off before the end (stopped by the user)", prompt)
                 self.assertTrue(prompt.endswith("이어서 해줘"))
                 w.close()
 
@@ -126,6 +129,116 @@ class Waiting(DesktopFixture):
                 self.assertFalse(self.turns("claude"))
                 self.assertIn("이것도", self.shown())
                 w.close()
+
+    def test_a_lost_record_keeps_the_permission_and_returns_the_words(self):
+        for later in (False, True):
+            with self.subTest(later=later):
+                w = self.launch("codex", "claude")
+                w.save(lambda d: modes.set_access(d, w.session.cwd, w.session.journal.scope, "manual"))
+                w.close()
+                w = self.start(1.5) if later else None
+                if not later:
+                    self.state(codex={"text": "a", "delay": 1.5}, claude={"text": "b"})
+                    w = self.launch("codex", "claude")
+                    w.session.access.select("read", w.session.cwd)
+                    self.send("첫 작업")
+                    self.wait(lambda: w.accept and self.turns("codex"))
+                    self.pick("claude")
+                else:
+                    w.composer.access.pick("read")
+                    w.composer.access.activated.emit(w.composer.access.currentIndex())
+                before = len(self.turns("claude"))
+                self.type("읽고 알려줘")
+                with patch.object(DesktopSession, "_execute", side_effect=None, autospec=True), \
+                        patch.object(Journal, "incoming", side_effect=ConfigError("기록 오류")):
+                    self.idle()
+                self.assertEqual(len(self.turns("claude")), before)
+                self.assertEqual(w.composer.editor.toPlainText(), "읽고 알려줘")
+                self.assertEqual(modes.mode_for(w), "read")
+                w.composer.editor.clear()
+                w.close()
+
+    def test_a_question_or_approval_keeps_the_input(self):
+        for mode, key in (("native_question", "enter"), ("native_question", "ctrl"), ("ask", "enter"), ("ask", "ctrl")):
+            with self.subTest(mode=mode, key=key):
+                self.state(codex={"mode": mode}, claude={"text": "b"})
+                w = self.launch("codex", "claude")
+                w.save(lambda d: edit_preferences(d, send_key=key))
+                w.session.access.select("manual", w.session.cwd)
+                before = len(self.turns("claude"))
+                self.send("첫 작업", provider="codex")
+                self.wait(lambda: w.chat.inquiry or w.prompt)
+                self.pick("claude")
+                w.chat.hold("예약")
+                if mode == "ask":
+                    self.type("", modifier=CTRL)
+                    self.assertIsNotNone(w.prompt)
+                w.chat.take_back()
+                self.assertEqual((w.state, w.chat.waiting.text, w.composer.editor.toPlainText()), ("running", "예약", ""))
+                if mode != "ask":
+                    self.type("", modifier=CTRL)  # answers, as it does without a waiting message
+                    self.assertEqual((w.state, w.chat.waiting.text), ("running", "예약"))
+                self.assertEqual(len(self.turns("claude")), before)
+                w.stop()
+                self.idle()
+                self.assertEqual(w.composer.editor.toPlainText(), "예약")
+                w.composer.editor.clear()
+                w.close()
+
+    def test_stopping_while_the_folder_is_busy_returns_the_words(self):
+        self.state(codex={"text": "a", "delay": 2.5}, claude={"text": "b"})
+        w = self.launch("codex", "claude")
+        self.send("앞 작업", provider="codex")
+        self.wait(lambda: w.accept)
+        first = w.chat
+        w.new()
+        second = w.chat
+        self.assertIsNot(first, second)
+        self.pick("claude")
+        for waited in (False, True):
+            with self.subTest(waited=waited):
+                if waited:
+                    w.launch(second, "예약한 말", waited=True)
+                else:
+                    self.type("예약한 말")
+                self.wait(lambda: second.state == "queued")
+                w.composer.editor.setPlainText("쓰던 말")
+                w.stop()
+                self.assertEqual((second.state, w.composer.editor.toPlainText()), ("idle", "예약한 말\n\n쓰던 말"))
+                self.assertFalse([r for r in second.thread_view.findChildren(Request) if not r.isHidden()])
+                w.composer.editor.clear()
+        self.wait(lambda: first.state == "idle")
+        QTest.qWait(200)
+        self.assertFalse(self.turns("claude"))
+
+    def test_going_back_to_the_first_model_keeps_the_order(self):
+        w = self.start(1.5)
+        self.type("먼저")
+        w.composer.provider.select_choice((None, None))
+        self.assertIn("Codex 차례 대기 중", w.chat.waiting.delivery.text())
+        self.assertIn("Codex 차례에 예약", w.hint.text())
+        self.type("나중")
+        self.assertEqual(w.chat.waiting.text, "먼저\n\n나중")
+        self.wait(lambda: len(self.turns("codex")) == 2)
+        self.idle()
+        self.assertTrue(self.turns("codex")[-1]["prompt"].endswith("먼저\n\n나중"))
+        self.assertFalse(self.turns("claude"))
+
+    def test_a_retry_with_another_model_picked_holds_messages_for_it(self):
+        w = self.start(.2, mode="quota")
+        self.wait(lambda: w.state == "idle" and w.session.pending)
+        self.state(codex={"text": "코덱스 결과", "delay": 2}, claude={"text": "클로드 결과"})
+        w.chat.retry()
+        self.wait(lambda: w.state == "running" or w.prompt)
+        if w.prompt:
+            w.prompt.yes.click()
+        self.wait(lambda: w.accept)
+        self.assertTrue(w.chat.reserves())
+        self.type("클로드에게")
+        self.assertEqual(w.chat.waiting.text, "클로드에게")
+        self.wait(lambda: self.turns("claude"))
+        self.idle()
+        self.assertEqual(self.order(), ["클로드에게"])
 
     def test_the_new_permission_goes_along_and_another_chat_stays_open(self):
         w = self.start()

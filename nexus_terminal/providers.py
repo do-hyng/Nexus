@@ -776,6 +776,7 @@ class Collector:
     on_draft: Callable[[str, str], None] | None = field(default=None, repr=False)
     on_touch: Callable[[str], None] | None = field(default=None, repr=False)
     on_title: Callable[[str], None] | None = field(default=None, repr=False)  # only for the main agent
+    opening: str | None = field(default=None, init=False, repr=False)  # the title in the first message, "" for none
     _responses: dict[int, str] = field(default_factory=dict, init=False, repr=False)
     _activity: str = field(default="", init=False, repr=False)
     _drafts: str = field(default="", init=False, repr=False)
@@ -796,9 +797,11 @@ class Collector:
         # Hold back the word being written: half a key would not be recognised as one.
         ready = self._drafts[:len(self._drafts) - len(re.search(r"\S*\Z", self._drafts)[0])]
         if self.on_title:
-            if ready.lstrip().startswith("<title>") and "</title>" not in ready and len(ready) < 250:
+            if self.opening is None and ready.lstrip().startswith("<title>") and "</title>" not in ready and len(ready) < 250:
                 return
-            ready = split_title(ready)[1]
+            title, rest = split_title(ready)
+            if self.opening in (None, title):
+                ready = rest
         if self.on_draft and not self.fatal and ready.strip() and now - self._drafted >= .12:
             self._drafted = now
             self.on_draft(self.provider, redact(ready))
@@ -814,11 +817,19 @@ class Collector:
         return False
 
     def named(self, text: str) -> str:
-        """Report a title at the start of the text and return the rest."""
-        title, rest = split_title(text) if self.on_title else ("", text)
-        if title and not self.fatal:
-            self.on_title(title)
-        return rest
+        """Report a title at the start of the first message and return the rest.
+
+        Later messages keep such a line, because there it is part of the answer. The final
+        text may repeat the first message, so the same title goes from there as well.
+        """
+        if not self.on_title or not text.strip():
+            return text
+        title, rest = split_title(text)
+        if self.opening is None:
+            self.opening = title
+            if title and not self.fatal:
+                self.on_title(title)
+        return rest if title == self.opening else text
 
     def activity(self, tool: object) -> None:
         """An action category, never its arguments, output, or free-form name."""

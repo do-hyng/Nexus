@@ -131,9 +131,9 @@ def claude_id(model):
 
 
 def response(prompt):
-    if STATE.get("question") and "[사용자 답변]" not in prompt:
+    if STATE.get("question") and "[The user's answers]" not in prompt:
         return STATE["question"]
-    if STATE.get("second") and "[사용자 답변]\nstep one" in prompt:
+    if STATE.get("second") and "[The user's answers]\nstep one" in prompt:
         return STATE["second"]
     return STATE.get("text", f"{NAME} 답변 \x1b[31m빨강\x1b[0m")
 

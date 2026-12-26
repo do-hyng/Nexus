@@ -11,6 +11,7 @@ from .interface_en import TEXT
 _FORMATS = (
     (r"메인 AI로 고른 (.+)이\(가\) 꺼져 있습니다\. 서비스를 켜거나 메인 AI를 바꾸세요\.",
      "{0} is your main AI but it is off. Turn it on or choose another main AI."),
+    (r"이 역할을 맡은 (.+)이\(가\) 꺼져 있습니다\.", "{0}, which is assigned to this role, is off."),
     (r"지정한 (.+) 실행 파일이 없습니다", "Couldn’t find the configured {0} executable."),
     (r"(.+) 실행 파일을 찾을 수 없습니다 \(\.cmd만 있음\)", "Couldn’t find {0}. Only a .cmd launcher is available."),
     (r"(.+) CLI가 설치되어 있지 않습니다\. 설치: (.+)", "{0} CLI isn’t installed. {1}"),
@@ -75,7 +76,12 @@ def _line(value):
     return value
 
 
+def english(value):
+    """The same text for an AI, whatever language the window uses."""
+    return "\n".join(_line(line) for line in value.split("\n"))
+
+
 def notice(value):
     if language() != "en" or not value or value.isascii():
         return value
-    return "\n".join(_line(line) for line in value.split("\n"))
+    return english(value)

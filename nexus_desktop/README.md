@@ -1,4 +1,4 @@
-# Nexus v0.2.4
+# Nexus v0.2.5
 
 Use Codex, Claude Code and Antigravity in one workspace. One of them is your main AI and works the way it does in its own app. It can hand parts of a task to the others.
 
@@ -61,6 +61,7 @@ How each part is chosen, in order:
 - You can pick a new model, effort or main AI at any time, also while a task runs. The running task keeps its model. If you send a message after picking another one, it waits in the chat and starts by itself when the task ends, also if the task fails. The next AI knows what was done until then. Messages you send without changing the model still go to the AI that is working.
 - To skip the wait, press **Ctrl+Enter**. Nexus stops the running task and hands your message over right away. For a message that already waits, press it with an empty input box. If you send with Ctrl+Enter, the first press queues the message and a second one hands it over.
 - **↑** in an empty input box brings a waiting message back so you can edit or drop it. **Esc** stops the task and brings the message back too, so nothing starts. A waiting message is lost if you close Nexus.
+- While the AI asks a question or needs an approval, the input box is for that answer: **Ctrl+Enter** doesn’t hand anything over then. Once a message waits, the next one joins it, even if you go back to the first model.
 - Each change leaves a short line in the chat, such as “**Nexus** Switched to High effort”. The lines are saved with your next message and aren’t sent to the AI.
 
 ### Open links and files from an answer

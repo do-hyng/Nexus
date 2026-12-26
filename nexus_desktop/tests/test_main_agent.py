@@ -345,6 +345,17 @@ class Delegation(DesktopFixture):
         self.send("다시 계속해줘")
         self.idle()
         self.assertEqual(len([c for c in self.calls("codex") if "injected" in c]), 1)
+        # Whether an older version had assigned something is unknown, so taking it back is said as well.
+        w.save(lambda d: team.set_helper(d, "code", provider="claude", policy="auto"))
+        del w.session.journal.links[lead.key_for("codex")]["rules"]
+        w.session.pool.close("codex")
+        self.send("이제 직접")
+        self.idle()
+        self.send("한 번 더")
+        self.idle()
+        told = [c["injected"] for c in self.calls("codex") if "injected" in c]
+        self.assertEqual(len(told), 2)
+        self.assertIn("No work is assigned", told[1][0][1])
 
     def test_helper_line_survives_reopening(self):
         self.state(codex={"handoffs": [CODE]})

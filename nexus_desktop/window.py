@@ -25,7 +25,7 @@ from .engine import (
 )
 from .commands import PermissionPicker
 from .settings import ACCESS, GUIDE, Settings, change_access_mode
-from . import modes
+from . import modes, questions
 from .permission_ui import ToolPrompt, RetryPrompt
 from .library import Library, SidebarState
 from .organize import DeleteDialog, GroupDialog, RenameDialog
@@ -148,7 +148,9 @@ class Conversation(ConversationView):
             self.parked_draft = False
         self.started_at = time.time()
         self.ignore_plan = False
-        self.sent_choice = self.model_choice()  # a later pick is for the next message
+        # What this task runs with. A later pick is for the next message, and a retry keeps the first choice.
+        self.sent_choice = (options.get("provider"), options.get("model")), options.get("effort")
+        picks, self.session.picks = self.session.picks, []
         self.set_state("planning", ui("작업 준비 중"))
         unknown = retry and self.session.journal.state == "uncertain"
         if not retry:
@@ -160,6 +162,7 @@ class Conversation(ConversationView):
                 self.composer.editor.clear()
 
         def abort(error=""):
+            self.session.picks = picks + self.session.picks
             if waited:
                 self.remove_panel(sent)
                 self.give_back(text)
@@ -233,12 +236,13 @@ class Conversation(ConversationView):
                 return
             # Schedule by the directory this conversation actually edits.
             if not self.host.writers.submit(self, self.session.workdir, begin):
+                self.unsend = abort
                 self.set_state("queued", ui("폴더 사용 대기 중"))
 
         def execute(plan, mode):
             self.session.manual_stop = False
-            self.session.turn_picks = [*(self.session.turn_picks if retry else ()), *self.session.picks]
-            self.session.picks = []
+            self.session.turn_picks = [*(self.session.turn_picks if retry else ()), *picks]
+            self.session.queued_picks, self.session.picks = self.session.picks, []
             self.session.cancel.clear()
             self.received.clear()
             self.followups.clear()
@@ -249,10 +253,7 @@ class Conversation(ConversationView):
                 self.bottom()
             if not retry:
                 self.session.chat_model, self.session.chat_effort = list(self.sent_choice[0]), self.sent_choice[1]
-                if waited:
-                    self.arrange()
-                else:
-                    self.clear_task(keep_model=True)
+                self.arrange()  # the input was cleared before, and may hold the next message by now
             else:
                 self.append_message({"role": ui("이어서 실행"), "text": ui("중단된 작업을 같은 대화에서 이어갑니다.")})
             self.stopped_reason = ""
@@ -297,10 +298,7 @@ class Conversation(ConversationView):
         if self.state == "queued":
             self.ignore_plan = True
             self.host.writers.finish(self, closing=self.closing)
-            self.stopped_marker()
-            if not self.active_id:
-                self.caption = ""
-            self.set_state("idle")
+            self.unsend()  # nothing was sent yet, so the words go back to the input
             return
         if self.state == "planning":
             self.ignore_plan = True
@@ -590,7 +588,8 @@ class Conversation(ConversationView):
         text = self.release()
         if not text or self.closing:
             return False
-        if not stopped and self.host.launch(self, text, waited=True):
+        lost = self.active_id != self.session.journal.sid  # the record failed: this would start another chat
+        if not stopped and not lost and self.host.launch(self, text, waited=True):
             return True
         self.give_back(text)
         return False
@@ -1330,7 +1329,8 @@ class Window(Workspace):
 
         def complete(turns):
             self.chat.thread_area.setUpdatesEnabled(True)
-            last = self.session.choices or (
+            stored = self.session.choices
+            last = stored if "model" in stored else (
                 {"model": turns[-1].get("chat_model"), "effort": turns[-1].get("chat_effort")} if turns else {})
             if last:
                 chosen = last.get("model")
@@ -1352,6 +1352,8 @@ class Window(Workspace):
             self.set_state("idle")
             if self.session.journal.state == "issues":
                 self.tell(ui("이 작업은 최종 검토를 통과하지 못했습니다. 남은 문제를 확인하세요."))
+            if stored and "model" not in stored:
+                self.tell(ui("이 대화의 권한 기록을 읽을 수 없어 읽기 전용으로 열었습니다."))
             self.reload_list()
             self.composer.editor.setFocus()
             self.bottom()
@@ -1363,7 +1365,7 @@ class Window(Workspace):
         for turn in turns:
             for picked in turn.get("picked") or ():
                 self.draw_event("picked", picked)
-            self.append_message({"text": turn["request"]}, True)
+            self.append_message({"text": questions.readable(turn["request"])}, True)
             events = {}
             for index, provider, text in turn.get("events", ()):
                 events.setdefault(index, []).append((provider, text))
@@ -1377,6 +1379,8 @@ class Window(Workspace):
                         self.draw_event(provider, text)
                 if index < len(turn["answers"]):
                     answer = turn["answers"][index]
+                    if answer.get("role") == "저장된 요약":
+                        answer = {**answer, "text": questions.readable(answer["text"])}
                     if answer.get("text") or answer.get("denials"):
                         self.append_message(answer)
             for work in self.chat.works:
@@ -1486,7 +1490,7 @@ class Window(Workspace):
                 if page.hold(text):
                     page.hand_over()
                 return
-            if not text and page.waiting:
+            if not text and page.waiting and not page.inquiry and page.prompt is None:
                 page.hand_over()
                 return
         self.submit()

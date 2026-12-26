@@ -2,6 +2,22 @@
 
 [Releases and downloads](https://github.com/do-hyng/Nexus/releases) · [Release procedure](docs/RELEASING.md)
 
+## [v0.2.5](docs/releases/v0.2.5.md) · 2026-12-26
+
+- A waiting message always keeps the permission you picked. If Nexus can’t save its record during a task, the message goes back to the input box instead of starting with the project’s default permission.
+- A permission that couldn’t be saved is saved again, two windows no longer overwrite each other’s choices, and a chat with a damaged record opens as read-only.
+- **Ctrl+Enter** no longer stops the task while the AI asks a question or needs an approval. After a retry with another model picked, your next message goes to the model you picked.
+- Stopping a message that waits for the folder returns it to the input box. Text you type meanwhile stays there.
+- The next AI reads questions and answers in the right order, learns that you stopped the task, and gets a summary with a fixed maximum size.
+- The fixed instructions Nexus sends to the AIs are now in English. The app and the answers stay in your language.
+
+<details>
+<summary>한국어</summary>
+
+기다리던 메시지는 항상 고른 권한으로 실행됩니다. 작업 중 기록을 저장하지 못하면 프로젝트 기본 권한으로 시작하지 않고 입력창으로 되돌립니다. 저장하지 못한 권한은 다시 저장하고, 두 창이 서로의 선택을 덮어쓰지 않으며, 기록이 손상된 대화는 읽기 전용으로 엽니다. AI가 질문하거나 승인을 기다릴 때 **Ctrl+Enter**를 눌러도 작업이 멈추지 않습니다. 다른 모델을 고르고 다시 시도한 뒤 보내는 메시지는 고른 모델로 갑니다. 폴더 차례를 기다리던 메시지를 멈추면 입력창으로 돌아오고, 그동안 쓴 글도 남습니다. 다음 AI는 질문과 답변을 올바른 순서로 받고, 사용자가 멈춘 작업인지도 알며, 요약은 정해진 길이를 넘지 않습니다. Nexus가 AI에게 보내는 고정 지시문은 영어로 바꿨습니다. 앱 화면과 답변은 쓰던 언어 그대로입니다.
+
+</details>
+
 ## [v0.2.4](docs/releases/v0.2.4.md) · 2026-12-26
 
 - A helper that finished has a green check, and one that stopped early has a red cross. Commands are green or red in the same way.

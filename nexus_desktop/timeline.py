@@ -458,7 +458,11 @@ class Work(QFrame):
             return
         steps = list(self.steps.values())
         added, removed = (sum(s[k] for s in steps if s["state"] == OK) for k in ("added", "removed"))
-        self.head.describe(summary(steps), "", refusals(steps), added, removed)
+        refused = refusals(steps)
+        self.head.describe(summary(steps), "", refused, added, removed)
+        role = "navWarn" if refused else "small"
+        if self.head.note.objectName() != role:
+            set_role(self.head.note, role)
         self.head.refresh_arrow()
 
     def length(self):

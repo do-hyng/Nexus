@@ -528,17 +528,17 @@ def typeset(document, spacing, web=True):
                 if part.isValid() and part.charFormat().isAnchor():
                     href, size = part.charFormat().anchorHref(), part.length()
                     if part.text() == href:  # Markdown takes the full stop after an address along
-                        href = href.rstrip(".,;:!?*_~")
-                        tails.append((part.position() + len(href), size - len(href)))
-                        size = len(href)
+                        href = links.trimmed(href)
+                        tails.append((part.position() + links.width(href), size - links.width(href)))
+                        size = links.width(href)
                     targets.append((part.position(), size, links.place_removed(href)))
                 pieces += 1
             if web:
-                words, known = block.text(), [(start, start + size) for start, size, _ in targets]
-                for start, end in links.addresses(words):
+                known = [(start, start + size) for start, size, _ in targets]
+                for start, end, address in links.addresses(block.text()):
                     first, last = block.position() + start, block.position() + end
                     if not any(first < stop and last > begin for begin, stop in known):
-                        targets.append((first, last - first, words[start:end]))
+                        targets.append((first, last - first, address))
         for start, size in spans:
             ink = QTextCharFormat()
             ink.setFontFamilies(CODE_FONTS)

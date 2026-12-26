@@ -7,8 +7,7 @@ from pathlib import Path
 from threading import Lock
 from typing import Callable
 
-from nexus_terminal.config import file_lock
-from nexus_terminal.sessions import path_key, workspace_lock
+from nexus_terminal.sessions import path_key, workspace_lock, writing
 
 
 class ProjectLeases:
@@ -28,7 +27,7 @@ class ProjectLeases:
         with self._lock:
             if key not in self._owners:
                 stack = ExitStack()
-                stack.enter_context(file_lock(key, timeout=0.3))
+                stack.enter_context(writing(folder))
                 self._owners[key] = (stack, 0)
             stack, count = self._owners[key]
             self._owners[key] = (stack, count + 1)

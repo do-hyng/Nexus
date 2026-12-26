@@ -5,27 +5,33 @@ import argparse
 import os
 import sys
 
-from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import QApplication, QMessageBox
 
 from nexus_desktop.locales.interface import activate, ui
 from nexus_desktop import __version__
 from nexus_desktop.engine import preferences, save_folder, starting_folder, ui_error
 from nexus_desktop.visuals import apply_style, brand_icon
+from nexus_desktop.welcome import Welcome
 from nexus_desktop.window import Window
 from nexus_terminal.config import ConfigError, ConfigStore
 
 
-def choose_project(store, explicit=None):
-    """An explicit project lasts for one launch. Never silently use an entire home directory."""
+def choose_project(store, ask, explicit=None):
+    """An explicit project lasts for one launch. Never silently use an entire home directory.
+
+    ``ask(settings, missing)`` lets the user choose. ``missing`` is a remembered folder that is gone.
+    """
     data = store.load()
     if explicit is not None:
         return starting_folder(data, explicit)
+    missing = ""
     if preferences(data)["remember_folder"]:
         try:
             return starting_folder(data)
         except ConfigError:
-            pass
-    chosen = QFileDialog.getExistingDirectory(None, ui("Nexus · 작업할 프로젝트 폴더 선택"))
+            missing = preferences(data)["folder"]
+    chosen = ask(data, missing)
     if not chosen:
         return None
     project = starting_folder(data, chosen)
@@ -50,19 +56,32 @@ def main(argv=None):
     if getattr(sys, "frozen", False) and os.name == "nt":
         # External CLIs must resolve their own runtime dependencies.
         ctypes.windll.kernel32.SetDllDirectoryW(None)
+    welcome = None
+
+    def ask(data, missing):
+        nonlocal welcome
+        welcome = Welcome(data, missing)
+        return welcome.choose()
+
     try:
         store = ConfigStore(args.config)
         opts = preferences(store.load())
         activate(opts["language"])
         apply_style(qt, opts["theme"])
-        project = choose_project(store, args.project)
+        project = choose_project(store, ask, args.project)
         if project is None:
             return 0
         window = Window(args.config, project)
     except Exception as exc:
         QMessageBox.critical(None, ui("Nexus 시작 오류"), ui_error(exc))
         return 1
+    if welcome:
+        window.setGeometry(welcome.geometry())
+        if welcome.isMaximized():
+            window.setWindowState(Qt.WindowState.WindowMaximized)
     window.show()
+    if welcome:
+        welcome.close()
     return qt.exec()
 
 

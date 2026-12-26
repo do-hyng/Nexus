@@ -17,6 +17,7 @@ from PySide6.QtWidgets import QFrame, QPlainTextEdit, QSizePolicy, QTextEdit, QW
 from nexus_terminal.providers import LABELS
 from nexus_terminal.steps import COMMAND, DENIED, EDIT, FAILED, OK, PLAN, READ, RUNNING, SEARCH, STOPPED, THINK, TOOL, WEB
 from .locales.interface import bind, count_ui, joined, ui
+from .locales.notifications import notice
 from .theme import C
 from .visuals import ActivityRing, Elided, box, button, label, pic, row, service_label, set_role, wipe
 
@@ -30,6 +31,7 @@ ACTIONS = {"read": "파일 확인 중", "write": "파일 변경 중", "command":
 ALONE = frozenset((EDIT, PLAN))  # never part of a group
 PEEK = 3  # lines of a running command's output shown without opening it
 OPEN_LINES = 40  # an edit up to this size opens by itself
+FEW = 3  # more updates than this in a row become one line in a stored conversation
 MANY = 8  # a finished piece of work with more lines than this folds into one
 
 
@@ -204,7 +206,7 @@ class Line(QWidget):
         line = row(self.head, (6, 0, 6, 0), 8)
         self.symbol = pic(symbol, 15, "muted")
         self.verb = label("", "stepVerb")
-        self.title = Elided("", "stepTitle")
+        self.title = Elided("", "stepTitle", self.head)
         self.plus, self.minus = label("", "plus"), label("", "minus")
         self.note = label("", "small")
         self.arrow = pic("right", 12, "muted")
@@ -241,7 +243,6 @@ class Line(QWidget):
     def describe(self, word, title, note, added=0, removed=0):
         bind(self.verb, "text", word)
         self.title.set_full(title)
-        self.title.setToolTip(title)
         bind(self.note, "text", note)
         self.note.setVisible(bool(note))
         for part, sign, number in ((self.plus, "+", added), (self.minus, "−", removed)):
@@ -477,6 +478,29 @@ class Work(QFrame):
         self.head.show()
 
 
+class Notes(QFrame):
+    """What an AI said on the way to its answer, in one line. The texts are drawn only when somebody looks."""
+
+    def __init__(self, provider, texts, draw):
+        super().__init__()
+        self.setObjectName("message")
+        self.head = Line("layers")
+        self.head.can_open = lambda: True
+        self.head.build = self.build
+        self.texts, self.draw = texts, draw
+        box(self, 0, 0).addWidget(self.head)
+        self.head.head.layout().insertWidget(1, service_label(provider, role="stepVerb"), 0, Qt.AlignmentFlag.AlignVCenter)
+        self.head.describe(count_ui(len(texts), "진행 상황 1개", "진행 상황 {num}개"), "", "")
+        self.head.refresh_arrow()
+
+    def build(self):
+        body = QWidget()
+        lay = box(body, (29, 6, 0, 6), 14)
+        for text in self.texts:
+            lay.addWidget(self.draw(text))
+        return body
+
+
 class HelperWork(Work):
     """A helper beside the main agent: one line that follows it, and its own steps inside."""
 
@@ -551,7 +575,7 @@ class HelperWork(Work):
         state = ui("완료") if outcome["ok"] else ui("중지됨")
         missed = misses(steps)
         note = [*([missed] if missed else []), duration(outcome["elapsed"])]
-        self.head.describe(joined([state, *parts]), str(ui(outcome["reason"])) if outcome.get("reason") else "", joined(note),
+        self.head.describe(joined([state, *parts]), notice(outcome.get("reason", "")), joined(note),
                            sum(s["added"] for s in done), sum(s["removed"] for s in done))
         set_role(self.head.note, "small" if outcome["ok"] and not missed else "navWarn")
         self.head.show_peek(None)

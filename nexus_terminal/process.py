@@ -101,6 +101,21 @@ def _descendants(pid):
     return found
 
 
+def _image(pid):
+    """The program file of a running process, or None."""
+    ctypes, kernel, _, _ = _kernel()
+    handle = kernel.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return None
+    try:
+        path = ctypes.create_unicode_buffer(32768)
+        length = ctypes.wintypes.DWORD(len(path))
+        found = kernel.QueryFullProcessImageNameW(handle, 0, path, ctypes.byref(length))
+        return os.path.normcase(os.path.realpath(path.value)) if found else None
+    finally:
+        kernel.CloseHandle(handle)
+
+
 class Child:
     """A process plus everything it starts. On Windows it cannot run before it is owned."""
 
@@ -147,25 +162,18 @@ class Child:
         ids = set(info.pids[:info.count])
         if self.proc.pid not in ids:
             return False
+        for pid, handle in _descendants(self.proc.pid):
+            kernel.CloseHandle(handle)
+            ids.add(pid)  # a Store program runs outside the job, but it still works for this client
         # Windows also puts conhost and the venv launcher/interpreter pair in the job.
         helpers = {os.path.normcase(os.path.join(os.environ.get("SystemRoot", ""), "System32", "conhost.exe"))}
         if self.proc.args[0] == sys.executable and sys.executable != getattr(sys, "_base_executable", sys.executable):
-            helpers.add(os.path.normcase(os.path.realpath(sys._base_executable)))
+            helpers.add(_image(os.getpid()))  # this very interpreter, wherever the launcher found it
         for pid in ids - {self.proc.pid}:
-            handle = kernel.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
-            if not handle:
+            image = _image(pid)
+            if not image or image not in helpers:
                 return False
-            try:
-                path = ctypes.create_unicode_buffer(32768)
-                length = ctypes.wintypes.DWORD(len(path))
-                if not kernel.QueryFullProcessImageNameW(handle, 0, path, ctypes.byref(length)):
-                    return False
-                image = os.path.normcase(os.path.realpath(path.value))
-                if image not in helpers:
-                    return False
-                helpers.remove(image)
-            finally:
-                kernel.CloseHandle(handle)
+            helpers.remove(image)
         return True
 
     def kill(self) -> None:

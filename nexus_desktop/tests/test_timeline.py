@@ -1,16 +1,19 @@
 """The conversation shows what each AI does, in order, and keeps it."""
 from __future__ import annotations
 
+from unittest import mock
+
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QLabel
 
-from nexus_desktop.engine import Archive
+from nexus_desktop import window
+from nexus_desktop.engine import Archive, edit_preferences
 from nexus_desktop.locales.interface import activate, retranslate
 from nexus_desktop.tests.test_desktop import DesktopFixture
 from nexus_desktop.theme import C
-from nexus_desktop.timeline import Bundle, CodeView, HelperWork, StepLine, Work
+from nexus_desktop.timeline import Bundle, CodeView, HelperWork, Notes, StepLine, Work
 from nexus_desktop.widgets import TextView
-from nexus_terminal import steps
+from nexus_terminal import providers, steps
 
 
 def item(kind, ident, **values):
@@ -39,6 +42,34 @@ PLAN = [{"method": "turn/plan/updated", "params": {"plan": [
 
 
 class Timeline(DesktopFixture):
+    def test_a_long_chat_arrives_in_parts_and_folds_its_updates(self):
+        w = self.launch("codex")
+        self.send("처음")
+        self.idle()
+        sid = w.active_id
+        w.new()
+        self.idle()
+        talk = [{"request": f"질문 {n}", "events": [(0, "codex", f"설명 {n}-{i}") for i in range(6)], "chat_model": ["codex", None],
+                 "answers": [{"role": "대화", "provider": "codex", "text": f"답변 {n}"}]} for n in range(40)]
+        opened = w.session.open_saved
+        with mock.patch.object(window, "SLICE", 0), mock.patch.object(
+                w.session, "open_saved", lambda sid: (opened(sid), (talk, False))[1]):
+            w.restore(sid)
+            self.idle()
+        self.assertTrue(w.chat.thread_area.updatesEnabled())
+        folds = w.thread_view.findChildren(Notes)
+        self.assertEqual(len(folds), len(talk))
+        shown = [v.toPlainText() for v in w.thread_view.findChildren(TextView)]
+        wanted = [t for turn in talk for t in (turn["request"], turn["answers"][0]["text"])]
+        self.assertEqual(shown[-len(wanted):], wanted)  # in order, without the folded texts
+        QTest.qWait(50)
+        bar = w.chat.thread_area.verticalScrollBar()
+        before = bar.value()
+        folds[-1].head.head.click()
+        QTest.qWait(80)
+        self.assertEqual(bar.value(), before)  # the line stays under the pointer
+        self.assertEqual([v.toPlainText() for v in folds[-1].findChildren(TextView)], [t for *_, t in talk[-1]["events"]])
+
     def order(self):
         """Everything in the conversation from top to bottom, without the empty space."""
         body, found = self.win.thread_body, []
@@ -277,6 +308,16 @@ class Timeline(DesktopFixture):
         self.assertEqual(first.head.verb.text(), "파일 작성 중")
         QTest.qWait(20)
         chat.end_helper("h2", {"ok": False, "elapsed": 65, "reason": "사용 한도", "files": 2})
+        limit = providers.ADVICE["quota"]
+        done = HelperWork("claude", "코드 작성")
+        self.win.layout().addWidget(done)
+        done.finish({"ok": False, "elapsed": 5, "reason": limit, "files": 0})
+        self.win.save(lambda d: edit_preferences(d, language="en"))
+        self.assertNotEqual(done.head.title.full, limit)  # follows the language
+        self.win.save(lambda d: edit_preferences(d, language="ko"))
+        self.assertEqual(done.head.title.full, limit)
+        done.setParent(None)
+        done.deleteLater()
         self.assertCountEqual(self.shown(second), ["Claude · 코드 작성", "중지됨 · 명령 3개 실행 · 변경 파일 2개", "사용 한도", "1분 5초"])
         chat.helper_work("h3", "agy", "자료 조사")
         chat.drop_helpers()

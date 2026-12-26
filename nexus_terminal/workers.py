@@ -5,7 +5,7 @@ import json
 import time
 import uuid
 
-from . import agy_acp, approvals, codex_rpc, planner, process, providers
+from . import agy_acp, approvals, codex_rpc, leftovers, planner, process, providers
 from .sessions import digest, valid_id
 from .textutil import one_line, redact
 from .transport import Clock, Interrupted, Pipe
@@ -36,9 +36,20 @@ def _host_approval(stage, interactive, full):
     return bool(interactive and approvals.can_prompt(stage))
 
 
+# From the least to the most a Claude Code mode allows without asking.
+CLAUDE_RANK = {"plan": 0, "dontAsk": 0, "default": 1, "manual": 1, "acceptEdits": 2, "auto": 3}
+INHERITED_FULL = "Claude Code가 선택한 권한보다 넓은 권한으로 시작되어 중단했습니다. Claude Code의 권한 설정을 확인하세요."
+
+
+def check_claude(mode, chosen):
+    """A client that starts with more than it was given is stopped before its first tool."""
+    if mode and CLAUDE_RANK.get(mode, 9) > CLAUDE_RANK[chosen]:
+        raise Interrupted("permission", INHERITED_FULL)
+
+
 class Worker:
-    launch = None
-    open_tools = bound = False
+    launch = claude_mode = None
+    open_tools = bound = brief = False
 
     def __init__(self, stage, cwd, exe, link, interactive=False, full=False, journal=None, *, native=False, questions=False):
         self.full = planner.uses_full(stage, full)
@@ -48,6 +59,9 @@ class Worker:
         self.key = key_for(stage, self.full, self.native_review)
         self.name = stage.provider
         self.initialized = self.started = False
+        self.brief = bool(journal and journal.brief and self.name != "agy")
+        if self.brief:
+            link = {}  # the client that knew it is gone, and a helper's request always stands on its own
         self.remote = link.get("id")
         self.total = link.get("total", {})
         self.model = link.get("model")
@@ -62,11 +76,13 @@ class Worker:
             argv, _, _ = providers.build(self.name, exe, model=stage.model, effort=stage.effort, cwd=cwd,
                                           write=stage.write or self.full, web=stage.web, prompt="")
             if self.name == "claude":
-                argv.remove("--no-session-persistence")
+                if not self.brief:
+                    argv.remove("--no-session-persistence")
                 if self.full:
                     argv[argv.index("--permission-mode")+1] = "bypassPermissions"
                 elif self.native_review:
                     argv[argv.index("--permission-mode")+1] = "auto"
+                self.claude_mode = argv[argv.index("--permission-mode")+1]
                 if self.interactive:
                     argv[argv.index("--permission-prompts")+1] = "host"
                     argv += ["--permission-prompt-tool", "stdio"]
@@ -78,6 +94,8 @@ class Worker:
                     argv += ["--resume", self.remote]
                 else:
                     self.remote = str(uuid.uuid4())
+                    if not self.brief:
+                        leftovers.note("claude", self.remote)
                     argv += ["--session-id", self.remote]
             else:
                 if self.full:
@@ -97,6 +115,8 @@ class Worker:
     def bind(self, remote):
         if not valid_id(remote) or self.remote and remote != self.remote:
             raise Interrupted("session", "공식 CLI가 다른 대화 번호를 보냈습니다.")
+        if not self.remote and self.name == "agy" and not self.rpc:
+            leftovers.note("agy", remote)  # with full access it works in the user's own client folder
         self.remote = remote
 
     def check_account(self, journal, identity):
@@ -127,6 +147,8 @@ class Worker:
 
     def observed(self, ev):
         """The client reported the settings it started this turn with."""
+        if not self.full:
+            check_claude(ev.get("permissionMode"), self.claude_mode)
 
     def withdrawn(self, ev):
         """The client no longer waits for one of its own requests."""
@@ -326,13 +348,17 @@ class Pool:
             """The client took the last prompt, so a retry must not send that text again."""
             nonlocal joined, earlier
             if worker and worker.bound:
-                joined = True
-                if earlier or waiting:
-                    sent, earlier, waiting[:] = list(waiting), "", []
+                first, joined = not joined, True
+                if first and stage.kind == "chat" and valid_id(worker.remote):
+                    # If Nexus itself is cut off now, the user continues this conversation instead of asking again.
+                    journal.links[key] = worker.link(journal)
+                sent, had = list(waiting), bool(earlier or waiting)
+                if had:
+                    earlier, waiting[:] = "", []
                     owed()
                     clock.received(sent)
-                    if not sent:
-                        checkpoint()
+                if first or had and not sent:
+                    checkpoint()
 
         clock.watch, clock.confirmed = accepted, confirmed
 

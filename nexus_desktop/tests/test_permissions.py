@@ -487,7 +487,7 @@ class Permissions(td.DesktopFixture):
             self.idle()
         self.assertIsNone(w.active_id)
         self.assertTrue(w.start.isVisible() and w.notice.isHidden())
-        self.assertEqual((w.notice_label.text(), w.notice_label.toolTip(), w.activity.logs.toPlainText()), ("", "", ""))
+        self.assertEqual((w.notice_label.text(), w.activity.logs.toPlainText()), ("", ""))
         self.assertFalse(w.session.capture)
         self.assertTrue(w.deletion.isVisible())
         self.assertIn("대화만 삭제", w.deletion.message.text())

@@ -1,10 +1,10 @@
-# Nexus v0.2.0
+# Nexus v0.2.1
 
 Use Codex, Claude Code and Antigravity in one workspace. One of them is your main AI and works the way it does in its own app. It can hand parts of a task to the others.
 
 ## Get started
 
-1. Open Nexus and choose a project folder. You can switch folders from the top of the window or press **Ctrl+O**.
+1. Open Nexus and select **Choose folder** on the first screen. You can switch folders from the top of the window or press **Ctrl+O**.
 2. Open **Settings → Connections** and turn on a service. Sign in through its official command-line app if prompted. Nexus uses your existing subscription. The installer doesn’t include the services or their command-line apps.
 3. Start a **New chat** and describe what you want to do. Select **+** to add a reference to a file in your project. Press **Shift+Enter** for a new line.
 4. Send your message. The main AI gets it exactly as you wrote it and starts right away. If it needs approval, you’ll see a request in the chat.
@@ -40,6 +40,8 @@ The main AI can start a helper and keep working, or start several for independen
 A broad search handed to a helper keeps those files out of the main AI’s conversation. Splitting small tasks costs more, because every helper reads files for itself, so the main AI is told to do those itself. To run one helper at a time, turn off **Work side by side** on the same page.
 
 ## Pick a model
+
+Point at **Main AI** at the top right to see who does what in this chat.
 
 Below the message box, **Model · Auto** shows the current main AI. **Auto** follows the service, model and effort saved in **Settings → Main AI and helpers**. To use another model in this chat, open Codex, Claude or Antigravity in the menu and pick one. Your choice stays with the chat, including when you reopen it, and new chats start on Auto. For hard work, pick the model and effort yourself. Nexus runs exactly that choice.
 
@@ -121,13 +123,21 @@ Chats made with an earlier version may have their own folder, such as `Nexus-YYY
 
 ## Usage and limits
 
-Open **Usage** at the top right. The percentage shows how much of your limit is **left**. Reset times use your PC’s time zone. Each service has its own color here and wherever its name appears: green for Codex, orange for Claude and blue for Antigravity. A bar turns red at 10% or less. Nexus checks connected services at startup and about every five minutes. Use the refresh button to check sooner.
+Point at **Usage** at the top right. It closes when the pointer leaves. With the keyboard, Tab opens it and Esc closes it. The percentage shows how much of your limit is **left**. Reset times use your PC’s time zone. Each service has its own color here and wherever its name appears: green for Codex, orange for Claude and blue for Antigravity. A bar turns red at 10% or less. Nexus checks connected services at startup and about every five minutes. Use the refresh button to check sooner.
 
 When available, Claude Code’s built-in usage command supplies a local reading. Nexus accepts it only if the client reports no model calls, tokens or charges. An asterisk marks an earlier reading retained briefly after a failed refresh. If the service doesn’t provide a limit, you’ll see the tokens it reported during this app session or **No usage yet**.
 
 ## Chats and storage
 
-Use **Ctrl+K** to search and **Ctrl+N** for a new chat. The folder button creates a group. Use **⋯** to rename, pin, move or delete a chat. Choose what reopens at startup under **Settings → Workspace and history**.
+Use **Ctrl+K** to search and **Ctrl+N** for a new chat. The folder button creates a group. Point at a chat to see **⋯** in place of its colored dot. A long title slides to the left so you can read the rest. Use **⋯** to rename, pin, move or delete a chat. Choose what reopens at startup under **Settings → Workspace and history**.
+
+### Records Nexus creates
+
+Chats that you start in Nexus stay out of the chat lists of Codex, the ChatGPT app and Claude Code. An older Codex that can’t hide them still lists them. Codex and Claude helpers leave no chat behind. When you delete a chat in Nexus, the conversation that Nexus created for it in the AI is deleted too. On startup, Nexus also clears conversations it created more than six hours ago that no chat uses, and archives visible Codex records left by earlier versions. Chats you started in an AI yourself are never part of this, and Nexus doesn’t list them.
+
+If the chat comes from an earlier version, its Codex record moves to the archive instead, where you can restore it. Claude’s files always go to the Recycle Bin.
+
+### Deleting a chat
 
 Deleting a chat keeps your files by default. To move outputs to the Recycle Bin, choose the file removal option, then review paths and sizes. **Select all** includes eligible external copies and files that may need confirmation. **Verified only** narrows the selection. You can’t select protected files or crossed-out items. Nexus removes only tracked folders that are empty. Files in the Recycle Bin still take up space.
 

@@ -12,9 +12,10 @@ import stat
 import time
 from urllib.parse import unquote, urlsplit
 
-from nexus_terminal.config import ConfigError, file_lock
+from nexus_terminal.config import PROVIDERS, ConfigError, file_lock
+from nexus_terminal.lead import key_for as main_key
 from nexus_terminal.sessions import Journal, seal, unseal, workspace_lock
-from nexus_terminal import workspace
+from nexus_terminal import leftovers, workspace
 from .library import SidebarState, exists
 
 PROTECTED = {".git", ".svn", ".hg", ".idea", ".vs", ".vscode", ".venv", "venv", "node_modules",
@@ -386,6 +387,7 @@ class Capture:
             db.execute("INSERT OR REPLACE INTO desktop_folders VALUES(?,?)", (j.sid, payload))
 
     def _evidence(self, rel, direct, unsure=False):
+        """``unsure``: whoever worked on the file failed, so it can be anybody's by now."""
         key = key_of(rel)
         previous = self.owned.get(key)
         if previous and "signature" not in previous:
@@ -541,8 +543,8 @@ class Capture:
                 continue
         changes = {}
         for key, rel in {**hints, **explicit}.items():
-            changes[key] = self._evidence(rel, key in explicit and key not in unsure and bool(answer.get("ok")),
-                                          key in unsure)
+            doubtful = key in unsure or not answer.get("ok")
+            changes[key] = self._evidence(rel, key in explicit and not doubtful, doubtful)
             if (key in observed and changes[key].get("manual") == INDIRECT and self.journal.output
                     and _screenshot(Path(rel))):
                 changes[key]["manual"] = OBSERVED
@@ -617,6 +619,18 @@ class Preview:
     pending: int
     legacy: bool
     output_root: str = ""
+    links: tuple = ()  # what Nexus made for this chat in the official clients: (service, id)
+
+
+def _links(row):
+    """Antigravity's own list only has what was noted. The rest lies in folders of Nexus and goes at a later start."""
+    try:
+        links = unseal(row["data"])["links"]
+        main = {main_key(name): name for name in ("codex", "claude")}  # from before Nexus took notes
+        return tuple((name, link["id"]) for key, link in links.items() for name in PROVIDERS
+                     if main.get(key) == name or leftovers.noted(name, link["id"]))
+    except (ConfigError, AttributeError, KeyError, TypeError):
+        return ()
 
 
 def _legacy_candidates(db, root, sid, session, records):
@@ -756,7 +770,8 @@ class Removal:
                 except (ConfigError, Ineligible, ValueError, AttributeError, TypeError, KeyError, OSError):
                     files = (Candidate("파일 목록 확인 불가", reason="생성 기록을 확인할 수 없어 보호합니다."),)
                     old = False
-                return Preview(j.scope, sid, row["rev"], state.version, files, row["state"], pending, old, prefix)
+                return Preview(j.scope, sid, row["rev"], state.version, files, row["state"], pending, old, prefix,
+                               _links(row))
         except TimeoutError:
             raise ConfigError("진행 중인 대화입니다. 작업이 끝난 뒤 다시 시도하세요.") from None
 

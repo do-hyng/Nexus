@@ -44,6 +44,10 @@ LATEST = STATE.get("latest", "1.10.0")
 if ARGS == ["--version"]:
     print(f"{VERSION} (Claude Code)" if NAME == "claude" else f"{NAME}-cli {VERSION}")
     sys.exit(0)
+if NAME == "agy" and ARGS[:2] == ["conversations", "clean"]:
+    log(tidy="clean", sid=ARGS[-1])
+    os.remove(os.path.join(os.path.expanduser("~"), ".gemini", "antigravity-cli", "conversations", ARGS[-1] + ".db"))
+    sys.exit(0)
 if ARGS == ["doctor", "--json"]:
     log()
     emit({"checks": {"updates.status": {"details": {"latest version": LATEST} if LATEST else {}}}})
@@ -238,7 +242,20 @@ def run_live():
                       "chatgpt_base_url": "https://chatgpt.com/backend-api",
                       "web_search": "live" if 'web_search="live"' in ARGS else "disabled"}}})
                 continue
-            if method in ("thread/start", "thread/resume"):
+            if method == "thread/start" and params.get("historyMode") and MODE == "older":
+                emit({"id": msg["id"], "error": {"code": -32600, "message": "unknown history mode"}})
+                continue
+            if method == "thread/inject_items":
+                emit({"id": msg["id"], "result": {}})
+                continue
+            if method == "thread/start" and params.get("historyMode"):
+                base = {"id": str(uuid.uuid4()), "tools": params.get("dynamicTools", [])}
+                emit({"id": msg["id"], "result": {"thread": {"id": base["id"]}}})
+                continue
+            if method == "thread/fork":
+                assert params["attachToSource"] and params["threadId"] == base["id"] and "ephemeral" not in params
+                params["dynamicTools"] = base["tools"]
+            if method in ("thread/start", "thread/resume", "thread/fork"):
                 native = "sandbox" not in params
                 for key, value in zip(("sandbox", "approvalPolicy", "approvalsReviewer"),
                                       STATE.get("native", ["workspace-write", "on-request", "auto_review"])):
@@ -250,7 +267,8 @@ def run_live():
                     sid = params["threadId"]
                 model = params.get("model", "gpt-top")
                 reviewer = params.get("approvalsReviewer", "user")
-                log(connect=method, sid=sid, scope=params["sandbox"], policy=params["approvalPolicy"], reviewer=reviewer,
+                log(connect="thread/start" if method == "thread/fork" else method, hidden=method == "thread/fork",
+                    brief=bool(params.get("ephemeral")), sid=sid, scope=params["sandbox"], policy=params["approvalPolicy"], reviewer=reviewer,
                     native=native, tools=tools, rules=params.get("developerInstructions"),
                     effort=params["config"].get("model_reasoning_effort"))
                 if method == "thread/resume" and STATE.get("archived"):
@@ -266,6 +284,15 @@ def run_live():
                       "modelProvider": "openai", "approvalPolicy": params["approvalPolicy"], "thread": {"id": sid, "cwd": os.getcwd()},
                       "sandbox": sandbox, "approvalsReviewer": STATE.get("reviewer", reviewer),
                       "reasoningEffort": params["config"].get("model_reasoning_effort")}})
+                continue
+            saved = STATE.get("saved", [])
+            if method == "thread/list":
+                emit({"id": msg["id"], "result": {"data": [{"id": r["id"], "name": None, "preview": r["title"], "updatedAt": r["at"],
+                      "originator": r.get("by", "codex-tui")} for r in saved]}})
+                continue
+            if method in ("thread/archive", "thread/delete"):
+                log(tidy=method, sid=params["threadId"])
+                emit({"id": msg["id"], "error": {"code": 1, "message": "busy"}} if MODE == "busy" else {"id": msg["id"], "result": {}})
                 continue
             if method == "turn/steer":
                 emit({"id": msg["id"], "error": {"code": -32600, "message": "no active turn to steer"}})

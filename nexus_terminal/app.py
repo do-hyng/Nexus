@@ -10,7 +10,7 @@ from pathlib import Path
 from . import planner, providers, team, workspace
 from .config import PROVIDERS, ConfigError, ConfigStore, file_lock
 from .planner import Plan
-from .sessions import Journal, workspace_lock
+from .sessions import Journal, workspace_lock, writing
 from .workers import Pool
 
 OK, FAILED, DECLINED, CANCELLED = 0, 1, 5, 130
@@ -139,7 +139,7 @@ class Session:
         self._save_job("uncertain" if uncertain else "paused", consume=entries[-1][0] if entries else 0)
 
     def writer_guard(self):
-        return file_lock(workspace_lock(self.cwd), timeout=0.3)
+        return writing(self.cwd)
 
     def execute(self, plan: Plan, start: int = 0, results: list[dict] | None = None, *, confirm_unknown=False) -> int:
         if plan.waiting or self.journal.state == "uncertain" and not confirm_unknown:

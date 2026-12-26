@@ -28,6 +28,28 @@ class Codex(Recorder):
         for method in ("item/started", "item/completed")[:1 + done]:
             codex_rpc._messages({"method": method, "params": {"item": item}}, col)
 
+    def test_a_private_path_is_hidden_inside_a_combined_change_as_well(self):
+        name = "docs/someone@example.com/notes.md"
+        col = self.collect("codex")
+        self.item(col, id="a", type="fileChange", status="completed",
+                  changes=[{"path": p, "kind": {"type": "add"}, "diff": "x"} for p in (name, "b.md")])
+        self.assertNotIn("someone@example.com", str(self.one("edit")))
+        col = self.collect("agy")
+        agy_acp.Antigravity.update(None, {"sessionUpdate": "tool_call_update", "toolCallId": "call-1", "kind": "edit",
+                                          "status": "completed", "content": [
+            {"type": "diff", "path": p, "oldText": "", "newText": "x"} for p in (name, "b.md")]}, col, {})
+        self.assertNotIn("someone@example.com", str(self.one("edit")))
+
+    def test_an_exit_code_that_only_the_text_tells_counts(self):
+        for code, state in ((2, "failed"), (0, "ok")):
+            col = self.collect("agy")
+            agy_acp.Antigravity.update(None, {"sessionUpdate": "tool_call_update", "toolCallId": "call-1", "kind": "execute",
+                                              "status": "completed", "rawInput": {"CommandLine": "npm test"},
+                                              "rawOutput": {"output": f"Command exited with code {code}.\nCommand output:\ndone"}},
+                                       col, {})
+            step = self.one("command")
+            self.assertEqual((step["state"], step["code"], step["output"]), (state, code, "done"))
+
     def test_a_command_shows_its_own_text_output_and_code(self):
         col = self.collect("codex")
         run = '"C:\\\\Program Files\\\\PowerShell\\\\7\\\\pwsh.exe" -Command \'python app.py\''

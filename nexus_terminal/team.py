@@ -208,6 +208,14 @@ _SIDE = (f" Use background only if you have other work meanwhile, then call {COL
          "needs `files`; leave those alone until its report. One part changes files at a time.")
 
 
+def offered(tools) -> list:
+    """What a conversation can hand over. A Codex conversation keeps what it started with."""
+    if not tools:
+        return []
+    fields = tools[0]["inputSchema"]["properties"]
+    return [*fields["parts"]["items"]["properties"]["role"]["enum"], *(["background"] if "background" in fields else [])]
+
+
 def rules(cfg, enabled, main) -> str:
     """Only a role the user always assigns needs a standing instruction."""
     fixed = [role for role, (_, policy) in (available(cfg, enabled, main) if main in HAND_OFF else {}).items()

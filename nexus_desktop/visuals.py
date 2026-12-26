@@ -5,12 +5,12 @@ from functools import lru_cache
 from math import ceil
 import sys
 
-from PySide6.QtCore import QPointF, QRectF, Qt, QSize, QTimer
-from PySide6.QtGui import (QColor, QFont, QFontMetricsF, QIcon, QPainter, QPalette,
+from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, QSize, QTimer, QVariantAnimation
+from PySide6.QtGui import (QBrush, QColor, QFont, QFontMetricsF, QIcon, QLinearGradient, QPainter, QPalette,
                            QPen, QPixmap, QTextOption)
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (QAbstractButton, QApplication, QComboBox, QDialog, QFrame, QHBoxLayout,
-                               QLabel, QMenu, QProxyStyle, QPushButton, QScrollArea, QSizePolicy, QSpinBox, QStyle,
+                               QLabel, QMenu, QPushButton, QScrollArea, QSizePolicy, QSpinBox, QStyle,
                                QStyledItemDelegate, QStyleOptionComboBox, QStylePainter,
                                QTextBrowser, QVBoxLayout, QWidget)
 
@@ -155,6 +155,12 @@ def tint_titlebar(window, color):
         ctypes.c_void_p(int(window.winId())), 35, ctypes.byref(value), 4)
 
 
+def fit_window(w):
+    w.setMinimumSize(935, 630)
+    area = w.screen().availableGeometry()
+    w.resize(min(1280, area.width() - 40), min(852, area.height() - 62))
+
+
 class Dialog(QDialog):
     titlebar = "page"
 
@@ -274,26 +280,116 @@ class ActivityRing(QWidget):
 
 
 class Elided(QLabel):
-    """A single line that shortens with its column and keeps the whole text accessible."""
-    def __init__(self, text="", role="normal"):
+    """One line that fades out at the edge of its column and slides by to show the rest under the pointer."""
+    FADE = 18  # px
+    SPEED = 30  # px per second
+    WAIT = 400  # ms
+
+    def __init__(self, text="", role="normal", driver=None):
         super().__init__()
+        self.offset, self.over = 0.0, False
+        self.wait = self.slide = None  # most lines never move
         self.setObjectName(role)
         self.setTextFormat(Qt.TextFormat.PlainText)
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        if driver:  # a row moves its title while the pointer is anywhere on the row
+            driver.installEventFilter(self)
+        self.driven = bool(driver)
         self.set_full(text)
 
     def set_full(self, text):
         self.full = text
         self.setAccessibleName(text)
-        self.fit()
+        shown = " ".join(str(text).split("\n"))
+        if shown != self.text():
+            self.setText(shown)
+            self.rewind()
 
-    def fit(self):
+    def hidden_width(self):
         self.ensurePolished()
-        self.setText(self.fontMetrics().elidedText(self.full, Qt.TextElideMode.ElideRight, max(0, self.width())))
+        return max(0, self.fontMetrics().horizontalAdvance(self.text()) - self.contentsRect().width())
+
+    def rewind(self):
+        if self.slide:
+            self.slide.stop()
+        self.offset = 0.0
+        self.update()
+        if self.over:
+            if not self.wait:
+                self.wait = QTimer(self)
+                self.wait.setSingleShot(True)
+                self.wait.setInterval(self.WAIT)
+                self.wait.timeout.connect(self.start)
+            self.wait.start()
+
+    def start(self):
+        end = self.hidden_width()
+        if self.over and end > self.offset:
+            if not self.slide:
+                self.slide = QVariantAnimation(self)
+                self.slide.valueChanged.connect(self.move_text)
+            self.slide.setStartValue(float(self.offset))
+            self.slide.setEndValue(float(end))
+            self.slide.setDuration(round((end - self.offset) / self.SPEED * 1000))
+            self.slide.start()
+
+    def move_text(self, value):
+        self.offset = value
+        self.update()
+
+    def hover(self, over):
+        if self.over != over:
+            self.over = over
+            if self.wait:
+                self.wait.stop()
+            self.rewind()
+
+    def eventFilter(self, watched, event):
+        if event.type() in (QEvent.Type.Enter, QEvent.Type.Leave, QEvent.Type.Hide):
+            self.hover(event.type() == QEvent.Type.Enter)
+        return False
+
+    def enterEvent(self, event):
+        super().enterEvent(event)
+        if not self.driven:
+            self.hover(True)
+
+    def leaveEvent(self, event):
+        super().leaveEvent(event)
+        if not self.driven:
+            self.hover(False)
+
+    def hideEvent(self, event):
+        super().hideEvent(event)
+        self.hover(False)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        self.fit()
+        self.offset = min(self.offset, float(self.hidden_width()))
+        if self.slide and self.slide.state() == QVariantAnimation.State.Running:
+            self.slide.stop()
+            self.start()  # the column became wider or narrower on the way
+
+    def paintEvent(self, event):
+        rest = self.hidden_width()
+        if not rest:
+            super().paintEvent(event)
+            return
+        area = QRectF(self.contentsRect())
+        ink = self.palette().color(self.foregroundRole())
+        clear = QColor(ink)
+        clear.setAlpha(0)
+        edge = min(.5, self.FADE / max(1.0, area.width()))
+        shade = QLinearGradient(area.topLeft(), area.topRight())
+        shade.setColorAt(0, clear if self.offset else ink)
+        shade.setColorAt(edge, ink)
+        shade.setColorAt(1 - edge, ink)
+        shade.setColorAt(1, clear if self.offset < rest else ink)
+        painter = QPainter(self)
+        painter.setClipRect(area)
+        painter.setPen(QPen(QBrush(shade), 1))
+        painter.drawText(area.adjusted(-self.offset, 0, rest + 2, 0),
+                         Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter | Qt.TextFlag.TextSingleLine, self.text())
 
 
 def label(text, role="normal", wrap=False):
@@ -373,7 +469,8 @@ class Button(KeyboardFocus, QPushButton):
     """The style centers the icon and label. Navigation rows set text-align in the sheet."""
 
 
-def button(text="", style="soft", symbol=None, tip="", size=17, color=None):
+def button(text="", style="soft", symbol=None, name="", size=17, color=None):
+    """``name`` is what a screen reader says when the button has no text of its own or needs more of it."""
     w = Button()
     bind(w, "text", text, pad=bool(symbol))
     w.setObjectName(style)
@@ -384,9 +481,8 @@ def button(text="", style="soft", symbol=None, tip="", size=17, color=None):
         w.setProperty("symbolColor", color)
         w.setIconSize(QSize(size, size))
         w.setIcon(symbol_icon(w))
-    if tip:
-        bind(w, "toolTip", tip)
-        bind(w, "accessibleName", tip)
+    if name:
+        bind(w, "accessibleName", name)
     if not text and symbol:
         w.setFixedSize(34, 34)
     elif style in ("outline", "primary", "danger", "deny"):
@@ -572,29 +668,14 @@ class Spin(QSpinBox):
         draw_art(p, side.adjusted(0, half, 0, -2), "down", 12, ink)
 
 
-class NexusStyle(QProxyStyle):
-    def polish(self, target):
-        # Set the native window flags before Qt creates the tooltip handle.
-        # Windows needs a frameless window for transparent, antialiased corners.
-        if isinstance(target, QWidget) and target.windowType() == Qt.WindowType.ToolTip:
-            popup(target)
-            target.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
-        return super().polish(target)
-
-
 def apply_style(app, theme="light"):
-    if sys.platform == "win32":
-        # QRollEffect creates its own opaque, rectangular HWND before polish.
-        # Keep Qt's native delays and placement, but skip that extra window.
-        app.setEffectEnabled(Qt.UIEffect.UI_AnimateTooltip, False)
-        app.setEffectEnabled(Qt.UIEffect.UI_FadeTooltip, False)
     hints = app.styleHints()
     scheme = {"dark": Qt.ColorScheme.Dark, "light": Qt.ColorScheme.Light}.get(theme, Qt.ColorScheme.Unknown)
     if hasattr(hints, "setColorScheme"):  # Native captions and system dialogs match the chosen theme.
         hints.setColorScheme(scheme)
     dark = theme == "dark" or (theme == "system" and hints.colorScheme() == Qt.ColorScheme.Dark)
     C.set(dark)
-    app.setStyle(NexusStyle("Fusion"))
+    app.setStyle("Fusion")
     font = QFont()
     font.setFamilies(["Segoe UI Variable Text", "Noto Sans KR", "Malgun Gothic"])
     font.setPixelSize(14)
@@ -603,8 +684,7 @@ def apply_style(app, theme="light"):
     pal = app.palette()
     for k, color in {"Window": C.page, "Base": C.panel, "AlternateBase": C.alt, "WindowText": C.text,
                      "Text": C.text, "Button": C.panel, "ButtonText": C.text, "PlaceholderText": C.muted,
-                     "Highlight": C.select, "HighlightedText": C.text, "Link": C.accent,
-                     "ToolTipBase": C.panel, "ToolTipText": C.text}.items():
+                     "Highlight": C.select, "HighlightedText": C.text, "Link": C.accent}.items():
         pal.setColor(getattr(QPalette.ColorRole, k), QColor(color))
     app.setPalette(pal)
     app.setStyleSheet(sheet())

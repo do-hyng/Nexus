@@ -3,10 +3,10 @@ from __future__ import annotations
 
 import re
 
-from . import __version__, approvals, inquiries, planner, providers
+from . import __version__, approvals, inquiries, leftovers, planner, providers
 from .process import WINDOWS
 from .sessions import digest, path_key
-from .transport import Interrupted
+from .transport import Interrupted, Refused
 
 BASE = "https://chatgpt.com/backend-api"
 
@@ -27,7 +27,7 @@ def arguments(exe, stage, interactive=False, full=False):
 
 def _rpc_error(error):
     text = str((error or {}).get("message") or "app-server 오류")
-    raise Interrupted(providers.classify_error(text), text)
+    raise Refused(providers.classify_error(text), text)
 
 
 def _inputs(prompt):
@@ -126,6 +126,28 @@ class Codex:
                 or "openai" in (cfg.get("model_providers") or {})):
             raise Interrupted("permission", "Codex 서비스 주소 또는 검색 설정이 일치하지 않습니다.")
 
+    def begin(self, clock, opts, tools):
+        """A new conversation that the lists of Codex and ChatGPT leave out, or a plain one if this Codex can't.
+
+        Codex hides a conversation that is attached to another one, so each gets an empty one to hang on.
+        That one starts with the same settings, so the model reads what it would read in a plain conversation.
+        """
+        opts = {**opts, "ephemeral": False}
+        own = {"dynamicTools": tools} if tools else {}
+        try:
+            base = self.call(clock, "thread/start", {**opts, **own, "historyMode": "paginated"})["thread"]["id"]
+            leftovers.note("codex", base)
+            # Codex saves a conversation once it has content.
+            self.call(clock, "thread/inject_items", {"threadId": base, "items": [
+                {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "Nexus"}]}]})
+            opts.pop("ephemeral")
+            result = self.call(clock, "thread/fork", {**opts, "threadId": base, "attachToSource": True, "excludeTurns": True})
+        except Refused:
+            base = ""
+            result = self.call(clock, "thread/start", {**opts, "ephemeral": False, **own})
+        leftovers.note("codex", result["thread"]["id"], base)
+        return result
+
     def resume(self, clock, journal, opts):
         """Continue the linked conversation, or None when the user archived it."""
         w = self.worker
@@ -183,7 +205,8 @@ class Codex:
         if previous:
             result = self.resume(clock, journal, opts)
         if result is None:
-            result = self.call(clock, "thread/start", {**opts, "ephemeral": False})
+            # A helper's conversation ends with the turn it helped in, so Codex need not save it.
+            result = self.call(clock, "thread/start", {**opts, "ephemeral": w.brief})
             self.replace(previous, result["thread"]["id"], journal)
         thread = result["thread"]
         w.bind(thread["id"])
@@ -193,7 +216,7 @@ class Codex:
         if actual != "user" and not (w.native_review and actual in ("auto_review", "guardian_subagent")):
             raise Interrupted("permission", "Codex 권한 검토 설정이 일치하지 않습니다.")
         sandbox = result.get("sandbox") or {}
-        if (thread.get("ephemeral") or path_key(thread["cwd"]) != path_key(w.cwd)
+        if (thread.get("ephemeral", w.brief) != w.brief or path_key(thread["cwd"]) != path_key(w.cwd)
                 or result["modelProvider"] != "openai" or result["approvalPolicy"] != policy
                 or sandbox.get("type") != ("dangerFullAccess" if w.full else "workspaceWrite" if st.write else "readOnly")
                 or not w.full and sandbox.get("networkAccess") is not False):

@@ -1,0 +1,73 @@
+"""Who does what in the open chat, at a glance. Settings is where it changes."""
+from __future__ import annotations
+
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import QGridLayout
+
+from nexus_desktop.locales.interface import ui
+from nexus_terminal import planner, team
+from nexus_terminal.config import PROVIDERS
+from nexus_terminal.providers import LABELS
+from .engine import effort_label, model_title
+from .hover import HoverPanel
+from .locales.notifications import notice
+from .settings import POLICIES
+from .visuals import frame, label, line, row, service_label, wipe
+
+MIDDLE = Qt.AlignmentFlag.AlignVCenter
+
+
+class RolePanel(HoverPanel):
+    def __init__(self, owner):
+        super().__init__(owner, ui("역할 분담"))
+
+    def prepare(self):
+        wipe(self.body)
+        owner, cfg = self.owner, self.owner.cfg
+        enabled = [p for p in PROVIDERS if owner.enabled(p)]
+        top = row(margin=(4, 4, 4, 0), spacing=28)
+        top.addWidget(label(ui("역할 분담"), "strong"))
+        top.addStretch()
+        top.addWidget(label(ui("설정 → 메인 AI와 도우미에서 변경"), "small"))
+        self.body.addLayout(top)
+        card = frame("usageCard")
+        self.grid = QGridLayout(card)
+        self.grid.setContentsMargins(14, 13, 14, 13)
+        self.grid.setHorizontalSpacing(24)
+        self.grid.setVerticalSpacing(11)
+        self.grid.setColumnStretch(4, 1)
+        self.body.addWidget(card)
+        try:
+            who, model, effort = team.selection(cfg, enabled, *owner.composer.provider.choice())
+        except planner.PlanError as exc:
+            self.grid.addWidget(label(notice(str(exc)), "bad"), 0, 0)
+            return
+        for column, title in ((2, ui("모델")), (3, ui("추론"))):
+            self.grid.addWidget(label(title, "small"), 0, column, MIDDLE)
+        self.fill(1, ui("메인 AI"), who, model, owner.composer.effort.currentData() or effort)
+        self.grid.addWidget(line(), 2, 0, 1, 5)
+        if who not in team.HAND_OFF:
+            self.grid.addWidget(label(ui("{client}가 메인 AI일 때는 혼자 처리합니다.", client=LABELS[who]), "muted"), 3, 0, 1, 5)
+            return
+        helpers, policies = team.available(cfg, enabled, who), dict(POLICIES)
+        for at, (role, title) in enumerate(team.HELPERS.items(), 3):
+            helper, policy = helpers.get(role, (None, None))
+            choice = team.helper_choice(cfg, role)
+            self.fill(at, ui(title), helper, choice["model"], choice["effort"], policy and ui(policies[policy]))
+        if helpers:
+            side = label(ui("동시에 작업 · 켜짐") if team.parallel(cfg) else ui("동시에 작업 · 꺼짐"), "small")
+            side.setContentsMargins(4, 0, 4, 0)
+            self.body.addWidget(side)
+
+    def fill(self, at, title, provider, model, effort, policy=None):
+        """One role per line. Without a helper the main AI keeps the work."""
+        self.grid.addWidget(label(title, "medium"), at, 0, MIDDLE)
+        if not provider:
+            self.grid.addWidget(label(ui("메인 AI가 직접 처리"), "muted"), at, 1, 1, 4, MIDDLE)
+            return
+        self.grid.addWidget(service_label(provider), at, 1, MIDDLE)
+        name = model_title(provider, self.owner.catalogs.get(provider, []), model).partition(" · ")[2] if model else ""
+        for column, value in ((2, name), (3, effort and effort_label(effort))):
+            self.grid.addWidget(label(value or ui("자동"), "normal" if value else "muted"), at, column, MIDDLE)
+        if policy:
+            self.grid.addWidget(label(policy, "tag"), at, 4, Qt.AlignmentFlag.AlignRight | MIDDLE)

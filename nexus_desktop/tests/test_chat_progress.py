@@ -90,7 +90,7 @@ class ChatProgress(DesktopFixture):
         self.wait(lambda: w.chat.works)
         step = next(iter(w.chat.works[0].steps.values()))
         self.assertEqual((step["kind"], step["title"], step["state"]), ("web", query, "running"))
-        self.assertEqual(w.phase.full, "Codex · 웹 검색 중")
+        self.wait(lambda: w.phase.full == "Codex · 웹 검색 중")  # the status line has its own event
         self.assertNotIn(query, self.visible_text())
         self.idle()
         self.assertNotIn(query, str(w.session.history))

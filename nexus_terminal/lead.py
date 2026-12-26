@@ -10,10 +10,10 @@ import json
 import time
 import uuid
 
-from . import __version__, approvals, codex_rpc, providers, team
+from . import __version__, approvals, codex_rpc, leftovers, providers, team
 from .sessions import digest
 from .transport import Interrupted, Pipe
-from .workers import Worker
+from .workers import Worker, check_claude
 
 SERVER = "nexus"
 EDITS = {"matcher": "Edit|MultiEdit|Write|NotebookEdit", "hookCallbackIds": ["nexus-files"]}
@@ -24,8 +24,6 @@ CODEX_ACCESS = {
     "full": ("danger-full-access", "never", "user"),
     "read": ("read-only", "never", "user"),
 }
-# From the least to the most a Claude Code mode allows without asking.
-CLAUDE_RANK = {"plan": 0, "dontAsk": 0, "default": 1, "manual": 1, "acceptEdits": 2, "auto": 3}
 REVIEWERS = ("auto_review", "guardian_subagent")
 CLAUDE_ACCESS = {"auto": "auto", "manual": "manual", "read": "plan", "full": "bypassPermissions"}
 _SANDBOX = {"workspace-write": "workspaceWrite", "read-only": "readOnly", "danger-full-access": "dangerFullAccess"}
@@ -111,8 +109,7 @@ class NativeCodex(codex_rpc.Codex):
             result = self.resume(clock, journal, opts)
         if result is None:
             tools = [{"type": "function", **tool} for tool in lead.tools]
-            result = self.call(clock, "thread/start", {**opts, "ephemeral": False,
-                                                       **({"dynamicTools": tools} if tools else {})})
+            result = self.begin(clock, opts, tools)
             self.replace(previous, result["thread"]["id"], journal)
             if previous:
                 clock.progress("보관된 Codex 대화는 그대로 두고 새 세션에서 이어갑니다.")
@@ -133,16 +130,13 @@ class NativeCodex(codex_rpc.Codex):
         w.can_write = kind != "readOnly"
         w.reviewed = reviewed
         if w.remote != previous:
-            w.has_tools = bool(lead.tools)
+            w.has_tools = team.offered(lead.tools)
         w.initialized = True
 
     def turn(self, prompt, clock, col):
         w = self.worker
         w.model = w.stage.model or w.model
         return super().turn(prompt, clock, col)
-
-
-INHERITED_FULL = "Claude Code가 선택한 권한보다 넓은 권한으로 시작되어 중단했습니다. Claude Code의 권한 설정을 확인하세요."
 
 
 class LeadWorker(Worker):
@@ -194,6 +188,7 @@ class LeadWorker(Worker):
         if self.remote:
             return argv + ["--resume", self.remote]
         self.remote = str(uuid.uuid4())
+        leftovers.note("claude", self.remote)
         return argv + ["--session-id", self.remote]
 
     def adopt(self, stage, lead):
@@ -293,9 +288,8 @@ class LeadWorker(Worker):
         """The client accepted this turn, so its saved conversation now includes it."""
         self.bound = True
         mode = ev.get("permissionMode")
-        if mode and self.lead.access != "full":
-            if CLAUDE_RANK.get(mode, 9) > CLAUDE_RANK[CLAUDE_ACCESS[self.lead.access]]:
-                raise Interrupted("permission", INHERITED_FULL)
+        if self.lead.access != "full":
+            check_claude(mode, CLAUDE_ACCESS[self.lead.access])
         if mode:
             self.can_write = mode != "plan"
             self.reviewed = mode == "auto"

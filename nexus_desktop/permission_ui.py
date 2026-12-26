@@ -50,7 +50,7 @@ class InlinePrompt(QFrame):
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         self.resolved = False
         self.body = box(self, (17, 14, 17, 14), 10)
-        self.no = button(self.t("deny"), "outline", tip=self.t("deny") + " (Esc)")
+        self.no = button(self.t("deny"), "outline", name=self.t("deny") + " (Esc)")
         self.no.clicked.connect(self.reject)
         self.yes = button(self.t("once"), "primary")
         self.yes.clicked.connect(self.accept)
@@ -119,15 +119,18 @@ class ToolPrompt(InlinePrompt):
         actions = row(spacing=8)
         actions.addWidget(self.no)
         actions.addStretch()
-        self.repeat = button(t("repeat"), "outline", tip=t("repeatCommandTip" if "command" in req.categories else "repeatTip"))
+        self.repeat = button(t("repeat"), "outline")
+        self.reach = label(t("repeatCommandTip" if "command" in req.categories else "repeatTip"), "small", True)
         self.repeat.clicked.connect(self.allow_matching)
         actions.addWidget(self.repeat)
         if not can_repeat or req.for_turn:
             self.repeat.hide()
+            self.reach.hide()
         if req.for_turn:
             self.yes.setText(t("turn"))
         actions.addWidget(self.yes)
         self.body.addLayout(actions)
+        self.body.addWidget(self.reach)
 
     def allow_matching(self):
         if self.repeat.isVisible() and self.repeat.isEnabled():
@@ -147,7 +150,6 @@ class RetryPrompt(InlinePrompt):
         actions = row(spacing=8)
         self.no.setText(t("cancel"))
         self.no.setAccessibleName(t("cancel"))
-        self.no.setToolTip(t("cancel") + " (Esc)")
         self.yes.setText(t("confirmRetry"))
         actions.addStretch()
         actions.addWidget(self.no)

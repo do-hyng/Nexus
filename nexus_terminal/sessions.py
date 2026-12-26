@@ -38,6 +38,34 @@ def workspace_lock(path) -> Path:
     return Path(tempfile.gettempdir()) / "nexus-terminal-locks" / (digest(path_key(path))[:24] + ".lock")
 
 
+@contextlib.contextmanager
+def writing(path, timeout=0.3):
+    """Hold a project folder for changes, also against another window that works above or below it.
+
+    Projects beside each other stay independent: each writer leaves a mark at the folders
+    above it, and whoever wants one of those folders finds the mark. Everybody marks first
+    and looks afterwards, so two writers can never miss each other.
+    """
+    folder = Path(path_key(path))
+    with contextlib.ExitStack() as held:
+        held.enter_context(file_lock(workspace_lock(folder), timeout))
+        for above in folder.parents:
+            for n in range(32):
+                try:
+                    held.enter_context(file_lock(workspace_lock(above).with_suffix(f".in{n}"), 0))
+                    break
+                except TimeoutError:
+                    continue
+            else:
+                raise TimeoutError(str(above))
+        own = workspace_lock(folder)
+        for lock in (*map(workspace_lock, folder.parents), *own.parent.glob(own.stem + ".in*")):
+            if lock.exists():
+                with file_lock(lock, timeout):
+                    pass
+        yield
+
+
 def _dpapi(data: bytes, encrypt: bool) -> bytes:
     """Windows user-bound encryption. No plaintext fallback on failure."""
     import ctypes as c
@@ -163,6 +191,8 @@ def _alive(path: Path) -> bool:
 
 
 class Journal:
+    brief = False
+
     def __init__(self, config: Path, project: str):
         self.project = Path(project)
         self.output = None

@@ -34,6 +34,9 @@ class DesktopFixture(Base):
         self.enterContext(mock.patch.object(sys, "excepthook", lambda k, v, tb: self.errors.append(v)))
         self.dialog = self.enterContext(mock.patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes))
         self.enterContext(mock.patch.object(QMessageBox, "warning", return_value=QMessageBox.StandardButton.Ok))
+        self.tidying = mock.patch.object(Window, "tidy_records")  # it would look into the real home
+        self.tidying.start()
+        self.addCleanup(self.tidying.stop)
         self.addCleanup(self.shutdown)
 
     def shutdown(self):
@@ -63,7 +66,6 @@ class DesktopFixture(Base):
         apply_style(QT, preferences(ConfigStore(self.config).load())["theme"])
         self.win = w = Window(self.config, str(self.project))
         self.windows.append(w)
-        w.usage.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
         w.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
         w.show()
         self.wait(lambda: not w.fetching and not w.bus.callbacks)
@@ -199,14 +201,21 @@ class Desktop(DesktopFixture):
     def test_send_starts_file_task_without_a_preview(self):
         w = self.launch("claude")
         self.assertEqual(w.composer.add.property("symbol"), "plus")
-        self.assertNotIn("계획", w.composer.send.toolTip())
+        self.assertNotIn("계획", w.composer.send.accessibleName())
+        w.resize(1500, 900)
         with mock.patch.object(QDialog, "exec", side_effect=AssertionError("unexpected dialog")):
             self.send("코드 구현해 줘")
             self.idle()
+        self.assertTrue(w.activity.isHidden())  # it opens by itself only for those who turned that on
         self.assertIsNone(w.prompt)
         self.assertEqual(w.composer.editor.toPlainText(), "")
         self.assertEqual(len(self.turns()), 1)
         self.assertTrue(w.thread_area.isVisible())
+        ConfigStore(self.config).update(lambda d: edit_preferences(d, show_activity=True))
+        w.cfg = w.store.load()
+        self.send("한 번 더")
+        self.idle()
+        self.assertFalse(w.activity.isHidden())
 
     def test_question_runs_immediately_even_with_legacy_confirmation_setting(self):
         w = self.launch("claude")
@@ -372,12 +381,12 @@ class Desktop(DesktopFixture):
         self.assertTrue(w.nav.isHidden())
         self.assertTrue(w.activity.isVisible())
         self.assertLess(w.composer.width(), w.width() - w.activity.width())
-        w.usage_button.click()
+        w.usage.reveal()
         QT.processEvents()
         for tile in w.usage.cards.values():
             self.assertTrue(tile.isVisible())
             self.assertGreater(tile.width(), 160)
-        w.usage.close()
+        w.usage.hide()
         self.assertTrue(w.composer.add.isVisible())
         w.append_message({"text": "답변 **확인**"})
         for key in ("dark", "light", "system"):

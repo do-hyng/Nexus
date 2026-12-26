@@ -62,6 +62,16 @@ A research helper runs without command access. Antigravity lists and searches fo
 - **Questions.** Approval requests from several clients appear one at a time. If a helper waits 20 seconds for the user, the main AI's open call returns once and says that the helper is waiting, not stuck.
 - **Research.** A research helper has read and web access only. Antigravity runs it with fixed rules instead of per-tool approval and may use its own research subagents.
 
+## Records in the official clients
+
+`nexus_terminal.leftovers` notes each conversation that Nexus creates in a client. Only a noted record is ever deleted, and only when no chat in any folder continues it.
+
+- **Codex.** Nexus attaches each new conversation to an empty one with the same settings, because Codex leaves attached conversations out of its lists. An older Codex that refuses this gets a plain, visible conversation. Helpers run in sessions that Codex doesn't save.
+- **Claude Code.** Helpers run without saving a session. The files of a deleted chat go to the Recycle Bin.
+- **Antigravity.** Its own cleanup command removes a chat's conversation. Helper conversations stay in client folders that belong to Nexus and are cleared from there.
+- **When.** Cleanup runs shortly after startup, for records older than six hours, and after the user deletes a chat. It covers services that are turned on and asks no model. If a chat can't be read, nothing is removed.
+- **Earlier versions.** Their visible Codex records have no note, so Nexus archives them instead of deleting them.
+
 ## Permission boundaries
 
 Nexus saves one default per project. The **Permissions** menu and `/permissions` set an in-memory choice for one chat. New and reopened chats start with the default, which is Auto until the user changes it. A change applies from the next message and cannot approve an open request.
@@ -84,6 +94,7 @@ Nexus passes the mode to each client at the start, so the user's own client sett
 | Client protocols | [providers](../nexus_terminal/providers.py), [Codex RPC](../nexus_terminal/codex_rpc.py), [Antigravity ACP](../nexus_terminal/agy_acp.py), [approvals](../nexus_terminal/approvals.py) | Match replies to a request and reject unsupported grants. |
 | Working directory | [workspace](../nexus_terminal/workspace.py), [worker scratch](../nexus_terminal/scratch.py) | Associate history with the opened folder, verify the result folder of older chats and reserve a temporary directory per worker. |
 | History | [journal](../nexus_terminal/sessions.py), [library](../nexus_desktop/library.py) | Keep project records separate and recover without implicit replay. |
+| Records in the clients | [leftovers](../nexus_terminal/leftovers.py) | Remove only what Nexus noted and no chat continues. |
 | Usage | [quota readers](../nexus_desktop/usage.py), [Claude Code](../nexus_desktop/claude_quota.py), [usage panel](../nexus_desktop/usage_panel.py) | Query the three connected clients in the background. Claude Code 2.1.358+ runs its local `/usage` command outside the project. Newer task events take priority over a pending reading. Keep balances separate from token counts. |
 | Files | [outputs](../nexus_desktop/outputs.py), [chat deletion](../nexus_desktop/organize.py) | Recheck ownership and content before recycling. |
 
@@ -91,7 +102,7 @@ Nexus passes the mode to each client at the start, so the user's own client sett
 
 [작동 원리](../README.ko.md#작동-원리)
 
-Windows 앱은 대화마다 메인 AI 하나를 실행합니다. 메인 AI는 사용자의 메시지를 바꾸지 않고 받아 공식 클라이언트로 작업합니다. Nexus가 더하는 것은 구독 로그인 확인, 클라이언트 대화와의 연결 정보, 그리고 Codex와 Claude Code가 도우미를 부르는 도구 하나입니다. `nexus_terminal`에 있는 **로컬 Nexus 엔진**이 클라이언트를 실행하고 기록을 보관합니다. 엔진은 Windows 패키지에 들어 있으며 별도의 터미널 명령은 없습니다.
+Windows 앱은 대화마다 메인 AI 하나를 실행합니다. 메인 AI는 사용자의 메시지를 바꾸지 않고 받아 공식 클라이언트로 작업합니다. Nexus가 더하는 것은 구독 로그인 확인, 클라이언트 대화와의 연결 정보, 그리고 Codex와 Claude Code가 도우미를 부르는 도구와 보고를 받는 도구입니다. `nexus_terminal`에 있는 **로컬 Nexus 엔진**이 클라이언트를 실행하고 기록을 보관합니다. 엔진은 Windows 패키지에 들어 있으며 별도의 터미널 명령은 없습니다.
 
 1. **선택** — 입력창 아래에서 고른 서비스와 모델, 저장한 메인 AI 설정, 자동 순으로 적용합니다. 자동은 보통급 모델에 medium 강도를 씁니다. 모델 허용 목록은 모든 경우에 적용합니다.
 2. **폴더 확보** — 파일을 바꿀 수 있는 대화는 폴더를 잠급니다. 같은 폴더의 다른 대화는 차례를 기다리며 시작 전에 취소할 수 있습니다. 읽기 전용 대화는 기다리지 않습니다.
@@ -101,7 +112,9 @@ Windows 앱은 대화마다 메인 AI 하나를 실행합니다. 메인 AI는 �
 
 추가 요청은 Codex와 Claude Code에는 작업 도중에, Antigravity에는 응답이 끝난 뒤 전달합니다. 실행 중 질문의 답은 질문한 요청에 돌려주며 도구 승인과 구분합니다. Codex가 메시지 안에서 질문하면 같은 질문 카드로 보여 주고 답을 그 작업의 다음 입력으로 보냅니다. 도우미가 이렇게 물으면 스스로 정하라고 알립니다. 도우미가 사용자를 20초 넘게 기다리면 메인 AI에 멈춘 것이 아니라고 한 번 알립니다. 중단하면 현재 대화의 작업만 취소하고, 다음 메시지가 중단된 명령을 다시 실행하지 않습니다. 작업 시작 전에 Codex가 보관된 세션이라고 알리면 보관 상태를 유지하고 요약과 함께 새 세션을 엽니다.
 
-**작업 과정 표시** — `nexus_terminal.steps`가 세 클라이언트의 보고를 읽기, 검색, 수정, 명령, 웹 확인, 생각 요약, 할 일 같은 한 가지 기록으로 바꾸고 `nexus_desktop.timeline`이 그립니다. 묶는 방식과 미리보기는 클라이언트마다 다릅니다. Codex는 공개된 터미널 소스를, 소스를 공개하지 않는 Claude Code와 Antigravity는 실제 출력과 변경 기록을 따랐습니다. 읽은 파일은 내용 대신 줄 수만 다루고, 작성 중인 단어는 끝날 때까지 표시하지 않아 키의 일부가 보이지 않게 합니다. 화면에는 단계마다 출력 12,000자와 변경 400줄까지, 저장 기록에는 2,000자와 80줄, 요청마다 200단계까지 남깁니다. 이 기록은 모델이나 도우미 보고에 전달하지 않으며, Claude Code의 작성 중 메시지를 받는 것 외에 추가로 요청하는 것이 없습니다.
+**작업 과정 표시** — `nexus_terminal.steps`가 세 클라이언트의 보고를 읽기, 검색, 수정, 명령, 웹 확인, 생각 요약, 할 일 같은 한 가지 기록으로 바꾸고 `nexus_desktop.timeline`이 그립니다. 세 클라이언트에 같은 방식을 씁니다. 파일 변경 사이의 작업은 한 줄로 묶고, 실행 중인 명령은 출력의 마지막 세 줄을 보여 주며, 펼치지 않아도 내용이 보이는 것은 파일 변경뿐입니다. 읽은 파일은 내용 대신 줄 수만 다루고, 작성 중인 단어는 끝날 때까지 표시하지 않아 키의 일부가 보이지 않게 합니다. 화면에는 단계마다 출력 12,000자와 변경 400줄까지, 저장 기록에는 2,000자와 80줄, 요청마다 200단계까지 남깁니다. 이 기록은 모델이나 도우미 보고에 전달하지 않으며, Claude Code의 작성 중 메시지를 받는 것 외에 추가로 요청하는 것이 없습니다.
+
+**클라이언트에 남는 기록** — `nexus_terminal.leftovers`가 Nexus가 만든 대화를 적어 두고, 적어 둔 기록 중 어느 폴더의 대화에서도 쓰지 않는 것만 지웁니다. Codex는 다른 대화에 붙은 대화를 목록에서 빼므로, 새 대화를 설정이 같은 빈 대화에 붙여 숨깁니다. 이를 지원하지 않는 이전 Codex에서는 목록에 보입니다. Codex와 Claude 도우미는 기록을 저장하지 않고 실행합니다. Claude 기록은 휴지통으로 옮기고, Antigravity 기록은 자체 정리 명령으로 지웁니다. 정리는 앱을 시작한 직후와 대화를 지운 뒤에 켜 둔 서비스만 대상으로 하며 모델을 호출하지 않습니다. 이전 버전이 남긴 Codex 기록은 지우지 않고 보관함으로 옮깁니다.
 
 권한 기본값은 프로젝트별로 저장하며 처음에는 자동입니다. 입력창 아래 메뉴와 `/permissions`는 한 대화의 권한만 메모리에 보관합니다. 변경은 다음 메시지부터 적용하고 이미 열린 요청을 승인하지 않습니다. 모드별 실행 설정은 위 표와 같습니다. Antigravity는 ACP에서 실행 옵션을 무시하므로 차단 규칙을 담은 전용 폴더로 실행하고, 세션이 열린 뒤 권한을 설정합니다. 규칙은 정확한 경로에만 적용되어 시작 전에 보호할 파일 목록을 만듭니다. Claude Code가 선택한 권한보다 넓게 시작되면 멈춥니다. 전체 허용은 선택한 범위마다 따로 확인합니다. 조사와 검토 도우미는 모든 모드에서 읽기 전용입니다. 메인 AI가 읽기 전용이면 파일을 바꾸는 도우미를 거부합니다. Claude Code가 파일을 고치기 전에 묻는 상태라면 파일을 바꾸는 도우미도 승인을 받습니다.
 

@@ -213,7 +213,7 @@ class DeleteDialog(Dialog):
         body = box(content, (0, 0, 6, 0), 12)
         outer.addWidget(scroll(content), 1)
         body.addWidget(file_label(title, "strong"))
-        body.addWidget(label(ui("Nexus에서 삭제한 대화는 복구할 수 없습니다. 각 AI 서비스의 자체 기록은 유지됩니다."), "desc", True))
+        body.addWidget(label(ui("Nexus에서 삭제한 대화는 복구할 수 없습니다."), "desc", True))
         if preview.state in ("uncertain", "running", "ready", "paused", "waiting") or preview.pending:
             body.addWidget(label(ui("중단된 단계와 대기 중인 추가 요청도 함께 지워집니다."), "warning", True))
         body.addWidget(line())
@@ -227,7 +227,7 @@ class DeleteDialog(Dialog):
         self.summary = label("", "muted", True)
         sub.addWidget(self.summary, 1)
         self.pick_all = button(ui("모두 선택"), "outline")
-        self.pick_all.setToolTip(ui("선택 가능한 파일을 모두 선택합니다. 직접 확인이 필요한 파일과 외부 사본도 포함됩니다."))
+        self.pick_all.setAccessibleDescription(ui("선택 가능한 파일을 모두 선택합니다. 직접 확인이 필요한 파일과 외부 사본도 포함됩니다."))
         self.pick_all.clicked.connect(lambda: self.set_selection("all"))
         sub.addWidget(self.pick_all)
         self.confirmed = button(ui("확인된 파일만"), "link")
@@ -261,15 +261,13 @@ class DeleteDialog(Dialog):
                 gone = item.reason == MISSING
                 name = item.name.removeprefix(preview.output_root)
                 filename = file_label(name, "muted" if gone else "strong" if item.enabled else "medium")
-                filename.setToolTip(item.name)
                 if gone:
                     filename.setProperty("removed", True)
                     filename.setAccessibleName(item.name + ui(" 삭제됨"))
-                    filename.setToolTip(ui("이미 삭제했거나 다른 곳으로 옮긴 파일입니다."))
                 filename.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
                 desc.addWidget(filename)
-                if not gone:
-                    desc.addWidget(label(ui(item.reason), "small" if not item.manual else "bad", True))
+                desc.addWidget(label(ui("이미 삭제했거나 다른 곳으로 옮긴 파일입니다.") if gone else ui(item.reason),
+                                     "bad" if item.manual and not gone else "small", True))
                 inside.addLayout(desc, 1)
                 if item.enabled:
                     inside.addWidget(label(size_label(item.mark[2]), "small"))

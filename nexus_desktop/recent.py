@@ -4,36 +4,51 @@ from __future__ import annotations
 import datetime as dt
 from PySide6.QtCore import QEvent, QSize, Qt, Signal
 from PySide6.QtGui import QIcon
-from PySide6.QtWidgets import QListWidget, QListWidgetItem, QAbstractItemView, QMenu, QWidget
+from PySide6.QtWidgets import QListWidget, QListWidgetItem, QAbstractItemView, QGridLayout, QMenu, QWidget
 
-from nexus_desktop.locales.interface import bind, count_ui, ui
+from nexus_desktop.locales.interface import bind, count_ui, language, ui
 from nexus_terminal.sessions import NAMES
+from .theme import C
 from .visuals import Elided, KeyboardFocus, SubMenu, button, frame, icon, label, pic, popup, row, symbol_icon
 
 USER = Qt.ItemDataRole.UserRole
 
 
 class Entry(QWidget):
-    """The row menu appears on hover, selection or keyboard focus. Its space never moves."""
-    def __init__(self, margin, spacing):
+    """A status dot rests at the right edge. The row menu takes its place under the pointer or the keyboard."""
+    SLOT = 26
+
+    def __init__(self, margin, spacing, reserve=False):
         super().__init__()
         self.line = row(self, margin, spacing)
-        self.more = None
-        self.selected = self.inside = False
+        self.reserve = reserve  # a group keeps the space, so that its count never moves
+        self.dot = self.more = None
+        self.inside = self.held = False
+        self.slot = QWidget()
+        self.cell = QGridLayout(self.slot)
+        self.cell.setContentsMargins(0, 0, 0, 0)
 
-    def attach(self, more):
-        self.more = more
-        more.installEventFilter(self)
-        self.line.addWidget(more)
+    def finish(self, more=None, dot=None):
+        self.dot, self.more = dot, more
+        for part in filter(None, (dot, more)):
+            self.cell.addWidget(part, 0, 0, Qt.AlignmentFlag.AlignCenter)
+        if more:
+            more.installEventFilter(self)
+        self.line.addWidget(self.slot)
         self.reveal()
 
     def reveal(self):
+        show = bool(self.more and (self.inside or self.held or self.more.hasFocus()))
         if self.more:
-            show = self.selected or self.inside or self.more.hasFocus()
             self.more.setIcon(symbol_icon(self.more) if show else QIcon())
+        if self.dot:
+            self.dot.setVisible(not show)
+        # Without a dot the title has the whole line. The button stays within reach of the Tab key.
+        self.slot.setFixedSize(self.SLOT if show or self.dot or self.reserve else 0, self.SLOT)
 
-    def select(self, on):
-        self.selected = on
+    def hold(self, on):
+        """The menu of this row is open."""
+        self.held = on
         self.reveal()
 
     def enterEvent(self, event):
@@ -54,7 +69,6 @@ class Entry(QWidget):
 
 class RecentList(KeyboardFocus, QListWidget):
     action = Signal(str, str, object)
-    ACTION_SIZE = 26
 
     def __init__(self):
         super().__init__()
@@ -64,14 +78,20 @@ class RecentList(KeyboardFocus, QListWidget):
         self.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.itemClicked.connect(self.choose)
         self.itemActivated.connect(self.choose)
-        self.currentItemChanged.connect(self.mark_current)
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.customContextMenuRequested.connect(self.context_at)
         self.setMouseTracking(True)
         self.records, self.groups = {}, {}
         self.show_rows = {}
+        self.drawn = self.menu_key = None
 
     def repaint_rows(self, entries, groups, query, active):
+        # A running chat asks for this often. A title that slides by must not start over each time.
+        drawn = repr((language(), C.dark, query, groups, [{**r, "updated": 0} for r in entries]))
+        if drawn == self.drawn:
+            self.setCurrentItem(self.show_rows.get(active))
+            return
+        self.drawn = drawn
         previous = self.verticalScrollBar().value()
         self.clear()
         self.show_rows = {}
@@ -104,12 +124,11 @@ class RecentList(KeyboardFocus, QListWidget):
             self.chat(r, active)
         self.verticalScrollBar().setValue(previous)
 
-    def _add(self, widget, height, key, accessible, tip):
+    def _add(self, widget, height, key, accessible):
         item = QListWidgetItem()
         item.setSizeHint(QSize(170, height))
         item.setData(USER, key)
         item.setData(Qt.ItemDataRole.AccessibleTextRole, accessible)
-        item.setToolTip(tip)
         if key is None:
             item.setFlags(Qt.ItemFlag.NoItemFlags)
         self.addItem(item)
@@ -121,42 +140,36 @@ class RecentList(KeyboardFocus, QListWidget):
     def caption(self, text):
         wrap = QWidget()
         row(wrap, (9, 6, 2, 0)).addWidget(label(text, "navMuted"))
-        self._add(wrap, 28, None, text, "")
+        self._add(wrap, 28, None, text)
 
-    def mark_current(self, item, previous):
-        for each, on in ((previous, False), (item, True)):
-            widget = self.itemWidget(each) if each else None
-            if isinstance(widget, Entry):
-                widget.select(on)
-
-    def _actions(self, entry, key, title):
+    def _actions(self, key, title):
         more = button("", "navIcon", "more", title + ui(" 메뉴"), 16)
-        more.setFixedSize(self.ACTION_SIZE, self.ACTION_SIZE)
+        more.setFixedSize(Entry.SLOT, Entry.SLOT)
         more.clicked.connect(lambda: self.menu(key, more.mapToGlobal(more.rect().bottomLeft())))
         more.setContextMenuPolicy(Qt.ContextMenuPolicy.NoContextMenu)
-        entry.attach(more)
+        return more
 
     def folder(self, gid, group, count, folded):
-        entry = Entry((8, 2, 3, 2), 7)
+        entry = Entry((8, 2, 3, 2), 7, reserve=True)
         h, title = entry.line, group["title"]
         h.addWidget(pic("folder", 15))
-        h.addWidget(Elided(title, "groupTitle"), 1)
+        h.addWidget(Elided(title, "groupTitle", entry), 1)
         if group.get("pinned"):
             h.addWidget(pic("pin", 12, "muted"))
         h.addWidget(label(str(count), "navMuted"))
         h.addWidget(pic("right" if folded else "down", 12, "muted"))
-        self._actions(entry, gid, title)
+        entry.finish(self._actions(gid, title))
         state = ui(", 접힘") if folded else ui(", 펼쳐짐")
         chats = count_ui(count, "대화 1개", "대화 {num}개")
-        self._add(entry, 34, gid, ui("{title} 그룹, {count}{state}", title=title, count=chats, state=state),
-                  f"{title}\n{chats}")
+        self._add(entry, 34, gid, ui("{title} 그룹, {count}{state}", title=title, count=chats, state=state))
 
     def chat(self, record, active, nested=False):
         sid, title = record["id"], record["title"]
         saved = dt.datetime.fromtimestamp(record["updated"]).strftime("%Y-%m-%d  %H:%M")
         status = record.get("status") or ui(NAMES[record["state"]])
         entry = Entry((30 if nested else 9, 2, 3, 2), 6)
-        entry.line.addWidget(Elided(title, "navText"), 1)
+        entry.line.addWidget(Elided(title, "navText", entry), 1)
+        dot = None
         running = record["state"] == "running"
         waiting = record["state"] == "waiting" and record.get("live_wait", False)
         if running or waiting or (record["state"] in ("done", "issues") and record.get("unread")):
@@ -165,16 +178,11 @@ class RecentList(KeyboardFocus, QListWidget):
             dot = frame("waitingDot" if waiting else "runningDot" if running else "unreadDot")
             dot.setFixedSize(8, 8)
             dot.setAccessibleName(status)
-            entry.line.addWidget(dot, 0, Qt.AlignmentFlag.AlignVCenter)
-        if record.get("temporary"):
-            # Keep the dot aligned while a draft or a running task gets its ID.
-            entry.line.addSpacing(self.ACTION_SIZE + entry.line.spacing())
-        else:
-            self._actions(entry, sid, title)
-        details = f"{saved}   {status}"
-        if record["pinned"] and record["group"]:
-            details += ui("\n그룹  ") + self.groups[record["group"]]["title"]
-        item = self._add(entry, 34, sid, f"{title}, {status}, {saved}", title + "\n" + details)
+        # A draft or a running task that has no ID yet has nothing to choose from.
+        entry.finish(None if record.get("temporary") else self._actions(sid, title), dot)
+        if self.menu_key == sid:
+            entry.hold(True)
+        item = self._add(entry, 34, sid, f"{title}, {status}, {saved}")
         if sid == active:
             self.setCurrentItem(item)
 
@@ -189,6 +197,12 @@ class RecentList(KeyboardFocus, QListWidget):
         item = self.itemAt(pos)
         if item and item.data(USER) and not self.records.get(item.data(USER), {}).get("temporary"):
             self.menu(item.data(USER), self.viewport().mapToGlobal(pos))
+
+    def hold(self, key, on):
+        self.menu_key = key if on else None
+        entry = self.itemWidget(self.show_rows[key]) if key in self.show_rows else None
+        if entry:
+            entry.hold(on)
 
     def menu(self, key, pos):
         group = key in self.groups
@@ -221,7 +235,9 @@ class RecentList(KeyboardFocus, QListWidget):
                 choices[submenu.addAction(ui("그룹에서 꺼내기"))] = ("move", None)
             menu.addSeparator()
             choices[menu.addAction(icon("trash", color="bad"), ui("대화 삭제…"))] = ("delete", None)
+        self.hold(key, True)
         picked = menu.exec(pos)
+        self.hold(key, False)
         command = choices.get(picked)
         menu.deleteLater()
         if command:

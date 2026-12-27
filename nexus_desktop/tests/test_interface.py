@@ -4,12 +4,12 @@ from __future__ import annotations
 from unittest import mock
 
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QSize, Qt
-from PySide6.QtGui import (QColor, QEnterEvent, QFocusEvent, QImage, QInputMethodEvent, QPalette, QTextCursor,
+from PySide6.QtGui import (QColor, QDesktopServices, QEnterEvent, QFocusEvent, QImage, QInputMethodEvent, QPalette, QTextCursor,
                            QTextDocument)
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QLabel, QPushButton, QStyleOptionComboBox, QWidget
 
-from nexus_desktop import modes, theme
+from nexus_desktop import __version__, modes, theme
 from nexus_desktop.details import Details
 from nexus_desktop.engine import edit_preferences, preferences
 from nexus_desktop.library import Library
@@ -71,6 +71,97 @@ class Interface(td.DesktopFixture):
         for number in range(w.recents.count()):
             self.assertEqual(w.recents.item(number).toolTip(), "")
 
+    def test_the_start_page_says_what_nexus_is_and_nothing_repeats_it(self):
+        w = self.launch(*PROVIDERS)
+        w.resize(1280, 800)
+        self.settle()
+        for language, words in (("en", ("Version " + __version__, "Made by do-hyng", "User guide")),
+                                ("ko", ("버전: " + __version__, "제작: do-hyng", "사용 가이드"))):
+            w.save(lambda c, language=language: edit_preferences(c, language=language))
+            self.settle()
+            self.assertTrue(w.chat.about.isVisible())
+            for word in words:
+                self.assertIn(word, w.chat.about.text())
+            self.assertEqual(w.hint.text(), "")
+            dialog = Settings(w)
+            for place in (w.nav, dialog):
+                self.assertFalse([q.text() for q in place.findChildren(QLabel) if __version__ in q.text()])
+            dialog.deleteLater()
+        self.assertReachable(w.chat.about)
+        with mock.patch("nexus_desktop.workspace.QDesktopServices.openUrl") as opened:
+            w.chat.about.linkActivated.emit("https://github.com/do-hyng/Nexus/releases")
+        self.assertEqual(opened.call_args.args[0].toString(), "https://github.com/do-hyng/Nexus/releases")
+        w.resize(935, 430)
+        self.settle()
+        self.assertFalse(w.chat.about.isVisible() and self.region(w.chat.about).intersects(self.region(w.composer)))
+        w.resize(1280, 800)
+        self.send("Hello")
+        self.idle()
+        self.assertFalse(w.chat.about.isVisible())
+        self.assertEqual(w.hint.text(), "")
+
+    def test_a_clicked_link_keeps_no_box(self):
+        w = self.launch(*PROVIDERS)
+        w.resize(1280, 800)
+        self.settle()
+        text = TextView("[Open the site](http://localhost:8000/) and more", 15)
+        text.resize(400, 60)
+        text.show()
+        self.addCleanup(text.deleteLater)
+        about = w.chat.about
+        about.window().activateWindow()
+        for view, target in ((text, text.viewport()), (about, about)):
+            with mock.patch.object(QDesktopServices, "openUrl") as opened:
+                view.setFocus()
+                self.settle()
+                before = view.grab().toImage()
+                spots = [QPoint(x, y) for y in range(4, view.height() - 3, 5) for x in range(4, view.width(), 9)]
+                for spot in spots:
+                    QTest.mouseClick(target, Qt.MouseButton.LeftButton, pos=spot)
+                    if opened.called:
+                        break
+                self.assertTrue(opened.called)
+                view.leaveEvent(QEvent(QEvent.Type.Leave))
+                self.settle()
+                self.assertEqual(view.grab().toImage(), before)
+                QTest.keyClick(view, Qt.Key.Key_Tab)  # the keyboard still shows where it is
+                self.settle()
+                self.assertNotEqual(view.grab().toImage(), before)
+        QTest.mousePress(text.viewport(), Qt.MouseButton.LeftButton, pos=QPoint(3, 10))
+        QTest.mouseMove(text.viewport(), QPoint(150, 10))
+        QTest.mouseRelease(text.viewport(), Qt.MouseButton.LeftButton, pos=QPoint(150, 10))
+        self.assertTrue(text.textCursor().hasSelection())  # selected text stays selected
+
+    def middle(self, b):
+        """How far the drawn symbol is from the middle of its button, in screen pixels."""
+        shot = b.grab().toImage()
+        w, h = shot.width(), shot.height()
+        ground = shot.pixelColor(w // 2, int(h * .85))
+
+        def differs(color):  # a button without a surface of its own is transparent there
+            return max(abs(color.lightness() - ground.lightness()), abs(color.alpha() - ground.alpha())) > 60
+
+        marks = [(x, y) for y in range(int(h * .15), int(h * .85)) for x in range(int(w * .15), int(w * .85))
+                 if differs(shot.pixelColor(x, y))]
+        self.assertTrue(marks)
+        across, down = zip(*marks)
+        return (min(across) + max(across) + 1 - w) / 2, (min(down) + max(down) + 1 - h) / 2
+
+    def test_single_symbols_sit_in_the_middle_of_their_button(self):
+        w = self.launch(*PROVIDERS)
+        w.composer.editor.setPlainText("x")
+        w.append_message({"role": "답변", "provider": "claude", "text": ANSWER})
+        self.settle()
+        copied = next(b for b in w.thread_view.findChildren(QPushButton) if b.property("symbol") == "copy")
+        for b in (w.composer.send, w.composer.add, copied):
+            across, down = self.middle(b)
+            self.assertLessEqual(max(abs(across), abs(down)), .5, b.property("symbol"))
+        self.assertEqual(self.middle(w.composer.send)[0], 0)
+        before = copied.grab().toImage()
+        copied.click()
+        self.assertEqual(copied.property("symbol"), "check")
+        self.assertNotEqual(copied.grab().toImage(), before)
+
     def hover(self, widget, inside=True):
         point = QPointF(5, 5)
         QApplication.sendEvent(widget, QEnterEvent(point, point, point) if inside else QEvent(QEvent.Type.Leave))
@@ -91,7 +182,8 @@ class Interface(td.DesktopFixture):
 
         def ink(at):
             image = line.grab().toImage()
-            return max(image.pixelColor(x, y).alpha() for x in range(at, at + 5) for y in range(image.height()))
+            scale = image.devicePixelRatio()
+            return max(image.pixelColor(x, y).alpha() for x in range(int(at * scale), int((at + 5) * scale)) for y in range(image.height()))
 
         self.assertLess(ink(line.width() - 5), max(map(ink, range(30, 90, 5))) / 2)  # fades instead of ending in dots
         with mock.patch.object(Elided, "WAIT", 1), mock.patch.object(Elided, "SPEED", 4000):
@@ -158,8 +250,12 @@ class Interface(td.DesktopFixture):
         self.assertEqual(shown.count("자동 · 메인 AI가 선택"), 1)  # the review, which was never set
         w.composer.provider.populate(w.cfg, w.catalogs, ("agy", "gemini-9-pro"))
         w.duties.prepare()
-        self.assertIn("Antigravity가 메인 AI일 때는 혼자 처리합니다.", texts())
-        self.assertNotIn("코드 작성", texts())
+        self.assertIn("코드 작성", texts())
+        for mode, closed in (("full", 0), ("read", 2)):  # code and documents; research and reviews stay
+            with mock.patch.object(w.session.access, "mode", return_value=mode):
+                w.duties.prepare()
+            self.assertIn("코드 작성", texts())
+            self.assertEqual(texts().count("읽기 전용에서는 맡기지 않음"), closed)
 
     def region(self, widget):
         return QRect(widget.mapTo(self.win, QPoint()), widget.size())

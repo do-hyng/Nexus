@@ -497,6 +497,8 @@ def _resolve_model(provider: str, models: list[Model], tier: str, effort: str,
         if not _CLAUDE_ID.fullmatch(model):
             raise ValueError(f"Claude 모델 이름이 올바르지 않습니다: {model}")
         selected = next((m for m in models if model in (m.name, m.family)), None)
+        if model == "haiku" and selected:
+            model = selected.name  # in plan mode the client replaces the alias with Sonnet, but not the full name
         levels = selected.efforts if selected else CLAUDE_EFFORTS
         return model, nearest(effort, levels) if levels else None
     if not models:
@@ -626,11 +628,14 @@ def project_files(cwd, count=400, room=12_000, seconds=1.0) -> tuple[list[str], 
     return found, False
 
 
-def agy_settings(cwd, *, write, web) -> dict:
+def agy_settings(cwd, *, write, web, serve=()) -> dict:
     root = Path(os.path.abspath(cwd)).as_posix().rstrip("/")
     allow = [f"read_file({root})"] + ([f"write_file({root})"] if write else []) + (["read_url(*)"] if web else [])
+    # A denied "mcp(*)" would win over the tools allowed here. Without it the client asks about any other
+    # tool, and Nexus declines that request.
+    allow += [f"mcp({tool})" for tool in serve]
     # Denying a read also denies the write.
-    deny = ["command(*)", "execute_url(*)", "mcp(*)"] + ([] if write else ["write_file(*)"]) \
+    deny = ["command(*)", "execute_url(*)"] + ([] if serve else ["mcp(*)"]) + ([] if write else ["write_file(*)"]) \
         + ([] if web else ["read_url(*)"]) + [f"read_file({path})" for path in secret_paths(cwd)]
     return {"useG1Credits": False, "modelProvider": "", "toolPermission": "request-review",
             "allowNonWorkspaceAccess": False, "permissions": {"allow": allow, "deny": deny}}
@@ -655,7 +660,8 @@ def build(provider: str, exe: list[str], *, model: str | None, effort: str | Non
             argv += ["--effort", effort]
         return argv + ["-"], prompt.encode("utf-8"), False
     if provider == "claude":
-        tools = ["Read", "Glob", "Grep"] + (["Edit", "Write", "Bash", "PowerShell"] if write else []) \
+        # Its subagents are held to the same list.
+        tools = ["Read", "Glob", "Grep", "Agent"] + (["Edit", "Write", "Bash", "PowerShell"] if write else []) \
             + (["WebSearch", "WebFetch"] if web else [])
         blocked = [f"{shell}({name} *)" for shell in ("Bash", "PowerShell") for name in _OTHER_CLIS]
         argv = exe + ["-p", "--output-format", "stream-json", "--verbose", "--no-session-persistence",
@@ -726,6 +732,23 @@ def token_counts(provider: str, event: dict) -> dict:
             if type(u.get(field)) is int and u[field] >= 0}
 
 
+def model_counts(event: dict) -> dict:
+    """What a Claude conversation used so far, over every model. ``usage`` leaves out Claude's own subagents."""
+    out = {}
+    models = event.get("modelUsage")
+    for row in models.values() if isinstance(models, dict) else ():
+        for key, name in (("input", "inputTokens"), ("output", "outputTokens"), ("cached", "cacheReadInputTokens"),
+                          ("write", "cacheCreationInputTokens")):
+            if isinstance(row, dict) and type(row.get(name)) is int and row[name] >= 0:
+                out[key] = out.get(key, 0) + row[name]
+    return out
+
+
+def all_tokens(provider, usage) -> int:
+    """Codex counts cached input as input. The other two list it on its own."""
+    return sum(usage.get(key, 0) for key in (("input", "output") if provider == "codex" else ("input", "cached", "write", "output")))
+
+
 def cache_stats(provider, usage):
     """Normalize *per-turn* CLI counters. This is an input share, not a discount."""
     if "cached" not in usage or "input" not in usage:
@@ -742,7 +765,7 @@ def cache_stats(provider, usage):
             "percent": round(cached / total * 100, 2)}
 
 
-_TITLE = re.compile(r"\A\s*<title>([^\n]{1,200}?)</title>[ \t]*\n?\s*")
+_TITLE = re.compile(r"\A\s*< ?title>([^\n]{1,200}?)</ ?title>[ \t]*\n?\s*")  # small models may add a space
 
 
 def split_title(text):
@@ -769,6 +792,9 @@ class Collector:
     limits: dict = field(default_factory=dict, repr=False)
     on_message: Callable[[str, str], bool | None] | None = field(default=None, repr=False)
     writing: str = field(default="", init=False, repr=False)  # the message Codex is writing
+    denied_at: int = field(default=0, init=False, repr=False)  # how much text there was when a request was declined last
+    declined: bool = field(default=False, init=False, repr=False)  # the client ended its turn on that
+    delegated: bool = field(default=False, init=False, repr=False)  # the client started subagents of its own
     published: int = field(default=0, init=False, repr=False)
     shown: str = field(default="", init=False, repr=False)  # last text the host displayed on its own
     on_activity: Callable[[str, str], None] | None = field(default=None, repr=False)
@@ -797,7 +823,7 @@ class Collector:
         # Hold back the word being written: half a key would not be recognised as one.
         ready = self._drafts[:len(self._drafts) - len(re.search(r"\S*\Z", self._drafts)[0])]
         if self.on_title:
-            if self.opening is None and ready.lstrip().startswith("<title>") and "</title>" not in ready and len(ready) < 250:
+            if self.opening is None and ready.lstrip().startswith(("<title>", "< title>")) and not _TITLE.match(ready) and len(ready) < 250:
                 return
             title, rest = split_title(ready)
             if self.opening in (None, title):
@@ -866,6 +892,7 @@ class Collector:
 
     def deny(self, what: object) -> None:
         what = one_line(redact(str(what or "도구")), 100)
+        self.denied_at = len(self.text)
         if what not in self.denials:
             self.denials.append(what)
             self.say(f"권한 차단: {what}")
@@ -949,6 +976,7 @@ class Collector:
     # Claude: system/assistant/user/result stream-json
     def _claude(self, ev: dict) -> None:
         kind = ev.get("type")
+        self.delegated = self.delegated or bool(ev.get("parent_tool_use_id"))
         if kind == "system" and ev.get("subtype") == "init":
             if ev.get("apiKeySource") not in (None, "none"):
                 self.fatal = ("paid", "API 키 인증")
@@ -984,11 +1012,14 @@ class Collector:
                     if not ev.get("parent_tool_use_id") and not ev.get("isReplay") and not ev.get("isSidechain"):
                         self.activity(block.get("name"))
                         self.steps.claude_call(block)
+                    elif ev.get("parent_tool_use_id") and block.get("name") in ("Edit", "Write", "NotebookEdit", "Bash", "PowerShell"):
+                        self.steps.claude_call(block)  # what a subagent does to the project is worth seeing
                     args = block.get("input") or {}
                     target = next((args[k] for k in ("file_path", "path", "pattern", "command", "query", "url")
                                    if isinstance(args.get(k), str)), "")
-                    if block.get("name") in ("Edit", "Write") and isinstance(args.get("file_path"), str):
-                        self._writes[str(block.get("id"))] = args["file_path"]
+                    changed = args.get("notebook_path" if block.get("name") == "NotebookEdit" else "file_path")
+                    if block.get("name") in ("Edit", "Write", "NotebookEdit") and isinstance(changed, str):
+                        self._writes[str(block.get("id"))] = changed
                     self.say(f"{block.get('name')}: {target}")
         elif kind == "user" and not ev.get("isReplay"):
             # A call is only an attempt. The file belongs to this turn once the client confirms the change.
@@ -1019,8 +1050,8 @@ class Collector:
             self.success = ev.get("subtype") == "success" and ev.get("is_error") is not True
             text = ev.get("result") if isinstance(ev.get("result"), str) else ""
             for denied in ev.get("permission_denials") or []:
-                if denied.get("tool_name") == "AskUserQuestion":
-                    continue  # a question that was not shown is no blocked action
+                if str(denied.get("tool_name")).startswith(("AskUserQuestion", "mcp__nexus__")):
+                    continue  # a question that was not shown, or a hand-off a subagent tried, is no blocked action
                 args = denied.get("tool_input") or {}
                 target = args.get("file_path") or args.get("command") or args.get("url") or ""
                 self.deny(f"{denied.get('tool_name')} {target}")
@@ -1036,6 +1067,7 @@ class Collector:
         if kind == "init":
             self.check_model(body.get("model"))
         elif kind == "step_update":
+            self.delegated = self.delegated or bool(body.get("subagent_info"))
             if (self.on_message and body.get("step_type") == "agent_response"
                     and not body.get("subagent_info") and not body.get("tool_info")):
                 index = body.get("step_index")

@@ -125,6 +125,21 @@ class Naming(DesktopFixture):
         self.idle()
         self.assertEqual(w.activity.answers[-1]["text"], page)
 
+    def test_a_title_that_comes_after_a_stop_is_still_taken_out(self):
+        for who in ("codex", "claude"):
+            with self.subTest(who):
+                self.state(**{who: {"mode": "await_addition", "delay": 20}})
+                w = self.launch(*PROVIDERS)
+                self.send("하나", provider=who)
+                self.wait(lambda: w.accept and w.state == "running" and self.turns(who))
+                w.stop()
+                self.idle()
+                self.state(**{who: {"text": "< title>이름</title>\n이어서 합니다."}})
+                self.send("계속", provider=who)
+                self.idle()
+                self.assertEqual(w.activity.answers[-1]["text"], "이어서 합니다.")
+                w.close()
+
     def test_without_a_name_the_request_stays_the_title(self):
         w = self.launch("codex")
         self.send("보고서 정리")

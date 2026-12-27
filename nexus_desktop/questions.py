@@ -5,15 +5,12 @@ from dataclasses import dataclass
 import re
 
 from nexus_terminal import planner
-from nexus_terminal.agy_acp import DECLINED, DECLINED_SHOWN
+from nexus_terminal.agy_acp import NOTICES
 from nexus_terminal.config import PROVIDERS
-from nexus_terminal.providers import LABELS
-from nexus_terminal.textutil import clip_middle, one_line
 from .locales.interface import ui
 
-# Fixed marks inside saved text and what the window shows instead. Versions before 0.2.5 saved the Korean ones.
-_MARKS = {planner.ADDED: "[작업 중 추가 요청]", planner.REPLIED: "[사용자 답변]", planner.RESULT: "[결과]",
-          DECLINED: DECLINED_SHOWN}
+# Fixed marks inside saved text and what the window shows instead.
+_MARKS = {**planner.OLD_MARKS, **NOTICES}
 _MARK = re.compile("^(?:" + "|".join(map(re.escape, (*_MARKS, *_MARKS.values()))) + ")$", re.M)
 _LEFT_OUT = re.compile(r"^…\[(?:가운데 (\d+)자 생략|(\d+) characters left out)\]…$", re.M)
 
@@ -51,10 +48,14 @@ def transcript(plan, results):
     return answers, events
 
 
-def readable(text, *, request=False):
-    """Saved text as the window shows it. The AIs get the original. In a request the other marks are the user's own words."""
-    shown = lambda m: m[0] if request and m[0] not in (planner.ADDED, _MARKS[planner.ADDED]) else ui(_MARKS.get(m[0], m[0]))  # noqa: E731
-    text = _MARK.sub(shown, text)
+def readable(text, *, request=False, sizes=None, short=False):
+    """Saved text as the window shows it. The AIs get the original. In a request the other marks are the user's own words. ``short``: from the short record."""
+    if request:
+        text = f"\n\n{ui(_MARKS[planner.ADDED])}\n".join(planner.split_request(text, sizes))
+    else:
+        text = _MARK.sub(lambda m: ui(_MARKS.get(m[0], m[0])), text)
+    if short:
+        text = planner.as_typed(text)
     return _LEFT_OUT.sub(lambda m: ui("…[가운데 {count}자 생략]…", count=m[1] or m[2]), text)
 
 
@@ -67,21 +68,16 @@ def unanswered(turn):
                 and not any(len(e) == 3 and e[1] in PROVIDERS for e in (turn.get("events") or ())[start:]))
 
 
-def settled(dialog):
-    """Answers the user gave to an AI's questions, for a record that keeps no conversation."""
-    return "\n".join(f'{who_asked(d)} asked: {one_line(d["question"]["text"], 300)}\nThe user answered: {one_line(d["answer"], 300)}'
-                     for d in dialog if d["answer"])
-
-
-def who_asked(item):
-    return LABELS.get(item["question"].get("provider"), "AI")
-
-
 def original_request(plan):
     return next((d["display_request"] for d in reversed(plan.dialog) if d.get("display_request")), plan.request)
 
 
-def context(dialog):
-    """Restate answers given before an interruption, for a client that may not have saved them."""
-    exchanges = [f'Question: {d["question"]["text"]}\nThe user answered: {d["answer"]}' for d in dialog if d["answer"]]
-    return "\n\n[Settled during the task]\n" + clip_middle("\n\n".join(exchanges), 8000) + "\n"
+def restated(plan):
+    """The request with everything the user said since, in order, for a client that may not have saved it."""
+    first, early, later = planner.in_order(plan)
+    request = first + "".join(f"\n\n{planner.ADDED}\n{text}" for text in early)
+    if not later:
+        return request
+    asked = iter(planner.cut([item["question"]["text"] for item, _ in later if item], 3000))
+    said = [f"Question: {next(asked)}\nThe user answered: {text}" if item else f"Added during the task: {text}" for item, text in later]
+    return f"{request}\n\n[Settled during the task]\n" + "\n\n".join(said) + "\n"

@@ -10,7 +10,7 @@ from nexus_desktop.engine import Archive
 from nexus_desktop.locales.interface import activate, ui
 from nexus_desktop.locales.notifications import english
 from nexus_desktop.tests.test_desktop import DesktopFixture
-from nexus_terminal import agy_acp, app, approvals, inquiries, lead, planner, steps, team, textutil
+from nexus_terminal import agy_acp, app, approvals, inquiries, lead, outbox, planner, steps, team, textutil
 from nexus_terminal.config import PROVIDERS, defaults
 from nexus_terminal.planner import Stage
 from nexus_terminal.providers import Result
@@ -29,7 +29,7 @@ class Wording(unittest.TestCase):
         for name in PROVIDERS:
             cfg["providers"][name]["enabled"] = True
         for text in (lead.TITLE, lead.READ_ONLY, app.CONTINUE, app.STOPPED_TURN, approvals.DECLINED, inquiries.ASK_IN_TEXT, team.changed_rules(""),
-                     Worker.follow(None, ["x"]), str(team.tools(cfg, PROVIDERS, "claude")), str(team.tools(cfg, PROVIDERS, "codex"))):
+                     Worker.follow(None, [{"kind": "message", "text": "x"}]), outbox.LATE, outbox.UNSURE, outbox.EARLIER, team.LOOK_ONLY, str(team.tools(cfg, PROVIDERS, "claude")), str(team.tools(cfg, PROVIDERS, "codex"))):
             self.english(text)
         for role in team.HELPERS:
             team.set_helper(cfg, role, policy="always")
@@ -66,9 +66,9 @@ class Wording(unittest.TestCase):
         self.assertIn("limit", text)
         self.english(handover.recap([{**turn, "by_user": True}], 1))
         self.english(team.recap([("a", "b")]))
-        self.english(questions.context([{"question": {"text": "Which?"}, "answer": "that"}]))
+        self.english(questions.restated(planner.Plan("Go", "question", "normal", "auto", [], dialog=[{"question": {"text": "Which?"}, "answer": "that"}], added=[])))
         made = planner.Plan("a", "question", "normal", "auto", [Stage("대화", "chat", "codex", "m", "low")])
-        planner.add_requests(made, 0, ["b"], unsent=True)
+        planner.add_requests(made, 0, ["b"], numbers=(1,))
         self.english(made.request)
         made.dialog = [{"answer": "yes"}]
         self.english(str(planner.remember_turn([], made, "done")))
@@ -78,14 +78,16 @@ class Wording(unittest.TestCase):
         self.addCleanup(activate, "ko")
         for language in ("ko", "en"):
             activate(language)
-            shown = str(ui(agy_acp.DECLINED_SHOWN))
-            self.assertEqual(bool(HANGUL.search(shown)), language == "ko")
-            self.assertEqual(questions.readable(agy_acp.DECLINED), shown)
-            text = handover.recap([{"request": "a", "answers": [{"text": shown, "provider": "agy"}]}], 1)
-            self.assertIn("Antigravity answered: " + agy_acp.DECLINED, text)
-            self.english(text)
-        result = Result(True, "ok", text=agy_acp.DECLINED)
-        self.english(team.report(Stage("코드 작성", "code", "agy", "m", "low"), result, 1).replace("·", ""))
+            for said, source in agy_acp.NOTICES.items():
+                shown = str(ui(source))
+                self.assertEqual(bool(HANGUL.search(shown)), language == "ko")
+                self.assertEqual(questions.readable(said), shown)
+                text = handover.recap([{"request": "a", "answers": [{"text": shown, "provider": "agy"}]}], 1)
+                self.assertIn("Antigravity answered: " + said, text)
+                self.english(text)
+        for said in agy_acp.NOTICES:
+            result = Result(True, "ok", text=said)
+            self.english(team.report(Stage("코드 작성", "code", "agy", "m", "low"), result, 1).replace("·", ""))
 
     def test_a_declined_step_is_recognized_in_both_wordings(self):
         for text in (approvals.DECLINED, "사용자가 이 작업을 승인하지 않았습니다. 같은 요청을 반복하지 마세요."):
@@ -108,7 +110,7 @@ class Wording(unittest.TestCase):
 
     def test_every_engine_message_has_an_english_text(self):
         """They reach the main AI as well, for example with a helper that failed."""
-        known = {app.STOPPED_TURNS[0], steps._REFUSED.pattern}
+        known = {app.STOPPED_TURNS[0], steps._REFUSED.pattern, *planner.OLD_MARKS.values()}
         for file in sorted(Path(app.__file__).parent.glob("*.py")):
             tree = ast.parse(file.read_text("utf-8"))
             parts = {id(v) for n in ast.walk(tree) if isinstance(n, ast.JoinedStr) for v in n.values}

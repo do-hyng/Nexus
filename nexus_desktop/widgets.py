@@ -612,13 +612,18 @@ class TextView(QTextBrowser):
         bind(self, "accessibleName", ui("보낸 요청") if user else ui("답변 본문"))
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.anchorClicked.connect(self.follow)
-        self.lit = None
+        self.lit, self.released = None, False
         self.update_text(size)
         self.document().documentLayout().documentSizeChanged.connect(self.height_for_text)
 
     def mouseMoveEvent(self, event):
         super().mouseMoveEvent(event)
         self.light(event.position().toPoint())
+
+    def mouseReleaseEvent(self, event):
+        self.released = True
+        super().mouseReleaseEvent(event)
+        self.released = False
 
     def leaveEvent(self, event):
         super().leaveEvent(event)
@@ -723,6 +728,10 @@ class TextView(QTextBrowser):
         self.height_for_text()
 
     def follow(self, url):
+        if self.released:  # a clicked link would keep a dashed box; the keyboard still shows where it is
+            cursor = self.textCursor()
+            cursor.clearSelection()
+            self.setTextCursor(cursor)
         if url.scheme() in ("http", "https") and url.host() and not url.userInfo():
             # An address on this PC is a page the user just had made. Others show where they lead first.
             if url.host().lower() in links.HERE or QMessageBox.question(self, ui("외부 링크"), ui("브라우저에서 다음 주소를 열까요?\n") + url.toDisplayString(),
@@ -760,11 +769,13 @@ class TextView(QTextBrowser):
 
 def copy_button(answer):
     duplicate = button("", "icon", "copy", ui("본문 복사"), 15, "muted")
-    duplicate.setFixedSize(25, 28)
+    duplicate.setFixedSize(28, 28)
 
     def copy_message():
         QApplication.clipboard().setText(answer["text"])
-        duplicate.setIcon(icon("check", 15, "good"))
+        duplicate.setProperty("symbol", "check")
+        duplicate.setProperty("symbolColor", "good")
+        duplicate.setIcon(symbol_icon(duplicate))
         bind(duplicate, "accessibleName", ui("복사했습니다"))
 
     duplicate.clicked.connect(copy_message)

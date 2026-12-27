@@ -8,7 +8,9 @@ Rules kept here, so that no caller has to repeat them:
 - helpers that change files run together only when each named its files and none overlap, and there is a limit per service;
 - a review waits for the writing helpers whose files it would read, also when both came in one call;
 - who changed which file is remembered, so that a review can go to someone else;
-- a finished result is always delivered, and an unfinished one is never replayed;
+- a finished result is always delivered, once, and an unfinished one is never replayed. It is kept with the request until the
+  main agent's client went on with it, see ``outbox``;
+- one request gets one review;
 - a helper that waits for the user says so, so that nobody takes it for stuck.
 """
 from __future__ import annotations
@@ -22,9 +24,10 @@ import threading
 import time
 import uuid
 
+from . import outbox
 from .planner import PlanError
 from .providers import LABELS
-from .team import COLLECT, TOOL, TURN_PARTS, TURN_REVIEWS
+from .team import COLLECT, TOOL, TURN_PARTS
 from .workers import Pool
 
 LIMITS = {"codex": 1, "claude": 1, "agy": 2}
@@ -61,6 +64,7 @@ class Job:
     text: str = ""
     files: list = field(default_factory=list)
     delivered: bool = False
+    given: object = None  # the tool call that took the report
     claims: tuple = ()
     touched: set = field(default_factory=set)  # files someone else changed meanwhile
     asking: float = 0  # when it began to wait for the user
@@ -83,50 +87,106 @@ class Waiter:
     ref: object
     jobs: list
     reply: Callable
+    until: float = 0  # when the client would give up. 0 for never.
+    again: tuple = ()  # reports it asked for although they were delivered before
 
 
 class Crew:
-    def __init__(self, cwd, journal, begin, work, changed, *, waiting=None, parallel=True, main="", written=None):
+    def __init__(self, cwd, journal, begin, work, changed, *, waiting=None, parallel=True, main="", written=None,
+                 instead=lambda roles: "Do this part yourself."):
         """``begin(raw, clock, worker)`` checks a call and returns ([(stage, call), ...], background).
 
         ``work(job)`` runs the helper in the job's own thread and calls ``job.finish``.
         ``changed(job)`` reports every state change. ``waiting(bool)`` reports an idle main agent.
         ``written`` holds (service, file) for every change in this chat, ``main`` is the main agent's service.
+        ``instead(roles)`` tells the main agent what to do when no helper takes a part.
         """
         self.main, self.written = main, {} if written is None else written
         self.cwd, self.journal = cwd, journal
         self._begin, self._work, self._changed, self._waiting = begin, work, changed, waiting
-        self.parallel = parallel
+        self.parallel, self._instead = parallel, instead
         self.jobs, self.seats, self.waiters = {}, [], []
         self.lock = threading.RLock()
         self.closed = False
         self.batches = 0
+        self.owed, self._store = [], lambda: None
+        self.handed = {}  # open call -> reports in our reply to it, until the client shows that it has them
         self._ticked = None
         self._idle = False
 
+    def record(self, owed, store):
+        """``owed`` is what the main agent still has to receive. ``store`` saves it with the request."""
+        self.owed, self._store = owed, store
+
+    def _note(self):
+        """Put finished reports on the list. True when there was a new one."""
+        new = [j for j in self.jobs.values() if j.state == "done" and not j.delivered and not self._noted(j)]
+        for job in new:
+            outbox.add(self.owed, outbox.REPORT, self._report(job), job.id, outbox.KEPT)
+        return bool(new)
+
+    def _noted(self, job):
+        return any(row["id"] == job.id for row in self.owed)
+
+    def _keep(self):
+        """A finished report must survive a stop or a crash until it is delivered. Runs in the main agent's own loop."""
+        with self.lock:
+            new = self._note()
+        if new:
+            self._store()  # takes a moment, in which the next helper may finish
+
+    def _mark(self, jobs, state):
+        """Where the reports of these helpers are now."""
+        rows = [row for row in self.owed if any(row["id"] == job.id for job in jobs)]
+        for row in rows:
+            row["state"] = state
+        return rows
+
     # --- the main agent's tool calls ------------------------------------------
-    def call(self, name, raw, clock, worker, reply, ref=None):
-        """Answer through ``reply(ok, text)``, now or in a later ``tick``."""
+    def call(self, name, raw, clock, worker, reply, ref=None, patience=0):
+        """Answer through ``reply(ok, text)``, now or in a later ``tick``. ``patience`` is how long the client waits for one call."""
         try:
             if name == COLLECT:
-                self._collect(raw, reply, ref)
+                self._collect(raw, reply, ref, patience)
             elif name == TOOL:
-                self._start(*self._begin(raw, clock, worker), reply, ref)
+                self._start(*self._begin(raw, clock, worker), reply, ref, patience)
             else:
                 reply(False, "Unsupported tool")
         except PlanError as exc:
             reply(False, str(exc))
 
-    def _start(self, parts, background, reply, ref):
+    def _one_review(self, parts):
+        """One request gets one review. (parts to start, an open review to wait for, what to say about it)"""
+        with self.lock:
+            last = next((j for j in reversed(self.jobs.values()) if j.stage.kind == "review"), None)
+        if not last or not any(stage.kind == "review" for stage, _ in parts):
+            return parts, None, ""
+        rest = [part for part in parts if part[0].kind != "review"]
+        if last.state != "done":
+            return rest, last, (f"A request gets one review, and {last.title} is already at work, so no other one was started. "
+                                "Its report counts for this call as well.")
+        if last.ok:
+            return rest, None, "This request already had its review, so no other one was started. Go on without another one."
+        return rest, None, "The review of this request did not finish, and no other one was started. " + self._instead(["review"])
+
+    def _start(self, parts, background, reply, ref, patience=0):
+        parts, review, note = self._one_review(parts)
+        if note:
+            if not parts and not review:
+                raise PlanError(note)
+            answer = reply
+
+            def reply(ok, text):
+                return answer(ok, f"{note}\n\n{text}")
         # Without named files there is nothing the main agent could safely work on meanwhile.
         # The whole project is no name either.
         claims = [self._claims(call["files"]) for _, call in parts]
         background = bool(self.parallel and background
                           and all(claim or not stage.write for claim, (stage, _) in zip(claims, parts)))
-        jobs, new = [], []
+        jobs, new = [review] if review else [], []
         with self.lock:
             if self.closed:
-                raise PlanError("This turn is ending. Do this part yourself.")
+                raise PlanError("This turn is ending. Nothing was started.")
             self.batches += 1
             for claim, (stage, call) in zip(claims, parts):
                 # The same open work is never paid for twice.
@@ -140,17 +200,16 @@ class Crew:
                     new.append(job)
                 if job not in jobs:
                     jobs.append(job)
-            reviews = sum(j.stage.kind == "review" for j in self.jobs.values())
-            if len(self.jobs) > TURN_PARTS or new and reviews > TURN_REVIEWS and any(j.stage.kind == "review" for j in new):
+            if len(self.jobs) > TURN_PARTS:
                 for job in new:
                     del self.jobs[job.id]
-                raise PlanError(("This request already had its review" if reviews > TURN_REVIEWS else
-                                 "This request already used its helpers") + ". Nothing was started. Finish the rest yourself.")
+                raise PlanError("This request already used its helpers. Nothing was started. "
+                                + self._instead([stage.kind for stage, _ in parts]))
         for job in new:
             self._changed(job)
         self._dispatch()
         if not background:
-            self._wait(ref, jobs, reply)
+            self._wait(ref, jobs, reply, patience)
             return
         lines = []
         for job in jobs:
@@ -160,7 +219,7 @@ class Crew:
                      + (" Do not change the files you handed over until then." if any(j.stage.write for j in jobs) else ""))
         reply(True, "\n".join(lines))
 
-    def _collect(self, raw, reply, ref):
+    def _collect(self, raw, reply, ref, patience=0):
         raw = raw if raw is not None else {}
         ids = raw.get("ids") if isinstance(raw, dict) else 0
         if ids is not None and not (isinstance(ids, list) and all(isinstance(i, str) for i in ids)):
@@ -175,16 +234,39 @@ class Crew:
         if not jobs:
             reply(True, "No helper is working and every report was delivered.")
         else:
-            self._wait(ref, jobs, reply)
+            self._wait(ref, jobs, reply, patience, tuple(j for j in jobs if j.delivered))
 
-    def _wait(self, ref, jobs, reply):
-        self.waiters.append(Waiter(ref, jobs, reply))
+    def _wait(self, ref, jobs, reply, patience=0, again=()):
+        self.waiters.append(Waiter(ref, jobs, reply, time.monotonic() + patience if patience else 0, again))
         self._ticked = time.monotonic()
         self._answer()
 
     def drop(self, ref):
-        """The client gave up on a call. Its result is delivered later instead."""
+        """The client gave up on a call. Its result is delivered later instead, also when the answer just missed it."""
         self.waiters = [w for w in self.waiters if w.ref != ref]
+        with self.lock:
+            for job in self.jobs.values():
+                if job.delivered and ref is not None and job.given == ref:
+                    self._undo([job])
+
+    def _undo(self, jobs):
+        """These reports did not arrive after all."""
+        for job in jobs:
+            job.delivered, job.given = False, None
+        gone = self._mark(jobs, outbox.KEPT)
+        self.handed = {ref: left for ref, rows in self.handed.items() if (left := [row for row in rows if row not in gone])}
+
+    def arrived(self, ref):
+        """The client has the reply to this call. Returns the reports that were in it."""
+        return self.handed.pop(ref, [])
+
+    def doubt(self):
+        """Reports in replies that the client never showed. They count as not delivered."""
+        with self.lock:
+            rows = [row for sent in self.handed.values() for row in sent]
+            self._undo([job for job in self.jobs.values() if any(row["id"] == job.id for row in rows)])
+            self.handed = {}
+        return rows
 
     def _asking(self, busy):
         """Helpers that wait for the user, once each. Without collect there is no way to resume the wait."""
@@ -192,25 +274,43 @@ class Crew:
         return [j for j in busy if self.parallel and j.asking and not j.told and now - j.asking >= ANSWERING]
 
     def _answer(self, release=False):
+        self._keep()
         for waiter in list(self.waiters):
             with self.lock:
-                busy = [j for j in waiter.jobs if j.state != "done"]
+                # One that finished a moment ago counts once its report is noted.
+                busy = [j for j in waiter.jobs if j.state != "done" or not (j.delivered or self._noted(j))]
             asking = self._asking(busy)
-            if busy and not release and not asking:
+            late = bool(waiter.until and time.monotonic() >= waiter.until)
+            if busy and not release and not asking and not late:
                 continue
             self.waiters.remove(waiter)
             ready = [j for j in waiter.jobs if j not in busy]
-            text = self._reports(ready) if ready else ""
+            # Two open calls may wait for the same helper. The first one gets the report.
+            fresh = [j for j in ready if not j.delivered or j in waiter.again]
+            first = [j for j in fresh if not j.delivered]
+            text = self._reports(fresh) if fresh else ""
+            if len(fresh) < len(ready):
+                text = "\n\n".join(filter(None, (text, "Already delivered with your other call: "
+                                                 + ", ".join(j.title for j in ready if j not in fresh) + ".")))
             for job in asking:
                 job.told = True
             if busy:
                 why = ("The user sent a new message, so this wait ended early. Read it first. " if release else
+                       "This is normal: one call can only wait for a few minutes. Call collect now to go on waiting. " if not asking else
                        ", ".join(j.title for j in asking) + " is waiting until the user answers an approval request in "
                        "Nexus. It is not stuck. Do not stop it or do its part again. Call collect to go on waiting. ")
                 text = "\n\n".join(filter(None, (text, why +
                                                  "Still working: " + ", ".join(j.title for j in busy) + ". Leave their files "
                                                  "alone. Their reports follow with collect or before your turn ends.")))
-            waiter.reply(bool(busy) or any(j.ok for j in ready), text)
+            for job in first:
+                job.given = waiter.ref
+            if waiter.reply(bool(busy) or any(j.ok for j in ready), text) is False:
+                # The call was answered without us a moment ago. The next one gets the reports.
+                self._undo(first)
+                for job in asking:
+                    job.told = False
+            else:
+                self.handed.setdefault(waiter.ref, []).extend(self._mark(first, outbox.SENT))
         self._show(bool(self.waiters))
 
     def _show(self, idle):
@@ -223,9 +323,11 @@ class Crew:
         parts = []
         for job in jobs:
             job.delivered = True
-            head = f"## {job.title}\n" if len(jobs) > 1 or job.background else ""
-            parts.append(head + job.text + self._changed_meanwhile(job))
+            parts.append(self._report(job, len(jobs) > 1 or job.background))
         return "\n\n".join(parts)
+
+    def _report(self, job, named=True):
+        return (f"## {job.title}\n" if named else "") + job.text + self._changed_meanwhile(job)
 
     def _changed_meanwhile(self, job):
         """Name files whose content moved under this helper, so nobody trusts an outdated reading."""
@@ -252,31 +354,38 @@ class Crew:
             clock.last += pause
         self._ticked = now
         released, clock.nudged = clock.nudged, False
+        self._keep()
         if self.waiters:
             self._answer(release=released)
 
     def settle(self, clock):
-        """Before the turn ends, wait for every helper and return what the main agent has not read."""
+        """Before the turn ends, wait for every helper. What the main agent has not read then goes out like a message."""
         started = False
         try:
             while True:
                 clock.check_cancel()
+                self._keep()
                 with self.lock:
                     left = [j for j in self.jobs.values() if not j.delivered]
                     if not left:
-                        return []
-                    if all(j.state == "done" for j in left):
+                        return
+                    if all(map(self._noted, left)):
                         clock.progress("도우미의 결과를 메인 AI에게 전달합니다.")
-                        return ["[Nexus] These helper reports arrived after your last message. Check them against the "
-                                "request, finish what is still open, and add only what is new.\n\n" + self._reports(left)]
+                        for job in left:
+                            job.delivered = True
+                            for row in self._mark([job], outbox.WAITING):
+                                row["text"] = self._report(job)
+                        return
+                    if all(j.state == "done" for j in left):
+                        continue  # one of them finished while the others were being saved
                 if not started:
                     started = True
                     self._show(True)
                     clock.progress("도우미가 끝나기를 기다립니다.")
-                extra = clock.additions()
-                if extra:
+                clock.poll()
+                if clock.waiting():
                     clock.nudged = False
-                    return extra
+                    return
                 before = time.monotonic()
                 time.sleep(.05)
                 clock.deadline += time.monotonic() - before
@@ -377,7 +486,8 @@ class Crew:
             self._work(job)
         except (Exception, KeyboardInterrupt) as exc:
             # A lost thread must never look like a helper that is still working.
-            job.finish(False, f"This helper stopped unexpectedly ({type(exc).__name__}). Check its files before going on.")
+            job.finish(False, f"This helper stopped unexpectedly ({type(exc).__name__}). Check its files before going on. "
+                              + self._instead([job.stage.kind]))
         finally:
             with self.lock:
                 job.state = "done"
@@ -410,6 +520,7 @@ class Crew:
     def finish(self, force=False):
         """End with the turn. A helper that is still working is stopped and never sent again."""
         with self.lock:
+            new = not self.closed and self._note()  # the reports so far are for the next attempt
             self.closed = True
             self.waiters.clear()
             left = self.active()
@@ -421,9 +532,13 @@ class Crew:
                     self._changed(job)
             seats, self.seats = self.seats, []
         self._show(False)
-        limit = time.monotonic() + CLOSING
-        for job in left:
-            if job.thread and job.thread is not threading.current_thread() and job.thread.ident:
-                job.thread.join(max(0, limit - time.monotonic()))
-        for seat in seats:
-            seat.pool.close(force=force or bool(left))
+        try:
+            if new:
+                self._store()
+        finally:
+            limit = time.monotonic() + CLOSING
+            for job in left:
+                if job.thread and job.thread is not threading.current_thread() and job.thread.ident:
+                    job.thread.join(max(0, limit - time.monotonic()))
+            for seat in seats:
+                seat.pool.close(force=force or bool(left))

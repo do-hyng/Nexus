@@ -11,7 +11,7 @@ import json
 import time
 import uuid
 
-from . import __version__, approvals, codex_rpc, leftovers, providers, team
+from . import __version__, approvals, codex_rpc, leftovers, outbox, providers, team
 from .sessions import digest
 from .transport import Interrupted, Pipe, Refused
 from .workers import Worker, check_claude
@@ -24,6 +24,7 @@ TITLE = ("Nexus shows this conversation in a list. Begin your very first message
 # Claude's read-only mode is made for planning. Without this it may write a plan file and ask for approval instead of answering.
 READ_ONLY = ("This chat is read-only. Answer in the chat itself, also when you are asked for a plan. "
              "Do not write a plan file or ask for a plan to be approved.")
+OURS = {"matcher": f"mcp__{SERVER}__.*", "hookCallbackIds": ["nexus-tools"]}
 EDITS = {"matcher": "Edit|MultiEdit|Write|NotebookEdit", "hookCallbackIds": ["nexus-files"]}
 ACCESS = ("auto", "manual", "read", "full")
 CODEX_ACCESS = {
@@ -44,6 +45,7 @@ class Lead:
     tools: tuple = ()
     rules: str = ""
     crew: object = None
+    always: tuple = ()  # roles the user never leaves to the main agent
 
 
 def key_for(provider):
@@ -61,7 +63,7 @@ def _serve(worker, name, args, clock, reply, ref):
     """Pass a tool call to the crew. The answer may follow while the main agent keeps working."""
     lead = worker.lead
     if not lead.crew or not lead.tools:
-        reply(False, "No helper is available. Do this part yourself.")
+        reply(False, "No helper is available. " + team.unaided(lead.always))
     else:
         lead.crew.call(name, args, clock, worker, reply, ref)
 
@@ -71,20 +73,23 @@ class NativeCodex(codex_rpc.Codex):
         msg = clock.receive(self.worker.pipe)
         if "method" in msg and "id" in msg:
             p = msg.get("params") if isinstance(msg.get("params"), dict) else {}
-            here = turn and p.get("threadId") == self.worker.remote and p.get("turnId") in (None, turn)
+            thread, own_turn, items = self.scope(p, turn, pending)
+            here = own_turn and p.get("threadId") == thread and p.get("turnId") in (None, own_turn)
             if msg["method"] == "item/tool/call":
                 def reply(ok, text, rid=msg["id"]):
                     self.worker.pipe.send({"id": rid, "result": {
                         "contentItems": [{"type": "inputText", "text": text}], "success": ok}})
-                if here and p.get("tool") in team.TOOLS and not p.get("namespace"):
-                    _serve(self.worker, p["tool"], p.get("arguments"), clock, reply, msg["id"])
+                if here and thread != self.worker.remote:
+                    reply(False, team.not_yours(self.worker.lead.always))
+                elif here and p.get("tool") in team.TOOLS and not p.get("namespace"):
+                    _serve(self.worker, p["tool"], p.get("arguments"), clock, reply, p.get("callId"))
                 else:
                     reply(False, "Unsupported tool")
                 return {}
             if msg["method"] == "mcpServer/elicitation/request":
                 self.worker.pipe.send(approvals.elicitation_reply(msg, self.worker, clock, here))
                 return {}
-            answer = approvals.codex_reply(msg, self.worker, turn, pending or {}, clock)
+            answer = approvals.codex_reply(msg, self.worker, own_turn, items, clock, thread)
             self.worker.pipe.send(answer if answer is not None else {
                 "id": msg["id"], "error": {"code": -32601, "message": "Unsupported server request"}})
             return {}
@@ -172,7 +177,8 @@ class LeadWorker(Worker):
         self.reviewed = lead.access == "auto"
         self.asks_edits = self.name == "claude" and lead.access == "manual"
         self.remote = link.get("id")
-        self.total = link.get("total", {})
+        self.resumed = bool(self.remote)
+        self.total, self.loose = link.get("total", {}), link.get("loose", {})
         self.model = link.get("model")
         self.has_tools = link.get("tools", True)
         self.told_rules = link.get("rules")  # missing in conversations from before 0.2.3
@@ -220,8 +226,8 @@ class LeadWorker(Worker):
         extra = {"tools": self.has_tools, "rules": self.told_rules} if self.name == "codex" else {}
         return {**super().link(journal), **extra}
 
-    def follow(self, texts):
-        return "\n\n".join(texts)
+    def follow(self, rows):
+        return outbox.words(rows)
 
     # Claude only -----------------------------------------------------------
     def open(self, clock):
@@ -231,7 +237,7 @@ class LeadWorker(Worker):
         self.listed = not self.lead.tools
         rid = str(uuid.uuid4())
         self.pipe.send({"type": "control_request", "request_id": rid, "request": {
-            "subtype": "initialize", "hooks": {"PreToolUse": [EDITS]} if self.lead.tools else {},
+            "subtype": "initialize", "hooks": {"PreToolUse": [EDITS, OURS]} if self.lead.tools else {},
             "sdkMcpServers": [SERVER] if self.lead.tools else []}})
         ready, limit = False, time.monotonic() + 45
         while not (ready and self.listed):
@@ -253,7 +259,7 @@ class LeadWorker(Worker):
     def control(self, ev, clock):
         data = ev.get("request")
         if isinstance(data, dict) and data.get("subtype") == "hook_callback":
-            return self._success(ev, self._edit_check(data))
+            return self._success(ev, self._tool_check(data))
         if not isinstance(data, dict) or data.get("subtype") != "mcp_message":
             return approvals.claude_reply(ev, self, clock)
         msg = data.get("message") if isinstance(data.get("message"), dict) else {}
@@ -274,6 +280,8 @@ class LeadWorker(Worker):
             def reply(ok, text):
                 out["result"] = {"content": [{"type": "text", "text": text}], "isError": not ok}
                 self.pipe.send(self._success(ev, {"mcp_response": out}))
+            meta = params.get("_meta") if isinstance(params.get("_meta"), dict) else {}
+            self.calls[meta.get("claudecode/toolUseId")] = ev.get("request_id")
             _serve(self, params["name"], params.get("arguments"), clock, reply, ev.get("request_id"))
             return None
         elif "id" in msg and method != "ping":
@@ -290,18 +298,22 @@ class LeadWorker(Worker):
         if self.lead.crew:
             self.lead.crew.drop(ev.get("request_id"))
 
-    def _edit_check(self, data):
-        """Keep the main agent off a file while a helper is changing it. Anything else is not our decision."""
+    def _tool_check(self, data):
+        """Refuse our tools to a subagent, and an edit of a file that a helper is changing. Anything else is not our decision."""
         event = data.get("input") if isinstance(data.get("input"), dict) else {}
+        if str(event.get("tool_name")).startswith(f"mcp__{SERVER}__"):
+            # Only the subagent hears this. The turn and the main agent's own calls go on.
+            return self._deny(team.not_yours(self.lead.always)) if event.get("agent_id") else {}
         args = event.get("tool_input") if isinstance(event.get("tool_input"), dict) else {}
         path = args.get("file_path") or args.get("notebook_path")
         job = self.lead.crew.holder(path) if self.lead.crew and isinstance(path, str) and path else None
-        if not job:
-            return {}
-        return {"hookSpecificOutput": {
-            "hookEventName": "PreToolUse", "permissionDecision": "deny",
-            "permissionDecisionReason": f"{job.title} was given this file and is not done yet. Work on something else, "
-                                        f"or call {team.COLLECT} first."}}
+        return self._deny(f"{job.title} was given this file and is not done yet. Work on something else, "
+                          f"or call {team.COLLECT} first.") if job else {}
+
+    @staticmethod
+    def _deny(reason):
+        return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                       "permissionDecisionReason": reason}}
 
     def observed(self, ev):
         """The client accepted this turn, so its saved conversation now includes it."""

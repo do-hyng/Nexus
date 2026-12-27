@@ -15,7 +15,7 @@ from PySide6.QtGui import QColor, QTextBlockFormat, QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import QFrame, QPlainTextEdit, QSizePolicy, QTextEdit, QWidget
 
 from nexus_terminal.providers import LABELS
-from nexus_terminal.steps import COMMAND, DENIED, EDIT, FAILED, OK, PLAN, READ, RUNNING, SEARCH, STOPPED, THINK, TOOL, WEB
+from nexus_terminal.steps import COMMAND, DENIED, EDIT, FAILED, OK, PLAN, READ, RUNNING, SEARCH, STOPPED, THINK, TOOL, UNKNOWN, WEB
 from .locales.interface import bind, count_ui, joined, ui
 from .locales.notifications import notice
 from .theme import C
@@ -65,6 +65,8 @@ def remark(step):
         parts.append(ui("거부됨"))
     elif step["state"] == STOPPED:
         parts.append(ui("중지됨"))
+    elif step["state"] == UNKNOWN:
+        parts.append(ui("결과 확인 안 됨"))
     elif step["state"] == FAILED:
         parts.append(ui("실패 · 코드 {code}", code=step["code"]) if step["code"] else ui("실패"))
     elif step["kind"] == SEARCH and step["code"] == 1:
@@ -576,7 +578,7 @@ class HelperWork(Work):
         self.outcome = outcome
         self.ring.set_state(False, False)
         self.ring.hide()
-        self.head.set_symbol(*(("check", "good") if outcome["ok"] else ("close", "bad")))
+        self.head.set_symbol(*(("warning", "warn") if outcome.get("state") == "limited" else ("check", "good") if outcome["ok"] else ("close", "bad")))
         self.head.symbol.show()
         self.describe()
 
@@ -586,12 +588,13 @@ class HelperWork(Work):
         parts = [summary(steps)] if steps else []
         if outcome.get("files") and not done:
             parts.append(count_ui(outcome["files"], "변경 파일 1개", "변경 파일 {num}개"))
-        state = ui("완료") if outcome["ok"] else ui("중지됨")
+        limited = outcome.get("state") == "limited"
+        state = (ui("일부 제한") if limited else ui("완료")) if outcome["ok"] else ui("끝내지 못함") if outcome.get("state") == "failed" else ui("중지됨")
         refused = refusals(steps)
         note = [*([refused] if refused else []), duration(outcome["elapsed"])]
         self.head.describe(joined([state, *parts]), notice(outcome.get("reason", "")), joined(note),
                            sum(s["added"] for s in done), sum(s["removed"] for s in done))
-        set_role(self.head.note, "navBad" if not outcome["ok"] else "navWarn" if refused else "small")
+        set_role(self.head.note, "navBad" if not outcome["ok"] else "navWarn" if refused or limited else "small")
         self.head.show_peek(None)
 
 

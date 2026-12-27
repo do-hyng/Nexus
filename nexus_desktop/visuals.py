@@ -11,7 +11,7 @@ from PySide6.QtGui import (QBrush, QColor, QFont, QFontMetricsF, QIcon, QLinearG
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (QAbstractButton, QApplication, QComboBox, QDialog, QFrame, QHBoxLayout,
                                QLabel, QMenu, QPushButton, QScrollArea, QSizePolicy, QSpinBox, QStyle,
-                               QStyledItemDelegate, QStyleOptionComboBox, QStylePainter,
+                               QStyledItemDelegate, QStyleOptionButton, QStyleOptionComboBox, QStylePainter,
                                QTextBrowser, QVBoxLayout, QWidget)
 
 from nexus_terminal.providers import LABELS
@@ -139,9 +139,12 @@ def recolor(w, color=None):
     w.setPixmap(art(w.property("artname"), w.width(), tone(color)))
 
 
+def symbol_color(w):
+    return w.property("symbolColor") or {"primary": "on_primary", "send": "on_primary", "danger": "#ffffff"}.get(w.objectName())
+
+
 def symbol_icon(w):
-    fallback = {"primary": "on_primary", "send": "on_primary", "danger": "#ffffff"}.get(w.objectName())
-    return icon(w.property("symbol"), w.iconSize().width(), w.property("symbolColor") or fallback)
+    return icon(w.property("symbol"), w.iconSize().width(), symbol_color(w))
 
 
 def tint_titlebar(window, color):
@@ -467,6 +470,24 @@ class KeyboardFocus:
 
 class Button(KeyboardFocus, QPushButton):
     """The style centers the icon and label. Navigation rows set text-align in the sheet."""
+    def paintEvent(self, event):
+        if self.text().strip() or self.icon().isNull() or not self.property("symbol"):
+            super().paintEvent(event)
+            return
+        # The style places an icon on whole units, which leaves it off center whenever the space around it is odd.
+        # Count in pixels of the screen instead, and let the artwork take up the one that cannot be split.
+        option = QStyleOptionButton()
+        self.initStyleOption(option)
+        option.icon = QIcon()
+        painter = QStylePainter(self)
+        painter.drawControl(QStyle.ControlElement.CE_PushButton, option)
+        ratio = self.devicePixelRatioF()
+        width, height = round(self.width() * ratio), round(self.height() * ratio)
+        side = round(self.iconSize().width() * ratio)
+        side += (width - side) % 2
+        color = tone(symbol_color(self)) if self.isEnabled() else C.muted
+        painter.drawPixmap(QPointF((width - side) / 2 / ratio, (height - side) // 2 / ratio),
+                           art(self.property("symbol"), side / ratio, color, ratio))
 
 
 def button(text="", style="soft", symbol=None, name="", size=17, color=None):

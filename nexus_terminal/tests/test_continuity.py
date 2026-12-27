@@ -1,6 +1,7 @@
 """Reproducible offline checks for durable state, handoffs, accounting and ownership."""
 from __future__ import annotations
 
+import contextlib
 import os
 import subprocess
 import sys
@@ -234,7 +235,7 @@ class Continuity(baseline.Base):
         self.assertEqual(n.state, "uncertain")
         self.assertIn("놓치지 않기", pending[0].request)
         # The client never saw it, so it must also go out when the turn continues.
-        self.assertEqual(pending[0].stages[0].addition, "놓치지 않기")
+        self.assertEqual([(row["kind"], row["text"]) for row in pending[0].stages[0].owed], [("message", "놓치지 않기")])
         with n.own():
             n.save("ready", history, pending, options)
         self.assertEqual(self.journal().load()[1][0].request.count("놓치지 않기"), 1)
@@ -275,6 +276,18 @@ class Continuity(baseline.Base):
             self.assertEqual(len(j.incoming(close=True)), 1)
             with self.assertRaises(ConfigError):
                 j.enqueue("추가")
+
+    def test_added_messages_stay_within_the_size_of_a_request(self):
+        room = 2 * len(f"\n\n{planner.ADDED}\n") + 10
+        for size, fits in ((planner.MAX_REQUEST - room, True), (planner.MAX_REQUEST - room + 1, False)):
+            j, plan = self.journal(), job("가" * size)
+            with self.subTest(fits=fits), j.own():
+                j.save("running", [], (plan, 0, []), {}, route="답변")
+                j.enqueue("12345")
+                with contextlib.nullcontext() if fits else self.assertRaises(ConfigError):
+                    j.enqueue("67890")
+                planner.add_requests(plan, 0, [text for _, text in j.incoming(close=True)])
+                self.assertLessEqual(len(plan.request), planner.MAX_REQUEST)
 
     def test_restore_bad_role_or_unknown_version_does_not_contact_service(self):
         j = self.journal()

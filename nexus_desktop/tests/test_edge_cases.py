@@ -76,7 +76,7 @@ class Delivery(DesktopFixture):
         self.send("꼭 필요한 추가")
         self.wait(lambda: w.received)
         self.kill("codex")
-        self.assertEqual(w.session.pending[0].stages[0].addition, "꼭 필요한 추가")
+        self.assertEqual([row["text"] for row in w.session.pending[0].stages[0].owed], ["꼭 필요한 추가"])
         self.state(codex={})
         self.retry()
         self.assertIn("꼭 필요한 추가", self.turns()[-1]["prompt"])
@@ -106,7 +106,7 @@ class Delivery(DesktopFixture):
         with self.lose_second_turn():
             w = self.ask_twice()
         self.assertEqual(len(self.turns("agy")), 2)
-        self.assertEqual(w.session.pending[0].stages[0].addition, "")
+        self.assertEqual(w.session.pending[0].stages[0].owed, [])
         self.state(agy={})
         self.retry()
         self.assertNotIn("추가 원문", self.turns("agy")[-1]["prompt"])
@@ -141,7 +141,7 @@ class Delivery(DesktopFixture):
                 self.send("메일을 보내", provider=name)
                 self.wait(lambda: w.accept and self.turns(name))
                 self.send("참조도 넣어")
-                self.wait(lambda: w.received and w.session.pending and not w.session.pending[0].stages[0].addition)
+                self.wait(lambda: w.received and w.session.pending and not w.session.pending[0].stages[0].owed)
                 copy, db, sid = self.project / f"{name}.db", w.session.journal.db, w.session.journal.sid
                 with closing(sqlite3.connect(db)) as source, closing(sqlite3.connect(copy)) as target:
                     source.backup(target)  # what is on the disk at this moment
@@ -308,7 +308,7 @@ class Access(DesktopFixture):
 
     def test_an_unreadable_question_is_declined_and_never_answered_for_the_user(self):
         shown = []
-        clock = SimpleNamespace(on_input=lambda *a: ["a"], check_cancel=lambda: None, last=0, deadline=0,
+        clock = SimpleNamespace(on_input=lambda *a: ["a"], check_cancel=lambda: None, last=0, deadline=0, owed=[], store=lambda: None,
                                 ask=lambda r: shown.append(r) or True)
         stage = planner.Stage("대화", "chat", "claude", "m", None, write=True, web=True)
         worker = SimpleNamespace(interactive=True, started=True, remote="s1", stage=stage, open_tools=True, cwd=".", full=False)
@@ -319,8 +319,10 @@ class Access(DesktopFixture):
         self.assertEqual(answer["behavior"], "deny")
         self.assertFalse(shown)
         for options in ("abc", 5, None):
-            self.assertIn("a", inquiries.codex_message({"type": "agentMessage", "delivery": "async", "questions": [
+            clock.owed.clear()
+            self.assertTrue(inquiries.codex_message({"type": "agentMessage", "delivery": "async", "questions": [
                 {"title": "q", "options": options}]}, clock))
+            self.assertEqual([row["text"] for row in clock.owed], ["Question: q\nThe user answered: a"])
 
 
 class Files(DesktopFixture):

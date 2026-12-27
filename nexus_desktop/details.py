@@ -62,6 +62,9 @@ class Details(Dialog):
         if "write" in usage and name == "claude":
             field(ui("신규 입력 중 캐시 쓰기"), f"{usage['write']:,}", tokens)
         field(ui("출력"), f"{usage['output']:,}" if "output" in usage else ui("정보 없음"), tokens)
+        if usage.get("own") or usage.get("unmeasured"):  # an unknown share must not look like none
+            known = f"{usage['own']:,}" if usage.get("own") else ""
+            field(ui("그중 자체 하위 에이전트"), ui("{known} + 미집계", known=known) if known and usage.get("unmeasured") else known or ui("미집계"), tokens)
         tokens.addWidget(label(ui("각 CLI가 보고한 값입니다. 구독 한도 차감률과는 다를 수 있습니다."), "muted", True))
         content.addWidget(token_card)
         for title, key in ((ui("CLI가 보고한 파일 변경"), "files"), (ui("제한된 도구"), "denials")):

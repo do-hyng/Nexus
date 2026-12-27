@@ -32,6 +32,9 @@ class ModelPolicy(Base):
                          ("claude-old", None))
         with self.assertRaises(ValueError):
             providers.pick_model("claude", models, "quality", "high", "claude-old", "high")
+        small = providers.Model("claude-haiku-9", ("low",), family="haiku")
+        for wanted in (None, "haiku"):  # the client may replace the short name with another model
+            self.assertEqual(providers.pick_model("claude", [*models, small], "economy", "low", wanted), ("claude-haiku-9", "low"))
         with mock.patch.object(providers.process, "capture", return_value=(None, "")):
             fallback = providers.catalog("claude", str(self.project))
         self.assertEqual(fallback, providers.claude_aliases())

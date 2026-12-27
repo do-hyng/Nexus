@@ -4,7 +4,8 @@ from __future__ import annotations
 import re
 from dataclasses import asdict, dataclass, field
 
-from .textutil import clip_middle
+from . import outbox
+from .textutil import clip_middle, cut, fair_limit, one_line
 
 CHAT = "대화"
 # Names a saved record may contain. Earlier versions split a request into typed steps.
@@ -30,7 +31,8 @@ class Stage:
     web: bool = False
     only_if_issues: bool = False
     assigned: bool = False  # the user chose this service for the role
-    addition: str = ""  # already-approved writer resumed after a review interruption
+    addition: str = ""  # earlier versions kept what the client had not received here
+    owed: list[dict] = field(default_factory=list)  # what it still has to receive now, see ``outbox``
 
 
 def uses_full(stage, granted):
@@ -52,6 +54,8 @@ class Plan:
     stop_reason: str = ""
     spent: list[dict] = field(default_factory=list)  # tokens of attempts that did not finish
     progress: str = ""  # how far an attempt came that did not finish, for another main AI
+    added: list[int] = field(default_factory=list)  # for each added message, how many questions came before it
+    sizes: list[int] | None = None  # and how long it is, so that a mark the user typed stays part of their text
 
     @property
     def waiting(self):
@@ -65,23 +69,38 @@ class Plan:
 
     def to_dict(self) -> dict:
         data = asdict(self)
-        for optional in ("dialog", "stop_reason", "spent", "progress"):
+        for stage in data["stages"]:
+            stage["owed"] = outbox.lasting(stage["owed"])
+            if not stage["owed"]:
+                stage.pop("owed")
+        for optional in ("dialog", "stop_reason", "spent", "progress", "added"):
             if not data[optional]:
                 data.pop(optional)
+        if self.sizes is None:
+            data.pop("sizes")
         return data
 
 
 # Marks inside a saved request or summary. The window shows them in the user's language.
 ADDED, REPLIED, RESULT = "[Added during the task]", "[The user's answers]", "[Result]"
+# Versions before 0.2.5 saved the Korean ones.
+OLD_MARKS = {ADDED: "[작업 중 추가 요청]", REPLIED: "[사용자 답변]", RESULT: "[결과]"}
+_MARKS = {new: f"(?:{re.escape(new)}|{re.escape(old)})" for new, old in OLD_MARKS.items()}
+_ADDED = re.compile(rf"\n\n{_MARKS[ADDED]}\n")
+_DURING = re.compile(rf"((?:{_MARKS[REPLIED]}|{_MARKS[ADDED]})\n.*?)\n{_MARKS[RESULT]}(?:\n(.*))?", re.S)
+_SAID = re.compile(rf"\n({_MARKS[REPLIED]}|{_MARKS[ADDED]})\n")
+_LOOKALIKE = re.compile(rf"(?m)^(?= *(?:{'|'.join(_MARKS.values())})$)")
+_SET_APART = re.compile(rf"(?m)^ (?= *(?:{'|'.join(_MARKS.values())})$)")
 
 
-def add_requests(plan: Plan, index: int, messages: list[str], *, unsent=False) -> None:
-    """Extend the request. ``unsent`` text also goes out first when the client continues the turn."""
-    addition = "\n\n".join(messages)
-    plan.request += f"\n\n{ADDED}\n{addition}"
-    if unsent:
-        stage = plan.stages[index]
-        stage.addition = "\n\n".join(filter(None, (stage.addition, addition)))
+def add_requests(plan: Plan, index: int, messages: list[str], *, numbers=()) -> None:
+    """Extend the request. With the ``numbers`` they were stored under, the client still has to receive them."""
+    plan.request += "".join(f"\n\n{ADDED}\n{text}" for text in messages)  # each on its own, so that none is cut with another
+    plan.added += [len(plan.dialog)] * len(messages)
+    if plan.sizes is not None:
+        plan.sizes += map(len, messages)
+    for number, text in zip(numbers, messages):
+        outbox.add(plan.stages[index].owed, outbox.MESSAGE, text, f"message-{number}")
 
 
 _VERDICT = re.compile(r"(?im)^[ \t*`]*NEXUS_VERDICT:[ \t]*(PASS|CHANGES)\b[^\n]*$")
@@ -92,13 +111,110 @@ def show_verdict(text: str) -> str:
     return _VERDICT.sub(lambda m: "판정: 통과" if m[1].upper() == "PASS" else "판정: 수정 필요", text)
 
 
+def split_request(request: str, sizes=None) -> list[str]:
+    """What the user asked first, then every message they added during the task. ``sizes`` is missing in older records."""
+    if isinstance(sizes, list) and all(type(size) is int and size >= 0 for size in sizes):
+        left, added = request, []
+        for size in reversed(sizes):
+            text = left[len(left) - size:]
+            if size > len(left) or not (left := left[:len(left) - size]).endswith(f"\n\n{ADDED}\n"):
+                break
+            left = left[:-len(f"\n\n{ADDED}\n")]
+            added.append(text)
+        else:
+            return [left, *reversed(added)]
+    return _ADDED.split(request)
+
+
+def placed(count, places, last) -> list[int]:
+    """How many questions came before each added message. Earlier versions did not note it: ``last`` stands in."""
+    known = [min(p, last) for p in places][-count:] if count else []
+    return [min([last, *known])] * (count - len(known)) + known
+
+
+def _short_request(first, added):
+    """Only for the short record. Nothing else notes there what is a mark and what the user typed."""
+    return "".join((clip_middle(_plain(first), 1000), *(f"\n\n{ADDED}\n{text}" for text in cut(map(_plain, added), 1000))))
+
+
+def short_request(request: str) -> str:
+    """An instruction that was added later must not disappear in the middle of a long request."""
+    first, *added = split_request(request)
+    return _short_request(first, added)
+
+
+def in_order(plan: Plan) -> tuple[str, list[str], list[tuple[dict | None, str]]]:
+    """What the user said: the request, messages added before any question, then every reply (with its question) and later message."""
+    first, *added = split_request(plan.request, plan.sizes)
+    places = placed(len(added), plan.added, len(plan.dialog))
+    later = []
+    for n, item in enumerate([*plan.dialog, None]):
+        if n:
+            later += [(None, text) for text, place in zip(added, places) if place == n]
+        if item and item["answer"]:
+            later.append((item, item["answer"]))
+    return first, [text for text, place in zip(added, places) if not place], later
+
+
+def told(plan: Plan) -> tuple[str, list[tuple[dict | None, str]]]:
+    """The same, shortened: the request, then every reply and later message."""
+    first, early, later = in_order(plan)
+    texts = cut([text for _, text in later], 1500)
+    return _short_request(first, early), [(item, text) for (item, _), text in zip(later, texts)]
+
+
+def split_answer(text: str) -> tuple[list[tuple[bool, str, str]], str]:
+    """What the user said during the task, in order, and what the AI answered in the end.
+
+    Each entry: whether it is a message they added, the question they replied to, and their words.
+    """
+    found = _DURING.fullmatch(text)
+    if not found:
+        return [], text
+    parts = _SAID.split("\n" + found[1])[1:]
+    said = []
+    for mark, words in zip(parts[::2], parts[1::2]):
+        later = mark in (ADDED, OLD_MARKS[ADDED])
+        title, arrow, reply = words.partition("\n→ ")
+        said.append((later, title, reply) if arrow and not later and "\n" not in title else (later, "", words))
+    return said, (found[2] or "").strip()
+
+
+def _plain(text):
+    """A line that only looks like a mark must not be read as one. ``as_typed`` takes the space out again."""
+    return _LOOKALIKE.sub(" ", text)
+
+
+def as_typed(text):
+    """A part of the short record, after its marks were read, in the words that were said."""
+    return _SET_APART.sub("", text)
+
+
+def _during(later, result):
+    """What the user said stays apart from the AI's text. Each is cut on its own, so neither pushes the other out."""
+    titles = [one_line(item.get("question", {}).get("text", "").strip().partition("\n")[0], 200) if item else "" for item, _ in later]
+    each = max(40, fair_limit(titles, 800))
+    lines = []
+    for (item, text), title in zip(later, titles):
+        lines += [REPLIED if item else ADDED, (f"{_plain(one_line(title, each))}\n→ " if title else "") + _plain(text)]
+    return "\n".join((*lines, RESULT, result))
+
+
+def _keep(history, request, answer):
+    return (history + [(request, answer)])[-4:]
+
+
 def remember(history: list[tuple[str, str]], request: str, answer: str) -> list[tuple[str, str]]:
-    return (history + [(clip_middle(request, 1000), clip_middle(answer, 2500))])[-4:]
+    return _keep(history, short_request(request), clip_middle(_plain(answer), 2500))
 
 
 def remember_turn(history, plan, answer):
-    # Keep the user's original request separate from model-suggested text.
-    if plan.dialog:
-        replies = "\n".join(d["answer"] for d in plan.dialog if d["answer"])
-        answer = f"{REPLIED}\n{clip_middle(replies, 700)}\n{RESULT}\n{answer}"
-    return remember(history, plan.request, answer)
+    request, later = told(plan)
+    return _keep(history, request, _during(later, clip_middle(_plain(answer), 2000)) if later else clip_middle(_plain(answer), 2500))
+
+
+def remember_stopped(history, plan, mark, progress):
+    """The same for a turn the user ended."""
+    request, later = told(plan)
+    progress = clip_middle(_plain(progress), 2000)
+    return _keep(history, request, "\n".join(filter(None, (mark, _during(later, progress) if later else progress))))

@@ -52,6 +52,17 @@ class Protocol(TestCase):
         self.assertTrue(folder.is_relative_to(self.data))  # never the user's own client folder
         return json.loads((folder / "antigravity-cli" / "settings.json").read_text(encoding="utf-8"))
 
+    def test_the_sandbox_hint_joins_the_users_own_instructions(self):
+        own = Path(self.project) / "own"
+        (own / ".gemini").mkdir(parents=True)
+        for text in ("", "답은 짧게"):
+            (own / ".gemini" / "GEMINI.md").write_text(text, encoding="utf-8")
+            for write in (True, False):
+                self.stage.write = write
+                with patch.object(Path, "home", return_value=own):
+                    notes = acp.home(self.stage, self.project) / "GEMINI.md"
+                self.assertEqual(notes.read_text(encoding="utf-8") if notes.is_file() else "", "\n\n".join(filter(None, (text, acp.SANDBOX_HINT if write else ""))))
+
     def test_explicit_command_questions_only_and_no_saved_client_permissions(self):
         for write in (True, False):
             self.stage.write = write

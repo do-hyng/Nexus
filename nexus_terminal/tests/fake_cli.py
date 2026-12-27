@@ -8,6 +8,7 @@ import subprocess
 import sys
 import time
 import queue
+import re
 import threading
 import uuid
 
@@ -138,6 +139,14 @@ def response(prompt):
     return STATE.get("text", f"{NAME} 답변 \x1b[31m빨강\x1b[0m")
 
 
+def taken(context, text, item="userMessage", **more):
+    """The real Codex shows what it has put into its conversation: a message, or a tool call with its result."""
+    content = {"content": [{"type": "text", "text": text}]} if item == "userMessage" else {
+        "contentItems": [{"type": "inputText", "text": text}]}
+    if not STATE.get("silent_receipts"):
+        emit({"method": "item/completed", "params": {**context, "item": {"id": str(uuid.uuid4()), "type": item, **content, **more}}})
+
+
 def wrote(path, model, sid):
     """A file tool: first the attempt, then what the client says about it."""
     call = str(uuid.uuid4())
@@ -147,6 +156,32 @@ def wrote(path, model, sid):
     emit({"type": "user", "session_id": sid, "message": {"role": "user", "content": [
         {"type": "tool_result", "tool_use_id": call, "is_error": failed,
          "content": "File has not been read yet" if failed else "File created successfully"}]}})
+
+
+def codex_child(sid, turn, count, incoming, late):
+    """A subagent of Codex: a thread of its own beside the main one. ``late`` parts come after the main answer."""
+    child, own = "child-1", f"child-turn-{count}"
+    at = {"threadId": child, "turnId": own}
+    if not late:
+        emit({"method": "item/completed", "params": {"threadId": sid, "turnId": turn, "item": {
+            "type": "subAgentActivity", "id": f"sub-{count}", "kind": "started" if count == 1 else "interacted",
+            "agentPath": "/root/one", "agentThreadId": child}}})
+        emit({"method": "turn/started", "params": {"threadId": child, "turn": {"id": own}}})
+        emit({"method": "item/tool/call", "id": "child-tool", "params": {**at, "callId": "c", "tool": "delegate", "arguments": {}}})
+        log(child_handoff=incoming.get(timeout=10)["result"]["success"])
+        emit({"method": "item/started", "params": {**at, "item": {"type": "commandExecution", "id": "child-cmd", "command": "Get-Date"}}})
+        emit({"method": "item/commandExecution/requestApproval", "id": "child-ask", "params": {
+            **at, "command": "Get-Date", "cwd": os.getcwd(), "itemId": "child-cmd"}})
+        log(child_permission=incoming.get(timeout=30)["result"]["decision"])
+        return
+    emit({"method": "item/completed", "params": {**at, "item": {"type": "agentMessage", "text": "only for the main agent"}}})
+    emit({"method": "item/completed", "params": {**at, "item": {
+        "type": "fileChange", "id": "child-edit", "status": "completed", "changes": [{"path": "child.py"}]}}})
+    emit({"method": "thread/tokenUsage/updated", "params": {**at, "tokenUsage": {
+        "total": {"inputTokens": 1000 * count, "cachedInputTokens": 800 * count, "outputTokens": 50 * count},
+        "last": {"inputTokens": 1000, "cachedInputTokens": 800, "outputTokens": 50}}}})
+    time.sleep(.2)
+    emit({"method": "turn/completed", "params": {"threadId": child, "turn": {"id": own, "status": "completed"}}})
 
 
 def shell_outputs(prompt, can_write):
@@ -227,7 +262,7 @@ def run_live():
             if "id" not in msg:
                 continue
             if method == "initialize":
-                emit({"id": msg["id"], "result": {}})
+                emit({"id": msg["id"], "result": {"userAgent": f"nexus/{STATE.get('codex_version', '0.180.0')} (Windows)"}})
                 continue
             if method == "account/rateLimits/read":
                 log(metadata="usage")
@@ -269,10 +304,12 @@ def run_live():
                     sid = params["threadId"]
                 model = params.get("model", "gpt-top")
                 reviewer = params.get("approvalsReviewer", "user")
+                ephemeral = bool(params.get("ephemeral"))
                 log(connect="thread/start" if method == "thread/fork" else method, hidden=method == "thread/fork",
                     brief=bool(params.get("ephemeral")), sid=sid, scope=params["sandbox"], policy=params["approvalPolicy"], reviewer=reviewer,
                     native=native, tools=tools, rules=params.get("developerInstructions"),
-                    effort=params["config"].get("model_reasoning_effort"))
+                    effort=params["config"].get("model_reasoning_effort"),
+                    own_helpers=[params["config"].get(k) for k in ("features.multi_agent", "agents.enabled")])
                 if method == "thread/resume" and STATE.get("archived"):
                     old = sid if STATE["archived"] is True else str(uuid.uuid4())
                     emit({"id": msg["id"], "error": {"code": -32600,
@@ -310,6 +347,8 @@ def run_live():
             context = {"threadId": sid, "turnId": turn}
             emit({"id": msg["id"], "result": {"turn": {"id": turn}}})
             emit({"method": "turn/started", "params": {"threadId": sid, "turn": {"id": turn}}})
+            if MODE != "never_started":
+                taken(context, prompt)
         else:
             prompt = msg["message"]["content"]
             log(prompt=prompt, pid=os.getpid(), sid=sid)
@@ -343,6 +382,7 @@ def run_live():
                     continue
                 assert packet["id"] == "input-1"
                 log(input_replies=packet.get("result",{}).get("answers"))
+                emit({"method": "serverRequest/resolved", "params": {"threadId": target, "requestId": "input-1"}})
             elif NAME == "claude":
                 assert LEAD or "AskUserQuestion" in ARGS[ARGS.index("--tools")+1].split(",")
                 for n, q in enumerate(questions):
@@ -355,6 +395,8 @@ def run_live():
                 response_body = packet["response"]["response"]
                 assert "updatedPermissions" not in response_body
                 log(input_replies=response_body.get("updatedInput",{}).get("answers"))
+                emit({"type": "user", "session_id": sid, "message": {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "question-b", "content": "answered"}]}})
         if MODE in ("async_question", "async_question_ends") and count == 1:
             # Codex asks inside a message and reads the answer as the user's next message.
             emit({"method": "item/completed", "params": {**context, "item": {
@@ -367,7 +409,13 @@ def run_live():
             assert packet["method"] == "turn/steer" and packet["params"]["expectedTurnId"] == turn
             log(addition=packet["params"]["input"][0]["text"])
             emit({"id": packet["id"], "result": {"turnId": turn}})
-        if MODE == "await_interrupt":
+            taken(context, packet["params"]["input"][0]["text"])
+        if MODE == "slow_steer":
+            packet = incoming.get(timeout=10)
+            emit({"id": packet["id"], "result": {"turnId": turn}})
+            if STATE["taken"]:
+                taken(context, packet["params"]["input"][0]["text"])
+        if MODE in ("await_interrupt", "never_started", "slow_steer"):
             log(waiting_for_stop=True)
             stop = incoming.get(timeout=10)
             if NAME == "codex":
@@ -415,6 +463,14 @@ def run_live():
             if "pause" in call:
                 time.sleep(call["pause"])
                 continue
+            if "child" in call:  # a subagent of Claude's own calls our tool, so the client asks the hook for that tool
+                ours = next(h for h in hooks["PreToolUse"] if re.fullmatch(h["matcher"], "mcp__nexus__delegate"))
+                emit({"type": "control_request", "request_id": f"child-{step}", "request": {
+                    "subtype": "hook_callback", "callback_id": ours["hookCallbackIds"][0], "input": {
+                        "hook_event_name": "PreToolUse", "tool_name": "mcp__nexus__delegate", "tool_input": {"parts": [call["child"]]},
+                        **({"agent_id": "a1", "agent_type": "general-purpose"} if call.get("own", True) else {})}}})
+                log(child=incoming.get(timeout=10)["response"]["response"])
+                continue
             if "edit" in call:
                 if NAME == "codex":
                     emit({"method": "item/completed", "params": {**context, "item": {
@@ -439,7 +495,7 @@ def run_live():
                      {"type": "control_request", "request_id": rid, "request": {
                          "subtype": "mcp_message", "server_name": "nexus", "message": {
                              "jsonrpc": "2.0", "id": 9, "method": "tools/call",
-                             "params": {"name": name, "arguments": given}}}})
+                             "params": {"name": name, "arguments": given, "_meta": {"claudecode/toolUseId": f"use-{rid}"}}}}})
             while open_calls:
                 packet = incoming.get(timeout=60)
                 if packet.get("method") == "turn/interrupt" or packet.get("type") == "control_request":
@@ -451,6 +507,7 @@ def run_live():
                 if packet.get("method") == "turn/steer":
                     log(addition=packet["params"]["input"][0]["text"])
                     emit({"id": packet["id"], "result": {"turnId": turn}})
+                    taken(context, packet["params"]["input"][0]["text"])
                     continue
                 if packet.get("type") == "user":
                     ids.append(packet["uuid"])
@@ -468,10 +525,23 @@ def run_live():
                     done = packet["response"]["response"]["mcp_response"]["result"]
                     ok, text = not done["isError"], done["content"][0]["text"]
                 log(handoff=ok, report=text, call=part)
+                if NAME == "codex":
+                    taken(context, text, "dynamicToolCall", id=rid, success=ok)
+                elif not STATE.get("silent_receipts"):
+                    emit({"type": "user", "session_id": sid, "message": {"role": "user", "content": [
+                        {"type": "tool_result", "tool_use_id": f"use-{rid}", "is_error": not ok, "content": text}]}})
             if stopped:
                 break
         if stopped:
             continue
+        if STATE.get("subagents") and NAME == "codex":
+            assert not ephemeral, "no rollout found for thread id " + sid  # what the real client says
+            codex_child(sid, turn, count, incoming, False)
+        if STATE.get("subagents") and NAME == "claude":
+            for kind, block in (("assistant", {"type": "tool_use", "id": f"sub-{count}", "name": "Write",
+                                               "input": {"file_path": "child.py", "content": "one\n"}}),
+                                ("user", {"type": "tool_result", "tool_use_id": f"sub-{count}", "content": "File created"})):
+                emit({"type": kind, "session_id": sid, "parent_tool_use_id": "agent-1", "message": {"content": [block]}})
         if tool := STATE.get("claude_tool"):
             emit({"type": "control_request", "request_id": "approval-t", "session_id": sid, "request": {
                 "subtype": "can_use_tool", "tool_name": tool, "tool_use_id": "call-t", "input": STATE.get("input", {})}})
@@ -500,6 +570,9 @@ def run_live():
                 packet=incoming.get(timeout=10)
                 assert packet["id"]=="approval-b"
                 log(permission=packet["result"]["decision"])
+                if packet["result"]["decision"] == "decline" and STATE.get("tells_refusal"):
+                    emit({"method": "item/completed", "params": {**context, "item": {
+                        "type": "commandExecution", "id": "item-1", "command": "Get-Date", "status": "declined"}}})
         if MODE == "workspace-test" and NAME == "claude" and claude_writes:
             from pathlib import Path
             output = Path.cwd() / "self-intro"
@@ -558,6 +631,7 @@ def run_live():
                 assert extra["method"] == "turn/steer" and extra["params"]["expectedTurnId"] == turn
                 detail = extra["params"]["input"][0]["text"]
                 emit({"id": extra["id"], "result": {"turnId": turn}})
+                taken(context, detail)
             else:
                 ids.append(extra["uuid"])
                 emit({"type": "user", "uuid": ids[-1], "isReplay": True, "session_id": sid})
@@ -580,19 +654,49 @@ def run_live():
             emit({"method": "turn/completed", "params": {"threadId": sid, "turn": {"id": turn,
                   "status": "failed" if MODE == "quota" else "completed",
                   "error": {"message": QUOTA} if MODE == "quota" else None}}})
+            if STATE.get("subagents"):
+                codex_child(sid, turn, count, incoming, True)
         elif NAME == "claude":
             if STATE.get("update"):
                 emit({"type": "assistant", "session_id": sid, "message": {"model": claude_id(model),
                       "content": [{"type": "text", "text": text}]}})
             for info in STATE.get("limit_events", []):
                 emit({"type": "rate_limit_event", "rate_limit_info": info})
-            denied = [{"tool_name": "Bash", "tool_input": {"command": "npm test"}}] if MODE == "denied" else []
+            refused = MODE == "ask" and answer["behavior"] == "deny"
+            denied = [{"tool_name": "Bash", "tool_input": {"command": "npm test"}}] if MODE == "denied" or refused else []
             if not denied and claude_writes and MODE not in ("desktop-copy", "workspace-test", "model-action"):
                 wrote("app.py", model, sid)
-            emit({"type": "result", "subtype": "success", "is_error": MODE == "quota", "session_id": sid,
+            # The real client reports a running total of the whole conversation here, with its subagents.
+            told = STATE.get("told", 0) + count
+            totals = {"modelUsage": {"main": {"inputTokens": 10 * told, "cacheCreationInputTokens": 20 * told,
+                                              "cacheReadInputTokens": 90 * told, "outputTokens": 9 * told},
+                                     "small": {"inputTokens": 5 * told, "cacheCreationInputTokens": 0,
+                                               "cacheReadInputTokens": 200 * told, "outputTokens": 7 * told}}
+                      } if STATE.get("subagents") else {}
+            running = [{"task_id": f"task-{n}", "task_type": "local_agent"} for n in range(STATE.get("background", 0))]
+            if running or STATE.get("server"):
+                emit({"type": "system", "subtype": "background_tasks_changed", "session_id": sid,
+                      "tasks": running + [{"task_id": "server", "task_type": "local_bash"}]})
+            emit({"type": "result", "subtype": "success", "is_error": MODE == "quota", "session_id": sid, **totals,
                   "result": QUOTA if MODE == "quota" else text, "permission_denials": denied,
                   "user_message_uuids": ids if MODE != "mismatch" else ["foreign"], "usage": {
                   "input_tokens": 10, "cache_creation_input_tokens": 20, "cache_read_input_tokens": 90, "output_tokens": 9}})
+            # The real client answers first and wakes up again each time a subagent in the background is done.
+            while running and not STATE.get("endless"):
+                time.sleep(.3)
+                done = running.pop(0)
+                emit({"type": "system", "subtype": "task_notification", "session_id": sid, "status": "completed", **done})
+                emit({"type": "system", "subtype": "background_tasks_changed", "session_id": sid, "tasks": running})
+                if STATE.get("silent"):
+                    continue
+                emit({"type": "system", "subtype": "init", "session_id": sid, "model": claude_id(model),
+                      "permissionMode": claude_mode, "tools": []})
+                late = f"{done['task_id']} 완료"
+                emit({"type": "assistant", "session_id": sid, "message": {"model": claude_id(model),
+                      "content": [{"type": "text", "text": late}]}})
+                emit({"type": "result", "subtype": "success", "is_error": False, "session_id": sid, "result": late,
+                      "permission_denials": [], "origin": {"kind": "task-notification" if len(running) else "peer"}, "usage": {
+                          "input_tokens": 1, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0, "output_tokens": 1}})
         else:
             if MODE == "denied":
                 emit({"event": "step_update", "step_update": {"tool_name": "read_file", "state": "ERROR",
@@ -603,6 +707,15 @@ def run_live():
                                                "output_tokens": 9 * count}}})
 
 
+def acp_tool(server, method, params):
+    """One request to the tool server that Nexus passed on, the way an MCP client sends it."""
+    from urllib.request import ProxyHandler, Request, build_opener
+    call = Request(server["url"], json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode(),
+                   {"Content-Type": "application/json", **{h["name"]: h["value"] for h in server["headers"]}})
+    with build_opener(ProxyHandler({})).open(call, timeout=60) as answer:
+        return json.load(answer)["result"]
+
+
 def run_acp():
     """Offline ACP peer. Exercise the wire decisions, including provider-only options."""
     incoming = queue.Queue()
@@ -611,10 +724,11 @@ def run_acp():
     # Like the real client, this server ignores --settings, --mode, --model and --effort. It reads
     # the rules from its own folder and opens every session with the same model in "default" mode.
     assert ARGS[0] == "acp" and not {"--settings", "--mode", "--model", "--effort"} & set(ARGS)
-    assert "--dangerously-skip-permissions" not in ARGS and "--input-format" not in ARGS
+    assert "--input-format" not in ARGS
     with open(os.path.join(ARGS[ARGS.index("--gemini-dir")+1], "antigravity-cli", "settings.json"), encoding="utf-8") as f:
         policy = json.load(f)
-    assert not policy["allowNonWorkspaceAccess"] and not policy["useG1Credits"]
+    # Rights beyond the project folder come with full access and never without it.
+    assert policy["allowNonWorkspaceAccess"] == ("--dangerously-skip-permissions" in ARGS) and not policy["useG1Credits"]
     writing = "command(*)" not in policy["permissions"]["deny"]
     now = {"mode": "default", "model": "gemini-9-base", "thought_level": "high"}
     offers = {"mode": ["default", "accept-edits", *([] if MODE == "no-auto" else ["auto"]), "plan"],
@@ -628,6 +742,7 @@ def run_acp():
         emit({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid,
               "update": {"sessionUpdate": event, **fields}}})
 
+    servers, asked = [], 0
     while msg := incoming.get():
         method, params = msg["method"], msg["params"]
         out = {"jsonrpc": "2.0", "id": msg.get("id")}
@@ -638,7 +753,10 @@ def run_acp():
         elif method in ("session/new", "session/resume", "session/load"):
             if MODE != "badid":
                 sid = params.get("sessionId", sid)
-            log(connect=method, sid=sid)
+            servers = params["mcpServers"]
+            log(connect=method, sid=sid, servers=[s["name"] for s in servers],
+                tools=[t["name"] for t in acp_tool(servers[0], "tools/list", {})["tools"]] if servers else [],
+                rules=params.get("_meta", {}).get("antigravity", {}).get("systemPrompt", {}).get("append"))
             result = {"sessionId": sid, "configOptions": settings()}
         elif method == "session/set_config_option":
             assert params["sessionId"] == sid and params["value"] in offers[params["configId"]]
@@ -665,6 +783,26 @@ def run_acp():
                 for part in (note[:3], note[3:]):
                     update("agent_message_chunk", content={"type": "text", "text": part})
                 update("tool_call", toolCallId="read-1", kind="read", rawInput={"path": "raw-command"})
+            asked = asked + 1
+            if servers and asked == 1 and STATE.get("handoffs"):  # the real client thinks before it calls a tool
+                emit({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {
+                    "sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "…"}}}})
+            for part in STATE.get("handoffs", []) if servers and asked == 1 else []:
+                name, given = ("collect", part["collect"]) if "collect" in part else ("delegate", {
+                    "parts": [{k: v for k, v in part.items() if k != "background"}], "background": part.get("background", False)})
+                while True:
+                    ident = str(uuid.uuid4())
+                    shown = {"toolCallId": ident, "kind": "execute", "title": f"MCP Tool {name}",
+                             "rawInput": {"ServerName": "nexus", "ToolName": name, "Arguments": given}}
+                    update("tool_call", status="in_progress", **shown)
+                    done = acp_tool(servers[0], "tools/call", {"name": name, "arguments": given})
+                    text = done["content"][0]["text"]
+                    log(handoff=not done["isError"], report=text, call=part)
+                    if not STATE.get("silent_receipts"):
+                        update("tool_call_update", status="failed" if done["isError"] else "completed", rawOutput=text, **shown)
+                    if "Call collect now" not in text:
+                        break
+                    name, given = "collect", {}
             if MODE in ("ask", "foreign", "always"):
                 ident = str(uuid.uuid4())
                 update("tool_call", toolCallId=ident, kind="execute", rawInput={"CommandLine": "Get-Date"})
@@ -683,6 +821,10 @@ def run_acp():
                     # The real client ends the turn here without an answer.
                     emit({**out, "result": {"stopReason": "end_turn", "usage": {"inputTokens": 120, "outputTokens": 1}}})
                     continue
+            if MODE == "denied":  # by a rule in its settings, so nobody is asked
+                update("tool_call", toolCallId="blocked-1", kind="read", title="Read .env", rawInput={"Path": ".env"})
+                update("tool_call_update", toolCallId="blocked-1", status="failed", rawOutput={
+                    "text": 'permission check failed for read_file ".env": Permission denied. Matches user-configured deny rule.'})
             if MODE == "quota":
                 emit({**out, "error": {"code": -32001, "message": QUOTA}})
                 continue

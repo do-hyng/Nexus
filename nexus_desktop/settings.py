@@ -11,11 +11,10 @@ from nexus_desktop.locales.interface import choices, language, ui
 from nexus_terminal import planner, providers, team
 from nexus_terminal.config import ConfigError, PROVIDERS
 from nexus_terminal.providers import LABELS
-from . import __version__
 from .engine import (client_name, effort_label, effort_routes, preferences, edit_preferences, model_options, model_title,
                      selected_key, strings)
 from .model_access import ModelAccess
-from .visuals import Page, PathText, Spin, label, pic, button, box, frame, row, scroll, Switch, Combo, service_label, set_role
+from .visuals import Page, PathText, Spin, label, button, box, frame, row, scroll, Switch, Combo, service_label, set_role
 from .locales.notifications import notice
 from . import modes
 from .commands import permission_description
@@ -253,9 +252,6 @@ class Settings(QFrame):
         self.notice = label(ui("변경한 설정은 자동으로 저장됩니다."), "muted", True)
         self.notice.setContentsMargins(9, 0, 9, 8)
         left.addWidget(self.notice)
-        version = label(f"Nexus   v{__version__}", "small")
-        version.setContentsMargins(9, 0, 0, 4)
-        left.addWidget(version)
         self.stack = QStackedWidget()
         outer.addWidget(self.stack, 1)
         for (_, name, about), make in zip(PAGES, (self.service_page, self.role_page, self.permission_page,
@@ -500,7 +496,7 @@ class Settings(QFrame):
         layout.addWidget(detail_row(ui("동시에 작업"), ui("서로 영향을 주지 않는 일은 메인 AI와 도우미가 함께 진행합니다. "
                                     "같은 파일을 바꾸는 도우미는 차례대로 일합니다."), self.side))
         self.time_limit(layout)
-        layout.addWidget(caption(ui("도우미는 메인 AI보다 넓은 권한을 갖지 않습니다. Antigravity가 메인 AI일 때는 혼자 처리합니다.")))
+        layout.addWidget(caption(ui("도우미는 메인 AI보다 넓은 권한을 갖지 않습니다. 읽기 전용에서는 조사와 검토만 맡깁니다.")))
         layout.addWidget(section(ui("사용할 모델")))
         layout.addWidget(label(ui("자동 선택과 직접 선택에 나올 모델을 서비스별로 고릅니다. Antigravity에 표시되는 Claude는 Google 계정으로 실행됩니다."), "desc", True))
         for name in PROVIDERS:
@@ -540,7 +536,9 @@ class Settings(QFrame):
             picker.populate(cfg, catalogs, entry)
             picker.setVisible(entry["policy"] != "off")
             missing = entry["policy"] != "off" and entry["provider"] and entry["provider"] not in enabled
-            note.setText(ui("지정한 서비스가 꺼져 있어 메인 AI가 직접 처리합니다.") if missing else ui(HELPER_GUIDE[name]))
+            note.setText(ui(HELPER_GUIDE[name]) if not missing else
+                         ui("지정한 서비스가 꺼져 있어 메인 AI가 먼저 물어보고 처리합니다.") if entry["policy"] == "always" else
+                         ui("지정한 서비스가 꺼져 있어 메인 AI가 직접 처리합니다."))
             set_role(note, "bad" if missing else "muted")
 
     def change_main(self, value):
@@ -694,8 +692,3 @@ class Settings(QFrame):
             self.update_rows[name] = btn
             layout.addWidget(detail_row(service_label(name, role="normal", wrap=True), ui("공식 CLI의 업데이트 기능을 사용합니다."), btn))
         layout.addWidget(caption(ui("앱을 시작할 때 모델과 강도를 가져오며, 사용 중에는 약 10분마다 갱신합니다. 작업 중인 경우 작업이 끝난 뒤 갱신합니다. ‘메인 AI와 도우미’에서도 새로고침할 수 있습니다."), "desc"))
-        info = row(margin=(0, 14, 0, 0), spacing=11)
-        info.addWidget(pic("logo", 26))
-        info.addWidget(label("Nexus v" + __version__, "strong"))
-        info.addStretch()
-        layout.addLayout(info)

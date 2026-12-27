@@ -7,7 +7,6 @@ from PySide6.QtWidgets import QGridLayout
 from nexus_desktop.locales.interface import ui
 from nexus_terminal import planner, team
 from nexus_terminal.config import PROVIDERS
-from nexus_terminal.providers import LABELS
 from .engine import effort_label, model_title
 from .hover import HoverPanel
 from .locales.notifications import notice
@@ -46,14 +45,16 @@ class RolePanel(HoverPanel):
             self.grid.addWidget(label(title, "small"), 0, column, MIDDLE)
         self.fill(1, ui("메인 AI"), who, model, owner.composer.effort.currentData() or effort)
         self.grid.addWidget(line(), 2, 0, 1, 5)
-        if who not in team.HAND_OFF:
-            self.grid.addWidget(label(ui("{client}가 메인 AI일 때는 혼자 처리합니다.", client=LABELS[who]), "muted"), 3, 0, 1, 5)
-            return
+        mode = owner.session.access.mode(cfg, owner.session.cwd)
         helpers, policies = team.available(cfg, enabled, who), dict(POLICIES)
         for at, (role, title) in enumerate(team.HELPERS.items(), 3):
             services, policy = helpers.get(role, ((), None))
             choice = team.helper_choice(cfg, role)
             tag = policy and ui(policies[policy])
+            if mode == "read" and policy and role not in team.READ_ONLY:
+                self.grid.addWidget(label(ui(title), "medium"), at, 0, MIDDLE)
+                self.grid.addWidget(label(ui("읽기 전용에서는 맡기지 않음"), "muted"), at, 1, 1, 4, MIDDLE)
+                continue
             if len(services) > 1:
                 self.open_role(at, ui(title), tag)
             else:

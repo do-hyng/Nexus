@@ -25,8 +25,7 @@ OWN_WORK = "검토 · 작성에도 참여"
 TOOL, COLLECT = TOOLS = ("delegate", "collect")
 REPORT_LIMIT = 8_000
 MAX_PARTS = 4
-TURN_PARTS, TURN_REVIEWS = 6, 1  # one request must not turn into a pipeline
-HAND_OFF = ("codex", "claude")  # clients whose protocol lets the host serve a tool
+TURN_PARTS = 6  # one request must not turn into a pipeline. It gets one review as well, see ``Crew``.
 
 
 def _text(value, pattern):
@@ -121,7 +120,7 @@ def make_plan(request, cfg, enabled, catalogs, *, access="auto", provider=None, 
     who, model, saved = selection(cfg, enabled, provider, model)
     name, level = _resolve(cfg, who, catalogs, "balanced", "medium", model, effort or saved)
     stage = Stage(CHAT, "chat", who, name, level, write=access != "read", web=True)
-    return Plan(request, "question", "normal", "auto", [stage])
+    return Plan(request, "question", "normal", "auto", [stage], sizes=[])
 
 
 def candidates(cfg, role, enabled, main) -> tuple:
@@ -169,10 +168,10 @@ def helper_stage(cfg, call, enabled, catalogs, *, main, write, authors=None) -> 
                  web=role == "research", assigned=bool(choice["provider"]))
 
 
-def available(cfg, enabled, main) -> dict:
-    """Roles that can run right now, with the clients that may take each one."""
+def available(cfg, enabled, main, write=True) -> dict:
+    """Roles that can run right now, with the clients that may take each one. A read-only chat has no use for a writer."""
     out = {}
-    for role in HELPERS:
+    for role in HELPERS if write else READ_ONLY:
         policy = helper_choice(cfg, role)["policy"]
         order = candidates(cfg, role, enabled, main)
         if policy != "off" and order:
@@ -187,15 +186,16 @@ _GOOD_AT = {"codex": "tracing, running and checking code", "claude": "intricate 
             "agy": "web lookups, broad reading and documents. It reads files but cannot search the folder, so name the likely ones"}
 
 
-def tools(cfg, enabled, main) -> tuple:
+def tools(cfg, enabled, main, write=True) -> tuple:
     """Kept short: the main agent carries these definitions through every step."""
-    roles = available(cfg, enabled, main) if main in HAND_OFF else {}
+    roles = available(cfg, enabled, main, write)
     if not roles:
         return ()
     side = parallel(cfg)
     lines = [f"- {role}: {_USE[role]} ({' or '.join(who) if len(who) > 1 else LABELS[who[0]]})"
              + (". It reads files but cannot search them: name the likely ones" if (role, who) == ("research", ("agy",)) else "")
-             for role, (who, _) in roles.items()]
+             + (". ALWAYS hand this over, also a small part" if policy == "always" else "")
+             for role, (who, policy) in roles.items()]
     choices = [helper_choice(cfg, role) for role in roles]
     several = [p for p in PROVIDERS if any(len(who) > 1 and p in who for who, _ in roles.values())]
     if several:
@@ -221,7 +221,7 @@ def tools(cfg, enabled, main) -> tuple:
             + "\n".join(lines) + "\n"
             "Working alone is the normal case. Each helper reads files for itself, so a hand-off must earn its cost: a lookup that would pull many files or "
             "pages into your context, or an independent part that needs many steps. Do questions, small edits and anything "
-            "that is long to explain yourself.\n"
+            "that is long to explain yourself" + (", except for a role marked ALWAYS" if any(p == "always" for _, p in roles.values()) else "") + ".\n"
             "Send all independent parts in one call" + (", they run at the same time" if side else "") + ". Put what you "
             "already know into each task. A call can take many minutes without any output, also while the user is asked to "
             "approve something: wait with long timeouts, do not poll, and never look for or end a helper's process. Do not repeat what a helper did or read it all again: check the lines your answer "
@@ -238,16 +238,19 @@ def tools(cfg, enabled, main) -> tuple:
                               "description": "Paths to change, to build on or to start from."},
                     **pick,
                 }}}}}}
-    if not side:
-        return (hand_off,)
-    hand_off["inputSchema"]["properties"]["background"] = {
-        "type": "boolean", "description": "true returns at once so you can keep working. Default: wait for the reports."}
-    return hand_off, {
+    collect = {
         "name": COLLECT,
-        "description": f"Wait for parts started with {TOOL} in the background and read their reports. Call it once, when you "
-                       "need them.",
+        "description": f"Wait for parts started with {TOOL}" + (" in the background" if side else "") + " and read their reports. "
+                       "Call it once, when you need them" + (", and again when it says that a part is still working" if main == "agy"
+                                                             else "") + ".",
         "inputSchema": {"type": "object", "additionalProperties": False, "properties": {
             "ids": {"type": "array", "items": {"type": "string"}, "description": "Default: every report not read yet."}}}}
+    if not side:
+        # Antigravity gives up a long call, so it needs a way to go on waiting.
+        return (hand_off, collect) if main == "agy" else (hand_off,)
+    hand_off["inputSchema"]["properties"]["background"] = {
+        "type": "boolean", "description": "true returns at once so you can keep working. Default: wait for the reports."}
+    return hand_off, collect
 
 
 _SIDE = (f" Use background only if you have other work meanwhile, then call {COLLECT}. A background part that changes files "
@@ -263,20 +266,96 @@ def offered(tools) -> list:
     return [*fields["parts"]["items"]["properties"]["role"]["enum"], *(["background"] if "background" in fields else [])]
 
 
-def rules(cfg, enabled, main, among=tuple(HELPERS)) -> str:
-    """Only a role the user always assigns needs a standing instruction. ``among`` is what the conversation can hand over."""
-    fixed = [role for role, (_, policy) in (available(cfg, enabled, main) if main in HAND_OFF else {}).items()
-             if policy == "always" and role in among]
-    if not fixed:
-        return ""
-    return (f"The user's Nexus settings assign this work to a helper: {', '.join(fixed)}. When a request includes it, "
-            f"use the {TOOL} tool for that part instead of doing it yourself, however small it is.")
+def missing(cfg, enabled, main, write=True) -> dict:
+    """Roles the user gave to a service that cannot take them now: {role: (service or None, policy)}."""
+    here, out = available(cfg, enabled, main, write), {}
+    for role in HELPERS if write else READ_ONLY:
+        choice = helper_choice(cfg, role)
+        if role not in here and choice["policy"] != "off" and (choice["provider"] or choice["policy"] == "always"):
+            out[role] = choice["provider"], choice["policy"]
+    return out
+
+
+def instead(cfg, role) -> str:
+    """What the main agent does when a helper cannot take its part. Nobody replaces a fixed choice in silence."""
+    choice = helper_choice(cfg, role)
+    if choice["policy"] == "always":
+        return ("The user always assigns this work to a helper. Do not do this part yourself yet: say what went wrong and ask "
+                "whether you may do it instead. Finish the other parts.")
+    if choice["provider"] or choice["model"]:
+        return "Do this part yourself and mention it in your answer."
+    return "Do this part yourself."
+
+
+def instead_of(cfg, roles) -> str:
+    """The same for several parts of one call."""
+    said = {}
+    for role in dict.fromkeys(roles):
+        said.setdefault(instead(cfg, role), []).append(role)
+    return next(iter(said)) if len(said) == 1 else "\n".join(f"{', '.join(names)}: {text}" for text, names in said.items())
+
+
+def always(cfg, write=True) -> tuple:
+    return tuple(role for role in (HELPERS if write else READ_ONLY) if helper_choice(cfg, role)["policy"] == "always")
+
+
+def unaided(fixed) -> str:
+    """For a call that cannot be served at all, whatever it asked for."""
+    return "Do this part yourself" + (f", unless the user always assigns it to a helper: {_named(fixed)}. Do not do that work yet: say what "
+                                      "went wrong and ask whether you may do it instead." if fixed else ".")
+
+
+def not_yours(fixed) -> str:
+    """For a subagent of the main agent. Work the user always assigns goes back to the one that may hand it over."""
+    return ("Only the main agent may call this tool. Do not call it again. Do your work yourself"
+            + (f", except for what the user always assigns to a helper: {_named(fixed)}. Leave that undone and say in your report that the "
+               f"main agent has to hand it over with `{TOOL}`." if fixed else "."))
+
+
+_ASSIGNED = "The user's Nexus settings"
+LOOK_ONLY = ("This chat is read-only now, so only research and review can be handed over. If the user wants something written or changed, "
+             "explain it in your answer instead.")
+
+
+def rules(cfg, enabled, main, among=tuple(HELPERS), write=True) -> str:
+    """What the main agent always has to know. ``among`` is what the conversation can hand over."""
+    here = {role: policy for role, (_, policy) in available(cfg, enabled, main, write).items() if role in among}
+    fixed = [role for role, policy in here.items() if policy == "always"]
+    gone = [role for role, (_, policy) in missing(cfg, enabled, main, write).items() if policy == "always"]
+    lines = []
+    if not write and main == "codex" and any(role in among for role in available(cfg, enabled, main) if role not in READ_ONLY):
+        lines.append(LOOK_ONLY)  # its conversation keeps the tool it started with, which names every role
+    if fixed:
+        lines.append(f"{_ASSIGNED} assign this work to a helper: {_named(fixed)}. Never do it yourself, not even a single line: "
+                     f"call `{TOOL}` for it first and build on the report. Correcting the result afterwards is fine. This comes before any other advice about when to use "
+                     f"`{TOOL}`, however small the work is.")
+    if gone:
+        lines.append(f"{_ASSIGNED} assign this work to a helper that is switched off now: {_named(gone)}. Do not start on it. "
+                     "Say that the helper is off, ask whether you may do that part yourself, and end your turn there. Go on with "
+                     "it only after the user agreed in this conversation.")
+    if here:
+        # Without this the client gives such a part to a subagent of its own, and the user's choice of service is lost.
+        lines.append(f"Your own subagents stay available as usual. But the roles in the `{TOOL}` tool belong to the services the "
+                     f"user set there: when you give away a part that fits one of them ({', '.join(here)}), hand it over with "
+                     f"`{TOOL}`, not to a subagent of your own. Use your own subagents for everything else, such as exploring this "
+                     f"codebase, or when `{TOOL}` refuses or its helpers are busy"
+                     + (f" (never for {', '.join(fixed + gone)})" if fixed or gone else "") + ".")
+    return "\n\n".join(lines)
+
+
+_MEANS = {"code": "creating or changing any code", "docs": "writing or changing documents",
+          "research": "looking something up in many files or on the web", "review": "checking finished work"}
+
+
+def _named(roles):
+    return "; ".join(f"{role} ({_MEANS[role]})" for role in roles)
 
 
 def changed_rules(text) -> str:
     """The standing instruction for a conversation that started with another one."""
     return ("The user changed the Nexus settings. This replaces what they said before and also covers unfinished work. "
-            + (text or f"No work is assigned to a helper in advance any more. Decide yourself when to use the {TOOL} tool."))
+            + " ".join(filter(None, (text, "" if _ASSIGNED in text else
+                                     f"No work is assigned to a helper in advance any more. Decide yourself when to use the {TOOL} tool."))))
 
 
 def arguments(raw) -> tuple[list, bool]:
@@ -290,7 +369,22 @@ def arguments(raw) -> tuple[list, bool]:
     parts = raw["parts"] if "parts" in raw else [raw]
     if not isinstance(parts, list) or not 0 < len(parts) <= MAX_PARTS:
         raise PlanError(f"parts must hold 1 to {MAX_PARTS} hand-offs.")
-    return [_part(p) for p in parts], background
+    return _one_review([_part(p) for p in parts]), background
+
+
+def _one_review(calls):
+    """A request gets one review, so several in one call become one that covers them all."""
+    found = [c for c in calls if c["role"] == "review"]
+    if len(found) < 2:
+        return calls
+    whole = {**found[0], "files": list(dict.fromkeys(f for c in found for f in c["files"])) if all(c["files"] for c in found) else [],
+             "task": "\n\n".join(f"{n}. {c['task']}" + (f"\nFiles: {', '.join(c['files'])}" if c["files"] else "")
+                                 for n, c in enumerate(found, 1))}
+    for key, order in (("model", tuple(SIZES)), ("effort", EFFORTS)):
+        named = [c[key] for c in found if c.get(key)]
+        if named:
+            whole[key] = max(named, key=order.index)
+    return [whole if c is found[0] else c for c in calls if c["role"] != "review" or c is found[0]]
 
 
 def _part(raw) -> dict:
@@ -320,7 +414,8 @@ _DUTY = {"code": "Implement your part so that it really works, and check it with
          "docs": "Write the documents you were given so that they are accurate, read naturally and match the actual files.",
          "research": "Check the relevant files and any web sources you need yourself, and start with the conclusion. Give the file "
                      "path and line number or the source address for each finding, and set apart what you could not confirm. "
-                     "Do not change files or run commands.",
+                     "Do not change files. If you need commands, use them only to find and read things, never to run the project, "
+                     "install or change anything.",
          "review": "Read the result yourself and find the problems that matter, with evidence. Do not change files."}
 
 
@@ -332,6 +427,10 @@ _REPORT = {"code": "When done, briefly report only what you did, the files you c
                      "and reason. If there are none, say so."}
 _WIDE = ("Only for broad research with 3 or more independent topics, you may use Antigravity's read-only research subagents to look "
          "them up at the same time. Do not use them otherwise. ")
+
+
+_OWN = ("If your part has independent pieces, you may use your own subagents for them. They keep to your files and rights, and you "
+        "wait for them before you report. ")
 
 
 def _listing(folder) -> str:
@@ -349,7 +448,8 @@ def helper_prompt(stage, call, folder) -> str:
              ) if stage.write else "You are read-only. Do not change files."
     files = "\n\n[Related files]\n" + "\n".join(call["files"]) if call["files"] else ""
     blind = stage.provider == "agy" and not stage.write
-    wide, listing = _WIDE if blind and stage.kind == "research" else "", _listing(folder) if blind else ""
+    wide = _WIDE if blind and stage.kind == "research" else _OWN if stage.provider != "agy" else ""
+    listing = _listing(folder) if blind else ""
     return (f"You are taking one part of a task that another AI is working on. {_DUTY[stage.kind]} {bound} {wide}"
             "Other work may be going on in the same folder, so do not revert or fix changes that are not yours. "
             "Do not call other AI services, and do not commit, push or deploy. If a permission blocks you, do not work around it. "
@@ -377,5 +477,4 @@ def recap(history) -> str:
     """Only for a client that has not seen these messages in its own conversation."""
     if not history:
         return ""
-    return ("[Summary of the conversation so far, for reference]\n" + "\n\n".join(f"User: {q}\nAnswer: {a}" for q, a in history)
-            + "\n\n[This request]\n")
+    return ("[Summary of the conversation so far, for reference]\n" + "\n\n".join(f"User: {q}\nAnswer: {a}" for q, a in history))

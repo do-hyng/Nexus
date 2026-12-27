@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import re
 import time
 
+from . import outbox
 from .transport import Interrupted
 
 
@@ -64,36 +65,64 @@ def parse(raw, *, claude=False):
     return tuple(batch)
 
 
+BEFORE = "[Nexus] The user sent the next message before answering your question. The answer is newer."
+
+
 def collect(clock, provider, batch):
+    """(answers, their entries in the list of what the client still has to receive), or None if nobody can answer."""
     if not batch or not getattr(clock, "on_input", None):
         return None
-    answers = {}
+    answers, noted = {}, []
     start = time.monotonic()
     try:
         for n, q in enumerate(batch, 1):
             clock.check_cancel()
+            known = {row["id"] for row in clock.owed}
             selected = clock.on_input(provider, q, n, len(batch))
-            clock.check_cancel()
             if (not selected or not q.multiple and len(selected) != 1
                     or not all(isinstance(v, str) and v.strip() and (q.custom or v in q.labels)
                                for v in selected)):
                 raise Interrupted("permission", "질문에 대한 답변을 확인할 수 없습니다.")
             answers[q.key] = selected
-        return answers
+            # The client gets all answers at once or none. Until then a stop must not lose one.
+            # The window notes an answer together with its own record of it.
+            row = next((r for r in clock.owed if r["kind"] == outbox.ANSWER and r["id"] not in known), None)
+            noted.append(row or outbox.add(clock.owed, outbox.ANSWER, exchange(q.text, selected)))
+            clock.check_cancel()
+        return answers, noted
     finally:
         elapsed = time.monotonic() - start
         clock.last += elapsed
         clock.deadline += elapsed
 
 
-def codex_reply(event, worker, turn, pending, clock):
+def _answers(clock, provider, batch, call):
+    """For a request the client waits on: the answers go out with the reply. ``call`` is how the client will name it."""
+    found = collect(clock, provider, batch)
+    if not found:
+        return None
+    answers, rows = found
+    for row in rows:
+        row["state"] = outbox.SENT
+    clock.replied[call] = rows
+    first = next((n for n, row in enumerate(clock.owed) if row["state"] == outbox.WAITING), None)
+    if first is not None:
+        clock.owed.insert(first, {"id": "before", "kind": outbox.NOTE, "text": BEFORE, "state": outbox.WAITING})
+    return answers
+
+
+def exchange(question, answer):
+    return f"Question: {question}\nThe user answered: {', '.join(answer)}"
+
+
+def codex_reply(event, worker, turn, pending, clock, thread):
     params = event.get("params")
     if (not isinstance(params, dict) or not turn or not worker.started
-            or params.get("threadId") != worker.remote or params.get("turnId") != turn
+            or params.get("threadId") != thread or params.get("turnId") != turn
             or not _plain(params.get("itemId"), 512) or params["itemId"] in pending
             or params.get("permissions") or params.get("approval")):
         return None
-    answers = collect(clock, "codex", parse(params.get("questions")))
+    answers = _answers(clock, "codex", parse(params.get("questions")), ("request", event["id"]))
     if not answers:
         return None
     return {"id": event["id"], "result": {"answers": {k: {"answers": v} for k, v in answers.items()}}}
@@ -108,19 +137,21 @@ ASK_IN_TEXT = ("This question could not be shown. Ask at most 4 short questions 
 
 
 def codex_message(item, clock):
-    """Codex may ask in a message and work on, or sleep until the user writes back. Returns that message."""
+    """Codex may ask in a message and work on, or sleep until the user writes back. True once that message is on its way."""
     rows = item.get("questions")
     if item.get("type") != "agentMessage" or item.get("delivery") != "async" or not isinstance(rows, list):
-        return ""
+        return False
     if not getattr(clock, "on_input", None):
-        return ALONE
+        outbox.add(clock.owed, outbox.NOTE, ALONE)
+        return True
     batch = parse([{"id": str(n), "question": row.get("title"), "isOther": True,
                     "options": [{"label": name} for name in row["options"]] if isinstance(row.get("options"), list) else []}
                    for n, row in enumerate(rows) if isinstance(row, dict)])
-    if len(batch) != len(rows):
-        return ""  # shown as an ordinary message, which the user can answer in the chat
-    answers = collect(clock, "codex", batch)
-    return "\n".join(f"{q.text}\n→ {', '.join(answers[q.key])}" for q in batch)
+    if not batch or len(batch) != len(rows):
+        return False  # shown as an ordinary message, which the user can answer in the chat
+    collect(clock, "codex", batch)  # the answers travel like messages, in the order they were given
+    clock.store()
+    return True
 
 
 def claude_reply(event, worker, clock):
@@ -131,7 +162,7 @@ def claude_reply(event, worker, clock):
             or not _plain(data.get("tool_use_id"), 512) or data.get("tool_name") != "AskUserQuestion"
             or data.get("subtype") != "can_use_tool"):
         return None
-    answers = collect(clock, "claude", parse(args.get("questions"), claude=True))
+    answers = _answers(clock, "claude", parse(args.get("questions"), claude=True), data["tool_use_id"])
     if not answers:
         return None
     updated = {"questions": args["questions"], "answers": {k: ", ".join(v) for k, v in answers.items()}}

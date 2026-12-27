@@ -26,6 +26,17 @@ def one_line(text: str, limit: int = 160) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
+def fair_limit(texts, total: int) -> int:
+    """The most each text may keep so that all of them fit. Short ones leave their room to the long ones."""
+    left = total
+    sizes = sorted(map(len, texts))
+    for done, size in enumerate(sizes):
+        if size * (len(sizes) - done) > left:
+            return left // (len(sizes) - done)
+        left -= size
+    return total
+
+
 def clip_middle(text: str, limit: int) -> str:
     """Bound text, keep both ends, and say how much was left out."""
     if len(text) <= limit:
@@ -33,3 +44,10 @@ def clip_middle(text: str, limit: int) -> str:
     head = limit * 2 // 3
     tail = limit - head
     return f"{text[:head]}\n…[{len(text) - limit} characters left out]…\n{text[-tail:]}"
+
+
+def cut(texts, total):
+    """Shorten texts so that they share the room. A short one keeps all of its words."""
+    texts = list(texts)
+    each = max(80, fair_limit(texts, total))
+    return [clip_middle(text, each) for text in texts]

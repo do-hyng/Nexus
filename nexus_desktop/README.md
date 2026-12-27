@@ -1,4 +1,4 @@
-# Nexus v0.2.7
+# Nexus v0.3.0
 
 Use Codex, Claude Code and Antigravity in one workspace. One of them is your main AI and works the way it does in its own app. It can hand parts of a task to the others.
 
@@ -20,10 +20,11 @@ Open **Settings → Main AI and helpers**.
 - **Helpers** take a part of the work when the main AI hands it over. There are four roles: writing code, writing documents, research and review. Nexus starts with Claude for code and Antigravity for documents and research, if those services are on.
 - Set a role’s service to **Auto** and the main AI picks the service, the size of the model and the effort for each part. Anything you choose yourself stays as you set it.
 - On **Auto**, a review goes to an AI that didn’t write the files in question. That can be the main AI’s service in a new conversation. If all of them changed those files, the helper that changed the fewest reviews them, and its line says **Also an author**.
-- For each role, choose **When needed**, **Always** or **Never**. With **When needed**, the main AI decides. Short tasks are usually faster and use less of your allowance when it does them itself. **Always** tells it to hand over that kind of work every time.
-- Codex and Claude Code can call helpers. Antigravity works alone when it is the main AI.
+- For each role, choose **When needed**, **Always** or **Never**. With **When needed**, the main AI decides. Short tasks are usually faster and use less of your allowance when it does them itself. **Always** tells it to hand over that kind of work every time, also when it is small, and to ask you first if that AI isn’t available.
+- Any main AI can call helpers, with every permission. In a read-only chat it hands over research and reviews only.
+- Each AI also keeps its own subagents. Work that fits a role goes to the AI you set for that role.
 
-A helper gets written instructions from the main AI, works in the same folder and returns a short report. It never has more access than the main AI. Research and review helpers are always read-only. If a helper can’t run, the main AI is told and continues by itself.
+A helper gets written instructions from the main AI, works in the same folder and returns a short report. It never has more access than the main AI. Research and review helpers are always read-only. If a helper can’t run, the main AI is told. It continues by itself, or asks you first if the role is set to **Always**.
 
 ### Working side by side
 
@@ -71,6 +72,8 @@ Links in answers are blue, and a dashed underline appears below the pointer. An 
 ## Work in several chats
 
 Choose **New chat** or press **Ctrl+N** while a task runs. Open any chat to follow its progress, send a message or stop that task. A **green** dot means work is in progress. **Amber** means work is paused for your answer or approval. A **blue** dot means a result arrived while you were away. It clears when you open the chat.
+
+Nexus runs in one window. If you start it again, the open window comes forward and your tasks keep running.
 
 Every chat works directly in the folder you opened, like Codex or Claude Code in a terminal. So that two tasks don’t edit the same files at once, chats in the same folder take turns. A waiting chat shows **Waiting for the folder** and starts by itself. Select **Stop** to cancel it before it starts. Chats in different folders run at the same time, and read-only chats don’t wait. There’s no fixed chat limit. Each active task uses your computer and your account’s allowance.
 

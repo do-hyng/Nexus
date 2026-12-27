@@ -17,7 +17,7 @@ from .textutil import clean, redact
 
 READ, SEARCH, EDIT, COMMAND, WEB, THINK, PLAN, TOOL = KINDS = (
     "read", "search", "edit", "command", "web", "think", "plan", "tool")
-RUNNING, OK, FAILED, DENIED, STOPPED = STATES = ("running", "ok", "failed", "denied", "stopped")
+RUNNING, OK, FAILED, DENIED, STOPPED, UNKNOWN = STATES = ("running", "ok", "failed", "denied", "stopped", "unknown")
 OUTPUT = 12_000  # characters of a tool's output kept on screen
 LINES = 400  # changed lines kept on screen
 SAVED = (2_000, 80)  # the same limits for a stored conversation
@@ -74,6 +74,18 @@ _AGY_TOOLS = ((r"web|url", "fetch"), (r"grep|search|find|list", "search"), (r"re
 # How the clients word a tool that was never run because somebody or a rule said no.
 _REFUSED = re.compile(r"(?is)\A(?:permission (?:to use|for this) .{0,200}denied|claude requested permissions|permission check failed|this command requires approval"
                       r"|the user doesn.t want|the user did not approve this action|사용자가 이 작업을 승인하지)")
+
+
+def outcome(call):
+    """What an Antigravity call returned, as text."""
+    return _text(call.get("rawOutput")) or _text([c for c in call.get("content") or [] if isinstance(c, dict) and c.get("type") != "diff"])
+
+
+def blocked(call):
+    """Whether a rule of the client itself turned this Antigravity call down. It says so in the call's result."""
+    return call.get("status") == "failed" and bool(_REFUSED.match(outcome(call)))
+
+
 _HUNK = re.compile(r"@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 
 
@@ -215,8 +227,8 @@ class Steps:
         self.rest()
         plan, self.todo = self.todo, None
         for step in [*self.open.values(), *([plan] if plan and plan.state == RUNNING else [])]:
-            # Nobody confirmed this change, so it must not read as a changed file.
-            step.state = OK if ok and step.kind != EDIT else STOPPED
+            # Nobody confirmed how it went, so it must not read as a changed file or as a command that worked.
+            step.state = STOPPED if not ok else OK if step.kind == PLAN else UNKNOWN
             self.show(step)
 
     # --- Codex: items of the app server ---------------------------------------
@@ -320,6 +332,11 @@ class Steps:
     def _codex_collabAgentToolCall(self, item, step=None):
         return step or Step(item["id"], TOOL, f"Codex · {item.get('tool')}")
 
+    def _codex_subAgentActivity(self, item, step=None):
+        if step or item.get("kind") != "started":
+            return step
+        return Step(item["id"], TOOL, f"Codex · {str(item.get('agentPath') or '').rpartition('/')[2]}")
+
     def _codex_contextCompaction(self, item, step=None):
         return step or Step(item["id"], TOOL, "/compact")
 
@@ -393,8 +410,10 @@ class Steps:
                 self.plan([(names.get(s.get("status"), "todo"), str(s.get("title") or "")) for s in args["steps"]
                            if isinstance(s, dict)])
             return
+        if args.get("ServerName") == "nexus" or re.search(r"[\\/]antigravity-cli[\\/]mcp[\\/]nexus[\\/]", str(args.get("Path") or "")):
+            return  # a hand-off has a card of its own, and reading how to call it is no step
         step = self.open.get(ident)
-        if not step and status in ("completed", "failed") and call.get("_shown"):
+        if not step and (status in ("completed", "failed") or call.get("_refused")) and call.get("_shown"):
             return
         call["_shown"] = True
         path = next((str(p["path"]) for p in call.get("locations") or [] if isinstance(p, dict) and p.get("path")), "")
@@ -416,10 +435,13 @@ class Steps:
             step.title = title  # the arguments can arrive after the call itself
             if status not in ("completed", "failed"):
                 self.show(step)
+        if call.get("_refused"):  # the client may say nothing more about it
+            self.end(ident, state=DENIED)
+            return
         if status not in ("completed", "failed"):
             return
         raw = call.get("rawOutput")
-        output = _text(raw) or _text([c for c in call.get("content") or [] if isinstance(c, dict) and c.get("type") != "diff"])
+        output = outcome(call)
         self._agy_changes(step, [c for c in call.get("content") or [] if isinstance(c, dict) and c.get("type") == "diff"])
         if step.kind == COMMAND:
             told = re.match(r"Command exited with code (-?\d+)\.\s*(?:Command output:\n?)?", output)
@@ -458,9 +480,10 @@ class Steps:
         reason = _argument(error, "message") if isinstance(error, dict) else str(error or "")
         output = reason or _text(info.get("output") or info.get("result"))
         code = re.match(r"Command exited with code (-?\d+)", output)
-        over = "failed" if reason or state == "ERROR" or "DENIED" in state else "completed" if state == "DONE" else "in_progress"
+        denied = body.get("denied") is True or info.get("denied") is True or "DENIED" in state or "REJECT" in state
+        over = "failed" if denied or reason or state == "ERROR" else "completed" if state == "DONE" else "in_progress"
         ident = f"step-{body.get('step_index')}-{name}"
         if ident not in self.open and over != "in_progress":
             self.agy({"toolCallId": ident, "name": name, "kind": kind, "status": "in_progress", "rawInput": args})
-        self.agy({"toolCallId": ident, "name": name, "kind": kind, "status": over, "rawInput": args,
+        self.agy({"toolCallId": ident, "name": name, "kind": kind, "status": over, "rawInput": args, "_refused": denied,
                   "rawOutput": {"output": output, "exit_code": int(code[1]) if code else None}})

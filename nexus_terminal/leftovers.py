@@ -20,21 +20,42 @@ from .transport import Interrupted, Pipe
 
 WAIT = 25  # seconds
 AGE = 6 * 3600  # seconds. A new conversation is linked to its chat long before that.
+BEGAN = time.time()
+BRIEF = "helper"  # marks the record of a helper. No chat ever continues it, so it need not grow old first.
 _NOTE = re.compile(r"(codex|claude|agy)-(.+)")
+_spent = set()  # records of helpers that were stopped, for ``sweep``
 
 
 def folder():
     return base_dir() / "made"
 
 
-def note(provider, ident, base=""):
+def note(provider, ident, base="", brief=False):
     """``base`` is the empty conversation that a hidden Codex one hangs on. It goes together with it."""
     if valid_id(ident):
         with suppress(OSError):  # without a note the record simply stays
             folder().mkdir(parents=True, exist_ok=True, mode=0o700)
-            (folder() / f"{provider}-{ident}").write_text(base, encoding="ascii")
+            (folder() / f"{provider}-{ident}").write_text(f"{base} {BRIEF}" if brief else base, encoding="ascii")
             if base:
-                _done(provider, base)
+                done(provider, base)
+
+
+def _content(file):
+    """(the conversation it hangs on, whether it was a helper's)"""
+    base, _, mark = file.read_text(encoding="ascii").partition(" ")
+    return base, mark == BRIEF
+
+
+def spent(provider, ident):
+    """A helper was stopped before it could remove its own record."""
+    _spent.add((provider, ident))
+
+
+def take_spent():
+    """What ``sweep`` can remove now."""
+    out = tuple(_spent)
+    _spent.difference_update(out)
+    return out
 
 
 def noted(provider, ident):
@@ -66,7 +87,8 @@ def sweep(recycle, names, now=()):
                     due[provider].append(ident)
             for file in folder().iterdir():
                 match = _NOTE.fullmatch(file.name)
-                if match and match[2] not in linked and (match.groups() in now or file.stat().st_mtime < old):
+                if match and match[2] not in linked and (match.groups() in now or file.stat().st_mtime < (
+                        BEGAN if _content(file)[1] else old)):
                     due[match[1]].append(match[2])
             for provider, work in (("codex", _codex), ("claude", _claude), ("agy", _agy)):
                 if provider not in names:
@@ -77,7 +99,7 @@ def sweep(recycle, names, now=()):
         pass  # the next start tries again
 
 
-def _done(provider, ident):
+def done(provider, ident):
     (folder() / f"{provider}-{ident}").unlink(missing_ok=True)
 
 
@@ -125,9 +147,9 @@ def _codex(due, linked, old, _):
                 with suppress(ConfigError):
                     client.call("thread/archive", {"threadId": ident})
                 continue
-            base = (folder() / f"codex-{ident}").read_text(encoding="ascii")
+            base, _ = _content(folder() / f"codex-{ident}")
             if _deleted(client, ident) and (not valid_id(base) or _deleted(client, base)):
-                _done("codex", ident)
+                done("codex", ident)
         if not finished.exists() and _earlier(client, linked, old):
             finished.touch()
 
@@ -170,7 +192,7 @@ def _claude(due, linked, old, recycle):
         # The conversation and what its subagents wrote, whichever folder it began in.
         found = [p for d in folders for p in (d / f"{ident}.jsonl", d / ident) if p.exists()]
         if all(recycle(path) for path in found):
-            _done("claude", ident)
+            done("claude", ident)
 
 
 def _agy_file(folder, ident):
@@ -183,7 +205,7 @@ def _agy(due, linked, old, recycle):
             process.capture([*providers.command("agy"), "conversations", "clean", "--yes", ident], str(base_dir()),
                             providers.run_env("agy"))
         if not _agy_file(Path.home() / ".gemini", ident).exists():
-            _done("agy", ident)
+            done("agy", ident)
     # Client folders that belong to Nexus alone. Helpers leave a conversation there each time.
     for file in (base_dir() / "agy").glob("*/antigravity-cli/conversations/*.db"):
         ident, client = file.stem, file.parent.parent

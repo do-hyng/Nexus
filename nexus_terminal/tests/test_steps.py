@@ -98,6 +98,12 @@ class Codex(Recorder):
             self.assertNotIn(KEY[:9], step["output"])
         self.assertEqual(self.one("think")["output"], "Ask <account> and use <secret> now")
 
+    def test_a_helper_of_its_own_is_named(self):
+        col = self.collect("codex")
+        for kind in ("started", "interacted", "completed"):
+            self.item(col, id=kind, type="subAgentActivity", kind=kind, agentPath="/root/code_writer", agentThreadId="t")
+        self.assertEqual(self.one("tool")["title"], "Codex · code_writer")
+
     def test_reads_searches_and_changes(self):
         col = self.collect("codex")
         self.item(col, id="r", type="commandExecution", command="x", status="completed", aggregatedOutput="PASSWORD=hunter2\nb",
@@ -280,7 +286,7 @@ class Antigravity(Recorder):
 
 class Limits(Recorder):
     def test_an_unfinished_step_is_closed_with_its_turn(self):
-        for ok, state in ((True, "ok"), (False, "stopped")):
+        for ok, state in ((True, "unknown"), (False, "stopped")):  # nobody said how it went
             col = self.collect("claude")
             col._claude({"type": "assistant", "message": {"content": [
                 {"type": "tool_use", "id": "t", "name": "Bash", "input": {"command": "sleep 9"}}]}})
@@ -294,7 +300,7 @@ class Limits(Recorder):
                 {"type": "tool_use", "id": "w", "name": "Write", "input": {"file_path": "a.py", "content": "x"}},
                 {"type": "tool_use", "id": "p", "name": "TodoWrite", "input": {"todos": [{"content": "A", "status": "in_progress"}]}}]}})
             col.steps.close(ok)
-            self.assertEqual(self.one("edit")["state"], "stopped")
+            self.assertEqual(self.one("edit")["state"], "unknown" if ok else "stopped")
             self.assertEqual(self.one("plan")["state"], "ok" if ok else "stopped")
 
     def test_secrets_and_sizes(self):

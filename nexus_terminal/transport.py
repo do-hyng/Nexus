@@ -9,7 +9,7 @@ import threading
 import time
 from collections import deque
 
-from . import process, providers
+from . import outbox, process, providers
 from .scratch import Scratch
 
 
@@ -135,7 +135,7 @@ class Pipe:
 
 class Clock:
     """One time budget per stage, including all joined user messages."""
-    def __init__(self, timeout, progress, take, cancelled=None):
+    def __init__(self, timeout, progress, take, cancelled=None, owed=None):
         self.start = self.last = time.monotonic()
         self.deadline = self.start + timeout
         self.progress, self.take = progress, take
@@ -144,15 +144,32 @@ class Clock:
         self.approval = None
         self.crew = None  # helpers working beside the main agent
         self.nudged = False
-        self.unread = []  # added messages the client has not confirmed yet
-        self.watch = self.confirmed = None  # called before each message, and when a receipt arrives
+        self.owed = [] if owed is None else owed  # what the client has not confirmed yet, saved with the request
+        # What went out as a reply or into a running turn, by the call it belongs to. The client shows that call again once
+        # it has the content. Nothing else proves it: other events come in between.
+        self.replied = {}
+        self.unsure = set()  # entries that go out once more although they may have arrived
+        self.watch = self.confirmed = None  # called before each message, and when that list changed
 
-    def received(self, texts):
-        """The client confirmed these messages, so a retry must not send them again."""
-        known = [text for text in texts if text in self.unread]
-        for text in known:
-            self.unread.remove(text)
-        if known and self.confirmed:
+    def received(self, rows):
+        """The client confirmed these entries, so a retry must not send them again."""
+        if outbox.drop(self.owed, rows):
+            self.store()
+
+    def arrived(self, call):
+        """The client showed that it has what was sent for this call."""
+        self.received([*self.replied.pop(call, ()), *(self.crew.arrived(call) if self.crew else ())])
+
+    def doubt(self):
+        """The turn is over, and the client never showed that it has these. They go out again, marked as uncertain."""
+        rows = [row for sent in self.replied.values() for row in sent]
+        self.replied = {}
+        for row in rows:
+            row["state"] = outbox.WAITING
+        self.unsure |= {row["id"] for row in (*rows, *(self.crew.doubt() if self.crew else ()))}
+
+    def store(self):
+        if self.confirmed:
             self.confirmed()
 
     def ask(self, request):
@@ -187,14 +204,30 @@ class Clock:
             self.last = now
         return pipe.receive(self.deadline - now)
 
-    def additions(self):
+    def fetch(self, close=False):
+        """Take what the user has sent so far. It goes out before anything that follows. ``take`` notes it in ``owed``."""
+        new = self.take(close)
+        self.nudged = self.nudged or bool(new) and not close
+
+    def poll(self):
+        """Look for new messages, but not with every event."""
         self.check_cancel()
         now = time.monotonic()
-        if now < self.poll_at:
-            return []
-        self.poll_at = now + 0.18
-        batch = self.take(False)
-        self.unread.extend(batch)
-        self.check_cancel()
-        self.nudged = self.nudged or bool(batch)
-        return batch
+        if now >= self.poll_at:
+            self.poll_at = now + 0.18
+            self.fetch()
+            self.check_cancel()
+
+    def waiting(self):
+        return [row for row in self.owed if row["state"] == outbox.WAITING]
+
+    def outgoing(self):
+        """What goes out now, in order. It stays noted until the client confirms it."""
+        rows = self.waiting()
+        for row in rows:
+            row["state"] = outbox.SENT
+        return rows
+
+    def additions(self):
+        self.poll()
+        return self.outgoing()

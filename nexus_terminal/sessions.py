@@ -16,9 +16,9 @@ import time
 import uuid
 from pathlib import Path
 
-from . import workspace
+from . import outbox, workspace
 from .config import ConfigError, EFFORT_NAME, MODEL_NAME, PROVIDERS, base_dir, file_lock
-from .planner import CHAT, KINDS, LEVELS, MAX_REQUEST, STRATEGIES, Plan, Stage, add_requests
+from .planner import ADDED, CHAT, KINDS, LEVELS, MAX_REQUEST, STRATEGIES, Plan, Stage, add_requests
 
 LIMIT = 24
 NAMES = {"ready": "대기", "running": "진행 중", "waiting": "답변 대기 중", "paused": "중단", "done": "완료",
@@ -121,6 +121,8 @@ def unpack(data: dict):
                 or not data["options"].keys() <= {"provider", "model", "kind", "assign", "difficulty",
                                                  "strategy", "effort"}):
             raise ValueError
+        if not outbox.valid(data.get("unread", [])):
+            raise ValueError
         if any(not isinstance(v, dict) or not valid_id(v.get("id")) or type(v.get("round")) is not int
                or not isinstance(v.get("total"), dict) or any(type(n) is not int or n < 0 for n in v["total"].values())
                for v in data["links"].values()):
@@ -140,7 +142,7 @@ def unpack(data: dict):
             chat = (position == 0 and s.kind == "chat" and s.role == CHAT
                     and not s.only_if_issues)
             if (s.provider not in PROVIDERS or (s.kind not in KINDS and not chat) or not isinstance(s.role, str)
-                    or not isinstance(s.addition, str)
+                    or not isinstance(s.addition, str) or not outbox.valid(s.owed)
                     or not all(type(b) is bool for b in (s.write, s.web, s.only_if_issues, s.assigned))
                     or (s.write and s.kind not in ("code", "docs") and not chat)
                     or (s.model is not None and not MODEL_NAME.fullmatch(s.model))
@@ -152,6 +154,9 @@ def unpack(data: dict):
                                for k in ("files", "denials"))):
                 raise ValueError
         if (not isinstance(plan.dialog, list) or not isinstance(plan.stop_reason, str) or not isinstance(plan.spent, list)
+                or not isinstance(plan.added, list) or any(type(n) is not int or n < 0 for n in plan.added)
+                or plan.sizes is not None and (not isinstance(plan.sizes, list)
+                                               or any(type(n) is not int or n < 0 for n in plan.sizes))
                 or not all(isinstance(s, dict) and s.get("provider") in PROVIDERS and isinstance(s.get("usage"), dict)
                            for s in plan.spent)):
             raise ValueError
@@ -173,6 +178,10 @@ def unpack(data: dict):
                     raise ValueError
             elif not isinstance(entry["answer"], str) or not entry["answer"].strip():
                 raise ValueError
+        for s in plan.stages:
+            if s.addition:
+                outbox.add(s.owed, outbox.MESSAGE, s.addition, "earlier")
+                s.addition = ""
         return plan, index, job["results"]
     except (AttributeError, TypeError, IndexError, KeyError, ValueError):
         raise ConfigError("지원하지 않거나 손상된 세션입니다. 기존 기록은 변경하지 않았습니다.") from None
@@ -190,6 +199,10 @@ def _alive(path: Path) -> bool:
         return True
 
 
+class Superseded(ConfigError):
+    """Someone else has stored a newer state of this chat."""
+
+
 class Journal:
     brief = False
 
@@ -205,7 +218,8 @@ class Journal:
         self.active = False
         self.links: dict = {}
         self.accounts: dict = {}
-        self.rounds = 0
+        self.unread: list = []  # what an earlier task left behind for the user's next message
+        self.rounds = self.stored_rounds = 0  # finished turns, also as last stored from here
         self.recovered_seq = 0
 
     @contextlib.contextmanager
@@ -274,16 +288,21 @@ class Journal:
                 raise ConfigError("선택한 작업 폴더와 세션 기록이 다릅니다.")
             last = 0
             if pending:
-                batch = []
-                for q in c.execute("SELECT seq,body FROM inbox WHERE sid=? ORDER BY seq", (row["id"],)):
-                    batch.append(unseal(q["body"]))
-                    last = q["seq"]
-                if batch:
-                    add_requests(pending[0], pending[1], batch, unsent=True)
+                stored = [(q["seq"], unseal(q["body"])) for q in
+                          c.execute("SELECT seq,body FROM inbox WHERE sid=? ORDER BY seq", (row["id"],))]
+                if row["state"] == "running":
+                    # Nexus was cut off. Whatever was still open may have gone out a moment before.
+                    for entry in pending[0].stages[pending[1]].owed:
+                        entry["state"] = outbox.SENT
+                if stored:
+                    last = stored[-1][0]
+                    add_requests(pending[0], pending[1], [text for _, text in stored], numbers=[seq for seq, _ in stored])
         self.sid, self.rev = row["id"], row["rev"]
         self.output = data.get("output")
         self.recovered_seq = last
         self.links, self.accounts, self.rounds = data["links"], data["accounts"], data.get("rounds", 0)
+        self.unread = data.get("unread", [])
+        self.stored_rounds = self.rounds
         self.state = "uncertain" if row["state"] == "running" else row["state"]
         return [tuple(p) for p in data["history"]], pending, data.get("options", {})
 
@@ -296,7 +315,7 @@ class Journal:
                     with self.connect() as c:
                         row = c.execute("SELECT rev FROM sessions WHERE id=?", (sid,)).fetchone()
                         if not row or row["rev"] != self.rev:
-                            raise ConfigError("다른 창에서 세션이 변경됐습니다. 대화를 다시 여세요.")
+                            raise Superseded("다른 창에서 세션이 변경됐습니다. 대화를 다시 여세요.")
                 self.sid, self.active = sid, True
                 try:
                     yield
@@ -316,7 +335,7 @@ class Journal:
         body = seal({"v": 2 if self.output else 1, "output": self.output,
                      "scope": self.scope, "id": self.sid, "history": history, "job": job,
                      "links": self.links, "accounts": self.accounts, "rounds": self.rounds,
-                     "options": options if pending else {}})
+                     "options": options if pending else {}, **({"unread": self.unread} if self.unread else {})})
         with self.connect(True) as c:
             if not self.rev:
                 c.execute("INSERT INTO sessions VALUES (?,1,?,?,?,?)",
@@ -324,11 +343,12 @@ class Journal:
             elif not c.execute("""UPDATE sessions SET rev=rev+1,state=?,updated=?,route=?,data=?
                                   WHERE id=? AND rev=?""",
                                (state, time.time(), route, body, self.sid, self.rev)).rowcount:
-                raise ConfigError("세션이 변경되어 중단했습니다. 대화를 다시 여세요.")
+                raise Superseded("세션이 변경되어 중단했습니다. 대화를 다시 여세요.")
             if consume or self.recovered_seq:
                 c.execute("DELETE FROM inbox WHERE sid=? AND seq<=?", (self.sid, max(consume, self.recovered_seq)))
         self.recovered_seq = 0
         self.state = state
+        self.stored_rounds = self.rounds
         self.rev += 1
 
     def enqueue(self, text: str, sid=None):
@@ -353,7 +373,8 @@ class Journal:
                                 (row["id"],)).fetchone()
             if n >= LIMIT:
                 raise ConfigError("추가 입력 대기열이 가득 찼습니다. 잠시 후 확인하세요.")
-            if len(job["plan"]["request"]) + size + len(text) + 2 * n + 20 > MAX_REQUEST:
+            marks = (n + 1) * len(f"\n\n{ADDED}\n")
+            if len(job["plan"]["request"]) + size + len(text) + marks > MAX_REQUEST:
                 raise ConfigError(f"원문과 추가 요청을 합쳐 {MAX_REQUEST}자까지 가능합니다.")
             seq = c.execute("INSERT INTO inbox(sid,body,n) VALUES (?,?,?)",
                             (row["id"], seal(text), len(text))).lastrowid

@@ -7,7 +7,7 @@ from contextlib import ExitStack, nullcontext
 from dataclasses import replace
 from pathlib import Path
 
-from . import planner, providers, team, workspace
+from . import outbox, planner, providers, team, workspace
 from .config import PROVIDERS, ConfigError, ConfigStore, file_lock
 from .planner import Plan
 from .sessions import Journal, workspace_lock, writing
@@ -22,6 +22,9 @@ STOPPED_TURNS = ("[Nexus] 사용자가 중단한 요청입니다. 명시적으�
 # On a retry the client gets only this, so it has to say which language to answer in.
 CONTINUE = ("Continue the interrupted task. Check the current state first and do not repeat what is already done. "
             "Answer in the language the user has been writing in.")
+
+
+REQUEST = "[This request]"  # sets the new request apart from what goes out before it
 
 
 class Session:
@@ -145,10 +148,23 @@ class Session:
         # Seal the route before writing the failure. A simultaneous add is either
         # visible in the pending plan or explicitly refused by the inbox.
         entries = self.journal.incoming(close=True)
-        if entries and self.pending:
+        if self.pending:
             plan, i, _ = self.pending
-            planner.add_requests(plan, i, [text for _, text in entries], unsent=True)
+            self.take_over(plan, i, entries)
         self._save_job("uncertain" if uncertain else "paused", consume=entries[-1][0] if entries else 0)
+
+    def take_over(self, plan, i, entries):
+        """Move waiting messages into the request, once, even if storing that has to be repeated."""
+        new = [(seq, text) for seq, text in entries if seq > self.journal.recovered_seq]
+        texts = [text for _, text in new]
+        if texts:
+            planner.add_requests(plan, i, texts, numbers=[seq for seq, _ in new])
+            self.journal.recovered_seq = entries[-1][0]
+        return texts
+
+    def hold(self, error):
+        """The state could not be stored. Returns a code if that worked out after all."""
+        self.drop()  # it must be opened again from its last durable checkpoint
 
     def writer_guard(self):
         return writing(self.cwd)
@@ -172,6 +188,7 @@ class Session:
                         guards.enter_context(file_lock(workspace_lock(target), timeout=0.3))
                     self.progress(f"결과물 폴더 · {target}")
                 self.pending = (plan, start, results)
+                plan.stages[start].owed[:0], journal.unread = journal.unread, []
                 self._save_job("ready")
                 try:
                     code = self._execute(plan, start, results)
@@ -179,11 +196,11 @@ class Session:
                     self.pool.close(force=True)
                     self._pause_job(self.journal.state == "running")
                     raise
-                except ConfigError:
+                except ConfigError as error:
                     self.pool.close(force=True)
-                    # A failed store must be reopened from its last durable checkpoint.
-                    self.drop()
-                    raise
+                    code = self.hold(error)
+                    if code is None:
+                        raise
                 if code == OK:
                     self.journal.rounds += 1
                     self._save_job("done")
@@ -193,13 +210,30 @@ class Session:
 
     def _prompt(self, plan, i, results):
         """The user's own words. A client that already holds the conversation needs nothing else."""
-        link = self.journal.links.get(self.pool.link_key(plan.stages[i]))
         rounds = self.journal.rounds
-        if link and link["round"] > rounds:
-            # The client already has the request. Only messages it never received are new.
-            return "\n\n".join(filter(None, (CONTINUE, plan.stages[i].addition)))
+        earlier, owed = outbox.split(plan.stages[i].owed)
+        if self.continues(plan, i):
+            # The client already has the request. Only what it never received is new.
+            return "\n\n".join(filter(None, (CONTINUE, outbox.unread(earlier), outbox.again(owed))))
+        link = self.journal.links.get(self.pool.link_key(plan.stages[i]))
         gap = rounds - link["round"] if link else rounds
-        return (self.recap(gap) if gap > 0 else "") + plan.request
+        known = self.recap(gap) if gap > 0 else ""
+        before = "".join(f"{part}\n\n" for part in (known, outbox.unread(earlier, known)) if part)
+        return (f"{before}{REQUEST}\n" if before else "") + self.restated(plan) + self.reported(owed)
+
+    def continues(self, plan, i):
+        """Whether this client's own conversation already holds the request."""
+        return self.journal.links.get(self.pool.link_key(plan.stages[i]), {}).get("round", 0) > self.journal.rounds
+
+    def restated(self, plan):
+        """The request as a client reads it that knows nothing of it. It includes every message added later."""
+        return plan.request
+
+    @staticmethod
+    def reported(owed):
+        """Reports from an earlier attempt are no part of the request, so they follow it."""
+        late = outbox.reports(owed)
+        return f"\n\n{outbox.LATE}\n\n{late}" if late else ""
 
     def recap(self, gap):
         """The last turns, for a client that was not part of them."""
@@ -215,8 +249,7 @@ class Session:
             raise ConfigError("서비스가 꺼져 추가 요청을 보류했습니다.")
         if not providers.model_allowed(stage.provider, stage.model, pref.get("allowed_models")):
             raise ConfigError("모델의 사용 허용이 해제되어 추가 요청을 보류했습니다.")
-        batch = [text for _, text in entries]
-        planner.add_requests(plan, i, batch, unsent=True)  # until the client confirms them
+        batch = self.take_over(plan, i, entries)
         self.last_request = plan.request
         self._save_job("running", route=None if close else stage.role, consume=entries[-1][0])
         self.notify("accepted", index=i, messages=batch, numbers=[seq for seq, _ in entries])

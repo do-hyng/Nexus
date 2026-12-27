@@ -7,30 +7,56 @@ import os
 from pathlib import Path
 import re
 
-from . import __version__, approvals, providers
+from . import __version__, approvals, bridge, providers, steps, team
 from .config import base_dir
 from .sessions import digest, path_key
 from .transport import Interrupted
 
 
-def home(stage, cwd):
+# On Windows the sandbox cannot start programs from the user's own folders, such as Python. Left alone,
+# the client tries several other ways first. Outside the sandbox the usual approval still applies.
+SANDBOX_HINT = ('If the sandbox refuses a command (for example "Access is denied"), request the same command outside the sandbox '
+                "right away instead of trying other ways first.")
+
+
+def home(stage, cwd, full=False):
     """A client folder that belongs to Nexus, one per project and set of rights.
 
     `agy acp` ignores --settings, --mode, --model and --effort. It reads the rules from the
     settings file of its own folder only. The user's folder keeps the user's own rules.
     """
-    folder = base_dir() / "agy" / digest(json.dumps([path_key(cwd), stage.write, stage.web]))[:20]
-    settings = providers.agy_settings(cwd, write=stage.write, web=stage.web)
+    folder = base_dir() / "agy" / digest(json.dumps([path_key(cwd), stage.write, stage.web, *(["full"] if full else [])]))[:20]
+    # The main agent may use Nexus's own two tools and no others.
+    serve = [f"{bridge.SERVER}/{name}" for name in team.TOOLS] if stage.kind == "chat" else ()
+    settings = providers.agy_settings(cwd, write=stage.write, web=stage.web, serve=serve)
     if stage.write:
         # Commands follow the session mode: reviewed by the client in auto, asked otherwise.
         settings["permissions"]["deny"].remove("command(*)")
+    settings["allowNonWorkspaceAccess"] = full  # secrets stay denied all the same
+    if full:
+        # Otherwise the client asks before it uses these. Now it would not.
+        settings["permissions"]["deny"] += [f"mcp({name}/*)" for name in _project_servers(cwd)]
     client = folder / "antigravity-cli"
     client.mkdir(parents=True, exist_ok=True, mode=0o700)
     _save(client / "settings.json", json.dumps(settings, ensure_ascii=False, indent=1).encode("utf-8"))
     with suppress(OSError):  # the user's standing instructions still apply
         notes = Path.home() / ".gemini" / "GEMINI.md"
-        _save(folder / "GEMINI.md", notes.read_bytes() if notes.is_file() else b"")
+        text = notes.read_bytes() if notes.is_file() else b""
+        if stage.write and not full:
+            text = b"\n\n".join(filter(None, (text, SANDBOX_HINT.encode())))
+        _save(folder / "GEMINI.md", text)
     return folder
+
+
+def _project_servers(cwd):
+    """Tool servers that the project's own files bring along. The client starts them whatever Nexus passes on."""
+    names = set()
+    for folder in (Path(cwd), *Path(cwd).parents, Path.home()):
+        for place in (".agents", ".agent"):
+            with suppress(OSError, ValueError, KeyError, TypeError):
+                found = json.loads((folder / place / "mcp_config.json").read_text(encoding="utf-8-sig"))
+                names.update(name for name in found["mcpServers"] if name != bridge.SERVER)
+    return sorted(names)
 
 
 def _save(path, data):
@@ -44,8 +70,9 @@ def _save(path, data):
             fresh.unlink(missing_ok=True)
 
 
-def arguments(exe, stage, cwd, *, native=False):
-    return [*exe, "acp", "--gemini-dir", str(home(stage, cwd)), *(["--sandbox"] if native and stage.write else []),
+def arguments(exe, stage, cwd, *, native=False, full=False):
+    return [*exe, "acp", "--gemini-dir", str(home(stage, cwd, full)), *(["--sandbox"] if native and stage.write else []),
+            *(["--dangerously-skip-permissions"] if full else []),
             "--disable-telemetry"]
 
 
@@ -58,6 +85,9 @@ def _local(path):
 # the user the second one in the language of the window.
 DECLINED = "Antigravity stopped here without an answer because the user did not approve a request."
 DECLINED_SHOWN = "승인하지 않은 요청이 있어 여기서 멈췄습니다. 이어서 할 일을 알려 주세요."
+BLOCKED = "Antigravity ended here without an answer. One of its rules had blocked an action."
+BLOCKED_SHOWN = "답변 없이 끝났습니다. 규칙에 막힌 작업이 있었습니다. 이어서 할 일을 알려 주세요."
+NOTICES = {DECLINED: DECLINED_SHOWN, BLOCKED: BLOCKED_SHOWN}
 
 
 def _outcome(option=None):
@@ -114,7 +144,7 @@ def _permission(worker, clock, params, pending):
     # Tool IDs change on every call. Scope repeat grants to all action parameters instead.
     payload = {k: current[k] for k in ("kind", "rawInput", "locations", "content") if k in current}
     accepted = approvals._present(clock, "agy", kind, worker.cwd, payload,
-                                  current.get("title"), (category,))
+                                  current.get("title"), (category,), repeatable=not getattr(worker, "full", False))
     return _outcome(choices["allow_once"]) if accepted else denied
 
 
@@ -162,6 +192,7 @@ class Antigravity:
     def __init__(self, worker):
         self.worker = worker
         self.counter = 0
+        self.declined = False
 
     def modes(self):
         """Session modes this run may use, the wanted one first. Some accounts are not offered auto."""
@@ -174,7 +205,7 @@ class Antigravity:
     def accepts_mode(self, mode):
         return mode in self.modes()
 
-    def call(self, clock, method, params, *, collector=None, additions=None):
+    def call(self, clock, method, params, *, collector=None):
         self.counter += 1
         w = self.worker
         w.pipe.send({"jsonrpc": "2.0", "id": self.counter, "method": method, "params": params})
@@ -187,11 +218,14 @@ class Antigravity:
                     collector.published = len(collector.text)
 
         while True:
-            if additions is not None:
-                extra = clock.additions()
-                if extra:
-                    additions.extend(extra)
-                    clock.progress(f"Antigravity가 추가 요청 {len(extra)}건을 다음 차례에 처리합니다.")
+            if collector is not None and w.bridge:
+                w.bridge.pump(lambda call: w.lead.crew.call(call.name, call.args, clock, w, call.reply, call, bridge.PATIENCE),
+                              w.lead.crew.drop)
+            if collector is not None:
+                clock.poll()
+                if clock.nudged:
+                    clock.nudged = False  # it cannot read them before its turn ends, so its helpers go on
+                    clock.progress(f"Antigravity가 추가 요청 {len(clock.waiting())}건을 다음 차례에 처리합니다.")
             msg = clock.receive(w.pipe)
             if not msg:
                 continue
@@ -211,6 +245,7 @@ class Antigravity:
                     if update.get("sessionUpdate") in ("tool_call", "tool_call_update", "agent_thought_chunk"):
                         publish()
                     self.update(update, collector, pending)
+                    self.confirm(pending.get(str(update.get("toolCallId"))), clock)
                 continue
             if type(rid) is not int or rid != self.counter:
                 continue
@@ -221,7 +256,25 @@ class Antigravity:
                                   f"Antigravity ACP {method} 요청에 실패했습니다. ({error.get('code') or 'error'})")
             if not isinstance(msg.get("result"), dict):
                 raise Interrupted("unfinished", "Antigravity ACP 응답을 확인하지 못했습니다.")
+            if collector is not None and w.bridge:
+                w.bridge.lost(w.lead.crew.drop)  # also what went wrong with the last reply
             return msg["result"]
+
+    @staticmethod
+    def confirm(tool, clock):
+        """The client shows one of our own tools as done once it has the reply. Its request says nothing about which call that was."""
+        args = tool.get("rawInput") if tool else None
+        if (not isinstance(args, dict) or args.get("ServerName") != bridge.SERVER or not clock.crew
+                or tool.get("status") not in ("completed", "failed") or tool.get("_confirmed")):
+            return
+        tool["_confirmed"] = True
+        calls = [call for call in clock.crew.handed if call.name == args.get("ToolName")]
+        same = [call for call in calls if (call.args or {}) == (args.get("Arguments") or {})] or calls[:len(calls) == 1]
+        # A call that it gave up fails as well, but then without our text.
+        done = next((call for call in same if tool["status"] == "completed"
+                     or call.answer[1][:80] in steps.outcome(tool)), None)
+        if done:
+            clock.arrived(done)
 
     def reply(self, rid, name, body, collector, pending, answered, clock):
         w = self.worker
@@ -246,7 +299,12 @@ class Antigravity:
             if not granted:
                 call = body.get("toolCall") if isinstance(body.get("toolCall"), dict) else {}
                 title = call.get("title") or pending.get(str(call.get("toolCallId")), {}).get("title")
+                if approvals._valid_id(call.get("toolCallId")):
+                    tool = pending.setdefault(call["toolCallId"], {})
+                    tool.update({k: v for k, v in call.items() if v is not None}, _refused=True)
+                    collector.steps.agy(tool)
                 collector.deny(title if isinstance(title, str) and title.strip() else "Antigravity")
+                self.declined = True
         w.pipe.send(reply)
 
     def configure(self, clock, result):
@@ -312,7 +370,11 @@ class Antigravity:
         if type(result.get("protocolVersion")) is not int or result.get("protocolVersion") != 1:
             raise Interrupted("unfinished", "지원하지 않는 Antigravity ACP 버전입니다.")
         caps = result.get("agentCapabilities") or {}
-        opts = {"cwd": w.cwd, "mcpServers": []}
+        opts = {"cwd": w.cwd, "mcpServers": [w.bridge.entry()] if w.bridge else []}
+        # A conversation holds on to the last rules it was given, so it has to hear, each time, that they are gone.
+        rules = w.lead.rules or w.told_rules and team.changed_rules("") if w.lead else ""
+        if rules:
+            opts["_meta"] = {"antigravity": {"systemPrompt": {"append": rules}}}
         method = "session/new"
         if w.remote:
             opts["sessionId"] = w.remote
@@ -327,6 +389,7 @@ class Antigravity:
         if result.get("cwd") and Path(result["cwd"]) != Path(w.cwd):
             raise Interrupted("permission", "Antigravity 작업 폴더가 일치하지 않습니다.")
         self.configure(clock, result)
+        w.told_rules = w.lead and w.lead.rules or w.told_rules
         w.initialized = True
 
     def update(self, update, col, pending):
@@ -354,9 +417,12 @@ class Antigravity:
             tool = pending.setdefault(ident, {})
             tool.update({k: v for k, v in update.items() if v is not None})
             col.steps.agy(tool)
+            if not tool.get("_refused") and steps.blocked(tool):
+                col.deny(tool.get("title") or tool.get("kind"))
+            col.delegated = col.delegated or "invoke_subagent" in str(tool.get("title"))
             if tool.get("status") in (None, "pending", "in_progress") or tool.get("kind") == "execute":
                 col.activity(tool.get("kind"))
-            if tool.get("status") != "completed" or tool.get("kind") not in ("edit", "move"):
+            if tool.get("status") != "completed" or tool.get("kind") not in ("edit", "move", "delete"):
                 return
             for loc in tool.get("locations") or []:
                 if isinstance(loc, dict):
@@ -372,13 +438,12 @@ class Antigravity:
     def turn(self, prompt, clock, col):
         w = self.worker
         col.check_model(w.model)
-        later = []
         if col.fatal:
-            return later
-        w.started = True
+            return
+        w.started, self.declined = True, False
         try:
             result = self.call(clock, "session/prompt", {"sessionId": w.remote,
-                               "prompt": [{"type": "text", "text": prompt}]}, collector=col, additions=later)
+                               "prompt": [{"type": "text", "text": prompt}]}, collector=col)
         except KeyboardInterrupt:
             w.pipe.interrupt({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": w.remote}},
                              lambda e: (e.get("result") or {}).get("stopReason") == "cancelled")
@@ -389,12 +454,14 @@ class Antigravity:
             col.check_model(result["modelId"])
         col.done = True
         col.success = result.get("stopReason") == "end_turn"
+        # Progress it wrote before somebody or a rule said no is not an answer.
+        col.declined = bool(col.success and col.denials and not col.text[col.denied_at:].strip())
+        seen = col.published
         if col.success and col.published and col.text[col.published:].strip():
             # Do not send the same progress text back in a subsequent handoff.
-            col.text = col.text[col.published:]
-        col.usage = _usage(result)
-        if col.success and col.denials and not col.text.strip():
-            col.text = DECLINED
+            col.text, seen = col.text[col.published:], 0
+        col.usage = {**_usage(result), **({"unmeasured": 1} if col.delegated else {})}  # it does not say what they used
+        if col.declined:
+            col.text = "\n\n".join(filter(None, (col.text[seen:].strip(), DECLINED if self.declined else BLOCKED)))
         if not col.success:
             col.error = str(result.get("stopReason") or "Antigravity ACP 작업이 끝나지 않았습니다.")
-        return later

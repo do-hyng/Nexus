@@ -6,12 +6,13 @@ The files themselves are in the folder, so only their names travel.
 """
 from __future__ import annotations
 
-from nexus_terminal.agy_acp import DECLINED, DECLINED_SHOWN
+from nexus_terminal.agy_acp import NOTICES
 from nexus_terminal.config import PROVIDERS
 from nexus_terminal.providers import LABELS
 from nexus_terminal.steps import PLAN, restored
 from nexus_terminal.team import HELPERS, OWN_WORK
-from nexus_terminal.textutil import clip_middle, one_line
+from nexus_terminal.planner import as_typed, placed, split_answer, split_request
+from nexus_terminal.textutil import clip_middle, fair_limit, one_line
 from .locales.notifications import english
 from .questions import unanswered
 
@@ -20,6 +21,7 @@ SIZES = ((2_000, 3_500), *((800, 1_500),) * 3)  # request and answer, newest fir
 OLDER = (250, 350)
 FOLLOW_UPS = 30  # the newest messages sent during one task
 FILES = 40
+SHORT = 80  # a message up to this length keeps all of its words
 HEAD = ("[Summary of the conversation so far, for reference]\nOther AIs did this work in the same conversation. Take it over as if you "
         "had been there from the start. This request may continue the remaining work, correct or redirect it, ask a question or be "
         "about something else entirely: judge what it means in this light. Do not repeat what is done, and read the files you need "
@@ -39,7 +41,7 @@ def _events(turn, kind):
 def _said(answer):
     """An answer in the AI's own words. The one Nexus writes itself was stored in the language of the window."""
     text = str(answer["text"])
-    return DECLINED if text in (DECLINED_SHOWN, english(DECLINED_SHOWN)) else text
+    return next((said for said, shown in NOTICES.items() if text in (shown, english(shown))), text)
 
 
 def _names(files):
@@ -49,7 +51,7 @@ def _names(files):
 
 def _helper(data):
     who = f"{LABELS.get(data.get('provider'), '')} · {_ROLES.get(data.get('role'), data.get('role', ''))}"
-    state = "done" if data.get("ok") else "not started" if data.get("waiting") else "not finished"
+    state = "done, but some actions were blocked" if data.get("state") == "limited" else "done" if data.get("ok") else "not started" if data.get("waiting") else "not finished"
     task = one_line(str(data.get("task") or ""), 200)
     return f"- {who}: {state}" + (f" · {task}" if task else "")
 
@@ -77,32 +79,66 @@ def progress(turn, size=1_800):
     return "\n".join(lines)
 
 
+def _replies(text, ask):
+    """What the user said during a task that only a short record is left of, and the rest of that record."""
+    said, rest = split_answer(text)
+    said, rest = [(later, as_typed(question), as_typed(words)) for later, question, words in said], as_typed(rest)
+    lines = [f"({len(said) - FOLLOW_UPS} earlier messages left out)"] if len(said) > FOLLOW_UPS else []
+    said = said[-FOLLOW_UPS:]
+    each = max(SHORT, fair_limit([words for *_, words in said], ask * 2))
+    for later, question, words in said:
+        if question:
+            lines.append("AI asked: " + one_line(question, min(120, ask // 4)))
+        lines.append(("Added during the task: " if later else "The user answered: ") + clip_middle(words, each))
+    return lines, rest
+
+
 def _turn(turn, sizes):
     ask, reply = sizes
     answers = [a if isinstance(a, dict) else {} for a in turn.get("answers") or ()]
     who = next((LABELS[p] for p in (turn.get("provider"), *(a.get("provider") for a in reversed(answers))) if p in LABELS), "")
-    said = [(e[0] if e[0] in range(len(answers)) else len(answers), e[2])
-            for e in turn.get("events") or () if len(e) == 3 and e[1] == "" and isinstance(e[2], str)]
-    lines = ["User: " + clip_middle(str(turn.get("request", "")), ask)]
+    events = [(e[0] if e[0] in range(len(answers)) else len(answers), e[2])
+              for e in turn.get("events") or () if len(e) == 3 and e[1] == "" and isinstance(e[2], str)]
+    # A question from the AI is an answer that the user replied to. The words that follow it are the reply.
+    asked = [bool(a.get("asked")) or any(place == at + 1 for place, _ in events) for at, a in enumerate(answers)]
+    # The request of a task that failed, or that only a short record is left of, holds later messages as well.
+    request, *added = split_request(str(turn.get("request", "")), turn.get("sizes"))
+    if turn.get("short"):
+        request, *added = map(as_typed, (request, *added))
+    known = turn.get("added") if isinstance(turn.get("added"), list) else []
+    places = placed(len(added), [p for p in known if type(p) is int], sum(asked))
+    said = []
+    for at in range(len(answers) + 1):
+        words = [text for place, text in events if place == at]
+        replies = 1 if at and asked[at - 1] else 0
+        said += [(at, text) for text in (*words[:replies], *(t for t, p in zip(added, places) if p == at), *words[replies:])]
+    lines = ["User: " + clip_middle(request, ask)]
     if len(said) > FOLLOW_UPS:
         lines.append(f"({len(said) - FOLLOW_UPS} earlier messages left out)")
         said = said[-FOLLOW_UPS:]
-    each = min(ask // 2, ask * 2 // max(1, len(said)))
-    # A question from the AI is an answer that the user replied to. The words that follow it are the reply.
-    asked = [bool(a.get("asked")) or any(place == at + 1 for place, _ in said) for at, a in enumerate(answers)]
+    each = max(SHORT, fair_limit([text for _, text in said], ask * 2))
     short = reply // 3 // max(1, len(answers) - 1)
     for at in range(len(answers) + 1):
         for n, text in enumerate(text for place, text in said if place == at):
             lines.append(("The user answered: " if at and asked[at - 1] and not n else "Added during the task: ") + clip_middle(text, each))
         if at < len(answers) and answers[at].get("text"):
-            lines.append(f"{who or 'AI'} {'asked' if asked[at] else 'answered'}: "
-                         + clip_middle(_said(answers[at]), reply - short * (len(answers) - 1) if at == len(answers) - 1 else short))
+            replies, text = _replies(_said(answers[at]), ask) if answers[at].get("role") == "저장된 요약" else ([], _said(answers[at]))
+            lines += replies
+            if text:
+                lines.append(f"{who or 'AI'} {'asked' if asked[at] else 'answered'}: "
+                             + clip_middle(text, reply - short * (len(answers) - 1) if at == len(answers) - 1 else short))
+            else:
+                lines.append(f"Status: {who or 'the AI'} finished without an answer")
+    left = str(turn.get("progress") or "")
+    if turn.get("stopped") and not answers:  # a short record holds the replies as well
+        replies, left = _replies(left, ask)
+        lines += replies
     if turn.get("stopped"):
         reason = "stopped by the user" if turn.get("by_user") else one_line(english(str(turn.get("stop_reason") or "")), 200)
         lines.append(f"Status: {who + ' was' if who else 'the task was'} cut off before the end" + (f" ({reason})" if reason else ""))
     elif unanswered(turn):
         lines.append(f"Status: {who or 'the AI'} finished without an answer")
-    lines.append(clip_middle(turn.get("progress") or progress(turn, reply // 2), reply))
+    lines.append(clip_middle(left.strip() or progress(turn, reply // 2), reply))
     return "\n".join(filter(None, lines))
 
 
@@ -118,4 +154,4 @@ def recap(turns, missed):
     if not parts:
         return ""
     gone = missed - len(parts)
-    return "\n\n".join([HEAD, *([f"({gone} older turns left out)"] if gone else []), *reversed(parts), "[This request]\n"])
+    return "\n\n".join([HEAD, *([f"({gone} older turns left out)"] if gone else []), *reversed(parts)])

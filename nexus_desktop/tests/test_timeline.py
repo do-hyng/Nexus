@@ -211,6 +211,8 @@ class Timeline(DesktopFixture):
         self.assertEqual((first.verb.text(), first.note.text()), ("실행 안 함", "거부됨"))
 
     def test_green_and_red_tell_how_a_command_and_a_helper_ended(self):
+        self.addCleanup(activate, "ko")
+        activate("ko")
         def look(line):
             return line.symbol.property("artname"), line.symbol.property("artcolor"), line.note.objectName()
 

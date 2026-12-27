@@ -12,6 +12,10 @@ _FORMATS = (
     (r"메인 AI로 고른 (.+)이\(가\) 꺼져 있습니다\. 서비스를 켜거나 메인 AI를 바꾸세요\.",
      "{0} is your main AI but it is off. Turn it on or choose another main AI."),
     (r"이 역할을 맡은 (.+)이\(가\) 꺼져 있습니다\.", "{0}, which is assigned to this role, is off."),
+    (r"(.+) 역할을 맡긴 (.+)이\(가\) 꺼져 있습니다\. 이 일은 메인 AI가 먼저 물어보고 합니다\.",
+     "{1} is off, but it is assigned to: {0}. Your main AI asks before doing that work itself."),
+    (r"(.+) 역할을 맡긴 (.+)이\(가\) 꺼져 있습니다\. 이 일은 메인 AI가 직접 합니다\.",
+     "{1} is off, but it is assigned to: {0}. Your main AI does that work itself."),
     (r"지정한 (.+) 실행 파일이 없습니다", "Couldn’t find the configured {0} executable."),
     (r"(.+) 실행 파일을 찾을 수 없습니다 \(\.cmd만 있음\)", "Couldn’t find {0}. Only a .cmd launcher is available."),
     (r"(.+) CLI가 설치되어 있지 않습니다\. 설치: (.+)", "{0} CLI isn’t installed. {1}"),
@@ -80,7 +84,7 @@ def _line(value):
     for pattern, template in _PATTERNS:
         match = pattern.fullmatch(value)
         if match:
-            return template.format(*(TEXT.get(part, part) for part in match.groups()))
+            return template.format(*(", ".join(TEXT.get(name, name) for name in part.split(", ")) for part in match.groups()))
     return value
 
 

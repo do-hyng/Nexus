@@ -8,7 +8,7 @@ import time
 from PySide6.QtCore import QEasingCurve, QPropertyAnimation, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QShortcut, QTextCursor
 from PySide6.QtWidgets import (
-    QFileDialog, QFrame, QGraphicsOpacityEffect, QLineEdit, QMainWindow,
+    QFileDialog, QFrame, QGraphicsOpacityEffect, QLabel, QLineEdit, QMainWindow,
     QMenu, QSizePolicy, QStackedWidget, QWidget,
 )
 
@@ -21,7 +21,7 @@ from . import __version__
 from .locales.notifications import notice
 from . import modes, questions
 from .question_ui import ChoicePanel
-from .visuals import (ActivityRing, Elided, box, button, fit_window, frame, icon, label, line, pic, popup, row, scroll, service_label,
+from .visuals import (C, ActivityRing, Elided, box, button, fit_window, frame, icon, label, line, pic, popup, row, scroll, service_label,
                       set_role, tint_titlebar, tone, wipe)
 from .engine import Archive, effort_label, preferences, same_choice, strings
 from .recent import RecentList
@@ -31,7 +31,36 @@ from .usage_panel import UsagePanel
 from .role_panel import RolePanel
 
 CENTER = Qt.AlignmentFlag.AlignHCenter
+HOME = "https://github.com/do-hyng/Nexus"
 SAVE_AGAIN = 5_000  # ms until a choice that could not be stored is written once more
+
+
+class About(QLabel):
+    """Who makes Nexus and where to read more, at the foot of an empty chat."""
+    def __init__(self):
+        super().__init__()
+        self.setObjectName("about")
+        self.setTextFormat(Qt.TextFormat.RichText)
+        self.setAlignment(CENTER)
+        self.setWordWrap(True)
+        self.setTextInteractionFlags(Qt.TextInteractionFlag.LinksAccessibleByMouse | Qt.TextInteractionFlag.LinksAccessibleByKeyboard)
+        self.linkActivated.connect(lambda url: QDesktopServices.openUrl(QUrl(url)))
+        self.write()
+
+    def mouseReleaseEvent(self, event):
+        super().mouseReleaseEvent(event)
+        self.setSelection(0, 0)  # a clicked link would keep a dashed box; the keyboard still shows one
+
+    def write(self):
+        """Again after a change of language or theme: a link keeps the color it was written with."""
+        def link(text, page=""):
+            return f'<a href="{HOME}{page}" style="color:{C.muted}">{text}</a>'
+
+        about = ("<b>Nexus</b>", ui("버전: {version}", version=__version__), ui("제작: {name}", name="do-hyng"),
+                 link(HOME.removeprefix("https://")))
+        more = (link(ui("사용 가이드"), "/blob/main/" + ui("nexus_desktop/README.ko.md")), link(ui("변경 내역"), "/releases"),
+                link(ui("보안 안내"), "/blob/main/SECURITY.md"), link(ui("라이선스"), "/blob/main/LICENSE.md"))
+        self.setText("<br>".join("&nbsp; | &nbsp;".join(line) for line in (about, more)))
 
 
 class ChoiceWriter:
@@ -103,16 +132,14 @@ class ChoiceWriter:
         with self.lock:
             found, known = Archive.choices(session), self.stored.get(sid) or {}
             self.stored[sid] = found
-            if sid not in self.wanted:
+            waiting = self.wanted.get(sid)  # only the window changes this, so a worker looks once
+            if not waiting:
                 return found
-            archive, choices, marks = self.wanted[sid]
-            left = {name: mark for name, mark in marks.items()
+            left = {name: mark for name, mark in waiting[2].items()
                     if not mark and same_choice(name, found.get(name), known.get(name))}
-            for name in marks.keys() - left.keys():
-                marks[name].append(True)
-            marks = left
-            self.settle(sid, archive, choices, marks)
-            return {**choices, **found, **{name: choices[name] for name in marks}} if marks else found
+            for name in waiting[2].keys() - left.keys():
+                waiting[2][name].append(True)  # the window drops it with the next result
+            return {**waiting[1], **found, **{name: waiting[1][name] for name in left}} if left else found
 
 
 class DeletionNotice(QFrame):
@@ -131,9 +158,8 @@ class DeletionNotice(QFrame):
         self.close_button.setFixedSize(30, 30)
         self.close_button.clicked.connect(self.dismiss)
         bar.addWidget(self.close_button)
-        self.effect = QGraphicsOpacityEffect(self)
-        self.setGraphicsEffect(self.effect)
-        self.fade = QPropertyAnimation(self.effect, b"opacity", self)
+        self.effect = None
+        self.fade = QPropertyAnimation(self)
         self.fade.setDuration(380)
         self.fade.setEasingCurve(QEasingCurve.Type.InOutSine)
         self.fade.setStartValue(1.0)
@@ -146,6 +172,11 @@ class DeletionNotice(QFrame):
 
     def display(self, text):
         self.fade.stop()
+        if self.effect is None:  # not for every chat: Qt has failed while making one
+            self.effect = QGraphicsOpacityEffect(self)
+            self.setGraphicsEffect(self.effect)
+            self.fade.setTargetObject(self.effect)
+            self.fade.setPropertyName(b"opacity")
         self.effect.setOpacity(1)
         self.message.setText(text)
         self.setAccessibleName(text)
@@ -280,8 +311,11 @@ class ConversationView(QWidget):
         self.hint.hide()
         foot.addWidget(self.hint, 0, CENTER)
         foot.addStretch()
+        self.about = About()
+        self.about.setContentsMargins(0, 0, 0, 8)
+        foot.addWidget(self.about)
         self.deletion = DeletionNotice()
-        self.deletion.dismissed.connect(lambda: self.hint.setVisible(not self.thread_area.isHidden()))
+        self.deletion.dismissed.connect(self.show_footer)
         foot.addWidget(self.deletion)
         self.lower_index = work.count()
         self.centered(work, self.footer, 5)
@@ -477,7 +511,7 @@ class ConversationView(QWidget):
         self.fit_header()  # The window resizes first, while this page still has its old height.
 
     def fit_header(self):
-        if not hasattr(self, "footer"):
+        if not hasattr(self, "about"):
             return
         room = self.height() - self.composer.minimumSizeHint().height() - 126
         if not self.notice.isHidden():
@@ -486,6 +520,12 @@ class ConversationView(QWidget):
             room -= 48
         for part in (self.emblem, self.title):
             part.setVisible(room >= 68)
+
+        self.about.setVisible(room >= 190 and self.thread_area.isHidden() and self.deletion.isHidden())
+
+    def show_footer(self):
+        self.hint.setVisible(not self.thread_area.isHidden() and self.deletion.isHidden())
+        self.fit_header()
 
     def scroll_position(self, value):
         self.follow = self.thread_area.verticalScrollBar().maximum() - value < 55
@@ -506,7 +546,7 @@ class ConversationView(QWidget):
         self.work.setStretch(self.lower_index, 0 if enabled else 5)
         self.start.setVisible(not enabled)
         self.thread_area.setVisible(enabled)
-        self.hint.setVisible(enabled and self.deletion.isHidden())
+        self.show_footer()
         for part in (self.composer, self.notice, self.footer):
             part.setMaximumWidth(760 if enabled else 730)
         self.place_progress(enabled)
@@ -850,7 +890,7 @@ class ConversationView(QWidget):
                 part = [f"{self.inquiry.current}/{self.inquiry.count}"] if self.inquiry.count > 1 else []
                 tip = joined([ui("위에서 답을 선택하세요"), *part])
             self.composer.editor.setPlaceholderText(tip)
-        self.resume.setVisible(bool(allow and self.session.pending and not question and self.prompt is None))
+        self.resume.setVisible(bool(allow and self.session.retryable and not question and self.prompt is None))
         self.progress.setVisible(self.state != "idle" and not question)
         self.phase_icon.set_state(self.state in ("planning", "running", "organizing", "loading"),
                                   self.prompt is not None or self.state == "queued")
@@ -897,11 +937,12 @@ class ConversationView(QWidget):
             else:
                 tip = ui("{key}로 답변 보내기 · Esc 취소", key=key)
         else:
-            tip = ui("{key}로 전송, Shift + Enter로 줄바꿈", key=key)
+            tip = ""
         self.hint.setText(tip)
 
     def show_deletion(self, count):
         self.hint.hide()
+        self.about.hide()
         message = ui("대화만 삭제했습니다. 파일은 유지됩니다.")
         if count:
             message = ui("대화를 삭제하고 파일 1개를 휴지통으로 옮겼습니다." if count == 1 else
@@ -1069,7 +1110,6 @@ class Workspace(QMainWindow):
         self.settings_button.setFixedHeight(36)
         self.settings_button.clicked.connect(lambda: self.open_settings())
         end.addWidget(self.settings_button, 1)
-        end.addWidget(label(f"v{__version__}  ", "navMuted"))
         left.addLayout(end)
 
     def header(self, layout):

@@ -11,6 +11,7 @@ from PySide6.QtWidgets import QApplication, QMessageBox
 from nexus_desktop.locales.interface import activate, ui
 from nexus_desktop import __version__
 from nexus_desktop.engine import preferences, save_folder, starting_folder, ui_error
+from nexus_desktop.single import SHOWN, SILENT, OneWindow
 from nexus_desktop.visuals import apply_style, brand_icon
 from nexus_desktop.welcome import Welcome
 from nexus_desktop.window import Window
@@ -56,7 +57,19 @@ def main(argv=None):
     if getattr(sys, "frozen", False) and os.name == "nt":
         # External CLIs must resolve their own runtime dependencies.
         ctypes.windll.kernel32.SetDllDirectoryW(None)
-    welcome = None
+    welcome = window = None
+
+    def come_forward():
+        """Nexus was started again. False while there is nothing to show, or not any more."""
+        main, dialog = window or welcome, QApplication.activeModalWidget()
+        if window and window.closing:
+            return False
+        for shown in filter(None, (main, dialog)):
+            shown.setWindowState(shown.windowState() & ~Qt.WindowState.WindowMinimized | Qt.WindowState.WindowActive)
+            shown.show()
+            shown.raise_()
+            shown.activateWindow()
+        return bool(main or dialog)
 
     def ask(data, missing):
         nonlocal welcome
@@ -68,6 +81,15 @@ def main(argv=None):
         opts = preferences(store.load())
         activate(opts["language"])
         apply_style(qt, opts["theme"])
+        only = OneWindow(store.path)
+        other = only.enter()
+        if other == SHOWN:
+            return 0
+        if other == SILENT:
+            QMessageBox.warning(None, "Nexus", ui("Nexus가 이미 실행 중이지만 응답하지 않습니다. 잠시 뒤 다시 여세요. "
+                                                  "계속되면 작업 관리자에서 Nexus를 종료한 뒤 다시 여세요."))
+            return 1
+        only.listen(come_forward)
         project = choose_project(store, ask, args.project)
         if project is None:
             return 0

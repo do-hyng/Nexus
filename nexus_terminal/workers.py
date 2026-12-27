@@ -1,14 +1,25 @@
 """One owned worker per service. Never guess a remote session or replay a failed turn."""
 from __future__ import annotations
 
+from contextlib import suppress
 import json
 import time
 import uuid
 
-from . import agy_acp, approvals, codex_rpc, leftovers, planner, process, providers
+from . import agy_acp, approvals, codex_rpc, leftovers, outbox, planner, process, providers
+from .bridge import Bridge
 from .sessions import digest, valid_id
 from .textutil import one_line, redact
 from .transport import Clock, Interrupted, Pipe
+
+
+# Seconds Claude may take to go on after a subagent in the background is done, and after it answered for each of them.
+WAKING, SETTLED = 5, 1
+
+
+def _can_ask(stage):
+    # A read-only chat with Antigravity needs the same interface, because only there it takes tools.
+    return approvals.can_prompt(stage) or stage.provider == "agy" and stage.kind == "chat"
 
 
 def key_for(stage, full=False, native=False):
@@ -18,8 +29,12 @@ def key_for(stage, full=False, native=False):
         spec.append("full-access")
     elif native and stage.write:
         spec.append("native-review")
-    if stage.provider == "agy" and "full-access" not in spec and approvals.can_prompt(stage):
-        spec.append("own-folder")  # conversations from before 0.2.0 live in the user's client folder
+    if stage.provider == "agy" and stage.kind == "chat" and "full-access" in spec:
+        spec.append("own-folder")  # before 0.3.0 it worked in the user's client folder, where it takes no helpers
+    elif stage.provider == "agy" and "full-access" not in spec and _can_ask(stage):
+        # Conversations from before 0.2.0, and read-only chats from before Antigravity had helpers there, live in the
+        # user's client folder. Under a mark of their own they go on once in a new conversation, with a summary.
+        spec.append("own-folder" if stage.write or stage.kind != "chat" else "own-folder-read")
     return digest(json.dumps(spec))
 
 
@@ -30,10 +45,11 @@ def _sum(usage, added):
 
 def _host_approval(stage, interactive, full):
     if full:
-        # Claude can request explicit approval even in bypassPermissions.
-        # Leave other full-access protocols and read-only stages unchanged.
-        return bool(interactive and stage.provider == "claude" and planner.uses_full(stage, full))
-    return bool(interactive and approvals.can_prompt(stage))
+        # Claude can request explicit approval even in bypassPermissions. Antigravity as the main AI needs its
+        # interface for helpers. Leave other full-access protocols and read-only stages unchanged.
+        return bool(interactive and (stage.provider == "claude" or stage.provider == "agy" and stage.kind == "chat")
+                    and planner.uses_full(stage, full))
+    return bool(interactive and _can_ask(stage))
 
 
 # From the least to the most a Claude Code mode allows without asking.
@@ -47,15 +63,30 @@ def check_claude(mode, chosen):
         raise Interrupted("permission", INHERITED_FULL)
 
 
+def _results(ev):
+    """The calls whose result Claude has by now: in its conversation, or in the notice about one that it let run on."""
+    if ev.get("type") == "system" and ev.get("subtype") == "task_notification" and ev.get("tool_use_id"):
+        return [ev["tool_use_id"]]
+    message = ev.get("message") if ev.get("type") == "user" and isinstance(ev.get("message"), dict) else {}
+    content = message.get("content") if isinstance(message.get("content"), list) else ()
+    return [part["tool_use_id"] for part in content
+            if isinstance(part, dict) and part.get("type") == "tool_result" and isinstance(part.get("tool_use_id"), str)]
+
+
 class Worker:
     launch = claude_mode = None
     open_tools = bound = brief = False
+    told_rules = ""
+    bridge = lead = None  # Antigravity as the main agent takes Nexus's tools from a server
+    asks_edits = False
     untitled = False  # the main agent has not written its first message, which may name the chat
 
-    def __init__(self, stage, cwd, exe, link, interactive=False, full=False, journal=None, *, native=False, questions=False):
+    def __init__(self, stage, cwd, exe, link, interactive=False, full=False, journal=None, *, native=False, questions=False,
+                 lead=None):
         self.full = planner.uses_full(stage, full)
         self.interactive = _host_approval(stage, interactive, full)
         self.native_review = bool(native and self.interactive and stage.write)
+        self.can_write, self.reviewed = stage.write, self.native_review  # what a helper may have as well
         self.stage, self.cwd, self.exe = stage, cwd, exe
         self.key = key_for(stage, self.full, self.native_review)
         self.name = stage.provider
@@ -64,14 +95,29 @@ class Worker:
         if self.brief:
             link = {}  # the client that knew it is gone, and a helper's request always stands on its own
         self.remote = link.get("id")
-        self.total = link.get("total", {})
+        self.resumed = bool(self.remote)
+        self.total, self.loose = link.get("total", {}), link.get("loose", {})
         self.model = link.get("model")
+        self.told_rules = link.get("rules", "")  # Antigravity keeps them with the conversation
         self.rpc = None
+        try:
+            self._start(exe, link, journal, questions, lead)
+        except BaseException:
+            if self.bridge:
+                self.bridge.close()
+            raise
+
+    def _start(self, exe, link, journal, questions, lead):
+        stage, cwd = self.stage, self.cwd
         if self.name == "codex":
             argv = codex_rpc.arguments(exe, stage, self.interactive, self.full)
             self.rpc = codex_rpc.Codex(self)
         elif self.name == "agy" and self.interactive:
-            argv = agy_acp.arguments(exe, stage, cwd, native=self.native_review)
+            if lead:
+                self.lead = lead
+                if lead.tools:
+                    self.bridge = Bridge(lead.tools)
+            argv = agy_acp.arguments(exe, stage, cwd, native=self.native_review, full=self.full)
             self.rpc = agy_acp.Antigravity(self)
         else:
             argv, _, _ = providers.build(self.name, exe, model=stage.model, effort=stage.effort, cwd=cwd,
@@ -113,6 +159,20 @@ class Worker:
                     argv += ["--conversation", self.remote]
         self.pipe = Pipe(argv, cwd, self.name, journal=journal, write=stage.write or self.full)
 
+    def close(self, force=False):
+        kept = self.brief and self.name == "codex" and self.remote
+        if kept and not force and self.pipe.proc.poll() is None:
+            with suppress(Interrupted, OSError, KeyError, TypeError):
+                self.rpc.discard()
+                kept = None
+        try:
+            self.pipe.close(force)
+        finally:
+            if self.bridge:
+                self.bridge.close()
+            if kept:
+                leftovers.spent("codex", self.remote)
+
     def bind(self, remote):
         if not valid_id(remote) or self.remote and remote != self.remote:
             raise Interrupted("session", "공식 CLI가 다른 대화 번호를 보냈습니다.")
@@ -138,11 +198,12 @@ class Worker:
     def link(self, journal):
         """What the next turn needs to continue this conversation."""
         return {"id": self.remote, "round": journal.rounds + 1, "model": self.model, "total": self.total,
-                **({"untitled": True} if self.untitled else {})}
+                **({"rules": self.told_rules} if self.told_rules else {}),
+                **({"loose": self.loose} if self.loose else {}), **({"untitled": True} if self.untitled else {})}
 
-    def follow(self, texts):
-        return ("[Request added during the task]\nKeep your role and permissions. Do not repeat earlier work. "
-                "Apply the following and report the result.\n" + "\n\n".join(texts))
+    def follow(self, rows):
+        return outbox.words(rows, lambda text: "[Request added during the task]\nKeep your role and permissions. Do not repeat "
+                                               "earlier work. Apply the following and report the result.\n" + text)
 
     def control(self, ev, clock):
         return approvals.claude_reply(ev, self, clock)
@@ -158,7 +219,37 @@ class Worker:
     def stray(self, col):
         return False
 
+    def _whole(self, ev, col):
+        """Tokens since the last result, with those of Claude's own subagents."""
+        known, total = self.total or not self.resumed, providers.model_counts(ev)
+        unknown = {"unmeasured": 1} if col.delegated else {}  # they worked, and nobody says for how much
+        if not total:
+            self.loose = {k: self.loose.get(k, 0) + v for k, v in col.usage.items()}  # the next total covers this as well
+            return {**col.usage, **unknown}
+        more, loose = self.delta(total), self.loose
+        self.loose = {}
+        if not known:
+            return {**col.usage, **unknown}  # the total covers earlier turns that were counted already
+        more = {k: max(0, v - loose.get(k, 0)) for k, v in more.items()}
+        own = providers.all_tokens("claude", more) - providers.all_tokens("claude", col.usage)
+        return {**more, **({"own": own} if col.delegated and own > 0 else {})}
+
+    def _notice_agents(self, ev):
+        """Claude may answer first while subagents go on in the background. It wakes up again when one is done."""
+        if ev.get("subtype") == "init":
+            self.awake = True
+        elif ev.get("subtype") == "background_tasks_changed":
+            # A command in the background, such as a server, may never end. Only subagents belong to the answer.
+            self.agents = {t.get("task_id") for t in ev.get("tasks") or [] if t.get("task_type") == "local_agent"}
+            self.seen |= self.agents
+        elif ev.get("subtype") == "task_notification" and ev.get("task_id") in self.seen:
+            self.agents.discard(ev["task_id"])
+            self.owed += 1
+
     def _claude(self, prompt, clock, col):
+        self.agents, self.seen, self.awake, self.owed = set(), set(), False, 0
+        self.calls = {}  # Claude's id of a tool call -> the request it reached Nexus with
+        resting = None  # the answer so far, while subagents are still at work
         outstanding, echoed = set(), set()
         batches = {}
         previous = []
@@ -166,6 +257,7 @@ class Worker:
         ack_deadline = None
 
         def send(content, batch=()):
+            """``batch``: the entries it carries. Claude repeats a message once it has taken it."""
             uid = str(uuid.uuid4())
             outstanding.add(uid)
             batches[uid] = batch
@@ -177,6 +269,10 @@ class Worker:
         while True:
             if ack_deadline and time.monotonic() > ack_deadline:
                 raise Interrupted("unfinished", "Claude 추가 요청의 수신을 확인하지 못했습니다.")
+            if resting and not outstanding and not self.agents and not self.awake and (
+                    time.monotonic() - resting[1] > (WAKING if self.owed else SETTLED)):
+                col.text, col.done, col.success = resting[0], True, True
+                return
             additions = clock.additions()
             if additions:
                 send(self.follow(additions), additions)
@@ -197,23 +293,40 @@ class Worker:
                 echoed.add(ev["uuid"])
                 clock.received(batches.pop(ev["uuid"], ()))
                 ack_deadline = None
+            for call in _results(ev):
+                clock.arrived(self.calls.get(call, call))
             if kind == "system" and ev.get("subtype") == "init" or kind == "result" and not ev.get("is_error"):
                 self.bind(ev.get("session_id"))
                 if kind == "system":
                     self.observed(ev)
+            if kind == "system":
+                self._notice_agents(ev)
+                if resting:
+                    resting = resting[0], time.monotonic()
             if kind == "assistant" and ev.get("session_id") and ev["session_id"] != self.remote:
                 raise Interrupted("session", "공식 CLI가 다른 대화 번호를 보냈습니다.")
             col._claude(ev)
             if col.fatal:
-                return []
+                return
             if kind != "result":
                 continue
-            if not (ev.get("user_message_uuids") or ev.get("user_message_uuid") or echoed) and self.stray(col):
+            self.awake = False
+            own = bool(ev.get("user_message_uuids") or ev.get("user_message_uuid"))
+            # The report of a subagent comes as a notice or as a message from it. Neither is an answer to our message.
+            woken = not own and bool(self.seen) and (bool(ev.get("origin")) or not echoed)
+            if not own and not echoed and not woken and self.stray(col):
                 continue
-            _sum(usage, col.usage)
+            _sum(usage, self._whole(ev, col))
             col.usage = usage
             if not col.success:
-                return []
+                return
+            if resting and self.stage.kind != "chat":  # a helper's report is only this text
+                col.text = "\n\n".join(filter(None, (resting[0], col.text)))
+            if woken:
+                self.owed = max(0, self.owed - 1)
+                resting = col.text or resting and resting[0] or "", time.monotonic()
+                col.text, col.done, col.success = "", False, False
+                continue
             ids = set(ev.get("user_message_uuids") or [])
             if ev.get("user_message_uuid"):
                 ids.add(ev["user_message_uuid"])
@@ -225,7 +338,13 @@ class Worker:
             if not outstanding:
                 if previous and self.stage.kind != "review":
                     col.text = "\n\n".join([*previous, col.text])
-                return []
+                if self.agents or self.owed:
+                    resting = col.text, time.monotonic()
+                    previous.clear()
+                    col.text, col.done, col.success = "", False, False
+                    clock.progress("자체 하위 에이전트가 끝나기를 기다립니다.")
+                    continue
+                return
             previous.append(col.text)
             col.text, col.done, col.success = "", False, False
             if not echoed:
@@ -233,15 +352,14 @@ class Worker:
             clock.progress("Claude가 먼저 보낸 요청을 끝냈습니다. 남은 입력의 결과를 기다립니다.")
 
     def _agy(self, prompt, clock, col):
-        waiting = []
         seen = False
         self.started = True
         self.pipe.send({"event": "user", "message": {"content": prompt}})
         while not col.done and not col.fatal:
-            additions = clock.additions()
-            if additions:
-                waiting.extend(additions)
-                clock.progress(f"추가 요청 {len(additions)}건을 Antigravity의 같은 대화에서 다음 차례에 처리합니다.")
+            clock.poll()
+            if clock.nudged:
+                clock.nudged = False
+                clock.progress(f"추가 요청 {len(clock.waiting())}건을 Antigravity의 같은 대화에서 다음 차례에 처리합니다.")
             ev = clock.receive(self.pipe)
             if not ev:
                 continue
@@ -259,8 +377,7 @@ class Worker:
             col._agy(ev)
         if col.success and not seen:
             raise Interrupted("session", "Antigravity 대화 번호가 없습니다.")
-        col.usage = self.delta(col.usage)
-        return waiting
+        col.usage = {**self.delta(col.usage), **({"unmeasured": 1} if col.delegated else {})}
 
     def turn(self, prompt, clock, col):
         try:
@@ -294,11 +411,12 @@ class Pool:
         self.on_input = None
         self.on_title = None
         self.lead = None
+        self.fetch = lambda: None  # takes the messages the user has sent by now
 
     def close(self, provider=None, force=False):
         for name in list(self.hot):
             if provider is None or provider == name:
-                self.hot.pop(name).pipe.close(force)
+                self.hot.pop(name).close(force)
 
     def lead_for(self, stage):
         return self.lead if self.lead and stage.kind == "chat" and stage.provider in ("codex", "claude") else None
@@ -315,21 +433,32 @@ class Pool:
         return bool(self.native_review and self.approval and stage.write and not self.full_access)
 
     def run(self, stage, cwd, journal, status, prompt, progress, timeout, take, checkpoint, cancelled=None):
-        clock = Clock(timeout, progress, take, cancelled)
+        clock = Clock(timeout, progress, take, cancelled, stage.owed)
+        clock.confirmed = checkpoint
         col, spent, files = None, {}, []
-        waiting = []  # added messages that travel with the next prompt
-        clock.on_input = self.on_input
+        travelling = []  # entries that go with the next prompt
+        clock.on_input, self.fetch = self.on_input, clock.fetch
         full = planner.uses_full(stage, self.full_access)
         native = self.uses_native_review(stage)
         name, key = stage.provider, key_for(stage, full, native)
-        interactive = _host_approval(stage, self.approval, self.full_access)
+        # Read-only, Antigravity has nothing to ask the user, but takes helpers and rules only through this interface.
+        interactive = (_host_approval(stage, self.approval, self.full_access)
+                       or bool(self.lead and name == "agy" and stage.kind == "chat" and not stage.write))
         lead = self.lead_for(stage)
         launch = None
         if lead:
             from . import lead as main
             key, launch = main.key_for(name), main.launch_key(stage, lead)
             interactive = True
-            clock.crew = lead.crew
+        crew = lead.crew if lead else None
+        served = None
+        if name == "agy" and stage.kind == "chat" and interactive and self.lead and (
+                self.lead.tools or self.lead.rules or journal.links.get(key, {}).get("rules")):
+            served, crew = self.lead, self.lead.crew
+            launch = digest(json.dumps([served.tools, served.rules], sort_keys=True))
+        clock.crew = crew
+        if crew:
+            crew.record(stage.owed, clock.store)
         if interactive:
             clock.approval = self.approval
         worker = self.hot.get(name)
@@ -337,30 +466,19 @@ class Pool:
             worker.started = worker.bound = False  # an earlier turn proves nothing about this one
         link = journal.links.get(key, {})
         keep = joined = False
-        earlier = stage.addition  # what a previous attempt could not deliver. The first prompt brings it.
-
-        def owed():
-            """Keep the saved record in step with what the client still has to receive."""
-            stage.addition = "\n\n".join(filter(None, (earlier, *clock.unread)))
-
-        def confirmed():
-            owed()
-            checkpoint()
 
         def accepted():
             """The client took the last prompt, so a retry must not send that text again."""
-            nonlocal joined, earlier
+            nonlocal joined
             if worker and worker.bound:
                 first, joined = not joined, True
                 if first and stage.kind == "chat" and valid_id(worker.remote):
                     # If Nexus itself is cut off now, the user continues this conversation instead of asking again.
                     journal.links[key] = worker.link(journal)
-                sent, had = list(waiting), bool(earlier or waiting)
-                if had:
-                    earlier, waiting[:] = "", []
-                    owed()
+                sent, travelling[:] = list(travelling), []
+                if sent:
                     clock.received(sent)
-                if first or had and not sent:
+                elif first:
                     checkpoint()
 
         def named():
@@ -370,12 +488,14 @@ class Pool:
                 if journal.links.get(key, {}).get("id") == worker.remote:
                     journal.links[key].pop("untitled", None)
 
-        clock.watch, clock.confirmed = accepted, confirmed
+        clock.watch = accepted
 
         def broken(kind, detail=""):
             """A turn that ended early still used tokens and may have changed files."""
             if col:
                 _sum(spent, col.usage)
+                if col.delegated:
+                    spent["unmeasured"] = 1  # its own subagents worked, and nobody said for how much until the end
             return providers.Result(False, kind, detail=detail, usage=spent,
                                     files=list(dict.fromkeys((*files, *(col.files if col else ())))),
                                     started=bool(worker and worker.started))
@@ -393,16 +513,20 @@ class Pool:
             if worker:
                 if lead:
                     worker.adopt(stage, lead)
+                elif served:
+                    worker.lead = served
                 progress("실행 중인 CLI와 대화를 재사용합니다.")
             else:
                 if link:
                     progress("저장된 공식 CLI 대화로 이어갑니다.")
                 worker = (main.LeadWorker(stage, cwd, exe, link, lead, journal) if lead else
                           Worker(stage, cwd, exe, link, interactive, full, journal, native=native,
-                                 questions=self.on_input is not None))
+                                 questions=self.on_input is not None, lead=served))
+                if served:
+                    worker.launch = launch
                 # Antigravity is asked for a title only with the first request of a chat.
-                worker.untitled = (stage.kind == "chat" and (not link or link.get("untitled") is True)
-                                   and (name != "agy" or not journal.rounds))
+                worker.untitled = stage.kind == "chat" and (
+                    link.get("untitled") is True if link else name != "agy" or not journal.rounds)
                 self.hot[name] = worker
             if name != "codex":
                 worker.check_account(journal, status.identity)
@@ -413,6 +537,9 @@ class Pool:
             # A rejected archived link may have changed the context required.
             if callable(prompt):
                 prompt = prompt()
+            for row in stage.owed:
+                row["state"] = outbox.SENT
+            travelling = list(stage.owed)
             # Save the identity before work starts. A crash is never an instruction to replay.
             checkpoint()
             denials, usage, parts, limits = [], spent, [], {}
@@ -420,24 +547,26 @@ class Pool:
                 clock.check_cancel()
                 col = providers.Collector(name, stage.model, progress, on_message=self.on_message,
                                           on_activity=self.on_activity, on_step=self.on_step, on_draft=self.on_draft,
-                                          on_touch=lead.crew.touched if lead and lead.crew else None,
+                                          on_touch=crew.touched if crew else None,
                                           on_title=self.on_title if worker.untitled else None)
                 worker.bound = False
                 try:
-                    late = worker.turn(prompt, clock, col)
+                    worker.turn(prompt, clock, col)
                 finally:
                     col.steps.close(col.success)
                     named()
                     accepted()
-                clock.received(waiting)
+                clock.received(travelling)
                 clock.check_cancel()
                 out = process.Outcome()
                 out.returncode = 0
                 # A blocked action fails a helper that could not ask. In a chat, or where the user
                 # was asked, the client's own answer says what was left out.
-                asked = (stage.kind == "chat" and self.approval is not None
-                         or isinstance(worker.rpc, agy_acp.Antigravity))
+                asked = worker.interactive or stage.kind == "chat" and self.approval is not None
                 result = providers.assessed(col, out, stage.write and not lead and not asked)
+                if result.ok and stage.kind != "chat" and col.declined:
+                    # It ended there. What it said before is no report.
+                    result.ok, result.kind, result.detail = False, "permission", ", ".join(result.denials[:3])
                 named()  # without an earlier message, the answer itself carried the title
                 if (lead or stage.kind == "chat") and col.success and result.kind == "unfinished" and not col.fatal:
                     # The client may finish its work without a closing remark.
@@ -459,20 +588,20 @@ class Pool:
                 echoed = col.shown == result.text.strip()
                 col = None
                 parts.append(result.text)
-                late = list(late)
-                reports = lead.crew.settle(clock) if lead and lead.crew and not late else []
-                late.extend(reports)
-                final = take(True)
-                clock.unread.extend(final)
-                late.extend(final)
-                if late:
+                clock.doubt()
+                if crew and not clock.waiting():
+                    crew.settle(clock)
+                clock.fetch(True)
+                travelling = clock.outgoing()
+                if travelling:
                     if lead and echoed:
                         parts.pop()  # already in the conversation as its own message
                     checkpoint()
-                    if not reports:
+                    if not outbox.reports(travelling):
                         progress("이전 응답이 끝나 같은 대화에 남은 추가 요청만 전달합니다.")
-                    waiting = [text for text in late if text in clock.unread]
-                    prompt = worker.follow(late)
+                    prompt = worker.follow(travelling)
+                    if any(row["id"] in clock.unsure for row in travelling):
+                        prompt = f"{outbox.UNSURE}\n\n{prompt}"
                     continue
                 keep = True
                 result.files, result.denials, result.usage = files, denials, usage
@@ -489,14 +618,13 @@ class Pool:
         except (KeyError, TypeError, ValueError, AttributeError, RecursionError):
             return broken("unfinished", "CLI의 세션 응답 형식을 확인할 수 없습니다.")
         finally:
-            if lead and lead.crew:
-                lead.crew.finish(force=not keep)
+            if crew:
+                crew.finish(force=not keep)
             if not keep:
                 if stage.kind == "chat" and joined and valid_id(worker.remote):
                     # Like the client itself, a stopped turn stays part of the conversation.
                     journal.links[key] = worker.link(journal)
-                # What the client never confirmed goes out first when the user continues.
-                owed()
+                # What the client never confirmed is still in ``stage.owed`` and goes out first when the user continues.
                 self.close(name, force=True)
             elif worker.pipe.child.alone():
                 worker.pipe.scratch.idle()

@@ -123,7 +123,7 @@ class Clarifications(DesktopFixture):
         self.native("codex")
 
     def test_codex_question_inside_a_message(self):
-        reply = "Which style?\n→ Bold\nName?\n→ Gallery"
+        reply = "Question: Which style?\nThe user answered: Bold\n\nQuestion: Name?\nThe user answered: Gallery"
         for mode in ("async_question", "async_question_ends"):
             with self.subTest(mode):
                 self.state(codex={"mode": mode})

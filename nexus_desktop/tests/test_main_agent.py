@@ -38,8 +38,40 @@ class Choices(DesktopFixture):
         self.assertEqual(team.available(cfg, enabled, "codex"),
                          {"code": (("claude",), "auto"), "docs": (("agy",), "auto"),
                           "research": (("agy",), "auto"), "review": (("claude", "agy", "codex"), "auto")})
-        self.assertEqual(team.rules(cfg, enabled, "codex"), "")
-        self.assertEqual(team.tools(cfg, enabled, "agy"), ())
+        self.assertNotIn("assign", team.rules(cfg, enabled, "codex"))
+        self.assertEqual(team.rules(cfg, enabled, "codex", ()), "")
+        for main in enabled:
+            self.assertEqual([t["name"] for t in team.tools(cfg, enabled, main)], ["delegate", "collect"])
+        cfg["parallel"] = False  # Antigravity ends a call after three minutes, so it still needs a way to wait on
+        self.assertEqual([len(team.tools(cfg, enabled, main)) for main in ("codex", "claude", "agy")], [1, 1, 2])
+
+    def test_a_fixed_choice_is_never_replaced_in_silence(self):
+        cfg = self.configured("codex", "agy")
+        enabled = ["codex", "agy"]
+        team.set_helper(cfg, "code", provider="claude", policy="always")
+        team.set_helper(cfg, "docs", provider="agy", policy="always")
+        rules = team.rules(cfg, enabled, "codex")
+        self.assertRegex(rules, r"helper: docs \(.*Never do it yourself.*comes before")
+        self.assertRegex(rules, r"switched off now: code \(.*ask whether you may")
+        self.assertIn("ask whether you may do it instead", team.instead(cfg, "code"))
+        self.assertEqual(team.missing(cfg, enabled, "codex"), {"code": ("claude", "always")})
+        team.set_helper(cfg, "code", policy="auto")
+        self.assertNotIn("switched off", team.rules(cfg, enabled, "codex"))
+        self.assertEqual(team.instead(cfg, "code"), "Do this part yourself and mention it in your answer.")
+        self.assertEqual(team.instead(self.configured(), "review"), "Do this part yourself.")
+        team.set_helper(cfg, "code", policy="off")
+        self.assertEqual(team.missing(cfg, enabled, "codex"), {})
+
+    def test_the_chat_says_once_that_an_assigned_ai_is_off(self):
+        w = self.launch("codex", "agy")
+        w.save(lambda d: team.set_helper(d, "code", provider="claude", policy="always"))
+        said = []
+        w.session.send_event, send = lambda e, d: (said.append(d["text"]) if e == "warning" else None, send(e, d)), w.session.send_event
+        for text in ("하나", "둘"):
+            self.send(text, provider="codex")
+            self.idle()
+        self.assertEqual(said, ["코드 작성 역할을 맡긴 Claude이(가) 꺼져 있습니다. 이 일은 메인 AI가 먼저 물어보고 합니다."])
+        self.assertIn("switched off now: code", self.connections()[-1]["rules"])
 
     def test_disabled_services_never_become_helpers(self):
         cfg = self.configured("codex")
@@ -324,7 +356,7 @@ class Delegation(DesktopFixture):
         self.assertEqual(self.connections()[-1]["connect"], "thread/resume")
         (role, text), = told()[0]
         self.assertEqual(role, "developer")
-        self.assertIn("assign this work to a helper: code.", text)
+        self.assertIn("assign this work to a helper: code (", text)
         self.send("이어서 해줘")
         self.idle()
         self.assertEqual(len(told()), 1)  # once is enough
@@ -405,7 +437,7 @@ class Delegation(DesktopFixture):
                 self.assertTrue(leftovers.noted(main, link["id"]))  # so it can be tidied up later
                 started = {c["brief"]: c["hidden"] for c in self.calls("codex")[before:]
                            if c.get("connect") == "thread/start"}
-                self.assertEqual(started, {False: True} if main == "codex" else {True: False})
+                self.assertEqual(started, {False: True})  # saved, because Codex starts no subagent without a record, but hidden
                 args = [t["args"] for t in self.turns("claude")][-1]
                 self.assertEqual("--no-session-persistence" in args, helper == "claude")
                 self.assertEqual(len([p for p in leftovers.folder().iterdir() if p.name.startswith(helper)]), 0)
@@ -421,12 +453,14 @@ class Delegation(DesktopFixture):
                     file.unlink()
 
     def test_helper_never_gets_more_access(self):
-        self.state(codex={"handoffs": [CODE]})
+        self.state(codex={"handoffs": [CODE, {**CODE, "role": "review"}]})
         w = self.launch("codex", "claude")
         w.session.access.select("read", w.session.cwd)
         self.send("설정 기능 만들어줘")
         self.idle()
-        args = self.turns("claude")[0]["args"]
+        turn, = self.turns("claude")  # nobody writes in a read-only chat, so the first one was not started
+        self.assertIn("find the problems", turn["prompt"])
+        args = turn["args"]
         self.assertEqual(args[args.index("--permission-mode") + 1], "manual")
         self.assertNotIn("Write", args[args.index("--tools") + 1])
 

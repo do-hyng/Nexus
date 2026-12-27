@@ -191,10 +191,12 @@ def _rights_categories(permissions):
     return tuple(sorted(cats))
 
 
-def codex_reply(ev, worker, turn, pending, clock):
+def codex_reply(ev, worker, turn, pending, clock, thread=None):
+    """``thread`` is a subagent of Codex that asks for itself. Without it the main conversation asks."""
+    thread = thread or worker.remote
     method, rid = ev.get("method"), ev.get("id")
     if method == "item/tool/requestUserInput" and _valid_id(rid):
-        return inquiries.codex_reply(ev, worker, turn, pending, clock)
+        return inquiries.codex_reply(ev, worker, turn, pending, clock, thread)
     if method not in (COMMAND, PATCH, RIGHTS) or not _valid_id(rid):
         return None
     p = ev.get("params") or {}
@@ -207,7 +209,7 @@ def codex_reply(ev, worker, turn, pending, clock):
         or not worker.stage.write
         and method != RIGHTS
         or not turn
-        or p.get("threadId") != worker.remote
+        or p.get("threadId") != thread
         or p.get("turnId") != turn
         or not _valid_id(p.get("itemId"))
     ):

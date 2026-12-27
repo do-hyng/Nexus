@@ -98,8 +98,9 @@ class ToolPrompt(InlinePrompt):
         head.addWidget(self.more)
         self.body.addLayout(head)
         self.body.addWidget(label(info.question, "head", True))
-        if req.provider == "claude" and owner.session.pool.full_access:
-            self.body.addWidget(label(ui("전체 허용이 켜져 있지만 Claude가 이 작업은 별도로 승인해 달라고 요청했어요. 이번 한 번만 허용할 수 있어요."), "desc", True))
+        if owner.session.pool.full_access:
+            self.body.addWidget(label(ui("전체 허용이 켜져 있지만 {client}가 이 작업은 별도로 승인해 달라고 요청했어요. 이번 한 번만 허용할 수 있어요.",
+                                         client=LABELS[req.provider]), "desc", True))
         self.body.addWidget(label(info.purpose, "normal", True))
         if info.description:
             self.body.addWidget(label(t("description", client=LABELS[req.provider]) + "   " +

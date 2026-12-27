@@ -370,7 +370,7 @@ class Permissions(td.DesktopFixture):
         self.idle()
         answer = w.activity.answers[-1]
         self.assertTrue(answer["ok"], answer)
-        self.assertEqual((answer["denials"], answer["text"]), (["read_file"], "Everything else is done."))
+        self.assertEqual((answer["denials"], answer["text"]), (["Read .env"], "Everything else is done."))
 
     def test_only_file_reads_are_approvable_for_questions(self):
         clock = MagicMock()

@@ -87,6 +87,7 @@ def sheet():
     QLabel#muted,QTextBrowser#muted {{font-size:13px;color:{C.muted};}}
     QLabel[removed=true],QTextBrowser[removed=true] {{text-decoration:line-through;}}
     QLabel#small,QTextBrowser#small {{font-size:12px;color:{C.muted};}}
+    QLabel#about {{font-size:12px;color:{C.muted};}}
     QLabel#accent {{font-size:13px;font-weight:600;}}
     QLabel#ok {{font-size:12px;color:{C.good};}}
     QLabel#bad {{color:{C.bad};font-size:13px;}}

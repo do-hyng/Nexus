@@ -2,6 +2,30 @@
 
 [Releases and downloads](https://github.com/do-hyng/Nexus/releases) · [Release procedure](docs/RELEASING.md)
 
+## [v0.3.0](docs/releases/v0.3.0.md) · 2026-12-27
+
+- Antigravity can hand work to helpers when it is the main AI, with every permission.
+- In a read-only chat, only research and reviews are handed over. One request gets one review.
+- Helper reports, your answers and added messages count as received only when the AI’s client shows that it has them. Until then they are kept in the chat, and your own words are passed on in full.
+- A helper ends as done, partly blocked, not finished or stopped, going by what its client reports.
+- Work that fits a role goes to the AI you set for it. Every AI keeps its own subagents for the rest, and their files and tokens are now counted.
+- When Claude Code answers while its own subagents are still working, Nexus waits for them. Before, their work was cut off.
+- **Always** covers small tasks too. If the assigned AI can’t do the work or you decline the hand-off, the main AI is told to ask you first.
+- Antigravity loses less time when its sandbox refuses a command.
+- Nexus runs in one window. Starting it again brings the open window forward. Several chats still work at the same time in it.
+- Instructions you add during a task reach the next AI one by one and in the order you gave them, even after a long request. In v0.2.7 they could be left out when the task failed or the full chat record was turned off.
+- If a stopped task or a full answer can’t be saved, Nexus keeps it and saves it again by itself, also while you use another chat. If that still fails when you close Nexus, it asks first.
+- With the full chat record turned off, the next AI can tell your answers to questions from the AI’s own.
+- Older read-only chats set to Haiku work again.
+- The start page shows the version and useful links. Single icons, such as the send arrow, are centered.
+
+<details>
+<summary>한국어</summary>
+
+Nexus가 창 하나로 실행됩니다. 다시 실행하면 열려 있던 창이 앞으로 나오고, 그 안에서 여러 대화가 전처럼 동시에 작업합니다. Antigravity가 메인 AI일 때도 전체 허용을 포함한 모든 권한에서 도우미에게 일을 맡길 수 있습니다. 읽기 전용 대화에서는 조사와 검토만 맡기고, 검토는 요청마다 한 번입니다. 도우미의 보고, 질문의 답, 추가한 메시지는 AI의 클라이언트가 받았다고 보여 줄 때까지 대화에 보관하고, 사용자가 쓴 말은 줄이지 않고 전달합니다. 도우미의 결과는 완료, 일부 제한, 끝내지 못함, 중지됨으로 나누어 표시합니다. 역할에 맞는 일은 그 역할에 지정한 AI에게 맡기고, 나머지에는 각 AI가 자체 하위 에이전트를 그대로 씁니다. 하위 에이전트가 바꾼 파일과 쓴 토큰도 집계합니다. Claude Code가 먼저 답해도 자체 하위 에이전트가 끝날 때까지 기다립니다. 전에는 그 일이 중간에 끊겼습니다. **항상 맡기기**는 작은 일에도 적용되며, 지정한 AI가 할 수 없거나 맡기기를 거부하면 메인 AI가 먼저 묻도록 합니다. Antigravity는 샌드박스가 명령을 거부해도 시간을 덜 낭비합니다. 긴 요청이라도 작업 중에 추가한 지시가 하나씩, 말한 순서대로 다음 AI에게 전달됩니다. v0.2.7에서는 작업이 실패했거나 전체 대화 기록을 껐을 때 빠질 수 있었습니다. 중단한 작업이나 전체 답변을 저장하지 못하면 보관했다가 자동으로 다시 저장하며, 다른 대화를 쓰는 동안에도 계속합니다. Nexus를 닫을 때도 저장하지 못하면 닫기 전에 묻습니다. 전체 대화 기록을 꺼도 다음 AI가 질문에 대한 내 답과 AI의 답을 구분합니다. Haiku로 설정된 예전 읽기 전용 대화가 다시 작동합니다. 시작 화면에 버전과 유용한 링크를 표시하고, 전송 화살표 같은 단독 아이콘을 가운데에 맞췄습니다.
+
+</details>
+
 ## [v0.2.7](docs/releases/v0.2.7.md) · 2026-12-26
 
 - The permission you picked last is kept even if saving fails several times, you reopen the chat or you close Nexus. In v0.2.6 a chat could go back to an earlier permission, including full access.

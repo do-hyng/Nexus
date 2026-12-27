@@ -1,6 +1,7 @@
 """Helpers work beside the main agent. Limits, order, files, delivery and stopping."""
 from __future__ import annotations
 
+from http.client import HTTPConnection
 import json
 from pathlib import Path
 import tempfile
@@ -14,7 +15,8 @@ from nexus_desktop.engine import Archive
 from nexus_desktop.permission_ui import ToolPrompt
 from nexus_desktop.settings import AGENTS, Settings
 from nexus_desktop.timeline import HelperWork
-from nexus_terminal import config, crew, planner, team
+from nexus_terminal import codex_rpc, config, crew, outbox, planner, providers, team
+from nexus_terminal.bridge import Bridge
 from nexus_terminal.config import ConfigStore
 from nexus_terminal.crew import Crew
 from nexus_terminal.transport import Clock
@@ -240,6 +242,149 @@ class SideBySide(DesktopFixture):
         self.assertIn("at the same time: app.py.", report)
         self.assertNotIn("other.py", report)
 
+    def test_every_ai_keeps_its_own_subagents(self):
+        w = self.launch("codex", "claude")
+        w.save(lambda d: team.set_helper(d, "docs", provider="codex"))
+        self.state(claude={"handoffs": [DOCS]})
+        self.send("해줘", provider="claude")
+        self.idle()
+        self.state(codex={"handoffs": [CODE]})
+        self.send("해줘", provider="codex")
+        self.idle()
+        self.assertEqual([c["own_helpers"] for c in self.connections()], [[None, None]] * 2)
+        helper = next(c for c in self.calls("claude") if "acceptEdits" in c["args"] or "auto" in c["args"] and "--tools" in c["args"])
+        self.assertIn("Agent", helper["args"][helper["args"].index("--tools") + 1].split(","))
+        self.assertIn("your own subagents", self.turns("codex")[0]["prompt"])
+        # What fits a role goes to the service set for it.
+        self.assertRegex(self.connections()[-1]["rules"], r"services the user set there.*\(code, docs, research, review\).*not to a subagent")
+
+    def test_the_work_of_a_codex_subagent_belongs_to_the_turn(self):
+        w = self.launch("codex", "claude")
+        self.state(codex={"subagents": True, "text": "끝"})
+        w.session.access.select("manual", w.session.cwd)
+        w.refresh_access()
+        for turn in (1, 2):
+            self.send("나눠서 해줘", provider="codex")
+            self.wait(lambda: w.prompt is not None)
+            w.prompt.yes.click()
+            self.idle()
+            answer = w.session.capture[-1]
+            self.assertEqual((answer["text"], answer["files"]), ("끝", ["child.py"]))
+            # Its own part arrives after the main answer. Later turns count only what is new.
+            self.assertEqual(answer["usage"], {"input": 1120, "cached": 890, "output": 59, "own": 1050})
+        self.assertEqual([c["child_permission"] for c in self.calls("codex") if "child_permission" in c], ["accept"] * 2)
+        self.assertEqual([c["child_handoff"] for c in self.calls("codex") if "child_handoff" in c], [False] * 2)
+        self.assertNotIn("only for the main agent", str(w.session.chat_events) + str(w.session.capture))
+
+    def test_claude_answers_after_its_background_subagents(self):
+        self.state(claude={"background": 2})
+        w = self.launch("claude")
+        self.send("둘로 나눠서 해", provider="claude")
+        self.idle()
+        self.assertEqual(w.session.capture[-1]["text"], "task-1 완료")
+        self.assertEqual(w.session.capture[-1]["usage"], {"input": 12, "write": 20, "cached": 90, "output": 11})
+
+    def test_a_background_server_or_a_silent_subagent_does_not_hold_the_answer(self):
+        for state in ({"server": True}, {"background": 1, "silent": True}):
+            with self.subTest(state=state):
+                self.state(claude=state | {"text": "끝"})
+                w = self.launch("claude")
+                start = time.monotonic()
+                self.send("해줘", provider="claude")
+                self.idle()
+                self.assertEqual(w.session.capture[-1]["text"], "끝")
+                self.assertLess(time.monotonic() - start, 12)
+                w.close()
+
+    def test_a_background_subagent_can_be_stopped(self):
+        self.state(claude={"background": 1, "endless": True})
+        w = self.launch("claude")
+        self.send("해줘", provider="claude")
+        self.wait(lambda: w.state == "running" and self.turns("claude"))
+        until = time.monotonic() + 1.5
+        self.wait(lambda: time.monotonic() > until)
+        self.assertEqual(w.state, "running")
+        w.stop()
+        self.idle()
+        self.assertIn("응답 중지됨", w.activity.phase.text())
+        self.assertEqual(w.session.capture, [])
+
+    def test_claude_subagents_count_once(self):
+        w = self.launch("claude")
+        whole = {"input": 15, "write": 20, "cached": 290, "output": 16, "own": 212}
+        self.state(claude={"subagents": True})
+        for _ in range(2):
+            self.send("해줘", provider="claude")
+            self.idle()
+            self.assertEqual(w.session.capture[-1]["usage"], whole)
+            self.assertIn("child.py", w.session.capture[-1]["files"])
+        # Another process continues the conversation, and the client goes on counting.
+        w.session.pool.close()
+        self.state(claude={"subagents": True, "told": 2})
+        self.send("더", provider="claude")
+        self.idle()
+        self.assertEqual(w.session.capture[-1]["usage"], whole)
+        # A conversation from an earlier version has no total yet, so its first turn must not count everything again.
+        w.session.pool.close()
+        next(iter(w.session.journal.links.values()))["total"] = {}
+        self.state(claude={"subagents": True, "told": 3})
+        self.send("더", provider="claude")
+        self.idle()
+        self.assertEqual(w.session.capture[-1]["usage"], {"input": 10, "write": 20, "cached": 90, "output": 9, "unmeasured": 1})
+
+    def test_antigravity_hands_work_over_and_goes_on_waiting(self):
+        w = self.launch("codex", "claude", "agy")
+        w.save(lambda d: team.set_helper(d, "docs", provider="codex", policy="always"))
+        self.state(agy={"handoffs": [CODE], "text": "끝"}, claude={"delay": 2.5, "text": "코드 완료"})
+        with mock.patch("nexus_terminal.bridge.PATIENCE", 1):
+            self.send("만들어줘", provider="agy")
+            self.idle()
+        seen = self.connections("agy")[-1]
+        self.assertEqual((seen["servers"], seen["tools"]), (["nexus"], ["delegate", "collect"]))
+        self.assertIn("helper: docs", seen["rules"])
+        reports = [c["report"] for c in self.answers()]
+        self.assertGreaterEqual(len(reports), 2)
+        self.assertIn("Still working: code-", reports[0])
+        self.assertIn("코드 완료", reports[-1])
+        self.assertEqual(len(self.turns("claude")), 1)  # never sent twice
+        rules = self.turns("agy")[-1]["rules"]
+        self.assertEqual([r for r in rules["allow"] if r.startswith("mcp")], ["mcp(nexus/delegate)", "mcp(nexus/collect)"])
+        self.assertTrue(w.session.capture[-1]["ok"])
+        self.assertIsNotNone(w.session.pool.hot["agy"].bridge)
+        bridge = w.session.pool.hot["agy"].bridge
+        w.session.pool.close()
+        self.assertTrue(bridge.closed)
+
+    def test_stopping_antigravity_stops_its_helpers(self):
+        w = self.launch("claude", "agy")
+        self.state(agy={"handoffs": [CODE]}, claude={"delay": 30})
+        self.send("만들어줘", provider="agy")
+        self.wait(lambda: self.turns("claude"))
+        started = time.monotonic()
+        w.stop()
+        self.idle()
+        self.assertLess(time.monotonic() - started, 15)
+        self.assertFalse(w.session.pool.hot)
+        self.assertFalse(any("finished" in c for c in self.calls("claude")))
+        # It was asked for a title and had not written its first message yet, so that comes now.
+        self.state(agy={"text": "<title>이름</title>\n멈췄습니다."})
+        self.send("무슨 일을 하고 있었어?", provider="agy")
+        self.idle()
+        self.assertEqual(w.activity.answers[-1]["text"], "멈췄습니다.")
+
+    def test_a_declined_antigravity_helper_did_not_succeed(self):
+        w = self.launch("codex", "agy")
+        w.save(lambda d: team.set_helper(d, "docs", provider="agy"))
+        w.session.access.select("manual", w.session.cwd)
+        w.refresh_access()
+        self.state(codex={"handoffs": [DOCS]}, agy={"mode": "ask"})
+        self.send("해줘", provider="codex")
+        self.wait(lambda: w.prompt is not None)
+        w.prompt.no.click()
+        self.idle()
+        self.assertEqual([e[2]["ok"] for e in w.session.chat_events if e[1] == "helper"], [False])
+        self.assertFalse(self.answers()[-1]["handoff"])
+
     def test_turning_it_off_leaves_one_waiting_tool(self):
         ConfigStore(self.config).update(lambda d: d.update(parallel=False))
         self.state(codex={"handoffs": [{"together": [side(LOOK), side(LOOK, task="Other")]}]}, agy={"delay": .6})
@@ -327,7 +472,7 @@ class SideBySide(DesktopFixture):
                 self.send("문서 정리해줘")
                 self.idle()
                 block, = w.thread_view.findChildren(HelperWork)
-                self.assertTrue(block.head.verb.text().startswith("중지됨"))
+                self.assertTrue(block.head.verb.text().startswith("끝내지 못함"))
                 self.assertIn(reason, block.head.title.full)
                 kept, = (e[2] for e in Archive.read(w.session)[0][-1]["events"] if e[1] == "helper")
                 self.assertIn(reason, kept["reason"])
@@ -349,6 +494,100 @@ class SideBySide(DesktopFixture):
         pane.side.click()
         self.assertFalse(team.parallel(w.store.load()))
         pane.close()
+
+
+class CodexSubagents(unittest.TestCase):
+    """However a subagent ends, the turn must not go on waiting for it."""
+    def test_every_way_to_end_counts(self):
+        def item(**fields):
+            return {"method": "item/completed", "params": {"threadId": "main", "item": fields}}
+
+        for end in (item(type="subAgentActivity", kind="completed", agentThreadId="sub"),
+                    item(type="subAgentActivity", kind="interrupted", agentThreadId="sub"),
+                    item(type="collabAgentToolCall", tool="wait", agentsStates={"sub": {"status": "errored"}, "other": {"status": "running"}}),
+                    {"method": "turn/completed", "params": {"threadId": "sub", "turn": {"id": "t"}}},
+                    {"method": "thread/closed", "params": {"threadId": "sub"}},
+                    {"method": "thread/status/changed", "params": {"threadId": "sub", "status": {"type": "systemError"}}}):
+            with self.subTest(end=end):
+                rpc, col = codex_rpc.Codex(SimpleNamespace(remote="main")), providers.Collector("codex")
+                for event in (item(type="subAgentActivity", kind="started", agentThreadId="sub"),
+                              {"method": "turn/started", "params": {"threadId": "sub", "turn": {"id": "t"}}},
+                              item(type="collabAgentToolCall", tool="wait", agentsStates={"sub": {"status": "running"}}),
+                              {"method": "thread/status/changed", "params": {"threadId": "sub", "status": {"type": "active"}}}, end):
+                    self.assertTrue(event is not end or rpc.children["sub"].busy)
+                    rpc.adopt(event)
+                    if event["params"]["threadId"] in rpc.children:
+                        rpc.child_event(event, col)
+                self.assertEqual({k: c.busy for k, c in rpc.children.items()}, {"sub": False})
+
+    def test_a_strangers_thread_is_not_adopted(self):
+        rpc = codex_rpc.Codex(SimpleNamespace(remote="main"))
+        rpc.adopt({"method": "item/completed", "params": {"threadId": "foreign", "item": {
+            "type": "subAgentActivity", "kind": "started", "agentThreadId": "sub"}}})
+        self.assertEqual(rpc.children, {})
+
+
+class Connection(unittest.TestCase):
+    """The tool server for Antigravity answers its own client only."""
+    def setUp(self):
+        self.bridge = Bridge(({"name": "delegate"}, {"name": "collect"}))
+        self.addCleanup(self.bridge.close)
+
+    def post(self, body, path="/mcp", **headers):
+        http = HTTPConnection(self.bridge.address, timeout=10)
+        self.addCleanup(http.close)
+        http.request("POST", path, json.dumps(body), {"Authorization": f"Bearer {self.bridge.secret}", **headers})
+        answer = http.getresponse()
+        return answer.status, json.loads(answer.read() or b"null")
+
+    def call(self, name="delegate", ident=1):
+        return self.post({"jsonrpc": "2.0", "id": ident, "method": "tools/call", "params": {"name": name, "arguments": {}}})
+
+    def test_strangers_are_refused(self):
+        body = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+        self.assertEqual([t["name"] for t in self.post(body)[1]["result"]["tools"]], ["delegate", "collect"])
+        for bad in ({"Authorization": "Bearer wrong"}, {"Authorization": ""}, {"Origin": "https://example.com"}, {"Host": "example.com"}):
+            self.assertEqual(self.post(body, **bad)[0], 403)
+        self.assertEqual(self.post(body, path="/")[0], 403)
+        self.assertEqual(self.post([1])[0], 400)
+        other = Bridge(())
+        self.addCleanup(other.close)
+        self.assertEqual(self.post(body, Authorization=f"Bearer {other.secret}")[0], 403)
+        self.assertIn("error", self.call("shell")[1])
+
+    def test_a_call_nobody_took_was_not_started(self):
+        with mock.patch("nexus_terminal.bridge.LIMIT", .2):
+            result = self.call()[1]["result"]
+        self.assertTrue(result["isError"])
+        self.assertIn("Nothing was started", result["content"][0]["text"])
+        served = []
+        self.bridge.pump(served.append, served.append)
+        self.assertEqual(served, [])
+
+    def test_a_call_that_waits_too_long_is_given_back(self):
+        dropped, served = [], []
+        with mock.patch("nexus_terminal.bridge.LIMIT", .6):
+            thread = threading.Thread(target=lambda: served.append(self.call()[1]["result"]))
+            thread.start()
+            until = time.monotonic() + 5
+            while not dropped and time.monotonic() < until:
+                self.bridge.pump(lambda call: None, dropped.append)
+                time.sleep(.02)
+            thread.join(5)
+        self.assertEqual(len(dropped), 1)
+        self.assertFalse(served[0]["isError"])
+        self.assertIn("Call collect", served[0]["content"][0]["text"])
+
+    def test_closing_answers_open_calls(self):
+        served = []
+        thread = threading.Thread(target=lambda: served.append(self.call()[1]["result"]))
+        thread.start()
+        until = time.monotonic() + 5
+        while not self.bridge.open and time.monotonic() < until:
+            time.sleep(.02)
+        self.bridge.close()
+        thread.join(5)
+        self.assertTrue(served[0]["isError"])
 
 
 class CrewRules(unittest.TestCase):
@@ -414,10 +653,10 @@ class CrewRules(unittest.TestCase):
     def test_one_request_has_a_fixed_budget(self):
         self.assertTrue(self.call(side(REVIEW))[0][0])
         ok, text = self.call({"parts": [LOOK, {**REVIEW, "task": "again"}], "background": True})[0]
-        self.assertFalse(ok)
-        self.assertIn("already had its review", text)
-        self.assertEqual(len(self.crew.jobs), 1)  # a refused call starts none of its parts
-        for n in range(team.TURN_PARTS - 1):
+        self.assertTrue(ok)
+        self.assertIn("already at work", text)
+        self.assertEqual([j.stage.kind for j in self.crew.jobs.values()], ["review", "research"])  # one review, and the other part
+        for n in range(team.TURN_PARTS - 2):
             self.assertTrue(self.call(side(LOOK, task=f"Question {n}"))[0][0])
         self.assertIn("already used its helpers", self.call(side(LOOK, task="One more"))[0][1])
 
@@ -452,7 +691,8 @@ class CrewRules(unittest.TestCase):
         self.release(job)
         self.assertIn("report of", self.call({"ids": [job.id]}, "collect")[0][1])
         self.assertIn("every report was delivered", self.call({}, "collect")[0][1])
-        self.assertEqual(self.crew.settle(self.clock()), [])
+        self.crew.settle(self.clock())
+        self.assertEqual([row["state"] for row in self.crew.owed], ["sent"])  # on its way, and not a second time
 
     def test_a_withdrawn_call_still_delivers_its_report(self):
         out = []
@@ -461,12 +701,14 @@ class CrewRules(unittest.TestCase):
         self.release(*self.crew.jobs.values())
         self.crew.tick(self.clock())
         self.assertFalse(out)
-        self.assertIn("report of", self.crew.settle(self.clock())[0])
+        self.crew.settle(self.clock())
+        self.assertEqual([("report of" in row["text"], row["state"]) for row in self.crew.owed], [(True, "waiting")])
 
     def test_settling_passes_on_a_new_message_first(self):
         self.call(side(LOOK))
-        queue = [["more"]]
-        self.assertEqual(self.crew.settle(self.clock(lambda close: queue.pop() if queue else [])), ["more"])
+        clock = self.clock(lambda close: [outbox.add(clock.owed, outbox.MESSAGE, "more", "m1")])
+        self.crew.settle(clock)
+        self.assertEqual([row["text"] for row in clock.waiting()], ["more"])
         self.assertEqual(self.crew.active(), list(self.crew.jobs.values()))
 
     def test_file_claims_cover_folders_patterns_and_brackets(self):

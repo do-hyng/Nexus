@@ -3,10 +3,10 @@ from __future__ import annotations
 
 import re
 
-from . import __version__, approvals, inquiries, leftovers, planner, providers
+from . import __version__, approvals, inquiries, leftovers, outbox, planner, providers
 from .process import WINDOWS
 from .sessions import digest, path_key
-from .transport import Interrupted, Refused
+from .transport import Clock, Interrupted, Refused
 
 BASE = "https://chatgpt.com/backend-api"
 
@@ -18,7 +18,7 @@ def arguments(exe, stage, interactive=False, full=False):
              f'approval_policy="{policy}"', f'sandbox_mode="{sandbox}"', 'sandbox_workspace_write.network_access=false',
              'web_search="live"' if stage.web else 'web_search="disabled"', 'mcp_servers={}',
              'features.apps=false', 'features.plugins=false', 'features.hooks=false', 'features.memories=false',
-             'features.multi_agent=false', 'features.skill_mcp_dependency_install=false']
+             'features.skill_mcp_dependency_install=false']
     if WINDOWS:
         flags.append('windows.sandbox="unelevated"')
     return exe + ["app-server", "--stdio", "--forced-login-method", "chatgpt"] + [
@@ -68,11 +68,80 @@ def _counts(total):
             if type(total.get(k)) is int and total[k] >= 0}
 
 
+ENDED = ("interrupted", "completed", "errored", "shutdown", "notFound")
+
+
+DISCARD = 5  # seconds
+
+
+class Child:
+    """A subagent that Codex itself started. It works in a thread of its own, but its work belongs to the main turn."""
+    def __init__(self, new):
+        self.turn, self.pending, self.busy = None, {}, new
+        self.worked, self.told = new, False  # in this turn, and whether Codex said what that used
+        self.total = {} if new else None  # an older one has used tokens that were counted before
+
+
 class Codex:
     def __init__(self, worker):
         self.worker = worker
         self.counter = 0
         self.active_turn = None
+        self.children = {}
+        self.base = ""  # the empty conversation a hidden one hangs on
+
+    def scope(self, params, turn, pending):
+        """(thread, turn, open items) that a request belongs to: the main turn or one of its subagents."""
+        child = self.children.get(params.get("threadId")) if isinstance(params, dict) else None
+        if child:
+            return params["threadId"], child.turn, child.pending
+        return self.worker.remote, turn, pending or {}
+
+    def adopt(self, event):
+        """Notice a subagent of a thread that is already known here."""
+        p = event.get("params") or {}
+        if p.get("threadId") != self.worker.remote and p.get("threadId") not in self.children:
+            return
+        item = p.get("item") if isinstance(p.get("item"), dict) else {}
+        ident, kind = item.get("agentThreadId"), item.get("kind")
+        if item.get("type") == "subAgentActivity" and isinstance(ident, str) and ident and ident != self.worker.remote:
+            child = self.children.setdefault(ident, Child(kind == "started"))
+            if kind in ("completed", "interrupted"):
+                child.busy = False
+        states = item.get("agentsStates")
+        for ident, state in states.items() if isinstance(states, dict) else ():
+            if ident in self.children and isinstance(state, dict) and state.get("status") in ENDED:
+                self.children[ident].busy = False
+
+    def child_event(self, event, col):
+        """Count what a subagent changes and uses. What it says is meant for the main agent, not for the user."""
+        p = event.get("params") or {}
+        child, method = self.children[p["threadId"]], event.get("method")
+        if method == "turn/started":
+            child.turn, child.busy, child.worked = (p.get("turn") or {}).get("id"), True, True
+            child.pending.clear()
+        elif method in ("turn/completed", "thread/closed"):
+            child.busy = False
+        elif method == "thread/status/changed":
+            # A subagent that failed may never report the end of its turn.
+            child.busy = child.busy and (p.get("status") or {}).get("type") not in ("idle", "systemError", "notLoaded")
+        elif method == "thread/tokenUsage/updated":
+            usage = p.get("tokenUsage") or {}
+            total, last = _counts(usage.get("total") or {}), _counts(usage.get("last") or {})
+            if child.total is None:
+                child.total = {k: max(0, v - last.get(k, v)) for k, v in total.items()}
+            more = {k: v - child.total.get(k, 0) for k, v in total.items()}
+            child.total, child.told = total, True
+            more = more if all(v >= 0 for v in more.values()) else total
+            _add(col.usage, {**more, "own": providers.all_tokens("codex", more)})
+        elif method in ("item/started", "item/completed"):
+            item = p.get("item") or {}
+            if item.get("id") and item.get("type") in ("commandExecution", "fileChange"):
+                if method == "item/started":
+                    child.pending[item["id"]] = item
+                else:
+                    child.pending.pop(item["id"], None)
+                _messages(event, col)
 
     def interrupt(self):
         if not self.active_turn:
@@ -90,7 +159,8 @@ class Codex:
     def _received(self, clock, turn=None, pending=None):
         msg = clock.receive(self.worker.pipe)
         if "method" in msg and "id" in msg:
-            answer = approvals.codex_reply(msg, self.worker, turn, pending or {}, clock)
+            thread, turn, items = self.scope(msg.get("params"), turn, pending)
+            answer = approvals.codex_reply(msg, self.worker, turn, items, clock, thread)
             if answer is not None:
                 self.worker.pipe.send(answer)
                 return {}
@@ -126,7 +196,7 @@ class Codex:
                 or "openai" in (cfg.get("model_providers") or {})):
             raise Interrupted("permission", "Codex 서비스 주소 또는 검색 설정이 일치하지 않습니다.")
 
-    def begin(self, clock, opts, tools):
+    def begin(self, clock, opts, tools, brief=False):
         """A new conversation that the lists of Codex and ChatGPT leave out, or a plain one if this Codex can't.
 
         Codex hides a conversation that is attached to another one, so each gets an empty one to hang on.
@@ -136,7 +206,7 @@ class Codex:
         own = {"dynamicTools": tools} if tools else {}
         try:
             base = self.call(clock, "thread/start", {**opts, **own, "historyMode": "paginated"})["thread"]["id"]
-            leftovers.note("codex", base)
+            leftovers.note("codex", base, brief=brief)
             # Codex saves a conversation once it has content.
             self.call(clock, "thread/inject_items", {"threadId": base, "items": [
                 {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "Nexus"}]}]})
@@ -145,8 +215,16 @@ class Codex:
         except Refused:
             base = ""
             result = self.call(clock, "thread/start", {**opts, "ephemeral": False, **own})
-        leftovers.note("codex", result["thread"]["id"], base)
+        leftovers.note("codex", result["thread"]["id"], base, brief=brief)
+        self.base = base
         return result
+
+    def discard(self):
+        """Remove a helper's record while its client still runs. True when nothing of it is left."""
+        clock = Clock(DISCARD, lambda text: None, lambda close: [])
+        for ident in filter(None, (self.worker.remote, self.base)):  # with what its subagents saved
+            self.call(clock, "thread/delete", {"threadId": ident})
+        leftovers.done("codex", self.worker.remote)
 
     def resume(self, clock, journal, opts):
         """Continue the linked conversation, or None when the user archived it."""
@@ -178,7 +256,8 @@ class Codex:
     def connect(self, clock, journal):
         w, st = self.worker, self.worker.stage
         if not w.initialized:
-            self.call(clock, "initialize", {"clientInfo": {"name": "nexus_terminal", "version": __version__}})
+            self.call(clock, "initialize", {"clientInfo": {"name": "nexus_terminal", "version": __version__},
+                                            **({"capabilities": {"experimentalApi": True}} if w.brief else {})})
             w.pipe.send({"method": "initialized", "params": {}})
         self.identify(clock, journal)
         if w.initialized:
@@ -205,8 +284,10 @@ class Codex:
         if previous:
             result = self.resume(clock, journal, opts)
         if result is None:
-            # A helper's conversation ends with the turn it helped in, so Codex need not save it.
-            result = self.call(clock, "thread/start", {**opts, "ephemeral": w.brief})
+            # A helper's conversation ends with the turn it helped in. Codex has to save it all the same: it finds no
+            # record to start a subagent from otherwise. It is hidden and removed again, see ``discard``.
+            result = (self.begin(clock, opts, (), brief=True) if w.brief else
+                      self.call(clock, "thread/start", {**opts, "ephemeral": False}))
             self.replace(previous, result["thread"]["id"], journal)
         thread = result["thread"]
         w.bind(thread["id"])
@@ -216,7 +297,7 @@ class Codex:
         if actual != "user" and not (w.native_review and actual in ("auto_review", "guardian_subagent")):
             raise Interrupted("permission", "Codex 권한 검토 설정이 일치하지 않습니다.")
         sandbox = result.get("sandbox") or {}
-        if (thread.get("ephemeral", w.brief) != w.brief or path_key(thread["cwd"]) != path_key(w.cwd)
+        if (thread.get("ephemeral") or path_key(thread["cwd"]) != path_key(w.cwd)
                 or result["modelProvider"] != "openai" or result["approvalPolicy"] != policy
                 or sandbox.get("type") != ("dangerFullAccess" if w.full else "workspaceWrite" if st.write else "readOnly")
                 or not w.full and sandbox.get("networkAccess") is not False):
@@ -230,29 +311,38 @@ class Codex:
         w.initialized = True
 
     def turn(self, prompt, clock, col):
+        try:
+            self._turn(prompt, clock, col)
+        finally:
+            if any(child.worked and (child.busy or not child.told) for child in self.children.values()):
+                col.usage["unmeasured"] = 1  # also when the user stopped it before Codex could say
+
+    def _turn(self, prompt, clock, col):
         w = self.worker
         params = {"threadId": w.remote, "input": _inputs(prompt), "model": w.model}
         if w.stage.effort:
             params["effort"] = w.stage.effort
         w.started = True
         self.active_turn = None
+        for child in self.children.values():
+            child.busy = child.worked = child.told = False
         request = self.send("turn/start", params)
         turn = None
         pending = {}
         awaiting = {}
-        late = []
+        added = {}  # messages sent into this turn. Accepted is not read: Codex shows each as an item once it takes it up.
         ended = False
         col.check_model(w.model)
-        replies = []
-        while not ended or awaiting:
+        # Subagents of Codex may outlast its answer. Their files and approvals still belong to this turn.
+        while not ended or awaiting or any(child.busy for child in self.children.values()):
             if turn and not ended and not col.fatal:
-                additions = [*replies, *clock.additions()]
-                replies.clear()
+                additions = clock.additions()
                 if additions:
                     text = w.follow(additions)
                     steer = self.send("turn/steer", {"threadId": w.remote, "expectedTurnId": turn,
                                                       "input": _inputs(text)})
-                    awaiting[steer] = additions
+                    awaiting[steer], added[steer] = additions, text
+                    clock.replied["steer", steer] = additions
             ev = self._received(clock, turn if not ended else None, pending)
             if not ev:
                 continue
@@ -264,7 +354,6 @@ class Codex:
                 if turn and turn != incoming:
                     raise Interrupted("session", "Codex 작업 번호가 변경됐습니다.")
                 self.active_turn = turn = incoming
-                w.bound = True
                 continue
             if mid in awaiting:
                 batch = awaiting.pop(mid)
@@ -272,15 +361,20 @@ class Codex:
                     # Only a definitive rejection permits sending as a subsequent turn.
                     if re.search(r"no active turn|turn (?:is )?(?:already )?(?:finished|completed)",
                                  str(ev["error"].get("message", "")), re.I):
-                        late.extend(batch)
+                        del clock.replied["steer", mid], added[mid]
+                        for row in batch:
+                            row["state"] = outbox.WAITING
                         continue
                     _rpc_error(ev["error"])
                 if ev["result"]["turnId"] != turn:
                     raise Interrupted("session", "Codex 추가 요청의 대상이 달라졌습니다.")
-                clock.received(batch)
                 clock.progress(f"Codex가 현재 작업 중 추가 요청 {len(batch)}건을 접수했습니다.")
                 continue
             p = ev.get("params") or {}
+            self.adopt(ev)
+            if p.get("threadId") in self.children:
+                self.child_event(ev, col)
+                continue
             if p.get("threadId") not in (None, w.remote):
                 continue
             if ev.get("method") == "turn/started":
@@ -288,20 +382,29 @@ class Codex:
                 if turn and turn != incoming:
                     raise Interrupted("session", "다른 Codex 작업이 시작됐습니다.")
                 self.active_turn = turn = incoming
+            if ev.get("method") == "serverRequest/resolved":
+                clock.arrived(("request", p.get("requestId")))
+                continue
             if p.get("turnId") and turn and p["turnId"] != turn:
                 continue
             if ev.get("method") in ("item/started", "item/completed") and p.get("turnId") == turn:
                 item = p.get("item") or {}
+                w.bound = True  # its conversation holds the request now
+                if item.get("type") == "dynamicToolCall" and item.get("contentItems") is not None:
+                    clock.arrived(item.get("id"))
+                elif item.get("type") == "userMessage":
+                    said = "".join(str(part.get("text") or "") for part in item.get("content") or () if isinstance(part, dict))
+                    taken = next((steer for steer, text in added.items() if text in said), None)
+                    if taken is not None:
+                        del added[taken]
+                        clock.arrived(("steer", taken))
                 if item.get("id") and item.get("type") in ("commandExecution", "fileChange"):
                     if ev["method"] == "item/started":
                         pending[item["id"]] = item
                     else:
                         pending.pop(item["id"], None)
-                if item.get("questions") and ev["method"] == "item/completed":
-                    reply = inquiries.codex_message(item, clock)
-                    if reply:
-                        replies.append(reply)
-                        continue
+                if item.get("questions") and ev["method"] == "item/completed" and inquiries.codex_message(item, clock):
+                    continue
             if ev.get("method") == "thread/tokenUsage/updated":
                 # Kept as it arrives. A stopped turn has used its tokens as well.
                 _add(col.usage, w.delta(_counts((p.get("tokenUsage") or {}).get("total") or {})))
@@ -319,4 +422,3 @@ class Codex:
                 _messages(ev, col)
             if col.fatal:
                 break
-        return replies + late

@@ -11,9 +11,29 @@ sys.path.insert(0, str(ROOT))
 from nexus_scratch import test_temp_dir  # noqa: E402
 
 
+def part(text):
+    number, _, count = text.partition("/")
+    if not (number.isdecimal() and count.isdecimal() and 1 <= int(number) <= int(count)):
+        raise argparse.ArgumentTypeError("use N/M, such as 1/3")
+    return int(number), int(count)
+
+
+def split(suite, number, count):
+    """Every test belongs to exactly one of the parts 1/count to count/count."""
+    def single(tests):
+        for test in tests:
+            if isinstance(test, unittest.TestSuite):
+                yield from single(test)
+            else:
+                yield test
+
+    return unittest.TestSuite(list(single(suite))[number - 1::count])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("suite", nargs="?", choices=("desktop", "terminal", "release", "all"), default="all")
+    parser.add_argument("--part", type=part, default=(1, 1), help="run one of several parts at the same time, such as 1/3")
     args = parser.parse_args()
     os.chdir(ROOT)
     os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
@@ -23,7 +43,7 @@ def main():
         for name, dest in paths.items():
             if args.suite not in ("all", name):
                 continue
-            suite = unittest.TestLoader().discover(dest)
+            suite = split(unittest.TestLoader().discover(dest), *args.part)
             result = unittest.TextTestRunner(verbosity=2).run(suite)
             if not result.testsRun or result.skipped or not result.wasSuccessful():
                 return 1

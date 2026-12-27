@@ -9,6 +9,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import check_repository  # noqa: E402
 import publish  # noqa: E402
+import run_tests  # noqa: E402
 from nexus_terminal import team  # noqa: E402
 from pre_push_check import scan_text  # noqa: E402
 from verify_release import verify  # noqa: E402
@@ -25,6 +26,19 @@ class Policies(unittest.TestCase):
                 guide = (ROOT / name).read_text(encoding="utf8")
                 for filename in names:
                     self.assertIn(prefix + filename, guide)
+
+    def test_every_test_runs_in_exactly_one_part(self):
+        def names(suite):
+            return [test.id() for test in run_tests.split(suite, 1, 1)]
+
+        whole = unittest.TestLoader().loadTestsFromTestCase(type(self))
+        for count in (1, 2, 3, 5):
+            parts = [names(run_tests.split(unittest.TestSuite([whole]), number, count)) for number in range(1, count + 1)]
+            self.assertEqual(sorted(sum(parts, [])), sorted(names(whole)))
+        self.assertEqual(run_tests.part("2/3"), (2, 3))
+        for wrong in ("0/3", "4/3", "3", "a/b", ""):
+            with self.assertRaises(run_tests.argparse.ArgumentTypeError):
+                run_tests.part(wrong)
 
     def test_first_task_in_each_readme_matches_the_diagram(self):
         cfg = {"providers": {name: {"enabled": True} for name in team.PROVIDERS}}

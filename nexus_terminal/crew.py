@@ -64,7 +64,6 @@ class Job:
     text: str = ""
     files: list = field(default_factory=list)
     delivered: bool = False
-    given: object = None  # the tool call that took the report
     claims: tuple = ()
     touched: set = field(default_factory=set)  # files someone else changed meanwhile
     asking: float = 0  # when it began to wait for the user
@@ -111,6 +110,7 @@ class Crew:
         self.batches = 0
         self.owed, self._store = [], lambda: None
         self.handed = {}  # open call -> reports in our reply to it, until the client shows that it has them
+        self.replies = {}  # call -> how our reply to it begins
         self._ticked = None
         self._idle = False
 
@@ -245,27 +245,40 @@ class Crew:
         """The client gave up on a call. Its result is delivered later instead, also when the answer just missed it."""
         self.waiters = [w for w in self.waiters if w.ref != ref]
         with self.lock:
-            for job in self.jobs.values():
-                if job.delivered and ref is not None and job.given == ref:
-                    self._undo([job])
+            lost = {row["id"] for row in self.handed.pop(ref, ())}
+            lost -= {row["id"] for rows in self.handed.values() for row in rows}  # still on its way with another call
+            self._undo([job for job in self.jobs.values() if job.id in lost and self._noted(job)])
 
     def _undo(self, jobs):
         """These reports did not arrive after all."""
         for job in jobs:
-            job.delivered, job.given = False, None
-        gone = self._mark(jobs, outbox.KEPT)
-        self.handed = {ref: left for ref, rows in self.handed.items() if (left := [row for row in rows if row not in gone])}
+            job.delivered = False
+        self._mark(jobs, outbox.KEPT)
 
-    def arrived(self, ref):
-        """The client has the reply to this call. Returns the reports that were in it."""
-        return self.handed.pop(ref, [])
+    def arrived(self, ref, only=None):
+        """The client has the reply to this call, or these reports of it. Returns what it has now."""
+        rows = self.handed.pop(ref, [])
+        there = [row for row in rows if only is None or row["id"] in only]
+        if left := [row for row in rows if row not in there]:
+            self.handed[ref] = left
+        with self.lock:
+            for row in there:  # also when the turn had ended meanwhile and this report counted as lost
+                if row["id"] in self.jobs:
+                    self.jobs[row["id"]].delivered = True
+        return there
+
+    def echoed(self, ref, said):
+        """Whether this text from the client is our own reply to that call. A long one may have been cut."""
+        return bool(self.replies.get(ref)) and self.replies[ref] in " ".join(said.split())
 
     def doubt(self):
-        """Reports in replies that the client never showed. They count as not delivered."""
+        """Reports in replies that the client never showed. They count as not delivered, but stay marked as sent."""
         with self.lock:
-            rows = [row for sent in self.handed.values() for row in sent]
-            self._undo([job for job in self.jobs.values() if any(row["id"] == job.id for row in rows)])
-            self.handed = {}
+            left = {row["id"] for row in self.owed}
+            rows = [row for sent in self.handed.values() for row in sent if row["id"] in left]
+            jobs = [job for job in self.jobs.values() if any(row["id"] == job.id for row in rows)]
+            for job in jobs:
+                job.delivered = False
         return rows
 
     def _asking(self, busy):
@@ -288,7 +301,7 @@ class Crew:
             # Two open calls may wait for the same helper. The first one gets the report.
             fresh = [j for j in ready if not j.delivered or j in waiter.again]
             first = [j for j in fresh if not j.delivered]
-            text = self._reports(fresh) if fresh else ""
+            text = self._reports(fresh, waiter.ref) if fresh else ""
             if len(fresh) < len(ready):
                 text = "\n\n".join(filter(None, (text, "Already delivered with your other call: "
                                                  + ", ".join(j.title for j in ready if j not in fresh) + ".")))
@@ -302,15 +315,14 @@ class Crew:
                 text = "\n\n".join(filter(None, (text, why +
                                                  "Still working: " + ", ".join(j.title for j in busy) + ". Leave their files "
                                                  "alone. Their reports follow with collect or before your turn ends.")))
-            for job in first:
-                job.given = waiter.ref
             if waiter.reply(bool(busy) or any(j.ok for j in ready), text) is False:
                 # The call was answered without us a moment ago. The next one gets the reports.
                 self._undo(first)
                 for job in asking:
                     job.told = False
             else:
-                self.handed.setdefault(waiter.ref, []).extend(self._mark(first, outbox.SENT))
+                self.handed.setdefault(waiter.ref, []).extend(self._mark(fresh, outbox.SENT))
+                self.replies[waiter.ref] = " ".join(text.split())[:200]
         self._show(bool(self.waiters))
 
     def _show(self, idle):
@@ -319,11 +331,11 @@ class Crew:
             if self._waiting:
                 self._waiting(idle)
 
-    def _reports(self, jobs):
-        parts = []
+    def _reports(self, jobs, ref=None):
+        parts, wrap = [], getattr(ref, "wrap", lambda report, text: text)
         for job in jobs:
             job.delivered = True
-            parts.append(self._report(job, len(jobs) > 1 or job.background))
+            parts.append(wrap(job.id, self._report(job, len(jobs) > 1 or job.background)))
         return "\n\n".join(parts)
 
     def _report(self, job, named=True):

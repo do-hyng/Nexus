@@ -260,6 +260,8 @@ class LeadWorker(Worker):
         data = ev.get("request")
         if isinstance(data, dict) and data.get("subtype") == "hook_callback":
             return self._success(ev, self._tool_check(data))
+        if self._ours(ev, data):
+            return self._success(ev, {"behavior": "allow", "updatedInput": data["input"], "toolUseID": data.get("tool_use_id")})
         if not isinstance(data, dict) or data.get("subtype") != "mcp_message":
             return approvals.claude_reply(ev, self, clock)
         msg = data.get("message") if isinstance(data.get("message"), dict) else {}
@@ -289,6 +291,14 @@ class LeadWorker(Worker):
             out["error"] = {"code": -32601, "message": "Unsupported request"}
         return self._success(ev, {"mcp_response": out})
 
+    def _ours(self, ev, data):
+        """In a read-only chat Claude asks before it calls our tools, although they were allowed at the start.
+
+        That call changes nothing yet. Which roles may run is checked when it arrives, as in every other mode."""
+        return (isinstance(data, dict) and data.get("subtype") == "can_use_tool" and isinstance(data.get("input"), dict)
+                and data.get("tool_name") in [f"mcp__{SERVER}__{tool['name']}" for tool in self.lead.tools]
+                and ev.get("session_id") in (None, self.remote) and not data.get("agent_id"))
+
     @staticmethod
     def _success(ev, body):
         return {"type": "control_response", "response": {
@@ -316,8 +326,7 @@ class LeadWorker(Worker):
                                        "permissionDecisionReason": reason}}
 
     def observed(self, ev):
-        """The client accepted this turn, so its saved conversation now includes it."""
-        self.bound = True
+        """The client reported how it started this turn."""
         mode = ev.get("permissionMode")
         if self.lead.access != "full":
             check_claude(mode, CLAUDE_ACCESS[self.lead.access])

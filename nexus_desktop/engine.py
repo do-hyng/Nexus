@@ -314,6 +314,14 @@ class Ticket:
         self.event.set()
 
 
+class Sending(threading.Event):
+    """A message the user has sent. It is set once storing it is over, and has a number if that worked out."""
+    number = None
+
+    def noted(self, number):
+        self.number = number
+
+
 class InputTicket:
     """One live request on the calling worker. It cannot grant file access."""
     def __init__(self, stage, question, n, count):
@@ -545,7 +553,7 @@ class DesktopSession(app.Session):
         self.told_tools = False
         self.asked = 0  # 1 while a question is answered whose reply is not noted yet
         self.told_missing = set()
-        self.sending = []  # messages the user has sent that are not stored yet
+        self.sending = []  # messages the user has sent in this turn, in order. Some may not be stored yet.
         self.held = None  # an answer that has to wait for its place among them
         self.chat_model = None
         self.chat_effort = None
@@ -642,16 +650,17 @@ class DesktopSession(app.Session):
         answer = "\n".join(ticket.answer)
 
         def note():
-            outbox.add(stage.owed, outbox.ANSWER, inquiries.exchange(request.text, ticket.answer))
+            outbox.add(stage.owed, outbox.ANSWER, inquiries.exchange(request.text, ticket.answer),
+                       outbox.name(planner.said(plan), self.journal.rounds + 1))
             self.chat_events.append((len(self.capture), "", answer))
             plan.dialog.append(dict(at=len(results), question=ticket.question, answer=answer, multiple=request.multiple))
 
         failed = None
         self.asked = 1
         try:
-            if late := self.stored(ticket.after):
-                # The user stopped everything, so nobody waits for these. They still belong before the answer.
-                self.held = note, [message.text for message in late]
+            if self.stored(ticket.after):
+                # The user stopped everything, so nobody waits for the rest. These still belong before the answer.
+                self.held = note, ticket.after
                 raise KeyboardInterrupt
             self.pool.fetch()  # sent while the question was on its way to the window
         except ConfigError as exc:
@@ -672,22 +681,19 @@ class DesktopSession(app.Session):
         if not held:
             return super().take_over(plan, i, entries)
         note, before = held
-        count = 0
-        while count < len(entries) and entries[count][1] in before:
-            before.remove(entries[count][1])
-            count += 1
+        numbers = {message.number for message in before}
+        count = max((n for n, (number, _) in enumerate(entries, 1) if number in numbers), default=0)
         late = [(len(self.capture) - 1, "", text) for text in super().take_over(plan, i, entries[:count])]
         self.chat_events.extend(late)
         self.joined.extend(late)
         note()
         return super().take_over(plan, i, entries[count:])
 
-    def submitting(self, text):
-        """The window calls this the moment the user sends a message, before it is stored. ``set`` ends it."""
-        done = threading.Event()
-        done.text = text
-        self.sending = [*(event for event in self.sending if not event.is_set()), done]
-        return done
+    def submitting(self):
+        """The window calls this the moment the user sends a message, before it is stored."""
+        message = Sending()
+        self.sending = [*self.sending, message]
+        return message
 
     def stored(self, messages):
         """Messages keep the order in which the user sent them, also when storing one takes a while.
@@ -852,10 +858,11 @@ class DesktopSession(app.Session):
     def restated(self, plan):
         return questions.restated(plan) if plan.dialog else plan.request
 
-    def recap(self, gap):
+    def recap(self, gap, held=()):
         """The turns this client missed. The full record says more than the short history."""
         turns, _ = Archive.turns(self, self.journal.rounds - gap, 60)
-        return handover.recap([turns[n] for n in sorted(turns)], gap)
+        numbers = sorted(turns)
+        return handover.recap([turns[n] for n in numbers], gap, [[row for row in held if outbox.place(row)[0] == n] for n in numbers])
 
     def titled(self, text):
         """The main AI named this chat. The first name stays, and one the user typed always wins."""
@@ -943,15 +950,18 @@ class DesktopSession(app.Session):
     def end_turn(self, plan, index, *, silent=False):
         """Finish a user-stopped turn under the existing session lease, with no retry job."""
         before, state = (self.pending, self.history, self.journal.rounds, self.journal.unread), self.journal.state
+        links = {key: dict(link) for key, link in self.journal.links.items()}
         try:
             self._end_turn(plan, index)
         except ConfigError:
             # Nothing is stored, so nothing has ended. What was moved into the request stays there.
             self.pending, self.history, self.journal.rounds, self.journal.unread = before
+            self.journal.links = links
             self.unfinished = True
             if not self.by_user:  # the task is open again, and its outcome is as unknown as before
                 self.unsaved = self.journal.state = state if state in ("uncertain", "waiting") else "paused"
             raise
+        self.unfinished = False  # it is over now, also when storing that took a second try
         self.last_options = {}
         if not silent:
             self.send_event("ended", {"sid": self.journal.sid})
@@ -966,11 +976,22 @@ class DesktopSession(app.Session):
         self.chat_events.extend(unsent)
         self.joined.extend(unsent)
         earlier, owed = outbox.split(plan.stages[index].owed)
-        if not any(link["round"] > journal.rounds for link in journal.links.values()):
-            # No client has taken the request itself either. A summary may shorten it, so it goes along in full.
+        turn = journal.rounds + 1
+        link = next((link for link in journal.links.values() if link["round"] >= turn), None)
+        if not link:
+            # No client has shown that it has the request itself either. A summary may shorten it, so it goes along in full.
             first = planner.split_request(plan.request, plan.sizes)[0]
-            owed = [outbox.add([], outbox.MESSAGE, first), *owed]
-        journal.unread = outbox.carried([*earlier, *owed])
+            owed = [outbox.add([], outbox.MESSAGE, first, outbox.name(0, turn),
+                               outbox.SENT if journal.state in ("running", "uncertain") else outbox.WAITING), *owed]
+        rows = outbox.carried([*earlier, *planner.unheard(plan, turn, owed)], turn)
+        # Whoever took a later turn was told then. What only this conversation still lacks is noted with its link.
+        latest = max((link["round"] for link in journal.links.values()), default=0)
+        journal.unread = [row for row in rows if (outbox.place(row)[0] or turn) >= latest]
+        if link:
+            # This conversation counts as knowing the turn from here on. It hears the rest whenever it comes back.
+            link.pop("missed", None)
+            if rows:
+                link["missed"] = [dict(row) for row in rows]
         self.history = planner.remember_stopped(self.history, plan, app.STOPPED_TURN, plan.progress)
         self.last_request = plan.request
         self.pending = None
@@ -1075,12 +1096,13 @@ class DesktopSession(app.Session):
         # Only what really applies to this turn: a read-only chat needs no writer, and one line must not hide another.
         off = team.missing(cfg, enabled, stage.provider, write)
         lines = []
-        for who, policy in dict.fromkeys(off.values()):
-            if who and (who, policy) not in self.told_missing:
-                self.told_missing.add((who, policy))
-                roles = ", ".join(team.HELPERS[role] for role, given in off.items() if given == (who, policy))
-                then = "이 일은 메인 AI가 먼저 물어보고 합니다." if policy == "always" else "이 일은 메인 AI가 직접 합니다."
-                lines.append(f"{roles} 역할을 맡긴 {providers.LABELS[who]}이(가) 꺼져 있습니다. {then}")
+        self.told_missing = {told for told in self.told_missing if told[1] not in enabled}  # off again later is news again
+        news = {role: given for role, given in off.items() if given[0] and (role, *given) not in self.told_missing}
+        self.told_missing |= {(role, *given) for role, given in news.items()}
+        for who, policy in dict.fromkeys(news.values()):
+            roles = ", ".join(team.HELPERS[role] for role, given in news.items() if given == (who, policy))
+            then = "이 일은 메인 AI가 먼저 물어보고 합니다." if policy == "always" else "이 일은 메인 AI가 직접 합니다."
+            lines.append(f"{roles} 역할을 맡긴 {providers.LABELS[who]}이(가) 꺼져 있습니다. {then}")
         if lines:
             self.send_event("warning", {"text": "\n".join(lines)})
         self.pool.lead = Lead(mode, tools, rules, self.crew, team.always(cfg, write))
@@ -1092,6 +1114,7 @@ class DesktopSession(app.Session):
         self.note_request(plan)
         plan.stop_reason = ""
         self.by_user = False
+        self.sending = [message for message in self.sending if not message.is_set()]
         if retry != bool(self.pending):
             raise ConfigError("이어갈 단계가 없습니다." if retry else
                               "이어갈 단계가 있습니다. 먼저 이어서 실행하거나 새 대화를 열어 주세요.")

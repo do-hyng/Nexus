@@ -63,18 +63,25 @@ def check_claude(mode, chosen):
         raise Interrupted("permission", INHERITED_FULL)
 
 
+def _text(content):
+    parts = content if isinstance(content, list) else [{"text": content}]
+    return "\n".join(part["text"] for part in parts if isinstance(part, dict) and isinstance(part.get("text"), str))
+
+
 def _results(ev):
-    """The calls whose result Claude has by now: in its conversation, or in the notice about one that it let run on."""
+    """The calls whose result Claude has by now, in its conversation or in the notice about one that it let run on.
+
+    (call, None), or for one that ended with an error (call, what the error says)."""
     if ev.get("type") == "system" and ev.get("subtype") == "task_notification" and ev.get("tool_use_id"):
-        return [ev["tool_use_id"]]
+        return [(ev["tool_use_id"], None if ev.get("status") in (None, "completed") else "")]
     message = ev.get("message") if ev.get("type") == "user" and isinstance(ev.get("message"), dict) else {}
     content = message.get("content") if isinstance(message.get("content"), list) else ()
-    return [part["tool_use_id"] for part in content
+    return [(part["tool_use_id"], _text(part.get("content")) if part.get("is_error") is True else None) for part in content
             if isinstance(part, dict) and part.get("type") == "tool_result" and isinstance(part.get("tool_use_id"), str)]
 
 
 class Worker:
-    launch = claude_mode = None
+    launch = claude_mode = calls = None
     open_tools = bound = brief = False
     told_rules = ""
     bridge = lead = None  # Antigravity as the main agent takes Nexus's tools from a server
@@ -248,24 +255,29 @@ class Worker:
 
     def _claude(self, prompt, clock, col):
         self.agents, self.seen, self.awake, self.owed = set(), set(), False, 0
-        self.calls = {}  # Claude's id of a tool call -> the request it reached Nexus with
+        self.calls = self.calls or {}  # Claude's id of a tool call -> the request it reached Nexus with. It may show it a turn later
         resting = None  # the answer so far, while subagents are still at work
         outstanding, echoed = set(), set()
-        batches = {}
         previous = []
         usage = {}
         ack_deadline = None
 
         def send(content, batch=()):
-            """``batch``: the entries it carries. Claude repeats a message once it has taken it."""
+            """``batch``: the entries it carries."""
             uid = str(uuid.uuid4())
             outstanding.add(uid)
-            batches[uid] = batch
+            clock.replied[uid] = batch
             self.started = True
             self.pipe.send({"type": "user", "uuid": uid, "parent_tool_use_id": None,
                             "message": {"role": "user", "content": content}})
+            return uid
 
-        send(prompt)
+        def taken(uid):
+            """Claude repeats the number of a message once it has it, and names it again with the result."""
+            self.bound = self.bound or uid == first
+            clock.arrived(uid)
+
+        first = send(prompt)
         while True:
             if ack_deadline and time.monotonic() > ack_deadline:
                 raise Interrupted("unfinished", "Claude 추가 요청의 수신을 확인하지 못했습니다.")
@@ -289,12 +301,15 @@ class Worker:
             if kind == "control_cancel_request":
                 self.withdrawn(ev)
                 continue
-            if kind == "user" and ev.get("isReplay") and ev.get("uuid") in outstanding:
-                echoed.add(ev["uuid"])
-                clock.received(batches.pop(ev["uuid"], ()))
-                ack_deadline = None
-            for call in _results(ev):
-                clock.arrived(self.calls.get(call, call))
+            if kind == "user" and ev.get("isReplay"):
+                if self.remote and ev.get("session_id") not in (None, self.remote):
+                    raise Interrupted("session", "공식 CLI가 다른 대화 번호를 보냈습니다.")
+                taken(ev.get("uuid"))
+                if ev.get("uuid") in outstanding:
+                    echoed.add(ev["uuid"])
+                    ack_deadline = None
+            for call, error in _results(ev) if ev.get("session_id") in (None, self.remote) else ():
+                clock.ended(self.calls.get(call, call), error)
             if kind == "system" and ev.get("subtype") == "init" or kind == "result" and not ev.get("is_error"):
                 self.bind(ev.get("session_id"))
                 if kind == "system":
@@ -333,6 +348,8 @@ class Worker:
             matched = outstanding.intersection(ids or echoed)
             if not matched:
                 raise Interrupted("unfinished", "Claude 결과가 보낸 요청과 일치하지 않습니다.")
+            for uid in matched:
+                taken(uid)
             outstanding.difference_update(matched)
             echoed.difference_update(matched)
             if not outstanding:
@@ -432,7 +449,9 @@ class Pool:
         # reuse their sessions for a stricter run, a review or the terminal.
         return bool(self.native_review and self.approval and stage.write and not self.full_access)
 
-    def run(self, stage, cwd, journal, status, prompt, progress, timeout, take, checkpoint, cancelled=None):
+    def run(self, stage, cwd, journal, status, prompt, progress, timeout, take, checkpoint, cancelled=None,
+            context=lambda rows: rows):
+        """``context`` adds what the user said after an entry that goes out late."""
         clock = Clock(timeout, progress, take, cancelled, stage.owed)
         clock.confirmed = checkpoint
         col, spent, files = None, {}, []
@@ -556,7 +575,9 @@ class Pool:
                     col.steps.close(col.success)
                     named()
                     accepted()
-                clock.received(travelling)
+                # Whoever answered a prompt had it. A turn that failed, or a result that is not for this prompt, proves nothing.
+                worker.bound = worker.bound or col.success
+                accepted()
                 clock.check_cancel()
                 out = process.Outcome()
                 out.returncode = 0
@@ -599,8 +620,10 @@ class Pool:
                     checkpoint()
                     if not outbox.reports(travelling):
                         progress("이전 응답이 끝나 같은 대화에 남은 추가 요청만 전달합니다.")
-                    prompt = worker.follow(travelling)
-                    if any(row["id"] in clock.unsure for row in travelling):
+                    # Of a message sent during a question, a note says already that the answer is newer.
+                    rows = travelling if any(row["kind"] == outbox.NOTE for row in travelling) else context(travelling)
+                    prompt = worker.follow(rows)
+                    if len(rows) > len(travelling) or any(row["id"] in clock.unsure for row in travelling):
                         prompt = f"{outbox.UNSURE}\n\n{prompt}"
                     continue
                 keep = True

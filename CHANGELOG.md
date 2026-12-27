@@ -2,6 +2,17 @@
 
 [Releases and downloads](https://github.com/do-hyng/Nexus/releases) · [Release procedure](docs/RELEASING.md)
 
+## [v0.3.1](docs/releases/v0.3.1.md) · 2026-12-27
+
+- Claude can hand over research and reviews in a read-only chat. Before, every attempt was refused without asking you.
+- An AI that missed something you said when a task was stopped still gets it when you return to it, also if another AI worked in between.
+- What an AI has not received goes out in the order you said it. An older instruction no longer comes after its correction, also when you try a task again.
+- Nexus tells by a number, not by the text, whether an added message or a helper’s report has arrived. A task that fails counts as no proof.
+- Each report that Antigravity takes is confirmed on its own, once it has shown both ends of it. A report that was read isn’t sent again.
+- Words that a v0.3.0 chat still holds for an AI go out once after the update.
+- A notice names a role that is newly affected after you change the permission.
+- **Not reported** also appears if a subagent of Codex works twice and gives its tokens only once, and an empty, late or repeated token message no longer raises the total.
+
 ## [v0.3.0](docs/releases/v0.3.0.md) · 2026-12-27
 
 - Antigravity can hand work to helpers when it is the main AI, with every permission.

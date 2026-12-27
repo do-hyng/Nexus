@@ -158,7 +158,7 @@ class Session:
         new = [(seq, text) for seq, text in entries if seq > self.journal.recovered_seq]
         texts = [text for _, text in new]
         if texts:
-            planner.add_requests(plan, i, texts, numbers=[seq for seq, _ in new])
+            planner.add_requests(plan, i, texts, turn=self.journal.rounds + 1)
             self.journal.recovered_seq = entries[-1][0]
         return texts
 
@@ -188,7 +188,10 @@ class Session:
                         guards.enter_context(file_lock(workspace_lock(target), timeout=0.3))
                     self.progress(f"결과물 폴더 · {target}")
                 self.pending = (plan, start, results)
-                plan.stages[start].owed[:0], journal.unread = journal.unread, []
+                stage = plan.stages[start]
+                known = {row["id"] for row in stage.owed}
+                due = outbox.due(journal.links.get(self.pool.link_key(stage), {}), journal.unread)
+                stage.owed[:0], journal.unread = [row for row in due if row["id"] not in known], []
                 self._save_job("ready")
                 try:
                     code = self._execute(plan, start, results)
@@ -214,11 +217,14 @@ class Session:
         earlier, owed = outbox.split(plan.stages[i].owed)
         if self.continues(plan, i):
             # The client already has the request. Only what it never received is new.
-            return "\n\n".join(filter(None, (CONTINUE, outbox.unread(earlier), outbox.again(owed))))
-        link = self.journal.links.get(self.pool.link_key(plan.stages[i]))
-        gap = rounds - link["round"] if link else rounds
-        known = self.recap(gap) if gap > 0 else ""
-        before = "".join(f"{part}\n\n" for part in (known, outbox.unread(earlier, known)) if part)
+            return "\n\n".join(filter(None, (CONTINUE, outbox.unread(earlier), outbox.again(planner.unheard(plan, rounds + 1, owed)))))
+        link = self.journal.links.get(self.pool.link_key(plan.stages[i]), {})
+        gap = rounds - link.get("round", 0)
+        # What it missed in its own turns is older than the turns it was not part of.
+        old = [row for row in earlier if outbox.holds(link, row)]
+        parts = (outbox.unread(old), self.recap(gap, earlier) if gap > 0 else "",
+                 outbox.unread([row for row in earlier if row not in old]))
+        before = "".join(f"{part}\n\n" for part in parts if part)
         return (f"{before}{REQUEST}\n" if before else "") + self.restated(plan) + self.reported(owed)
 
     def continues(self, plan, i):
@@ -235,8 +241,8 @@ class Session:
         late = outbox.reports(owed)
         return f"\n\n{outbox.LATE}\n\n{late}" if late else ""
 
-    def recap(self, gap):
-        """The last turns, for a client that was not part of them."""
+    def recap(self, gap, held=()):
+        """The last turns, for a client that was not part of them. ``held``: entries that go out in full beside this."""
         return team.recap(self.history[-gap:])
 
     def _take(self, plan, i, close):
@@ -279,6 +285,7 @@ class Session:
                 stage, actual, self.journal, status, lambda: self._prompt(plan, i, results),
                 progress=self.progress, timeout=self.timeout, cancelled=self.cancelled,
                 take=lambda close: self._take(plan, i, close),
+                context=lambda rows: planner.unheard(plan, self.journal.rounds + 1, rows),
                 checkpoint=lambda: self._save_job("running", route=stage.role))
             if res.ok and not providers.model_allowed(stage.provider, res.model, pref.get("allowed_models")):
                 self.pool.close(stage.provider)

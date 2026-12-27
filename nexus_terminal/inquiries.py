@@ -112,7 +112,7 @@ def _answers(clock, provider, batch, call):
 
 
 def exchange(question, answer):
-    return f"Question: {question}\nThe user answered: {', '.join(answer)}"
+    return f"Question: {question}{outbox.ANSWERED}{', '.join(answer)}"
 
 
 def codex_reply(event, worker, turn, pending, clock, thread):
@@ -122,7 +122,7 @@ def codex_reply(event, worker, turn, pending, clock, thread):
             or not _plain(params.get("itemId"), 512) or params["itemId"] in pending
             or params.get("permissions") or params.get("approval")):
         return None
-    answers = _answers(clock, "codex", parse(params.get("questions")), ("request", event["id"]))
+    answers = _answers(clock, "codex", parse(params.get("questions")), ("request", thread, event["id"]))
     if not answers:
         return None
     return {"id": event["id"], "result": {"answers": {k: {"answers": v} for k, v in answers.items()}}}

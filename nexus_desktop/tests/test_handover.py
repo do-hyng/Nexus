@@ -92,7 +92,7 @@ class Recap(unittest.TestCase):
         made = planner.Plan("디자인", "question", "normal", "auto", [planner.Stage("대화", "chat", "codex", None, None)])
         planner.add_requests(made, 0, [long, "먼저", long])
         made.dialog.append(item(1, "굵게"))
-        planner.add_requests(made, 0, [long, rule, long], numbers=(1, 2, 3))
+        planner.add_requests(made, 0, [long, rule, long], turn=1)
         made.dialog.append(item(2, "홈"))
         planner.add_requests(made, 0, ["미니멀로 바꿔"])
         self.assertEqual((made.added, [row["text"] for row in made.stages[0].owed]), ([0] * 3 + [1] * 3 + [2], [long, rule, long]))
@@ -508,7 +508,7 @@ class Switching(DesktopFixture):
     def test_a_mark_the_user_typed_stays_part_of_the_text(self):
         own = f"첫 줄\n\n{planner.ADDED}\n내가 쓴 줄"
         plan = team.make_plan(own, defaults(), ["codex"], lambda p: [])
-        planner.add_requests(plan, 0, ["추가 하나", own], numbers=(1, 2))
+        planner.add_requests(plan, 0, ["추가 하나", own], turn=1)
         self.assertEqual(planner.split_request(plan.request, plan.sizes), [own, "추가 하나", own])
         plan.dialog = [{"question": {"text": "색은?"}, "answer": "파랑"}]
         self.assertEqual(planner.in_order(plan)[0], own)

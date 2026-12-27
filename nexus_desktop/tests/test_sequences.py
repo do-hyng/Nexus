@@ -1,0 +1,397 @@
+"""Long random orders of messages, answers, reports, stops, failures and restarts. Everything is real apart from the clients.
+
+A stand-in client writes down what it really heard and whether it told Nexus so. After every turn that must fit: whoever
+finishes a turn has heard everything, what a conversation confirmed never comes again, and each prompt keeps the order.
+Only what another conversation has confirmed may be shortened for the next AI: a long message, or the report of a helper.
+A confirmed word may come again with a note, when an older one from the same turn is still missing. It then has to: on its own
+the older one would look like the newest.
+A failing order is shortened and printed as a value for ``Sequences.run_order``. NEXUS_SEQUENCES="first,count" runs others.
+"""
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+from pathlib import Path
+import random
+import re
+import shutil
+from types import SimpleNamespace
+from unittest import mock
+import uuid
+
+from nexus_desktop.engine import DesktopSession, edit_preferences
+from nexus_terminal import agy_acp, codex_rpc, inquiries, lead, outbox, providers, workers
+from nexus_terminal.config import PROVIDERS, ConfigError, ConfigStore
+from nexus_terminal.crew import Job
+from nexus_terminal.sessions import Journal
+from nexus_terminal.tests.test_nexus_terminal import Base
+
+WORD = re.compile(r"\b[WR]\d+\b")
+FILLER = "Keep this in mind while you work on it. " * 90  # longer than any summary leaves a single message
+
+
+class Killed(BaseException):
+    """Nexus was ended from outside. Only what is on the disk is left."""
+
+
+class Pipe:
+    """The process of a client, as far as the pool looks at it."""
+    def __init__(self, *args, **kwargs):
+        self.proc = SimpleNamespace(poll=lambda: None)
+        self.child = SimpleNamespace(alone=lambda: False)
+        self.scratch = SimpleNamespace(idle=lambda: None)
+
+    def close(self, *args, **kwargs):
+        pass
+
+    def send(self, message):
+        pass
+
+    def receive(self, left):
+        return {}
+
+
+class World:
+    """The user, the three clients and what each of their conversations has heard."""
+    def __init__(self, test, history):
+        self.test, self.history, self.count = test, history, 0
+        self.heard = {}  # conversation -> [(words of one message, whether it was marked as uncertain)]
+        self.confirmed = {}  # conversation -> words whose receipt Nexus was shown
+        self.said = []  # every word that Nexus has accepted, in order
+        self.long, self.worked = set(), {}  # what may be shortened, and the conversation that worked on the turn of a word
+        self.turns = {}  # word -> the number of its turn
+        self.steps, self.sick, self.saved = [], False, None
+        self.clock, self.silent = None, []  # what went out in this task without a sign that it arrived
+        self.store = ConfigStore(test.config)
+        self.store.update(lambda data: ([data["providers"][p].update(enabled=True) for p in PROVIDERS],
+                                        edit_preferences(data, history=history)))
+        self.session = self.open()
+
+    def open(self, sid=None):
+        session = DesktopSession(self.store, str(self.test.project), self.event)
+        session.catalog = lambda name: self.test.models[name]
+        if sid:
+            session.open_saved(sid)
+        session.access.select("auto", session.cwd, confirmed=False)
+        return session
+
+    def word(self, kind="W", long=False):
+        self.count += 1
+        word = f"{kind}{self.count}"
+        self.turns[word] = self.session.journal.rounds
+        self.long.update([word] * (long or kind == "R"))
+        return word, f"{FILLER}{word}. {FILLER}" if long else f"Mind {word}."
+
+    # --- the user ------------------------------------------------------------
+    def event(self, kind, data):
+        if kind != "inquiry":
+            return
+        if self.answers and self.answers.pop(0):
+            word, text = self.word()
+            self.said.append(word)
+            data.reply([text], self.session.sending)
+        else:
+            self.stop()
+
+    def stop(self):
+        self.session.manual_stop = True
+        self.session.cancel.set()
+
+    def add(self, long):
+        word, text = self.word(long=long)
+        message, session = self.session.submitting(), self.session
+        try:
+            Journal(self.store.path, session.cwd).enqueue(text, session.journal.sid, message.noted)
+            self.said.append(word)
+        except ConfigError:
+            pass  # the task takes no more, and the window gives the words back
+        finally:
+            message.set()
+
+    # --- a client ------------------------------------------------------------
+    def hear(self, worker, text, confirmed):
+        words = WORD.findall(text)
+        self.test.assertEqual(len(words), len(set(words)), f"twice in one message: {words}")
+        spoken = [int(word[1:]) for word in words if word[0] == "W"]
+        self.test.assertEqual(spoken, sorted(spoken), "the order was lost")
+        again = self.confirmed.setdefault(worker.remote, set()).intersection(words)
+        if again and outbox.UNSURE in text:
+            again = {word for word in again if not any(self.turns[w] == self.turns[word] and w not in self.confirmed[worker.remote]
+                                                       for w in words[:words.index(word)])}
+        self.test.assertFalse(again, f"{worker.name} had confirmed these")
+        if inquiries.BEFORE not in text:
+            newer = {n for w in words for n in self.confirmed[worker.remote] if w[0] == n[0] == "W" and self.turns[w] == self.turns[n]
+                     and int(n[1:]) > int(w[1:]) and n not in words}
+            self.test.assertFalse(newer, f"{words} looks newer than these")
+        self.heard.setdefault(worker.remote, []).append(words)
+        if confirmed:  # a client that shows anything of this turn has the prompt it belongs to
+            self.confirmed[worker.remote].update([*words, *self.prompted])
+            worker.bound = True
+
+    def turn(self, worker, prompt, clock, col):
+        """One turn of a stand-in client. ``self.steps`` says what happens in it."""
+        worker.started, self.at, self.prompted = True, worker.remote, WORD.findall(prompt)
+        if self.clock is not clock:
+            self.clock, self.silent = clock, []
+        while self.steps:
+            step, *how = self.steps.pop(0)
+            if step == "lost":  # the prompt goes nowhere
+                return self.fail(col)
+            if prompt and step != "early":
+                shown = not (step == "hears" and how[0] == "silent")
+                self.hear(worker, prompt, shown)
+                prompt = ""
+                clock.receive(worker.pipe)
+            if step in ("early", "add"):
+                self.add(how[0])
+                if step == "add" and how[1] and worker.name != "agy":
+                    self.take(worker, clock, how[1] == "shown")
+            elif step == "ask" and worker.name != "agy":
+                self.ask(worker, clock, *how)
+            elif step == "report":
+                self.report(worker, clock, *how)
+            elif step == "reread":
+                self.reread(worker, clock, *how)
+            elif step == "late":
+                self.show(worker, clock)
+            elif step == "end":  # what is left happens after the next message, if there is one
+                break
+            elif step == "sick":
+                self.sick = True
+            elif step == "fail":
+                return self.fail(col)
+            elif step == "stop":
+                self.stop()
+                raise KeyboardInterrupt
+            elif step == "kill":
+                clock.receive(worker.pipe)  # what was shown a moment ago is on the disk by now
+                shutil.copytree(self.session.journal.directory, self.copy)
+                self.saved = self.session.journal.sid, len(self.said)
+                raise Killed
+            clock.check_cancel()
+        if prompt:
+            self.hear(worker, prompt, True)
+        self.answered += self.prompted
+        while worker.name != "agy" and self.take(worker, clock, True):
+            pass
+        col.text, col.done, col.success = "Fine.", True, True
+
+    @staticmethod
+    def fail(col):
+        col.fatal = "Selected model is at capacity"
+
+    def take(self, worker, clock, shown):
+        clock.poll_at = 0
+        rows = clock.additions()
+        if rows:
+            number = uuid.uuid4().hex
+            clock.replied[number] = rows
+            self.receipt(worker, clock, number, worker.follow(rows), shown)
+        return rows
+
+    def receipt(self, worker, clock, number, text, shown):
+        self.hear(worker, text, shown)
+        if shown:
+            clock.arrived(number)
+        else:
+            self.silent.append((number, text))
+
+    def show(self, worker, clock):
+        """The signs that were missing so far come after all."""
+        silent, self.silent = self.silent, []
+        for number, text in silent:
+            self.confirmed.setdefault(worker.remote, set()).update([*WORD.findall(text), *self.prompted])
+            worker.bound = True
+            clock.arrived(number)
+
+    def ask(self, worker, clock, answers, shown):
+        self.answers = list(answers)
+        batch = inquiries.parse([{"id": str(n), "question": f"Question {self.count}-{n}?"} for n in range(len(answers))])
+        call = uuid.uuid4().hex
+        before = len(self.said)
+        if inquiries._answers(clock, worker.name, batch, call):
+            self.receipt(worker, clock, call, " ".join(self.said[before:]), shown)
+
+    def report(self, worker, clock, collected, shown):
+        """A helper is done. The main AI may ask for the report, and the call may end without it."""
+        crew = self.session.crew
+        word, text = self.word("R")
+        job = Job(SimpleNamespace(provider="codex", kind="research", write=False, role="조사"), {"task": "t", "files": []}, True,
+                  id=f"research-{self.count}", state="running")
+        crew.jobs[job.id] = job
+        job.finish(True, text)
+        job.state = "done"
+        clock.receive(worker.pipe)
+        self.said.append(word)
+        if collected:
+            got, call = [], uuid.uuid4().hex
+            crew.call("collect", {}, clock, worker, lambda ok, text: got.append(text), call)
+            self.receipt(worker, clock, call, got[0], shown)
+
+    def reread(self, worker, clock, shown):
+        """It asks by name for a report that it never showed."""
+        known, got, call = self.confirmed.get(worker.remote, ()), [], uuid.uuid4().hex
+        ids = [job.id for job in self.session.crew.jobs.values() if job.delivered and not {*WORD.findall(job.text)} & {*known}]
+        if ids:
+            self.session.crew.call("collect", {"ids": ids}, clock, worker, lambda ok, text: got.append(text), call)
+            self.receipt(worker, clock, call, got[0], shown)
+
+    # --- turns ---------------------------------------------------------------
+    def play(self, order):
+        for who, how, steps in order:
+            self.steps, self.at, self.answers, self.answered = [list(step) for step in steps], None, [], []
+            self.copy = Path(self.test.config).parent / f"copy-{uuid.uuid4().hex}"
+            with contextlib.suppress(ConfigError):
+                self.once(who, how)
+            if self.saved:
+                self.restart(killed=True)
+            elif how == "reopen" and self.session.save_again():
+                self.restart()
+
+    def once(self, who, how):
+        session = self.session
+        self.sick = False
+        session.cancel.clear()
+        session.manual_stop = False
+        retry = bool(how == "retry" and session.retryable)
+        if retry:
+            old = session.pending[0]
+            options, text = {"provider": old.stages[0].provider}, old.request
+            first = self.first
+        else:
+            word, text = self.word(long=how == "long")
+            options = {"provider": who}
+            if session.pending:
+                session.finish_paused(silent=True)
+            first = len(self.said)
+            self.said.append(word)
+            self.turns[word] = session.journal.rounds
+        plan = session.prepare(text, options)
+        if retry:
+            plan.dialog, plan.spent, plan.progress = old.dialog, old.spent, old.progress
+            plan.added, plan.sizes, plan.stages[0].owed = old.added, old.sizes, old.stages[0].owed
+        self.first = first  # with "continue" the words of the earlier attempt belong to the same turn
+        try:
+            code = session.execute_gui(plan, options, retry, True, session.planned_mode)
+        except Killed:
+            return
+        finally:
+            if self.answered and not session.pending:  # an answer to a prompt proves that it was there, also if storing it failed
+                self.confirmed[self.at].update(self.answered)
+            if self.at and not self.confirmed.get(self.at, set()).isdisjoint(self.said[first:]):
+                self.worked.update(dict.fromkeys(self.said[first:], self.at))
+        if code == 0:
+            self.worked.update(dict.fromkeys(self.said[first:], self.at))
+            heard = {word for words in self.heard[self.at] for word in words}
+            passed = {word for known in self.confirmed.values() for word in known}
+            gone = [word for word in self.said if word not in heard
+                    and not (word in self.long & passed and self.worked.get(word) != self.at)
+                    # Without the full record only the last four turns are left.
+                    and not (not self.history and word in passed and self.turns[word] < session.journal.rounds - 4)]
+            self.test.assertEqual(gone, [], f"{who} never heard these")
+
+    def restart(self, killed=False):
+        sid = self.session.journal.sid
+        if killed:
+            sid, count = self.saved
+            directory = self.session.journal.directory
+            self.saved = None
+            shutil.rmtree(directory)
+            shutil.move(self.copy, directory)
+            del self.said[count:]
+        else:
+            self.session.close()
+        self.session = self.open(sid)
+
+
+def orders(chance):
+    """A random order: some turns, each with its AI, how it starts and what happens in it."""
+    order = []
+    for _ in range(chance.randint(2, 6)):
+        steps = []
+        for _ in range(chance.randint(0, 4)):
+            shown = chance.random() < .8
+            steps.append(chance.choice((
+                ("early", chance.random() < .3), ("add", chance.random() < .3, chance.choice(("", "shown", "silent"))),
+                ("ask", [True] * chance.randint(0, 2) + [chance.random() < .6], shown), ("report", chance.random() < .6, shown),
+                ("hears", "shown" if shown else "silent"), ("sick",), ("reread", shown), ("late",), ("end",))))
+            if steps[-1][0] == "report" and not shown and chance.random() < .7:
+                steps += chance.choice(([("reread", True)], [("late",)], [("end",), ("late",)], [("reread", False), ("late",)]))
+        if chance.random() < .6:
+            steps.append((chance.choice(("lost", "fail", "stop", "stop", "stop", "kill")),))
+        order.append((chance.choice(PROVIDERS), chance.choice(("new", "new", "long", "retry", "reopen")), steps))
+    return order
+
+
+class Sequences(Base):
+    def setUp(self):
+        super().setUp()
+        self.enterContext(mock.patch.dict(os.environ, self.env))
+        self.models = {"codex": [providers.Model("gpt-mid", ("low", "medium", "high"), "Go-to model for everyday work.")],
+                       "claude": [providers.Model("sonnet", ("low", "medium", "high"))],
+                       "agy": [providers.Model("gemini-9-pro-medium")]}
+
+    def run_order(self, order, history=True):
+        world = None
+
+        def connect(rpc, clock, journal):
+            w = rpc.worker
+            if not w.remote:
+                w.bind(uuid.uuid4().hex)
+            w.initialized, w.model = True, w.stage.model
+            w.check_account(journal, "account")
+
+        def turn(worker, prompt, clock, col):
+            return world.turn(worker, prompt, clock, col)
+
+        def save(journal, state, *args, **kwargs):
+            if world and world.sick and world.session.journal is journal:
+                world.sick = False
+                raise ConfigError("busy")
+            return self.save(journal, state, *args, **kwargs)
+
+        self.save = Journal.save
+        with (mock.patch.object(workers, "Pipe", Pipe), mock.patch.object(lead, "Pipe", Pipe), mock.patch.object(Journal, "save", save),
+              mock.patch.object(codex_rpc.Codex, "connect", connect), mock.patch.object(lead.NativeCodex, "connect", connect),
+              mock.patch.object(agy_acp.Antigravity, "connect", connect), mock.patch.object(lead.LeadWorker, "open", lambda *args: None),
+              mock.patch.object(workers.Worker, "turn", turn), mock.patch.object(lead.LeadWorker, "turn", turn),
+              mock.patch.object(providers, "command", lambda name: [name]),
+              mock.patch.object(providers, "probe", lambda name, cwd: SimpleNamespace(ready=True, detail="", identity="account"))):
+            world = World(self, history)
+            try:
+                world.play(order)
+            finally:
+                with contextlib.suppress(ConfigError):
+                    world.session.close()
+
+    def fails(self, order, history):
+        try:
+            self.run_order(order, history)
+        except AssertionError as error:
+            return error
+        return None
+
+    def shorter(self, order, history):
+        """Leave out whatever the failure does not need."""
+        changed = True
+        while changed:
+            changed = False
+            for n in range(len(order)):
+                who, how, steps = order[n]
+                tries = [order[:n] + order[n + 1:], *(order[:n] + [(who, how, steps[:k] + steps[k + 1:])] + order[n + 1:] for k in range(len(steps)))]
+                if how != "new":
+                    tries.append(order[:n] + [(who, "new", steps)] + order[n + 1:])
+                if found := next((t for t in tries if t and self.fails(t, history)), None):
+                    order, changed = found, True
+                    break
+        return order
+
+    def test_random_orders(self):
+        first, count = map(int, os.environ.get("NEXUS_SEQUENCES", "0,60").split(","))
+        for seed in range(first, first + count):
+            chance = random.Random(seed)
+            history, order = chance.random() < .6, orders(chance)
+            if self.fails(order, history):
+                order = self.shorter(order, history)
+                self.fail(f"seed {seed}, history={history}: {self.fails(order, history)}\n  run_order({json.dumps(order)}, {history})")

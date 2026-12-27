@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+import uuid
 
 from . import __version__, approvals, inquiries, leftovers, outbox, planner, providers
 from .process import WINDOWS
@@ -80,6 +81,7 @@ class Child:
         self.turn, self.pending, self.busy = None, {}, new
         self.worked, self.told = new, False  # in this turn, and whether Codex said what that used
         self.total = {} if new else None  # an older one has used tokens that were counted before
+        self.counts = {}  # turn -> the total it added to. That starts again when Codex begins to count from zero
 
 
 class Codex:
@@ -119,6 +121,7 @@ class Codex:
         child, method = self.children[p["threadId"]], event.get("method")
         if method == "turn/started":
             child.turn, child.busy, child.worked = (p.get("turn") or {}).get("id"), True, True
+            child.told = False  # what it used before says nothing about this turn
             child.pending.clear()
         elif method in ("turn/completed", "thread/closed"):
             child.busy = False
@@ -128,11 +131,20 @@ class Codex:
         elif method == "thread/tokenUsage/updated":
             usage = p.get("tokenUsage") or {}
             total, last = _counts(usage.get("total") or {}), _counts(usage.get("last") or {})
+            if not total:
+                return  # it says nothing, so what is known stays
             if child.total is None:
                 child.total = {k: max(0, v - last.get(k, v)) for k, v in total.items()}
-            more = {k: v - child.total.get(k, 0) for k, v in total.items()}
-            child.total, child.told = total, True
-            more = more if all(v >= 0 for v in more.values()) else total
+            turn = p.get("turnId") or child.turn
+            known = child.total if turn == child.turn else child.counts.get(turn, child.total)
+            if turn == child.turn:
+                child.told = True
+                if any(v < known.get(k, 0) for k, v in total.items()):
+                    known = child.total = {}
+            # An earlier turn may repeat itself or add its last part. What the count has by now is not added again.
+            more = {k: max(0, v - known.get(k, 0)) for k, v in total.items()}
+            known.update({k: known.get(k, 0) + v for k, v in more.items()})
+            child.counts[turn] = known
             _add(col.usage, {**more, "own": providers.all_tokens("codex", more)})
         elif method in ("item/started", "item/completed"):
             item = p.get("item") or {}
@@ -319,7 +331,9 @@ class Codex:
 
     def _turn(self, prompt, clock, col):
         w = self.worker
-        params = {"threadId": w.remote, "input": _inputs(prompt), "model": w.model}
+        # Codex shows each message with this number once it has put it into its conversation.
+        first = str(uuid.uuid4())
+        params = {"threadId": w.remote, "input": _inputs(prompt), "model": w.model, "clientUserMessageId": first}
         if w.stage.effort:
             params["effort"] = w.stage.effort
         w.started = True
@@ -330,7 +344,6 @@ class Codex:
         turn = None
         pending = {}
         awaiting = {}
-        added = {}  # messages sent into this turn. Accepted is not read: Codex shows each as an item once it takes it up.
         ended = False
         col.check_model(w.model)
         # Subagents of Codex may outlast its answer. Their files and approvals still belong to this turn.
@@ -338,11 +351,11 @@ class Codex:
             if turn and not ended and not col.fatal:
                 additions = clock.additions()
                 if additions:
-                    text = w.follow(additions)
-                    steer = self.send("turn/steer", {"threadId": w.remote, "expectedTurnId": turn,
-                                                      "input": _inputs(text)})
-                    awaiting[steer], added[steer] = additions, text
-                    clock.replied["steer", steer] = additions
+                    number = str(uuid.uuid4())
+                    steer = self.send("turn/steer", {"threadId": w.remote, "expectedTurnId": turn, "clientUserMessageId": number,
+                                                      "input": _inputs(w.follow(additions))})
+                    awaiting[steer] = number, additions
+                    clock.replied[number] = additions  # accepted is not read
             ev = self._received(clock, turn if not ended else None, pending)
             if not ev:
                 continue
@@ -356,12 +369,12 @@ class Codex:
                 self.active_turn = turn = incoming
                 continue
             if mid in awaiting:
-                batch = awaiting.pop(mid)
+                number, batch = awaiting.pop(mid)
                 if "error" in ev:
                     # Only a definitive rejection permits sending as a subsequent turn.
                     if re.search(r"no active turn|turn (?:is )?(?:already )?(?:finished|completed)",
                                  str(ev["error"].get("message", "")), re.I):
-                        del clock.replied["steer", mid], added[mid]
+                        clock.replied.pop(number, None)
                         for row in batch:
                             row["state"] = outbox.WAITING
                         continue
@@ -372,32 +385,35 @@ class Codex:
                 continue
             p = ev.get("params") or {}
             self.adopt(ev)
-            if p.get("threadId") in self.children:
-                self.child_event(ev, col)
+            child = p.get("threadId") in self.children
+            if not child and p.get("threadId") not in (None, w.remote):
                 continue
-            if p.get("threadId") not in (None, w.remote):
+            item = p.get("item") if isinstance(p.get("item"), dict) else {}
+            # The number says what each of these is about, also when that turn is over. It counts in its own thread only.
+            if ev.get("method") == "serverRequest/resolved":
+                clock.arrived(("request", p.get("threadId") or w.remote, p.get("requestId")))
+            elif child:
+                pass
+            elif item.get("type") == "userMessage" and item.get("clientId") in clock.replied:
+                clock.arrived(item["clientId"])
+            elif item.get("type") == "dynamicToolCall" and item.get("contentItems") is not None:
+                said = "\n".join(str(part.get("text") or "") for part in item["contentItems"])
+                clock.ended(item.get("id"), None if item.get("success") is True and said else said)
+            if child:
+                self.child_event(ev, col)
                 continue
             if ev.get("method") == "turn/started":
                 incoming = p["turn"]["id"]
                 if turn and turn != incoming:
                     raise Interrupted("session", "다른 Codex 작업이 시작됐습니다.")
                 self.active_turn = turn = incoming
-            if ev.get("method") == "serverRequest/resolved":
-                clock.arrived(("request", p.get("requestId")))
-                continue
             if p.get("turnId") and turn and p["turnId"] != turn:
                 continue
             if ev.get("method") in ("item/started", "item/completed") and p.get("turnId") == turn:
-                item = p.get("item") or {}
-                w.bound = True  # its conversation holds the request now
-                if item.get("type") == "dynamicToolCall" and item.get("contentItems") is not None:
-                    clock.arrived(item.get("id"))
-                elif item.get("type") == "userMessage":
-                    said = "".join(str(part.get("text") or "") for part in item.get("content") or () if isinstance(part, dict))
-                    taken = next((steer for steer, text in added.items() if text in said), None)
-                    if taken is not None:
-                        del added[taken]
-                        clock.arrived(("steer", taken))
+                if item.get("type") == "userMessage":
+                    # An older Codex gives no numbers. The first message of a turn is its request all the same, and what
+                    # was added later then goes out once more with a note.
+                    w.bound = w.bound or item.get("clientId") in (first, None)
                 if item.get("id") and item.get("type") in ("commandExecution", "fileChange"):
                     if ev["method"] == "item/started":
                         pending[item["id"]] = item

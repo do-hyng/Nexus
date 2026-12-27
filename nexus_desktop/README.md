@@ -1,4 +1,4 @@
-# Nexus v0.3.0
+# Nexus v0.3.1
 
 Use Codex, Claude Code and Antigravity in one workspace. One of them is your main AI and works the way it does in its own app. It can hand parts of a task to the others.
 

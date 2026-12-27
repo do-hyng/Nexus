@@ -147,6 +147,11 @@ def taken(context, text, item="userMessage", **more):
         emit({"method": "item/completed", "params": {**context, "item": {"id": str(uuid.uuid4()), "type": item, **content, **more}}})
 
 
+def number(params):
+    """Codex repeats the number a message was sent with. Older versions know nothing of it."""
+    return {} if STATE.get("no_numbers") else {"clientId": params["clientUserMessageId"]}
+
+
 def wrote(path, model, sid):
     """A file tool: first the attempt, then what the client says about it."""
     call = str(uuid.uuid4())
@@ -348,7 +353,7 @@ def run_live():
             emit({"id": msg["id"], "result": {"turn": {"id": turn}}})
             emit({"method": "turn/started", "params": {"threadId": sid, "turn": {"id": turn}}})
             if MODE != "never_started":
-                taken(context, prompt)
+                taken(context, prompt, **number(params))
         else:
             prompt = msg["message"]["content"]
             log(prompt=prompt, pid=os.getpid(), sid=sid)
@@ -409,12 +414,12 @@ def run_live():
             assert packet["method"] == "turn/steer" and packet["params"]["expectedTurnId"] == turn
             log(addition=packet["params"]["input"][0]["text"])
             emit({"id": packet["id"], "result": {"turnId": turn}})
-            taken(context, packet["params"]["input"][0]["text"])
+            taken(context, packet["params"]["input"][0]["text"], **number(packet["params"]))
         if MODE == "slow_steer":
             packet = incoming.get(timeout=10)
             emit({"id": packet["id"], "result": {"turnId": turn}})
             if STATE["taken"]:
-                taken(context, packet["params"]["input"][0]["text"])
+                taken(context, packet["params"]["input"][0]["text"], **number(packet["params"]))
         if MODE in ("await_interrupt", "never_started", "slow_steer"):
             log(waiting_for_stop=True)
             stop = incoming.get(timeout=10)
@@ -490,6 +495,15 @@ def run_live():
                     "parts": [{k: v for k, v in part.items() if k != "background"}],
                     **({"background": part["background"]} if "background" in part else {})})
                 assert name in [tool["name"] for tool in tools]
+                if NAME == "claude" and claude_mode == "plan":  # like the real client, although the tool was allowed at the start
+                    emit({"type": "control_request", "request_id": f"may-{rid}", "session_id": sid, "request": {
+                        "subtype": "can_use_tool", "tool_name": f"mcp__nexus__{name}", "tool_use_id": f"use-{rid}", "input": given,
+                        "decision_reason_type": "mode"}})
+                    allowed = incoming.get(timeout=10)["response"]["response"]
+                    log(asked=name, answer=allowed)
+                    if allowed["behavior"] != "allow":
+                        del open_calls[rid]
+                        continue
                 emit({"method": "item/tool/call", "id": rid, "params": {
                     **context, "callId": rid, "tool": name, "arguments": given}} if NAME == "codex" else
                      {"type": "control_request", "request_id": rid, "request": {
@@ -507,7 +521,7 @@ def run_live():
                 if packet.get("method") == "turn/steer":
                     log(addition=packet["params"]["input"][0]["text"])
                     emit({"id": packet["id"], "result": {"turnId": turn}})
-                    taken(context, packet["params"]["input"][0]["text"])
+                    taken(context, packet["params"]["input"][0]["text"], **number(packet["params"]))
                     continue
                 if packet.get("type") == "user":
                     ids.append(packet["uuid"])
@@ -631,7 +645,7 @@ def run_live():
                 assert extra["method"] == "turn/steer" and extra["params"]["expectedTurnId"] == turn
                 detail = extra["params"]["input"][0]["text"]
                 emit({"id": extra["id"], "result": {"turnId": turn}})
-                taken(context, detail)
+                taken(context, detail, **number(extra["params"]))
             else:
                 ids.append(extra["uuid"])
                 emit({"type": "user", "uuid": ids[-1], "isReplay": True, "session_id": sid})

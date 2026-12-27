@@ -93,14 +93,20 @@ _LOOKALIKE = re.compile(rf"(?m)^(?= *(?:{'|'.join(_MARKS.values())})$)")
 _SET_APART = re.compile(rf"(?m)^ (?= *(?:{'|'.join(_MARKS.values())})$)")
 
 
-def add_requests(plan: Plan, index: int, messages: list[str], *, numbers=()) -> None:
-    """Extend the request. With the ``numbers`` they were stored under, the client still has to receive them."""
+def said(plan: Plan) -> int:
+    """How many things the user has said in this turn. The next one gets this number."""
+    return len(split_request(plan.request, plan.sizes)) + sum(bool(item["answer"]) for item in plan.dialog)
+
+
+def add_requests(plan: Plan, index: int, messages: list[str], *, turn=None) -> None:
+    """Extend the request. ``turn``: the number of the running turn, whose client still has to receive them."""
+    first = said(plan)
     plan.request += "".join(f"\n\n{ADDED}\n{text}" for text in messages)  # each on its own, so that none is cut with another
     plan.added += [len(plan.dialog)] * len(messages)
     if plan.sizes is not None:
         plan.sizes += map(len, messages)
-    for number, text in zip(numbers, messages):
-        outbox.add(plan.stages[index].owed, outbox.MESSAGE, text, f"message-{number}")
+    for number, text in enumerate(messages if turn else (), first):
+        outbox.add(plan.stages[index].owed, outbox.MESSAGE, text, outbox.name(number, turn))
 
 
 _VERDICT = re.compile(r"(?im)^[ \t*`]*NEXUS_VERDICT:[ \t]*(PASS|CHANGES)\b[^\n]*$")
@@ -154,6 +160,25 @@ def in_order(plan: Plan) -> tuple[str, list[str], list[tuple[dict | None, str]]]
         if item and item["answer"]:
             later.append((item, item["answer"]))
     return first, [text for text, place in zip(added, places) if not place], later
+
+
+def unheard(plan: Plan, turn: int, rows: list[dict]) -> list[dict]:
+    """``rows`` of this turn that are still open, and all that the user said there after the first word that is missing.
+
+    The client may have had an answer, but not the message before it. On its own that message would look like the newest word."""
+    left = {outbox.place(row)[1]: n for n, row in enumerate(rows) if outbox.place(row)[0] == turn}
+    left.pop(None, None)
+    if not left:
+        return rows
+    first, early, later = in_order(plan)
+    out, at = [], 0
+    for number, (item, text) in enumerate([(None, first), *((None, text) for text in early), *later]):
+        if number in left:
+            out, at = out + rows[at:left[number] + 1], left[number] + 1
+        elif number > min(left):
+            text = f"Question: {item['question']['text']}{outbox.ANSWERED}{text}" if item else text
+            outbox.add(out, outbox.ANSWER if item else outbox.MESSAGE, text, outbox.name(number, turn), outbox.SENT)
+    return out + rows[at:]
 
 
 def told(plan: Plan) -> tuple[str, list[tuple[dict | None, str]]]:

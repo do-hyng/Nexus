@@ -68,7 +68,7 @@ class Wording(unittest.TestCase):
         self.english(team.recap([("a", "b")]))
         self.english(questions.restated(planner.Plan("Go", "question", "normal", "auto", [], dialog=[{"question": {"text": "Which?"}, "answer": "that"}], added=[])))
         made = planner.Plan("a", "question", "normal", "auto", [Stage("대화", "chat", "codex", "m", "low")])
-        planner.add_requests(made, 0, ["b"], numbers=(1,))
+        planner.add_requests(made, 0, ["b"], turn=1)
         self.english(made.request)
         made.dialog = [{"answer": "yes"}]
         self.english(str(planner.remember_turn([], made, "done")))

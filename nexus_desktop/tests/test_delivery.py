@@ -14,6 +14,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QLabel
 
+from nexus_desktop import engine, handover
 from nexus_desktop.details import Details
 from nexus_desktop.engine import Archive, edit_preferences
 from nexus_desktop.locales.interface import activate
@@ -22,7 +23,7 @@ from nexus_terminal import agy_acp, app, codex_rpc, config, inquiries, outbox, p
 from nexus_terminal.bridge import Bridge, Call
 from nexus_terminal.config import ConfigError
 from nexus_terminal.crew import Crew, Job
-from nexus_terminal.sessions import Journal, unseal
+from nexus_terminal.sessions import Journal, seal, unseal
 
 from nexus_desktop.tests.test_desktop import QT, DesktopFixture
 
@@ -527,6 +528,125 @@ class Conversation(Chat):
         self.assertEqual(len(planner.split_request(turn["request"])), 1)
 
 
+class Receipts(Chat):
+    """What counts as a sign that an AI has something, and what goes out when that sign is missing."""
+    def test_an_ordinary_chat_gets_nothing_but_the_words_of_the_user(self):
+        words = ["Make a button.", "Now make it blue.", "Thanks. One more."]
+        for who in ("codex", "claude", "agy"):
+            with self.subTest(who):
+                w = self.launch("codex", "claude", "agy")
+                before = len(self.turns(who))
+                for text in words:
+                    self.send(text, provider=who)
+                    self.idle()
+                heard = [turn["prompt"] for turn in self.turns(who)[before:]]
+                if who == "agy":  # it takes no standing instructions, so the first message asks for a title
+                    heard[0] = heard[0].removesuffix(f"\n\n[Nexus]\n{engine.TITLE}")
+                self.assertEqual(heard, words)
+                w.close()
+
+    def test_a_retry_never_makes_an_older_word_the_newest(self):
+        """The message was sent just before the question came up. The client showed the answer, then broke off."""
+        for who, reply in (("codex", "codex_reply"), ("claude", "claude_reply")):
+            with self.subTest(who):
+                started, gate = threading.Event(), threading.Event()
+                self.addCleanup(gate.set)
+                asked, arrived = getattr(inquiries, reply), transport.Clock.arrived
+
+                def slow(*args, asked=asked, started=started, gate=gate):
+                    started.set()
+                    gate.wait(8)
+                    return asked(*args)
+
+                def cut(clock, call, only=None, arrived=arrived):
+                    answer = any(row["kind"] == outbox.ANSWER for row in clock.replied.get(call, ()))
+                    arrived(clock, call, only)
+                    if answer:
+                        raise transport.Interrupted("timeout")
+
+                self.state(**{who: {"mode": "native_question"}})
+                w = self.launch("codex", "claude")
+                with mock.patch.object(inquiries, reply, slow), mock.patch.object(transport.Clock, "arrived", cut):
+                    self.send("Set the style.", provider=who)
+                    self.wait(lambda w=w, started=started: started.is_set() and w.accept)
+                    self.send("Use Minimal style.")
+                    self.wait(lambda w=w: not w.chat.adding)
+                    gate.set()
+                    self.reply_to_both("Bold", "Gallery" if who == "codex" else "")
+                    self.idle()
+                self.state()
+                w.chat.retry()
+                self.wait(lambda w=w: w.prompt or w.state == "idle")
+                if w.prompt:
+                    w.prompt.yes.click()
+                self.idle()
+                text = self.turns(who)[-1]["prompt"]
+                self.assertEqual((text.count("Use Minimal style."), text.count("answered: Bold"), text.count(outbox.UNSURE)), (1, 1, 1), text)
+                self.assertLess(text.index("Use Minimal style."), text.index("answered: Bold"))
+                w.close()
+
+    def test_a_sign_from_another_request_or_conversation_proves_nothing(self):
+        receive = transport.Pipe.receive
+
+        def silent(pipe, left):
+            return {} if (ev := receive(pipe, left)).get("isReplay") else ev
+
+        def foreign(pipe, left):
+            ev = receive(pipe, left)
+            return {**ev, "session_id": "another"} if ev.get("isReplay") else ev
+
+        for mode, changed in (("mismatch", silent), ("", foreign)):
+            with self.subTest(changed.__name__):
+                self.state(agy={"delay": 9})
+                w = self.launch("agy", "claude")
+                self.send("Make a board", provider="agy")
+                self.wait(lambda w=w: w.accept and w.session.pending)
+                self.send("Use the dark style.")
+                self.wait(lambda w=w: not w.chat.adding and w.chat.received)
+                QTest.keyClick(w.composer.editor, Qt.Key.Key_Escape)
+                self.idle()
+                self.state(claude={"mode": mode} if mode else {})
+                with mock.patch.object(transport.Pipe, "receive", changed):
+                    self.send("Continue", provider="claude")
+                    self.idle()
+                self.state()
+                self.send("Go on", provider="claude")
+                self.idle()
+                last = [turn["prompt"] for turn in self.turns("claude") if turn["prompt"].endswith("Go on")]
+                self.assertEqual([text.count("Use the dark style.") for text in last][-1:], [1])
+                w.close()
+
+    def test_an_error_in_place_of_a_report_does_not_confirm_it(self):
+        """A helper that failed is reported as an error as well. That one has arrived if the client shows our own words."""
+        receive = transport.Pipe.receive
+
+        def broken(pipe, left):
+            ev = receive(pipe, left)
+            item = ev.get("params", {}).get("item", {})
+            if item.get("type") == "dynamicToolCall" and item.get("contentItems"):
+                item.update(status="failed", success=False, contentItems=[{"type": "inputText", "text": "timed out"}])
+            content = ev.get("message", {}).get("content")
+            for part in content if isinstance(content, list) else ():
+                if part.get("type") == "tool_result":
+                    part.update(content="timed out", is_error=True)
+            return ev
+
+        for main, helper in (("codex", "claude"), ("claude", "codex")):
+            for failed in (False, True):
+                for lost in (False, True):
+                    with self.subTest(main=main, failed=failed, lost=lost):
+                        self.state(**{main: {"handoffs": [LOOK]}, helper: {"mode": "quota"} if failed else {}})
+                        w = self.launch("codex", "claude", "agy")
+                        w.save(lambda d, helper=helper: team.set_helper(d, "research", provider=helper))
+                        told = lambda main=main: sum(turn["prompt"].count(outbox.LATE) for turn in self.turns(main))  # noqa: E731
+                        before = told()
+                        with mock.patch.object(transport.Pipe, "receive", broken if lost else receive):
+                            self.send("Investigate", provider=main)
+                            self.idle()
+                        self.assertEqual(told() - before, int(lost))
+                        w.close()
+
+
 class LateReports(Chat):
     def interrupted(self, fail):
         """A background helper is done after the main AI's last word. Then the first write goes wrong."""
@@ -553,6 +673,31 @@ class LateReports(Chat):
 
     def told(self, provider):
         return sum(t["prompt"].count("REPORT-4417") for t in self.turns(provider))
+
+    def test_a_stop_keeps_the_note_that_a_report_may_have_arrived(self):
+        """Antigravity never showed the report. It goes out again after the stop, also if a message went out in between."""
+        for added in (False, True):
+            with self.subTest(added=added):
+                self.state(agy={"handoffs": [LOOK], "silent_receipts": True, "update": "Checking.", "delay": 1.5}, codex={"text": "REPORT-4417"})
+                w = self.launch("claude", "codex", "agy")
+                w.save(lambda d: team.set_helper(d, "research", provider="codex"))
+                before = len(self.handoffs())
+                self.send("Investigate", provider="agy")
+                self.wait(lambda w=w, before=before: w.accept and len(self.handoffs()) > before)
+                if added:
+                    self.send("Continue this work.")
+                    self.wait(lambda: any("Continue this work." in turn["prompt"] for turn in self.turns("agy")))
+                self.wait(lambda w=w: w.session.pending and [r["kind"] for r in w.session.pending[0].stages[0].owed] == ["report"])
+                w.stop()
+                self.idle()
+                self.state()
+                self.send("Next", provider="agy")
+                self.idle()
+                text = next(turn["prompt"] for turn in self.turns("agy") if turn["prompt"].endswith("Next") and "4417" in turn["prompt"])
+                self.assertEqual((text.count("REPORT-4417"), text.count(outbox.UNSURE)), (1, 1))
+                w.close()
+                for file in (self.bin / "calls").glob("*.json"):
+                    file.unlink()
 
     def test_a_report_comes_once_without_trouble(self):
         w = self.interrupted(False)
@@ -605,16 +750,16 @@ class Leftovers(Chat):
     """What the AI had not received when the user stopped it goes out with the next message, in full and once."""
     LONG = "A" * 3_000 + "NO_RENAME_TOKEN" + "B" * 2_000
 
-    def stopped(self, history, prompt="Check project", added=None, provider="agy", **state):
+    def stopped(self, history, prompt="Check project", added=None, provider="agy", more=None, **state):
         self.state(**{provider: state})
         w = self.launch("codex", "claude", "agy")
         w.save(lambda c: edit_preferences(c, history=history))
         before = len(self.turns(provider))
         self.send(prompt, provider=provider)
         self.wait(lambda: w.accept and len(self.turns(provider)) > before)
-        if added:
-            self.send(added)
-            self.wait(lambda: not w.chat.adding and w.chat.received)
+        for n, text in enumerate(filter(None, (added, more)), 1):
+            self.send(text)
+            self.wait(lambda n=n: not w.chat.adding and len(w.chat.received) >= n)
             QTest.qWait(250)
         QTest.keyClick(w.composer.editor, Qt.Key.Key_Escape)
         self.idle()
@@ -625,6 +770,25 @@ class Leftovers(Chat):
         self.send(text, provider=provider)
         self.idle()
         return self.turns(provider)[-1]["prompt"]
+
+    def test_what_v030_had_noted_reaches_both_conversations_once(self):
+        """It wrote no turn into the id of an entry, and no list into the link of a conversation."""
+        for history in (True, False):
+            with self.subTest(history=history):
+                w = self.stopped(history, added="Make it plain", provider="codex", mode="slow_steer", taken=False)
+                sid, journal = w.active_id, w.session.journal
+                w.close()
+                with journal.connect(True) as db:
+                    data = unseal(db.execute("SELECT data FROM sessions WHERE id=?", (sid,)).fetchone()[0])
+                    for link in data["links"].values():
+                        del link["missed"]
+                    data["unread"][0]["id"] = "message-1"
+                    db.execute("UPDATE sessions SET data=? WHERE id=?", (seal(data), sid))
+                w = self.launch("codex", "claude", "agy")
+                w.restore(sid)
+                self.wait(lambda w=w, sid=sid: w.state == "idle" and w.active_id == sid)
+                self.assertEqual([self.goes_on(w, who).count("Make it plain") for who in ("claude", "codex", "claude")], [1, 1, 0])
+                w.close()
 
     def test_a_long_message_reaches_whoever_goes_on(self):
         for history in (True, False):
@@ -685,6 +849,70 @@ class Leftovers(Chat):
                         self.assertEqual(later[0].count("REPORT-4417"), 1)
                     self.assertEqual((w.session.pending, w.session.journal.unread), (None, []))
                     w.close()
+
+
+    def test_a_failed_turn_proves_nothing(self):
+        """A turn that ends with an error may have ended before the client looked at the message."""
+        for shown in (False, True):
+            with self.subTest(shown=shown):
+                self.state()
+                w = self.launch("codex", "claude")
+                w.session.journal.unread = outbox.carried([outbox.add([], outbox.MESSAGE, "Use the DARK style.")], 1)
+
+                def turn(rpc, prompt, clock, col, shown=shown):
+                    rpc.worker.bound, col.fatal = shown, "Selected model is at capacity"
+
+                with mock.patch.object(codex_rpc.Codex, "_turn", turn):
+                    self.send("Continue", provider="codex")
+                    self.idle()
+                self.assertEqual(self.goes_on(w, "codex", "Go on").count("DARK"), 0 if shown else 1)
+                w.close()
+
+    def test_whoever_worked_on_it_still_hears_what_another_ai_got_meanwhile(self):
+        for restart in (False, True):
+            with self.subTest(restart=restart):
+                w = self.stopped(True, added="Make it plain", provider="codex", mode="slow_steer", taken=False)
+                self.assertEqual(self.goes_on(w, "claude").count("Make it plain"), 1)
+                if restart:
+                    sid = w.active_id
+                    w.close()
+                    w = self.launch("codex", "claude", "agy")
+                    w.restore(sid)
+                    self.wait(lambda w=w, sid=sid: w.state == "idle" and w.active_id == sid)
+                self.assertEqual([self.goes_on(w, who, "Next").count("Make it plain") for who in ("codex", "codex", "claude")], [1, 0, 0])
+                w.close()
+
+    def test_a_correction_stays_behind_the_long_message_it_corrects(self):
+        first = "A" * 3_000 + " Use the DARK style. " + "B" * 2_000
+        for history in (True, False):
+            for who in ("agy", "claude"):
+                with self.subTest(history=history, next=who):
+                    w = self.stopped(history, added=first, more="Correction: use LIGHT.", delay=9)
+                    text = self.goes_on(w, who)
+                    self.assertEqual((text.count(first), text.count("use LIGHT")), (1, 1))
+                    self.assertLess(text.index("DARK"), text.index("LIGHT"))
+                    w.close()
+
+    def test_the_same_words_twice_are_two_messages(self):
+        """The request holds the added words as well. An older Codex gives no numbers, so what was added may come again."""
+        for taken, plain in ((False, False), (True, False), (True, True)):
+            with self.subTest(taken=taken, no_numbers=plain):
+                w = self.stopped(True, prompt="Choose red or blue", added="red", provider="codex", mode="slow_steer", taken=taken, no_numbers=plain)
+                text = self.goes_on(w, "codex")
+                self.assertEqual(text, "Continue" if taken and not plain else text)
+                self.assertEqual(text.count("The user wrote:\nred"), int(not taken or plain))
+                w.close()
+
+    def test_a_chat_can_still_be_opened_by_the_version_before(self):
+        """0.3.0 reads the entries strictly, and does not look at anything it does not know."""
+        w = self.stopped(True, added="Make it plain", provider="codex", mode="slow_steer", taken=False)
+        with w.session.journal.connect() as db:
+            data = unseal(db.execute("SELECT data FROM sessions").fetchone()[0])
+        link = next(iter(data["links"].values()))
+        self.assertEqual([row["text"] for row in link["missed"]], ["Make it plain"])
+        for row in (*data["unread"], *link["missed"]):
+            self.assertEqual(set(row), {"id", "kind", "text", "state", "earlier"})
+        w.close()
 
 
 class Limits(Chat):
@@ -754,6 +982,21 @@ class Limits(Chat):
         self.send("해줘", provider="codex")
         self.idle()
         self.assertEqual(w.notice_label.text(), "")  # nobody writes in a read-only chat anyway
+
+    def test_a_role_that_is_newly_affected_is_news(self):
+        def setup(data):
+            for role in ("review", "code"):
+                team.set_helper(data, role, provider="claude", policy="auto")
+
+        w = self.launch("codex")
+        w.save(setup)
+        seen, emit = [], w.session.send_event
+        w.session.send_event = lambda kind, data: (seen.append(data["text"]) if kind == "warning" else None, emit(kind, data))
+        for access in ("read", "auto", "read", "auto"):
+            self.access(access)
+            self.send("해줘", provider="codex")
+            self.idle()
+        self.assertEqual([text.split(" 역할")[0] for text in seen], [team.HELPERS["review"], team.HELPERS["code"]])
 
     def test_every_notice_is_shown_in_english_too(self):
         def setup(data):
@@ -978,30 +1221,81 @@ class Reports(unittest.TestCase):
                                                               **({"denied": True} if where == "body" else {})}})
             self.assertEqual(steps[-1], "denied")
 
-    def test_antigravity_shows_which_of_its_calls_has_its_answer(self):
-        """The same call twice, one that it gave up, and one that failed with our own text."""
-        def shown(status, text="", name="collect", args=None):
-            return {"status": status, "rawOutput": text, "rawInput": {"ServerName": "nexus", "ToolName": name, "Arguments": args or {}}}
-
-        def call(name, args, text):
-            made = Call(name, args, 1)
-            made.reply(True, text)
-            return made
-
-        one, two, other = call("collect", {}, "REPORT one"), call("collect", {}, "REPORT two"), call("delegate", {"task": "t"}, "REPORT three")
+    def three(self):
+        """Three finished helpers, and Antigravity as the main AI."""
+        made = self.crew()
         clock = transport.Clock(60, lambda text: None, lambda close: [])
-        clock.crew = self.crew()
-        clock.crew.handed = {one: [], two: [], other: []}
-        left = lambda: list(clock.crew.handed)  # noqa: E731
-        for tool in (None, shown("in_progress"), shown("failed", "timed out"), {**shown("completed"), "rawInput": {"ServerName": "x"}}):
-            agy_acp.Antigravity.confirm(tool, clock)
-            self.assertEqual(left(), [one, two, other])
-        done = shown("completed", "REPORT one")
-        for _ in range(2):  # it may show the same call more than once
-            agy_acp.Antigravity.confirm(done, clock)
-            self.assertEqual(left(), [two, other])
-        agy_acp.Antigravity.confirm(shown("failed", "error: REPORT three", "delegate", {"task": "t"}), clock)
-        self.assertEqual(left(), [two])
+        clock.crew = made
+        made.record(clock.owed, clock.store)
+        for name in "abc":
+            job = made.jobs[name] = Job(self.job.stage, {"task": name, "files": []}, id=name, state="running")
+            job.finish(True, f"{name} starts\n" + "line\n" * 300 + f"{name} ends")
+            job.state = "done"
+        del made.jobs["code-1"]
+        made.tick(clock)
+        return made, clock
+
+    @staticmethod
+    def asks(made, clock, *ids):
+        call = Call("collect", {"ids": list(ids)}, 1)
+        made.call(call.name, call.args, clock, None, call.reply, call)
+        return call
+
+    @staticmethod
+    def shows(clock, output, status="completed"):
+        agy_acp.Antigravity.confirm({"status": status, "kind": "read", "rawOutput": output}, clock)
+
+    def left(self, made, clock):
+        """What would go out again if the turn ended here."""
+        clock.doubt()
+        made.settle(clock)
+        return [row["id"] for row in clock.outgoing()]
+
+    def test_antigravity_confirms_each_report_on_its_own(self):
+        """It saves a long reply to a file. Which call an output belongs to says nothing, the numbers around a report do."""
+        made, clock = self.three()
+        call = self.asks(made, clock, "a", "b", "c")
+        text = call.answer[1]
+        for output, status in (("Saved to C:/x/output.txt", "completed"), ("timed out", "failed"), ("a starts\na ends", "completed"), (text, "in_progress")):
+            self.shows(clock, output, status)
+            self.assertEqual([row["id"] for row in clock.owed], ["a", "b", "c"])
+        lines = text.splitlines()
+        self.shows(clock, "\n".join(lines[:320]))  # all of a, and the start of b
+        self.assertEqual([row["id"] for row in clock.owed], ["b", "c"])
+        self.shows(clock, "\n".join(lines[-320:]))  # all of c, and the end of b, which it has read in two parts by now
+        self.assertEqual(clock.owed, [])
+        self.assertEqual(self.left(made, clock), [])
+
+    def test_a_report_in_the_middle_that_nobody_read_goes_out_again(self):
+        made, clock = self.three()
+        text = self.asks(made, clock, "a", "b", "c").answer[1]
+        self.shows(clock, text[:text.index("b starts")].rpartition("[Report")[0])
+        self.shows(clock, "error: " + text[text.index("b ends"):].partition("]")[2], "failed")
+        self.assertEqual(self.left(made, clock), ["b"])
+
+    def test_a_report_that_was_read_once_never_comes_again(self):
+        """It was asked for by name a second time, or it was read only after the turn had ended."""
+        for order in ("second", "first", "late"):
+            with self.subTest(order):
+                made, clock = self.three()
+                one = self.asks(made, clock, "a")
+                two = self.asks(made, clock, "a", "b")
+                self.assertIn("a ends", two.answer[1])
+                if order == "late":
+                    self.assertEqual(self.left(made, clock), ["a", "b", "c"])
+                    clock.doubt()
+                self.shows(clock, (two if order == "second" else one).answer[1])
+                made.tick(clock)
+                self.assertEqual(self.left(made, clock), {"second": ["c"], "first": ["b", "c"], "late": ["b"]}[order])
+
+    def test_a_call_that_was_given_up_says_nothing_about_the_other_one(self):
+        made, clock = self.three()
+        one, two = self.asks(made, clock, "a"), self.asks(made, clock, "a")
+        made.drop(one)
+        self.assertEqual([row["state"] for row in clock.owed], ["sent", "kept", "kept"])
+        self.shows(clock, two.answer[1])
+        made.drop(two)
+        self.assertEqual(self.left(made, clock), ["b", "c"])
 
     def test_one_review_for_each_request(self):
         """Done: no other. At work: wait for it. Failed: what the user chose. Two at once: one that covers both."""
@@ -1081,20 +1375,48 @@ class Counting(unittest.TestCase):
         self.assertEqual(col.denials, ["Bash x"])
 
     def test_subagents_of_codex_without_a_number_are_not_counted_as_none(self):
-        for told, unknown in ((False, True), (True, False)):
+        for told, turns, unknown in ((False, 1, True), (True, 1, False), (True, 2, True)):
             rpc, col = codex_rpc.Codex(SimpleNamespace(remote="m")), providers.Collector("codex")
 
-            def turn(prompt, clock, col, rpc=rpc, told=told):
+            def turn(prompt, clock, col, rpc=rpc, told=told, turns=turns):
                 rpc.children["k"] = codex_rpc.Child(True)
                 rpc.child_event({"method": "turn/started", "params": {"threadId": "k", "turn": {"id": "t"}}}, col)
                 if told:
                     rpc.child_event({"method": "thread/tokenUsage/updated", "params": {"threadId": "k", "tokenUsage": {
                         "total": {"inputTokens": 5}, "last": {"inputTokens": 5}}}}, col)
                 rpc.child_event({"method": "turn/completed", "params": {"threadId": "k", "turn": {"id": "t"}}}, col)
+                if turns == 2:  # it works again, and this time nobody says what that used
+                    rpc.child_event({"method": "turn/started", "params": {"threadId": "k", "turn": {"id": "u"}}}, col)
+                    rpc.child_event({"method": "thread/tokenUsage/updated", "params": {"threadId": "k", "turnId": "t", "tokenUsage": {
+                        "total": {"inputTokens": 5}, "last": {"inputTokens": 5}}}}, col)  # late, and about the first turn
+                    rpc.child_event({"method": "turn/completed", "params": {"threadId": "k", "turn": {"id": "u"}}}, col)
 
             with mock.patch.object(rpc, "_turn", turn):
                 rpc.turn("", None, col)
             self.assertEqual("unmeasured" in col.usage, unknown)
+
+    def test_a_late_or_empty_token_event_of_a_subagent_changes_nothing(self):
+        def usage(*totals, turns=()):
+            rpc, col = codex_rpc.Codex(SimpleNamespace(remote="m")), providers.Collector("codex")
+
+            def turn(prompt, clock, col):
+                rpc.children["k"] = codex_rpc.Child(True)
+                turn = {"threadId": "k", "turn": {"id": "t"}}
+                rpc.child_event({"method": "turn/started", "params": turn}, col)
+                for n, total in enumerate(totals):
+                    counts = total and {"total": {"inputTokens": total}, "last": {"inputTokens": totals[0]}}
+                    about = turns[n] if turns else "t"
+                    rpc.child_event({"method": "thread/tokenUsage/updated", "params": {"threadId": "k", "turnId": about, "tokenUsage": counts}}, col)
+                rpc.child_event({"method": "turn/completed", "params": turn}, col)
+
+            with mock.patch.object(rpc, "_turn", turn):
+                rpc.turn("", None, col)
+            return col.usage.get("own"), col.usage.get("unmeasured")
+
+        self.assertEqual(usage(100, None, 175), (175, None))
+        self.assertEqual(usage(None), (None, 1))
+        self.assertEqual(usage(100, 175, 100, turns=("s", "t", "s")), (175, None))  # the turn before repeats what it used
+        self.assertEqual(usage(100, 40), (140, None))  # Codex counts from the start again
 
     def test_an_answer_counts_as_received_once_the_client_shows_that_call(self):
         saved = []
@@ -1106,17 +1428,18 @@ class Counting(unittest.TestCase):
         for event in ({}, {"method": "thread/tokenUsage/updated", "params": {"threadId": "t"}}):
             clock.receive(SimpleNamespace(receive=lambda left, event=event: event))
         clock.arrived("d")
+        clock.ended("c", "Tool execution failed")
         self.assertEqual((texts(), saved), (["a", "b"], []))
         clock.arrived("c")
         self.assertEqual((texts(), saved), (["b"], [["b"]]))
 
     def test_what_an_earlier_task_left_keeps_every_instruction(self):
         long = "A" * 9_000 + "KEEP_THIS" + "B" * 9_000
-        rows = outbox.carried([outbox.add([], outbox.MESSAGE, long, "1", outbox.SENT), outbox.add([], outbox.MESSAGE, "short one", "2"),
+        rows = outbox.carried([outbox.add([], outbox.MESSAGE, long, "1@7", outbox.SENT), outbox.add([], outbox.MESSAGE, "short one", "2"),
                                outbox.add([], outbox.ANSWER, "Question: Which?\nThe user answered: Bold", "3"),
                                outbox.add([], outbox.NOTE, "only for the moment", "4"),
                                *(outbox.add([], outbox.REPORT, text, str(n), outbox.KEPT) for n, text in
-                                 enumerate(("x" * 7_500, "The middle report. " * 5, "y" * 7_500), 5))])
+                                 enumerate(("x" * 7_500, "The middle report. " * 5, "y" * 7_500), 5))], 7)
         self.assertTrue(outbox.valid(rows))
         text = outbox.unread(rows)
         self.assertIn(long, text)
@@ -1126,12 +1449,53 @@ class Counting(unittest.TestCase):
         self.assertIn(outbox.UNSURE, text)
         self.assertNotIn("only for the moment", text)
         self.assertEqual(sorted((long, "short one", "Bold"), key=text.index), [long, "short one", "Bold"])
-        # What a summary already says in full is not said twice. A part of another sentence is no such thing.
-        known = "AI asked: Which?\nThe user answered: Bold\nAdded during the task: short one"
-        self.assertNotIn("Bold", outbox.unread(rows, known))
-        self.assertNotIn("short one", outbox.unread(rows, known))
-        self.assertIn("short one", outbox.unread(rows, "Added during the task: short one more"))
-        self.assertEqual(outbox.unread(rows[1:2], known), "")
+        self.assertEqual([outbox.place(row) for row in rows], [(7, int(row["id"][0])) for row in rows])
+        # Whoever holds that turn needs only what it has missed. Everyone else gets all of it.
+        self.assertEqual(outbox.due({"round": 7}, rows), [])
+        self.assertEqual(outbox.due({"round": 7, "missed": rows[1:2]}, rows), rows[1:2])
+        self.assertEqual(outbox.due({"round": 6}, rows), rows)
+        self.assertEqual(outbox.due({}, rows), rows)
+        old = [{**rows[0], "id": "message-17"}]  # from 0.3.0, which noted no turn
+        self.assertEqual(outbox.due({"round": 9}, old), old)
+
+    def test_a_summary_leaves_out_what_goes_along_in_full(self):
+        full = {"request": "ask", "answers": [{"text": "Which?", "asked": True}], "events": [(0, "", "early"), (1, "", "Bold"), (1, "", "late")]}
+        history = planner.remember_stopped([], self.plan(), app.STOPPED_TURN, "")
+        short = {"request": history[0][0], "short": True, "answers": [], "stopped": True, "progress": history[0][1].removeprefix(app.STOPPED_TURN).strip()}
+        words = ["ask", "early", "Bold", "late"]
+        for turn in (full, short):
+            for left in ((), (0,), (1,), (2, 3), (0, 1, 2, 3)):
+                text = handover.recap([turn], 1, [[outbox.add([], outbox.MESSAGE, "", outbox.name(n, 1)) for n in left]])
+                self.assertEqual([n for n, word in enumerate(words) if f": {word}\n" not in text + "\n"], list(left), text)
+                self.assertEqual(text.count(handover.HELD), len(left))
+
+    def test_entries_of_an_older_version_are_known_by_their_words(self):
+        rows = [outbox.add([], outbox.MESSAGE, "same", "message-4"), outbox.add([], outbox.ANSWER, inquiries.exchange("Which?", ["Bold"]), "x")]
+        links = {"one": {"round": 3}, "two": {"round": 2}, "new": {"round": 3, "missed": []}}
+        new = outbox.add([], outbox.MESSAGE, "new", "1@2")
+        outbox.dated([*rows, new], links, 3)
+        self.assertEqual([row["id"] for row in (*rows, new)], ["message-4@3", "x@3", "1@2"])
+        self.assertEqual(links, {"one": {"round": 3, "missed": rows}, "two": {"round": 2}, "new": {"round": 3, "missed": []}})
+        turn = {"request": "ask", "answers": [{"text": "Which?", "asked": True}], "events": [(0, "", "same"), (0, "", "same"), (1, "", "Bold")]}
+        text = handover.recap([turn], 1, [rows])
+        self.assertEqual((text.count(": same\n"), text.count(handover.HELD), "Bold" in text), (1, 2, False))
+
+    def plan(self):
+        plan = planner.Plan("ask", "question", "normal", "auto", [planner.Stage("대화", "chat", "codex", "m", "low")], sizes=[])
+        planner.add_requests(plan, 0, ["early"], turn=1)
+        plan.dialog.append({"at": 0, "question": {"text": "Which?", "provider": "codex", "role": "대화"}, "answer": "Bold", "multiple": False})
+        planner.add_requests(plan, 0, ["late"], turn=1)
+        return plan
+
+    def test_an_older_word_never_looks_like_the_newest(self):
+        plan = self.plan()
+        owed = plan.stages[0].owed
+        self.assertEqual([row["id"] for row in owed], ["1@1", "3@1"])
+        rows = planner.unheard(plan, 1, [owed[0], outbox.add([], outbox.REPORT, "r", "code-1")])
+        self.assertEqual([(row["id"], row["state"]) for row in rows], [("1@1", "waiting"), ("2@1", "sent"), ("3@1", "sent"), ("code-1", "waiting")])
+        self.assertEqual(rows[1]["text"], "Question: Which?\nThe user answered: Bold")
+        self.assertEqual(planner.unheard(plan, 1, [owed[1]]), [owed[1]])
+        self.assertEqual(planner.unheard(plan, 1, []), [])
 
 
 if __name__ == "__main__":

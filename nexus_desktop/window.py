@@ -287,14 +287,14 @@ class Conversation(ConversationView):
     def add(self, text):
         """The message counts from this moment on, although storing it takes a little longer."""
         folder, sid = self.session.cwd, self.active_id
-        sending = self.session.submitting(text)
+        sending = self.session.submitting()
         self.adding = True
         self.composer.editor.clear()  # what is typed next is a new message, or the answer to a question
         self.refresh_controls()
 
         def store():
             try:
-                return Journal(self.store.path, folder).enqueue(text, sid)
+                return Journal(self.store.path, folder).enqueue(text, sid, sending.noted)
             finally:
                 sending.set()
 

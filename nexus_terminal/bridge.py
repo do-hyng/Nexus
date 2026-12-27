@@ -26,10 +26,24 @@ NOT_STARTED = "Nexus was busy. Nothing was started. Send this call again."
 class Call:
     def __init__(self, name, args, ident):
         self.name, self.args, self.ident = name, args, ident
+        self.unseen = {}  # report -> which of the two marks around it the client has not shown yet
         self.taken = False
         self.answer = None
         self.lock = threading.Lock()
         self.done = threading.Event()
+
+    def wrap(self, report, text):
+        """Antigravity never says which call an output belongs to, so each report carries a number of its own at both ends."""
+        number = secrets.token_hex(3)
+        first, last = f"[Report {number}]", f"[End of report {number}]"
+        self.unseen[report] = {first, last}
+        return "\n".join((first, text, last))
+
+    def came_back(self, output):
+        """The reports whose two ends the client has shown by now. It saves a long reply to a file and reads that in parts."""
+        for marks in self.unseen.values():
+            marks.difference_update([mark for mark in marks if mark in output])
+        return [report for report, marks in self.unseen.items() if not marks]
 
     def reply(self, ok, text):
         """False when the call was answered before: then nobody reads this text."""

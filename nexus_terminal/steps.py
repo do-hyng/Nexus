@@ -73,12 +73,16 @@ _AGY_TOOLS = ((r"web|url", "fetch"), (r"grep|search|find|list", "search"), (r"re
               (r"write|edit|replace", "edit"), (r"command|bash|shell", "execute"))
 # How the clients word a tool that was never run because somebody or a rule said no.
 _REFUSED = re.compile(r"(?is)\A(?:permission (?:to use|for this) .{0,200}denied|claude requested permissions|permission check failed|this command requires approval"
-                      r"|the user doesn.t want|the user did not approve this action|사용자가 이 작업을 승인하지)")
+                      r"|the user doesn.t want|the user did not approve this action|nexus did not allow this action|사용자가 이 작업을 승인하지)")
+
+
+def outputs(call):
+    """What an Antigravity call returned, as text. It has two fields for that, and one may hold less than the other."""
+    return _text(call.get("rawOutput")), _text([c for c in call.get("content") or [] if isinstance(c, dict) and c.get("type") != "diff"])
 
 
 def outcome(call):
-    """What an Antigravity call returned, as text."""
-    return _text(call.get("rawOutput")) or _text([c for c in call.get("content") or [] if isinstance(c, dict) and c.get("type") != "diff"])
+    return next(filter(None, outputs(call)), "")
 
 
 def blocked(call):

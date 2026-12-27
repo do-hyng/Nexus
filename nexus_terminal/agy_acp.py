@@ -241,7 +241,7 @@ class Antigravity:
                 elif name == "session/update" and collector is not None and body.get("sessionId") == w.remote:
                     update = body.get("update") or {}
                     if update.get("sessionUpdate") in ("tool_call", "agent_thought_chunk", "agent_message_chunk"):
-                        w.bound = True
+                        w.bound = True  # it works on this prompt: there is no other one in this conversation
                     if update.get("sessionUpdate") in ("tool_call", "tool_call_update", "agent_thought_chunk"):
                         publish()
                     self.update(update, collector, pending)
@@ -262,19 +262,13 @@ class Antigravity:
 
     @staticmethod
     def confirm(tool, clock):
-        """The client shows one of our own tools as done once it has the reply. Its request says nothing about which call that was."""
-        args = tool.get("rawInput") if tool else None
-        if (not isinstance(args, dict) or args.get("ServerName") != bridge.SERVER or not clock.crew
-                or tool.get("status") not in ("completed", "failed") or tool.get("_confirmed")):
+        """A report counts once the client shows its number. Which call that was, and how it ended, says nothing:
+        of a long reply the client first gets no more than the name of a file, and reads that with another tool."""
+        if not tool or not clock.crew or tool.get("status") not in ("completed", "failed"):
             return
-        tool["_confirmed"] = True
-        calls = [call for call in clock.crew.handed if call.name == args.get("ToolName")]
-        same = [call for call in calls if (call.args or {}) == (args.get("Arguments") or {})] or calls[:len(calls) == 1]
-        # A call that it gave up fails as well, but then without our text.
-        done = next((call for call in same if tool["status"] == "completed"
-                     or call.answer[1][:80] in steps.outcome(tool)), None)
-        if done:
-            clock.arrived(done)
+        for said in steps.outputs(tool):
+            for call in list(clock.crew.handed):
+                clock.arrived(call, call.came_back(said))
 
     def reply(self, rid, name, body, collector, pending, answered, clock):
         w = self.worker

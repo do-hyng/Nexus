@@ -125,6 +125,7 @@ def unpack(data: dict):
             raise ValueError
         if any(not isinstance(v, dict) or not valid_id(v.get("id")) or type(v.get("round")) is not int
                or not isinstance(v.get("total"), dict) or any(type(n) is not int or n < 0 for n in v["total"].values())
+               or not outbox.valid(v.get("missed", []))
                for v in data["links"].values()):
             raise ValueError
         job = data.get("job")
@@ -296,12 +297,14 @@ class Journal:
                         entry["state"] = outbox.SENT
                 if stored:
                     last = stored[-1][0]
-                    add_requests(pending[0], pending[1], [text for _, text in stored], numbers=[seq for seq, _ in stored])
+                    add_requests(pending[0], pending[1], [text for _, text in stored], turn=data.get("rounds", 0) + 1)
         self.sid, self.rev = row["id"], row["rev"]
         self.output = data.get("output")
         self.recovered_seq = last
         self.links, self.accounts, self.rounds = data["links"], data["accounts"], data.get("rounds", 0)
         self.unread = data.get("unread", [])
+        taken = pending[0].stages[pending[1]].owed if pending else []
+        outbox.dated([*self.unread, *outbox.split(taken)[0]], self.links, self.rounds)
         self.stored_rounds = self.rounds
         self.state = "uncertain" if row["state"] == "running" else row["state"]
         return [tuple(p) for p in data["history"]], pending, data.get("options", {})
@@ -351,7 +354,8 @@ class Journal:
         self.stored_rounds = self.rounds
         self.rev += 1
 
-    def enqueue(self, text: str, sid=None):
+    def enqueue(self, text: str, sid=None, noted=None):
+        """Store a message for the running turn. ``noted`` hears its number before anyone else can read it."""
         if not text.strip() or len(text) > MAX_REQUEST:
             raise ConfigError(f"추가 요청은 1~{MAX_REQUEST}자로 입력하세요.")
         if not self.db.exists():
@@ -378,6 +382,8 @@ class Journal:
                 raise ConfigError(f"원문과 추가 요청을 합쳐 {MAX_REQUEST}자까지 가능합니다.")
             seq = c.execute("INSERT INTO inbox(sid,body,n) VALUES (?,?,?)",
                             (row["id"], seal(text), len(text))).lastrowid
+            if noted:
+                noted(seq)
         return row["id"], seq, row["route"]
 
     def incoming(self, close=False):

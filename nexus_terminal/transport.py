@@ -145,8 +145,8 @@ class Clock:
         self.crew = None  # helpers working beside the main agent
         self.nudged = False
         self.owed = [] if owed is None else owed  # what the client has not confirmed yet, saved with the request
-        # What went out as a reply or into a running turn, by the call it belongs to. The client shows that call again once
-        # it has the content. Nothing else proves it: other events come in between.
+        # What went out as a reply or into a running turn, by the number it was sent with. The client shows that number again
+        # once it has the content. Nothing else proves it: other events come in between, and the same words may come twice.
         self.replied = {}
         self.unsure = set()  # entries that go out once more although they may have arrived
         self.watch = self.confirmed = None  # called before each message, and when that list changed
@@ -156,14 +156,23 @@ class Clock:
         if outbox.drop(self.owed, rows):
             self.store()
 
-    def arrived(self, call):
-        """The client showed that it has what was sent for this call."""
-        self.received([*self.replied.pop(call, ()), *(self.crew.arrived(call) if self.crew else ())])
+    def arrived(self, call, only=None):
+        """The client showed that it has what was sent for this call. ``only``: no more than these reports of it."""
+        self.received([*self.replied.pop(call, ()), *(self.crew.arrived(call, only) if self.crew else ())])
+
+    def ended(self, call, error=None):
+        """The client is done with this call. ``error``: what it says instead of a result.
+
+        A helper that failed is reported as an error as well, so it depends on whether the error is our own reply."""
+        if error is None or self.crew and self.crew.echoed(call, error):
+            self.arrived(call)
 
     def doubt(self):
-        """The turn is over, and the client never showed that it has these. They go out again, marked as uncertain."""
-        rows = [row for sent in self.replied.values() for row in sent]
-        self.replied = {}
+        """The turn is over, and the client never showed that it has these. They go out again, marked as uncertain.
+
+        A sign that comes later still counts, for exactly what went out with that number."""
+        left = {row["id"] for row in self.owed}
+        rows = [row for sent in self.replied.values() for row in sent if row["id"] in left]
         for row in rows:
             row["state"] = outbox.WAITING
         self.unsure |= {row["id"] for row in (*rows, *(self.crew.doubt() if self.crew else ()))}

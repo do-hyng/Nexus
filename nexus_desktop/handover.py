@@ -6,6 +6,7 @@ The files themselves are in the folder, so only their names travel.
 """
 from __future__ import annotations
 
+from nexus_terminal import outbox
 from nexus_terminal.agy_acp import NOTICES
 from nexus_terminal.config import PROVIDERS
 from nexus_terminal.providers import LABELS
@@ -26,9 +27,30 @@ HEAD = ("[Summary of the conversation so far, for reference]\nOther AIs did this
         "had been there from the start. This request may continue the remaining work, correct or redirect it, ask a question or be "
         "about something else entirely: judge what it means in this light. Do not repeat what is done, and read the files you need "
         "again as they are now. Answer in the language of this request, or of the user's earlier messages if it has none.")
+HELD = "(in full outside this summary)"  # words the client has not received yet travel on their own, uncut
 _STATES = {"done": "done", "active": "in progress", "failed": "failed"}
 # Records name a role in Korean, the way the window does.
 _ROLES = {**{name: kind for kind, name in HELPERS.items()}, OWN_WORK: "review (also wrote some of it)"}
+
+
+class Held:
+    """What an AI gets in full beside the summary of a turn: known by its number there, or by its words if an older version noted none."""
+    def __init__(self, rows=()):
+        self.numbers, self.texts = set(), []
+        for row in rows:
+            number = outbox.place(row)[1]
+            if number is not None:
+                self.numbers.add(number)
+            elif row["kind"] != outbox.REPORT:
+                self.texts.append(row["text"].rpartition(outbox.ANSWERED)[2] if row["kind"] == outbox.ANSWER else row["text"])
+
+    def shown(self, number, text):
+        """What the summary says for these words of the user."""
+        if number not in self.numbers:
+            if text not in self.texts:
+                return text
+            self.texts.remove(text)  # the same words may have been said twice
+        return HELD
 
 
 def _events(turn, kind):
@@ -79,10 +101,11 @@ def progress(turn, size=1_800):
     return "\n".join(lines)
 
 
-def _replies(text, ask):
-    """What the user said during a task that only a short record is left of, and the rest of that record."""
+def _replies(text, ask, held, first):
+    """What the user said during a task that only a short record is left of, and the rest of that record. ``first``: the number of the first."""
     said, rest = split_answer(text)
-    said, rest = [(later, as_typed(question), as_typed(words)) for later, question, words in said], as_typed(rest)
+    said, rest = [(later, as_typed(question), held.shown(n, as_typed(words)))
+                  for n, (later, question, words) in enumerate(said, first)], as_typed(rest)
     lines = [f"({len(said) - FOLLOW_UPS} earlier messages left out)"] if len(said) > FOLLOW_UPS else []
     said = said[-FOLLOW_UPS:]
     each = max(SHORT, fair_limit([words for *_, words in said], ask * 2))
@@ -93,7 +116,7 @@ def _replies(text, ask):
     return lines, rest
 
 
-def _turn(turn, sizes):
+def _turn(turn, sizes, held):
     ask, reply = sizes
     answers = [a if isinstance(a, dict) else {} for a in turn.get("answers") or ()]
     who = next((LABELS[p] for p in (turn.get("provider"), *(a.get("provider") for a in reversed(answers))) if p in LABELS), "")
@@ -112,7 +135,9 @@ def _turn(turn, sizes):
         words = [text for place, text in events if place == at]
         replies = 1 if at and asked[at - 1] else 0
         said += [(at, text) for text in (*words[:replies], *(t for t, p in zip(added, places) if p == at), *words[replies:])]
-    lines = ["User: " + clip_middle(request, ask)]
+    said = [(at, held.shown(n, text)) for n, (at, text) in enumerate(said, 1)]
+    after = len(said) + 1
+    lines = ["User: " + clip_middle(held.shown(0, request), ask)]
     if len(said) > FOLLOW_UPS:
         lines.append(f"({len(said) - FOLLOW_UPS} earlier messages left out)")
         said = said[-FOLLOW_UPS:]
@@ -122,7 +147,7 @@ def _turn(turn, sizes):
         for n, text in enumerate(text for place, text in said if place == at):
             lines.append(("The user answered: " if at and asked[at - 1] and not n else "Added during the task: ") + clip_middle(text, each))
         if at < len(answers) and answers[at].get("text"):
-            replies, text = _replies(_said(answers[at]), ask) if answers[at].get("role") == "저장된 요약" else ([], _said(answers[at]))
+            replies, text = _replies(_said(answers[at]), ask, held, after) if answers[at].get("role") == "저장된 요약" else ([], _said(answers[at]))
             lines += replies
             if text:
                 lines.append(f"{who or 'AI'} {'asked' if asked[at] else 'answered'}: "
@@ -131,7 +156,7 @@ def _turn(turn, sizes):
                 lines.append(f"Status: {who or 'the AI'} finished without an answer")
     left = str(turn.get("progress") or "")
     if turn.get("stopped") and not answers:  # a short record holds the replies as well
-        replies, left = _replies(left, ask)
+        replies, left = _replies(left, ask, held, after)
         lines += replies
     if turn.get("stopped"):
         reason = "stopped by the user" if turn.get("by_user") else one_line(english(str(turn.get("stop_reason") or "")), 200)
@@ -142,11 +167,13 @@ def _turn(turn, sizes):
     return "\n".join(filter(None, lines))
 
 
-def recap(turns, missed):
-    """The turns that were missed, oldest first, within a fixed size. Not all of them may still be on record."""
+def recap(turns, missed, held=()):
+    """The turns that were missed, oldest first, within a fixed size. Not all of them may still be on record.
+
+    ``held``: for each turn, the entries that the client gets in full beside this summary."""
     parts, left = [], BUDGET
     for n, turn in enumerate(reversed(turns)):
-        text = _turn(turn, SIZES[n] if n < len(SIZES) else OLDER)
+        text = _turn(turn, SIZES[n] if n < len(SIZES) else OLDER, Held(held[-1 - n] if held else ()))
         if parts and len(text) > left:
             break
         parts.append(text)

@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import re
 import uuid
+from collections import deque
 
 from . import __version__, approvals, inquiries, leftovers, outbox, planner, providers
+from .codex_children import Child, ChildFact, tag
 from .process import WINDOWS
 from .sessions import digest, path_key
 from .transport import Clock, Interrupted, Refused
@@ -75,68 +77,32 @@ ENDED = ("interrupted", "completed", "errored", "shutdown", "notFound")
 DISCARD = 5  # seconds
 
 
-class Child:
-    """A subagent that Codex itself started. It works in a thread of its own, but its work belongs to the main turn."""
-    def __init__(self, new):
-        self.turn, self.pending, self.busy = None, {}, new
-        self.worked, self.told = new, False  # in this turn, and whether Codex said what that used
-        self.total = {}
-        self.resumed = not new  # an older one has used tokens that were counted before
-        self.counts = {}  # turn -> the total it added to. That starts again when Codex begins to count from zero
-        self.current = set()  # child turns that belong to this main prompt
-        self.late_files = set()  # an open file change can finish after either thread reports the child done
-        self.notices = set()  # both halves of a parent item can announce the same end
-
-    def parent_finished(self, params, item):
-        if item.get("id"):
-            notice = params.get("threadId"), params.get("turnId"), item["id"]
-            if notice in self.notices:
-                return
-            self.notices.add(notice)
-        self.finish()
-
-    def finish(self):
-        self.busy = False
-        self.late_files.update((self.turn, key) for key, item in self.pending.items() if item.get("type") == "fileChange")
-        self.pending.clear()
-
-    def usage(self, params, col):
-        turn = params.get("turnId") or self.turn
-        if not isinstance(turn, str) or turn not in self.counts:
-            return
-        usage = params.get("tokenUsage") or {}
-        total, last = _counts(usage.get("total") or {}), _counts(usage.get("last") or {})
-        if not total:
-            return  # it says nothing, so what is known stays
-        if self.resumed:
-            self.total.update({k: max(0, v - last.get(k, v)) for k, v in total.items()})
-            self.resumed = False
-        known = self.counts[turn]
-        if turn == self.turn:
-            # The first report may arrive after completion. A finished turn cannot then reset its count again.
-            if (self.busy or not self.told) and any(v < known.get(k, 0) for k, v in total.items()):
-                known = self.counts[turn] = self.total = {}
-            self.told = True
-        # Keep the cumulative baseline up to date, but never charge a new prompt for an earlier one's work.
-        more = {k: max(0, v - known.get(k, 0)) for k, v in total.items()}
-        known.update({k: known.get(k, 0) + v for k, v in more.items()})
-        if turn in self.current:
-            _add(col.usage, {**more, "own": providers.all_tokens("codex", more)})
-
-
 class Codex:
     def __init__(self, worker):
         self.worker = worker
         self.counter = 0
         self.active_turn = None
         self.children = {}
+        self.child_main = 0
+        self.child_facts = deque(maxlen=256)
         self.base = ""  # the empty conversation a hidden one hangs on
 
+    def _fact(self, kind, thread, turn, item=None):
+        """Keep only structural facts in arrival order. Each rule consumes the new fact immediately."""
+        number = self.child_facts[-1].sequence + 1 if self.child_facts else 1
+        fact = ChildFact(number, self.child_main, kind, tag(thread), tag(turn), tag(item))
+        self.child_facts.append(fact)
+        return fact
+
     def scope(self, params, turn, pending):
-        """(thread, turn, open items) that a request belongs to: the main turn or one of its subagents."""
+        """(thread, turn, open items) for this request. A late file result never restores permission."""
         child = self.children.get(params.get("threadId")) if isinstance(params, dict) else None
         if child:
-            return params["threadId"], child.turn if child.busy else None, child.pending
+            thread = params["threadId"]
+            fact = self._fact("request", thread, params.get("turnId", child.turn), params.get("itemId"))
+            if child.active(fact):
+                return thread, child.turn, child.pending
+            return thread, None, {}
         return self.worker.remote, turn, pending or {}
 
     def children_busy(self):
@@ -148,63 +114,57 @@ class Codex:
         if p.get("threadId") != self.worker.remote and p.get("threadId") not in self.children:
             return
         item = p.get("item") if isinstance(p.get("item"), dict) else {}
+        notice = (p.get("threadId"), p.get("turnId"), item["id"]) if item.get("id") else None
         ident, kind = item.get("agentThreadId"), item.get("kind")
         if item.get("type") == "subAgentActivity" and isinstance(ident, str) and ident and ident != self.worker.remote:
-            child = self.children.setdefault(ident, Child(kind == "started"))
+            if ident not in self.children:
+                fact = self._fact("spawn" if kind == "started" else "observe", ident, None, notice)
+                self.children[ident] = Child(fact.kind == "spawn")
             if kind in ("completed", "interrupted"):
-                child.parent_finished(p, item)
+                child = self.children[ident]
+                child.lifecycle(self._fact("parent-end", ident, child.turn, notice), child.turn)
         states = item.get("agentsStates")
         for ident, state in states.items() if isinstance(states, dict) else ():
             if ident in self.children and isinstance(state, dict) and state.get("status") in ENDED:
-                self.children[ident].parent_finished(p, item)
+                child = self.children[ident]
+                child.lifecycle(self._fact("parent-end", ident, child.turn, notice), child.turn)
 
     def child_event(self, event, col):
-        """Count what a subagent changes and uses. What it says is meant for the main agent, not for the user."""
+        """Child messages stay private. Only lifecycle, activity and usage affect the main answer."""
         p = event.get("params") or {}
-        child, method = self.children[p["threadId"]], event.get("method")
+        thread, method = p["threadId"], event.get("method")
+        child = self.children[thread]
+        turn = p.get("turnId")
         if method == "turn/started":
             turn = (p.get("turn") or {}).get("id")
-            if not isinstance(turn, str) or not turn or turn in child.counts:
-                return
-            child.finish()
-            child.counts[turn] = child.total
-            child.current.add(turn)
-            child.turn, child.busy, child.worked = turn, True, True
-            child.told = False  # what it used before says nothing about this turn
+            if isinstance(turn, str) and turn:
+                child.lifecycle(self._fact("turn-start", thread, turn), turn)
         elif method in ("turn/completed", "thread/closed"):
-            ended = (p.get("turn") or {}).get("id") or p.get("turnId")
-            if isinstance(ended, str) and ended and ended not in child.counts:
-                # A completion can arrive first. Its delayed start must never grant permission.
-                child.counts[ended] = child.total
-                if child.worked and not child.turn:
-                    child.current.add(ended)
-                    child.turn = ended
-            if not ended or not child.turn or ended == child.turn:
-                child.finish()
+            turn = (p.get("turn") or {}).get("id") or turn
+            child.lifecycle(self._fact("turn-end", thread, turn), turn)
         elif method == "thread/status/changed":
             # A subagent that failed may never report the end of its turn.
-            if p.get("turnId") in (None, child.turn) and (p.get("status") or {}).get("type") in ("idle", "systemError", "notLoaded"):
-                child.finish()
+            if (p.get("status") or {}).get("type") in ("idle", "systemError", "notLoaded"):
+                child.lifecycle(self._fact("idle", thread, turn), turn)
         elif method == "thread/tokenUsage/updated":
-            child.usage(p, col)
+            usage = p.get("tokenUsage") or {}
+            fact = self._fact("usage", thread, turn or child.turn)
+            more = child.usage(fact, _counts(usage.get("total") or {}), _counts(usage.get("last") or {}))
+            if more:
+                _add(col.usage, {**more, "own": providers.all_tokens("codex", more)})
         elif method in ("item/started", "item/completed"):
             item = p.get("item") or {}
-            turn, key = p.get("turnId"), item.get("id")
             if child.busy and child.turn and turn == child.turn:
                 self.adopt(event)
-                if not key or item.get("type") not in ("commandExecution", "fileChange"):
-                    return
-                if method == "item/started":
-                    child.pending[key] = item
-                else:
-                    child.pending.pop(key, None)
-            else:
-                if method != "item/completed" or item.get("type") != "fileChange" or (turn, key) not in child.late_files:
-                    return
-                child.late_files.remove((turn, key))
-            # A reused client ID must not close a different turn's visible step. Keep wire IDs for approvals.
-            display = "child-" + digest(repr((p["threadId"], turn, key)))
-            _messages({**event, "params": {**p, "item": {**item, "id": display}}}, col)
+            key = item.get("id")
+            kind = {"commandExecution": "command", "fileChange": "file"}.get(item.get("type"))
+            if not kind or not key:
+                return
+            fact = self._fact(kind + ("-start" if method == "item/started" else "-end"), thread, turn, key)
+            if child.item(fact, item):
+                # Steps use a scoped ID. Keep wire IDs for approvals.
+                display = "child-" + digest(repr((thread, turn, key)))
+                _messages({**event, "params": {**p, "item": {**item, "id": display}}}, col)
 
     def interrupt(self):
         if not self.active_turn:
@@ -389,13 +349,10 @@ class Codex:
             params["effort"] = w.stage.effort
         w.started = True
         self.active_turn = None
+        self.child_main += 1  # stays the same while subagents finish after the main answer
+        self.child_facts.clear()
         for child in self.children.values():
-            child.finish()
-            child.turn = None
-            child.current.clear()
-            child.late_files.clear()
-            child.notices.clear()
-            child.worked = child.told = False
+            child.begin_main()
         request = self.send("turn/start", params)
         turn = None
         pending = {}

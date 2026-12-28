@@ -99,3 +99,11 @@ class ChildTurns(DesktopFixture):
             [start("next"), usage(12), usage(15, "next"), end("next")])
         self.assertEqual(first["usage"]["own"], 110)
         self.assertEqual(second["usage"], {"input": 150, "cached": 114, "output": 12, "own": 33})
+
+    def test_a_pre_reset_replay_cannot_raise_the_shared_total_in_the_next_prompt(self):
+        first, second = self.run_turns(
+            [SPAWN, start(), usage(80), usage(100), usage(40), end()],
+            [start("next"), usage(80), usage(100), usage(42), usage(45, "next"), end("next")])
+        self.assertEqual(first["usage"]["own"], 1540)
+        # The old turn really did finish at 42. The new turn used the remaining three units.
+        self.assertEqual(second["usage"], {"input": 150, "cached": 114, "output": 12, "own": 33})

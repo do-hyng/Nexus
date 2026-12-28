@@ -2,6 +2,19 @@
 
 [Releases and downloads](https://github.com/do-hyng/Nexus/releases) · [Release procedure](docs/RELEASING.md)
 
+## [v0.3.6](docs/releases/v0.3.6.md) · 2026-12-28
+
+- Repeated usage reports from a running Codex subagent no longer inflate the displayed total when the same snapshot returns after a larger one.
+- Codex tracks approvals, file changes and usage separately for each subagent turn. Offline tests replay synthetic events based on the three supported clients.
+
+<details>
+<summary>한국어</summary>
+
+- 실행 중인 Codex 하위 에이전트의 사용량이 늘어난 뒤 앞서 받은 수치가 그대로 다시 와도 중복으로 더하지 않습니다.
+- Codex 하위 에이전트가 수행한 작업별로 승인, 파일 변경, 사용량을 따로 처리합니다. 세 클라이언트의 신호 형태를 본뜬 모의 시험을 추가했습니다.
+
+</details>
+
 ## [v0.3.5](docs/releases/v0.3.5.md) · 2026-12-28
 
 - Retry keeps the original main service, model and reasoning level. Messages sent before a question keep their place after a failed read. Saved follow-up answers survive a restart and an AI switch.

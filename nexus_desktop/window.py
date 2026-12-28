@@ -42,6 +42,32 @@ UNSAVED = "작업 내용을 저장하지 못했습니다. Nexus가 열려 있는
 SETTLED = 1500  # ms after the start, when the services have been asked first
 
 
+def saved_words(text, short):
+    """A single message has already been separated from any later additions."""
+    return questions.readable(text, request=True, sizes=[], short=short)
+
+
+def restored_events(turn):
+    """Put additions folded into a failed request back after the replies they followed."""
+    events = {}
+    for index, provider, text in turn.get("events", ()):
+        events.setdefault(index, []).append((provider, text))
+    request, *added = planner.split_request(turn["request"], turn.get("sizes"))
+    if added:
+        questions_at = [i for i, answer in enumerate(turn["answers"], 1)
+                        if answer.get("asked") or any(not who for who, _ in events.get(i, ()))]
+        positions = turn.get("added")
+        known = [p for p in positions if type(p) is int and p >= 0] if isinstance(positions, list) else []
+        places = planner.placed(len(added), known, len(questions_at))
+        for place, group in groupby(zip(places, added), key=lambda pair: pair[0]):
+            rows = events.setdefault(questions_at[place - 1] if place else 0, [])
+            # The first user event after a question is its reply. Other events can
+            # include newer additions made during a retry, even with identical text.
+            at = next((n for n, (who, _) in enumerate(rows, 1) if not who), 0) if place else 0
+            rows[at:at] = [("", saved_words(text, turn.get("short"))) for _, text in group]
+    return saved_words(request, turn.get("short")), events
+
+
 class Conversation(ConversationView):
     """No callback in this page can change the target of a different conversation."""
 
@@ -191,6 +217,11 @@ class Conversation(ConversationView):
             self.focus_editor()
 
         def prepare():
+            # Finish placing a held answer in the previous plan before copying or closing that turn.
+            if self.session.held:
+                self.session.save_again()
+                if self.session.held:
+                    raise ConfigError(UNSAVED)
             if not retry:
                 if self.session.pending:
                     # New user input ends a failed attempt. It never retries its commands.
@@ -199,15 +230,7 @@ class Conversation(ConversationView):
             if not self.session.retryable:
                 raise ConfigError("이어갈 단계가 없습니다.")  # it was stored as ended meanwhile
             original = copy.deepcopy(self.session.pending[0])
-            try:
-                plan = self.session.prepare(text, options)
-            except planner.PlanError:
-                original.stages[0].write = self.session.planned_mode != "read"
-                return original
-            plan.dialog, plan.spent, plan.progress = original.dialog, original.spent, original.progress
-            plan.added, plan.sizes = original.added, original.sizes
-            plan.stages[0].owed = original.stages[0].owed
-            return plan
+            return self.session.prepare(text, options, retry=original)
 
         def ready(plan, error):
             if error or self.ignore_plan or self.closing:
@@ -215,7 +238,7 @@ class Conversation(ConversationView):
                 return
             mode = modes.mode_for(self)
             if mode != self.session.planned_mode:
-                self.run_job(prepare, ready)  # the permission changed meanwhile: plan and lock for the new one
+                self.run_job(lambda: self.session.reauthorize(plan), ready)
                 return
             if unknown:
                 self.present(RetryPrompt(self, plan.stages[0]),
@@ -243,7 +266,7 @@ class Conversation(ConversationView):
                 if selected != mode:
                     self.host.writers.finish(self, closing=self.closing)
                     self.set_state("planning", ui("작업 준비 중"))
-                    self.run_job(prepare, renewed)
+                    self.run_job(lambda: self.session.reauthorize(plan), renewed)
                     return
                 execute(plan, selected)
 
@@ -378,8 +401,6 @@ class Conversation(ConversationView):
             self.clock.stop()
             self.elapsed.clear()
             self.clear_question()
-            if self.closing and not self.adding:
-                QTimer.singleShot(0, self.host.close)
         elif state != "stopping":
             self.launch_time = time.monotonic()
             self.tick()
@@ -409,7 +430,9 @@ class Conversation(ConversationView):
         if event == "catalog":
             name, entry = data["name"], data["entry"]
             status = self.host.states.get(name)
-            if status and status.fingerprint != entry.fingerprint and self.host.enabled(name):
+            if (status and self.host.enabled(name) and
+                    (status.fingerprint != entry.fingerprint
+                     or entry.client_version and entry.client_version != status.version)):
                 self.host.refresh_provider(name, recent=entry)
             return
         if isinstance(data, dict) and "turn" in data:
@@ -704,6 +727,10 @@ class Window(Workspace):
         self.writers = Writers()
         self.choice_writer = ChoiceWriter(self)
         self.updating = self.closing = False
+        self.resume_drawing = None
+        self.close_timer = QTimer(self)
+        self.close_timer.setSingleShot(True)
+        self.close_timer.timeout.connect(self.close)
         self.states, self.catalogs = {}, {}
         self.fetching, self.login_procs, self.lookups = set(), {}, {}
         self.catalog_times = {}
@@ -735,14 +762,15 @@ class Window(Workspace):
         for name, models in self.catalogs.items():
             status = self.states.get(name)
             if models and status and status.fingerprint and name in self.catalog_times:
-                chat.session._catalogs[name] = app.Catalog(self.catalog_times[name], models, status.fingerprint)
+                chat.session._catalogs[name] = app.Catalog(self.catalog_times[name], models, status.fingerprint, status.version)
         return chat
 
     def conversations(self):
         return tuple(self.pages.widget(i) for i in range(self.pages.count()))
 
     def has_work(self):
-        return any(chat.busy for chat in self.conversations())
+        # A paused restore stays in "loading" until the user decides whether to close.
+        return any(chat.busy for chat in self.conversations() if self.resume_drawing is None or chat is not self.chat)
 
     def can_switch(self):
         return (not self.closing and not self.updating and
@@ -751,7 +779,7 @@ class Window(Workspace):
     def page_changed(self, page):
         if self.closing:
             if not self.has_work():
-                QTimer.singleShot(0, self.close)
+                self.close_timer.start(0)
             return
         if not page.foreground:
             self.refresh_navigation()
@@ -996,7 +1024,21 @@ class Window(Workspace):
         self.catalogs.pop(name, None)
         self.catalog_times.pop(name, None)
         self.states.pop(name, None)
-        self.chat.run_job(lambda session=self.session: session._catalogs.pop(name, None), self.show_error)
+        self.share_catalog(name, None)
+
+    def share_catalog(self, name, entry):
+        """Keep each chat's planner in sync with the shared model picker."""
+        def update(session):
+            if entry is None:
+                session._catalogs.pop(name, None)
+            else:
+                session._catalogs[name] = entry
+
+        for chat in self.conversations():
+            if chat.lane is None:
+                update(chat.session)  # parked chats have no worker to wait for
+            else:
+                chat.run_job(lambda session=chat.session: update(session), self.show_error)
 
     def show_error(self, result, error):
         if error:
@@ -1042,11 +1084,8 @@ class Window(Workspace):
                 self.states[name] = state
                 self.catalogs[name] = models
                 if models and state.fingerprint:
-                    entry = app.Catalog(when, models, state.fingerprint)
-            if entry:
-                self.chat.run_job(lambda session=self.session: session._catalogs.update({name: entry}), self.show_error)
-            else:
-                self.chat.run_job(lambda session=self.session: session._catalogs.pop(name, None), self.show_error)
+                    entry = app.Catalog(when, models, state.fingerprint, state.version)
+            self.share_catalog(name, entry)
             self.refresh_services()
             self.providerChanged.emit(name)
 
@@ -1131,6 +1170,7 @@ class Window(Workspace):
             self.draw_list()
             # A late startup lookup must not replace a new chat the user has already configured.
             if (auto and self.can_navigate() and not self.active_id and not self.composer.editor.toPlainText()
+                    and self.chat.model_choice() == ((None, None), None)
                     and self.session.access.override is None
                     and not QApplication.activeModalWidget() and not QApplication.activePopupWidget()):
                 if rows and rows[0]["state"] != "running":
@@ -1419,8 +1459,9 @@ class Window(Workspace):
 
         def draw(parts, done):
             """A long conversation takes a while. In between, the window keeps answering."""
-            if self.closing:  # nobody will read the rest
-                self.set_state("idle")
+            if self.closing:
+                self.resume_drawing = lambda: draw(parts, done)
+                self.page_changed(self.chat)
                 return
             until = time.monotonic() + SLICE
             try:
@@ -1474,10 +1515,8 @@ class Window(Workspace):
         for turn in turns:
             for picked in turn.get("picked") or ():
                 self.draw_event("picked", picked)
-            self.append_message({"text": questions.readable(turn["request"], request=True, sizes=turn.get("sizes"), short=turn.get("short"))}, True)
-            events = {}
-            for index, provider, text in turn.get("events", ()):
-                events.setdefault(index, []).append((provider, text))
+            request, events = restored_events(turn)
+            self.append_message({"text": request}, True)
             for index in range(len(turn["answers"]) + 1):
                 for provider, group in groupby(events.get(index, ()), key=lambda event: event[0]):
                     if provider in PROVIDERS:
@@ -1497,6 +1536,13 @@ class Window(Workspace):
             self.chat.works.clear()
             self.chat.drop_helpers()
             if turn.get("stopped"):
+                if turn.get("short"):
+                    # Only the structured exchange belongs here. The rest is a note for the next AI.
+                    replies, _ = planner.split_answer(turn.get("progress", ""))
+                    for _, question, words in replies:
+                        if question:
+                            self.append_message({"role": ui("저장된 요약"), "text": saved_words(question, short=True)})
+                        self.append_message({"text": saved_words(words, short=True)}, True)
                 self.chat.stopped_marker(notice(turn.get("stop_reason", "")))
             elif questions.unanswered(turn):
                 self.chat.unanswered_marker()
@@ -1631,10 +1677,15 @@ class Window(Workspace):
             return
         if isinstance(known, app.Catalog) and time.monotonic() - known.when < app.CATALOG_TTL / 2:
             return
+        status = self.states.get(name)
+        checked = self.catalog_times.get(name)
 
         def done(found, error):
+            if (page.retired or session.cwd != folder or self.states.get(name) is not status
+                    or self.catalog_times.get(name) != checked):
+                return  # a more recent connection check supersedes this speculative lookup
             if not error and found and found[1] and found[0].fingerprint and self.enabled(name):
-                session._catalogs[name] = app.Catalog(found[2], found[1], found[0].fingerprint)
+                session._catalogs[name] = app.Catalog(found[2], found[1], found[0].fingerprint, found[0].version)
 
         self.bus.submit(lambda: available_models(name, folder, path), done, info=True)
 
@@ -1650,22 +1701,34 @@ class Window(Workspace):
             chat.saver.stop()
             if chat.lane is None:
                 chat.lane = ThreadPoolExecutor(1, thread_name_prefix="nexus-chat")
-        wait_for([chat.lane.submit(chat.session.save_again) for chat in left], LAST_TRY)
+        writes = self.choice_writer.flush()
+        writes.extend(chat.lane.submit(chat.session.save_again) for chat in left)
+        wait_for(writes, LAST_TRY)
         left = [chat for chat in left if chat.session.unstored]
-        if not left or QMessageBox.question(
-                self, ui("저장하지 못한 대화"),
-                count_ui(len(left), "대화 1개를 저장하지 못했습니다. 지금 닫으면 저장하지 못한 내용을 잃을 수 있습니다.",
-                         "대화 {num}개를 저장하지 못했습니다. 지금 닫으면 저장하지 못한 내용을 잃을 수 있습니다.")
-                + "\n" + ui("그래도 Nexus를 닫을까요?"),
+        warnings = []
+        if left:
+            warnings.append(count_ui(len(left), "대화 1개를 저장하지 못했습니다. 지금 닫으면 저장하지 못한 내용을 잃을 수 있습니다.",
+                                     "대화 {num}개를 저장하지 못했습니다. 지금 닫으면 저장하지 못한 내용을 잃을 수 있습니다."))
+        if self.choice_writer.pending():
+            warnings.append(ui("대화 설정을 모두 저장하지 못했습니다. 다시 열면 모델, 추론 강도 또는 권한이 이전 값으로 돌아갈 수 있습니다."))
+        if not warnings or QMessageBox.question(
+                self, ui("저장하지 못한 대화"), "\n".join([*warnings, ui("그래도 Nexus를 닫을까요?")]),
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No) == QMessageBox.StandardButton.Yes:
             return True
         self.closing = False
+        resume, self.resume_drawing = self.resume_drawing, None
+        if resume:
+            resume()
+        self.usage.sync()
+        for chat in self.conversations():
+            chat.refresh_controls()
         for chat in left:
             chat.save_later()
         return False
 
     def closeEvent(self, event):
+        self.close_timer.stop()
         if self.bus.closed:
             event.accept()
             return
@@ -1688,13 +1751,13 @@ class Window(Workspace):
                 if chat.prompt is not None:
                     chat.prompt.reject()
             if not self.has_work():
-                QTimer.singleShot(0, self.close)
+                self.close_timer.start(0)
             return
         if not self.store_all():
             event.ignore()
             return
         self.closing = True
-        self.choice_writer.flush()
+        self.resume_drawing = None
         self.catalog_clock.stop()
         self.usage.clock.stop()
         self.usage.close()

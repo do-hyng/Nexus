@@ -296,8 +296,7 @@ class Archive:
         missing |= len(turns) < journal.rounds
         if session.pending:
             plan, _, results = session.pending
-            answers, events = questions.transcript(plan, results)
-            events = Archive.attempt(session).get("events") or events
+            answers, events = questions.transcript(plan, results, Archive.attempt(session).get("events", ()))
             turns[journal.rounds + 1] = {"request": questions.original_request(plan), "added": plan.added, "sizes": plan.sizes, "events": events, "helpers": plan.spent,
                                          "answers": [display_answer(r) for r in answers]}
         return [turns[n] for n in sorted(turns)], missing
@@ -661,10 +660,10 @@ class DesktopSession(app.Session):
         try:
             with self.asking(stopped):
                 if stopped():
-                    return False  # while it waited for its turn
+                    return None  # withdrawn while another prompt had the floor
                 return self._confirm(request, pool or self.pool, stopped)
         except KeyboardInterrupt:
-            return False
+            return None
 
     def _confirm(self, request, pool, stopped):
         def allowed():
@@ -677,10 +676,10 @@ class DesktopSession(app.Session):
             return mode in modes.PROMPT_MODES and bool(request.categories)
         granted = allowed()  # reads the settings, and the task may end meanwhile
         if stopped():
-            return False
+            return None
         if not granted:
             self.send_event("progress", {"text": "설정에 따라 추가 권한을 거부했습니다."})
-            return False
+            return None
         worker = pool.hot.get(request.provider)
         identity = self.journal.accounts.get(request.provider)
         repeat_key = None
@@ -693,8 +692,12 @@ class DesktopSession(app.Session):
         while not ticket.event.wait(.1):
             if stopped():
                 self.send_event("withdrawn", ticket)
-                return False
-        return ticket.approved and not stopped() and allowed()
+                return None
+        if stopped():
+            return None
+        if not ticket.approved:
+            return False
+        return True if allowed() else None
 
     def ask_user(self, provider, request, n, count):
         with self.asking(self.cancel.is_set):
@@ -729,21 +732,18 @@ class DesktopSession(app.Session):
             self.chat_events.append((len(self.capture), "", answer))
             plan.dialog.append(dict(at=len(results), question=ticket.question, answer=answer, multiple=request.multiple))
 
-        failed = None
         self.asked = 1
         try:
             if self.stored(ticket.after):
-                # The user stopped everything, so nobody waits for the rest. These still belong before the answer.
-                self.held = note, ticket.after
                 raise KeyboardInterrupt
             self.pool.fetch()  # sent while the question was on its way to the window
-        except ConfigError as exc:
-            failed = exc
+        except (KeyboardInterrupt, ConfigError):
+            # On stop or a failed read, take_over still needs to put earlier instructions before this answer.
+            self.held = note, ticket.after
+            raise
         finally:
             self.asked = 0
         note()
-        if failed:
-            raise failed
         self._save_job("running", route=stage.role)
         if self.pool.validate_access and not self.pool.validate_access():
             raise Interrupted("permission", "작업 권한이 변경됐습니다. 실행 계획을 다시 확인하세요.")
@@ -825,12 +825,18 @@ class DesktopSession(app.Session):
         lead = worker.stage
         calls, background = team.arguments(raw)
         parts = []
+
+        def models(name):
+            # A helper can wait for a seat after selection. Preserve the client that supplied this model.
+            call["client"] = app.PreparedClient.current(name)
+            return self.catalog(name)
+
         # Whoever writes a part of this call must be known before its reviewer is chosen.
         for call in sorted(calls, key=lambda c: c["role"] == "review"):
             if not (lead.write and worker.can_write) and call["role"] not in team.READ_ONLY:
                 raise planner.PlanError(f"{call['role']}: {team.LOOK_ONLY}\nNothing was started. Send any other parts of this call again.")
             try:
-                stage = team.helper_stage(cfg, call, self.enabled(cfg), self.catalog, main=lead.provider,
+                stage = team.helper_stage(cfg, call, self.enabled(cfg), models, main=lead.provider,
                                           write=lead.write and worker.can_write,
                                           authors=self.crew.authors(call["files"], parts) if call["role"] == "review" else None)
             except planner.PlanError as exc:
@@ -851,6 +857,8 @@ class DesktopSession(app.Session):
             return job.halt()
         if not status.ready:
             return job.finish(False, f"{providers.LABELS[stage.provider]}: {english(status.detail)}\n{fallback}")
+        if call.get("client") and call["client"].changed(status):
+            return job.finish(False, "The CLI changed after this helper was assigned. It did not start.\n" + fallback)
 
         def active(action):
             if action != "other":
@@ -871,8 +879,10 @@ class DesktopSession(app.Session):
         allowed = not call["ask"] or approve(ToolRequest(stage.provider, "delegate", folder, call["task"], "", ("tool",)))
         if stopped():
             return job.halt()  # an open question was withdrawn, and nobody declined anything
-        if not allowed:
-            return job.finish(False, f"The user declined this hand-off. Do not repeat it.\n{fallback}")
+        if allowed is not True:
+            reason = ("The user declined this hand-off." if allowed is False else
+                      "The current permission settings prevented this hand-off.")
+            return job.finish(False, f"{reason} Do not repeat it.\n{fallback}")
 
         def prepare(pool):
             pool.approval = lambda request: approve(request, pool)
@@ -908,7 +918,11 @@ class DesktopSession(app.Session):
         answer["reason"] = redact(result.detail if result.kind == "unfinished" and result.detail else advice)[:300]
         reason = f"{english(advice)} {english(result.detail)}".strip()
         if result.kind == "cancel":
-            return job.halt(answer["files"])
+            job.halt(answer["files"])
+            if result.text:
+                job.text += ("\n\nThis helper answered before its own subagents were stopped:\n"
+                             + clip_middle(result.text, team.REPORT_LIMIT))
+            return
         warning = ("\nSome files may already have changed. Check them before deciding what is left, and do not send the "
                    "same work again." if result.started and stage.write else "")
         said = result.text
@@ -1061,9 +1075,8 @@ class DesktopSession(app.Session):
 
     def _restore_transcript(self, plan, results):
         # Even the first save can be interrupted, before the stage starts.
-        answers, events = questions.transcript(plan, results)
-        if self.turn.unfinished:
-            events = self.lasting_events()
+        kept = self.lasting_events() if self.turn.unfinished else ()
+        answers, events = questions.transcript(plan, results, kept)
         self.turn = TurnRecord(events=events, attempt=len(events), capture=[display_answer(r) for r in answers],
                                usage=list(plan.spent))
 
@@ -1186,28 +1199,56 @@ class DesktopSession(app.Session):
                 self.send_event("warning", {"text": UNRECORDED})
         self.send_event(event, data)
 
-    def prepare(self, text, options):
+    def prepare(self, text, options, *, retry=None):
         """Resolve the main agent only. What the request needs is the agent's decision."""
         cfg = self.config()
         self.planned_mode = self.access.mode(cfg, self.cwd)
         self._prepared_cli = None
-        fingerprint = ()
+        client = None
 
         def models(name):
-            nonlocal fingerprint
-            fingerprint = app.installed_cli(name)
+            nonlocal client
+            client = app.PreparedClient.current(name)
             return self.catalog(name)
 
-        plan = team.make_plan(text, cfg, self.enabled(cfg), models, access=self.planned_mode, **options)
-        # A settings refresh can replace the shared catalog while this plan waits for its folder.
-        self._prepared_cli = (plan, fingerprint)
+        if retry is None:
+            plan = team.make_plan(text, cfg, self.enabled(cfg), models, access=self.planned_mode, **options)
+        else:
+            # The pickers can say "automatic". The saved stage holds the choice that actually ran.
+            plan = retry
+            stage = plan.stages[0]
+            name = team.main_provider(cfg, self.enabled(cfg), stage.provider)
+            allowed = cfg["providers"][name].get("allowed_models")
+            if stage.model is None:
+                # There was no catalog choice. Leave both flags unset, as on the first attempt.
+                client = app.PreparedClient.current(name)
+                available = stage.effort is None
+            else:
+                # An alias-only fallback after a failed Claude lookup cannot verify a pinned
+                # version. Try discovery once on this explicit retry, without changing the pin.
+                hit = self._catalogs.get(name)
+                if isinstance(hit, app.Catalog) and any(item.provisional for item in hit.models):
+                    self._catalogs.pop(name, None)
+                available = any((item.name == stage.model or name == "claude" and item.family == stage.model)
+                                and (not stage.effort or stage.effort in item.efforts) for item in models(name))
+            if not available or not providers.model_allowed(name, stage.model, allowed):
+                raise planner.PlanError("처음 사용한 모델이나 추론 강도를 확인할 수 없습니다. 서비스 연결과 모델 설정을 확인한 뒤 다시 시도하세요.")
+            stage.write = self.planned_mode != "read"
+        self._prepared_cli = (plan, client)
+        return plan
+
+    def reauthorize(self, plan):
+        """Only the permission changed while waiting. Keep the original choice and its CLI check."""
+        self.planned_mode = self.access.mode(self.config(), self.cwd)
+        plan.stages[0].write = self.planned_mode != "read"
         return plan
 
     def execute_gui(self, plan, options, retry=False, confirmed=False, approved_mode="auto"):
         self.capture_request(plan)
         prepared, self._prepared_cli = self._prepared_cli, None
-        if prepared and prepared[0] is plan and prepared[1] != app.installed_cli(plan.stages[0].provider):
-            raise ConfigError("요청을 준비한 뒤 CLI 실행 파일이 바뀌었습니다. 서비스 연결을 다시 확인하세요.")
+        client = prepared[1] if prepared and prepared[0] is plan else None
+        if client and client.changed(app.PreparedClient.current(plan.stages[0].provider)):
+            raise ConfigError(app.PREPARED_CHANGED)
         cfg = self.config()
         prefs = preferences(cfg)
         access = self.access
@@ -1276,7 +1317,7 @@ class DesktopSession(app.Session):
                          main=stage.provider, written=self.written, instead=lambda roles: team.instead_of(self.config(), roles))
         self.pool.lead = Lead(mode, tools, rules, self.crew, team.always(cfg, write))
         try:
-            return self.execute(plan, index, results, confirm_unknown=confirmed)
+            return self.execute(plan, index, results, confirm_unknown=confirmed, client=client)
         finally:
             self.stop_helpers()
             if not self.keep_attempt():
@@ -1371,7 +1412,7 @@ class Dispatch(QObject):
                 except RuntimeError:
                     pass
 
-        (self.info if info else lane or self.lane).submit(run)
+        return (self.info if info else lane or self.lane).submit(run)
 
     @Slot(int, object, object)
     def deliver(self, job, result, error):
@@ -1394,12 +1435,17 @@ def available_models(name, folder, store_path, refresh=False, recent=None):
     stat = providers.probe(name, folder, refresh=True) if refresh else providers.probe(name, folder)
     models = []
     if stat.ready and ConfigStore(store_path).load()["providers"][name]["enabled"]:
-        if recent and stat.fingerprint and recent.fingerprint == stat.fingerprint:
+        if (recent and stat.fingerprint and recent.fingerprint == stat.fingerprint
+                and (not recent.client_version or recent.client_version == stat.version)):
             models = recent.models  # planning already read this version's list
         else:
             models = providers.catalog(name, folder)
-        if stat.fingerprint and stat.fingerprint != app.installed_cli(name):
-            models = []  # the status and the model list may no longer describe the same program
+        version = providers.compatibility.checked_version(name, stat.fingerprint)
+        if ((stat.fingerprint and stat.fingerprint != app.installed_cli(name))
+                or (version and stat.version and version != stat.version)):
+            # Neither the connection nor its model list describes the installed program now.
+            stat = providers.Status(name, "unknown", providers.compatibility.CHANGED)
+            models = []
     return stat, models, time.monotonic()
 
 

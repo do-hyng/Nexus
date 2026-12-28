@@ -8,7 +8,7 @@ from unittest import TestCase
 from unittest.mock import Mock, patch
 
 from nexus_terminal import agy_acp as acp, approvals, providers
-from nexus_terminal.transport import Interrupted
+from nexus_terminal.transport import Clock, Interrupted
 
 
 def options(model="gemini-9-pro", level="Extra", mode="default"):
@@ -43,9 +43,29 @@ class Protocol(TestCase):
         self.pending = {"b": {"kind": "execute", "rawInput": {"CommandLine": "Get-Date"}}}
 
     def decision(self, body=None, pending=None):
-        outcome = acp._permission(self.w, self.clock, self.body if body is None else body,
-                                  self.pending if pending is None else pending)["outcome"]
+        reply, _ = acp._permission(self.w, self.clock, self.body if body is None else body,
+                                   self.pending if pending is None else pending)
+        outcome = reply["outcome"]
         return outcome.get("optionId", outcome["outcome"])
+
+    def test_only_an_explicit_answer_is_a_decision(self):
+        clock = Clock(10, None, None)
+        self.assertIsNone(clock.ask(None))
+        codex = {"id": "r", "method": approvals.COMMAND, "params": {
+            "threadId": "a", "turnId": "t", "itemId": "i", "command": "Get-Date"}}
+        claude = {"request_id": "r", "request": {
+            "subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": "Get-Date"}}}
+        for answer in (None, True, False, 1, 0, "true"):
+            with self.subTest(answer=answer):
+                clock.approval = Mock(return_value=answer)
+                reply, decision = acp._permission(self.w, clock, self.body, self.pending)
+                self.assertIs(decision, answer if isinstance(answer, bool) else None)
+                self.assertEqual(reply, acp._outcome("yes" if answer is True else "no"))
+                code = approvals.codex_reply(codex, self.w, "t", {}, clock)
+                self.assertEqual(code["result"]["decision"], "accept" if answer is True else "decline")
+                stream = approvals.claude_reply(claude, self.w, clock)
+                self.assertEqual(stream["response"]["response"]["behavior"], "allow" if answer is True else "deny")
+                self.assertEqual(clock.approval.call_count, 3)
 
     def rules_in(self, argv):
         folder = Path(argv[argv.index("--gemini-dir") + 1])

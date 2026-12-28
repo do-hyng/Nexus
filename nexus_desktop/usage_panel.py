@@ -277,9 +277,12 @@ class UsagePanel(HoverPanel):
             return state, rows, account
 
         def finish(data, error):
-            if self.pending.get(name) is not ticket or self.owner.closing:
+            if self.pending.get(name) is not ticket:
                 return
             self.pending.pop(name)
+            if self.owner.closing:
+                self.due[name] = 0  # retry if the user decides to keep the window open
+                return
             state, result, account = data if data else (current, None, None)
             if not state or not self.owner.enabled(name) or name in self.owner.login_procs:
                 self.forget(name)
@@ -297,12 +300,13 @@ class UsagePanel(HoverPanel):
             if not state.ready or switched:
                 self.forget(name)
                 self.identities[name] = state.identity
-            refresh = switched or state.fingerprint != current.fingerprint
+            refresh = switched or state.fingerprint != current.fingerprint or state.version != current.version
             if not state.ready or refresh:
                 # A new chat copies models and the current CLI fingerprint together.
                 # Never label a previous catalog with the new fingerprint.
                 self.owner.catalogs.pop(name, None)
                 self.owner.catalog_times.pop(name, None)
+                self.owner.share_catalog(name, None)
                 self.owner.states[name] = state
                 if not state.ready:
                     self.owner.refresh_services()

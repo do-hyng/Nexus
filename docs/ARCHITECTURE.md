@@ -29,6 +29,8 @@ After the subscription check, Nexus inspects the version and selected options in
 
 The model list and running clients are associated with the executable and its script, if any. A path, file identity, size or modification time change triggers a fresh lookup at the next request. A replacement during sign-in or before launch stops that attempt. Nexus never changes approval modes to compensate for a missing option. The clients' session, account, permission and receipt checks still run. Help text alone cannot verify protocol semantics.
 
+A manual refresh can detect a new client version behind the same launcher. A changed version invalidates the previous process on the next request while preserving its conversation ID where possible. Each helper retains the client identity from model selection until it gets a seat. A mismatch ends that assignment before the helper starts. Retrying a main request checks the original resolved service, model and reasoning level against current availability. The current permission mode and helper settings are evaluated separately.
+
 ## A turn
 
 1. **Choose.** A service or model picked below the message box wins. Next come the saved main AI and finally Auto, which uses a standard model at medium effort. The model allowlist applies to every path. Model and status lookups run on a separate pool so Qt stays responsive.
@@ -135,6 +137,8 @@ Windows 앱은 대화마다 메인 AI 하나를 실행합니다. 메인 AI는 �
 구독 계정 확인 후 로컬 CLI의 버전과 도움말에서 주요 실행 옵션을 확인합니다. Codex는 app-server 도움말, Claude Code는 승인 옵션과 호스트 승인 채널, Antigravity는 ACP와 일반 명령을 따로 확인합니다. 모델에 메시지를 보내지 않습니다. 실행 파일 정보, 버전 숫자, 누락된 옵션 이름과 확인하지 못한 도움말 종류만 메모리에 보관합니다. 한 시간 뒤, 확인이 불완전하면 15초 뒤에 다시 확인할 수 있고, 서비스 연결에서 직접 새로고침하면 즉시 다시 확인합니다.
 
 실행 파일이나 스크립트의 경로, 파일 식별자, 크기 또는 수정 시각이 바뀌면 다음 요청에서 모델 목록과 연결을 갱신합니다. 로그인 확인 도중이나 실행 직전에 파일 교체를 감지하면 해당 요청을 멈춥니다. 옵션이 사라져도 권한을 바꾸지 않습니다. 도움말만으로 통신 방식의 변화까지 확인할 수 없으므로 세션, 계정, 권한, 수신 확인 검사는 그대로 수행합니다.
+
+실행기가 그대로여도 서비스 연결을 새로고침하면 CLI가 알려 주는 버전의 변화를 감지할 수 있습니다. 버전이 바뀌면 다음 요청에서 프로세스를 교체하고 가능한 경우 기존 대화 번호를 유지합니다. 도우미는 모델 선택 당시의 CLI 정보와 실행 직전 정보를 대조해 다르면 시작하지 않습니다. 메인 작업을 다시 시도할 때는 처음 실행한 서비스, 모델, 추론 강도를 여전히 쓸 수 있는지 확인합니다. 현재 권한과 도우미 설정은 따로 확인합니다.
 
 1. **선택** — 입력창 아래에서 고른 서비스와 모델, 저장한 메인 AI 설정, 자동 순으로 적용합니다. 자동은 보통급 모델에 medium 강도를 씁니다. 모델 허용 목록은 모든 경우에 적용합니다.
 2. **폴더 확보** — 파일을 바꿀 수 있는 대화는 폴더를 잠급니다. 같은 폴더의 다른 대화는 차례를 기다리며 시작 전에 취소할 수 있습니다. 읽기 전용 대화는 기다리지 않습니다.

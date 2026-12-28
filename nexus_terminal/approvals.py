@@ -48,7 +48,7 @@ def _present(clock, provider, title, cwd, params, reason, categories, *, for_tur
 
     detail = json.dumps(params, ensure_ascii=False, indent=2)
     if len(detail) > 160000:
-        return False
+        return None  # refused without asking
     # Match every input byte before applying any display escaping or truncation.
     # Never reuse a turn-wide permission or upgrade a provider's one-off decision.
     repeat_id = b""

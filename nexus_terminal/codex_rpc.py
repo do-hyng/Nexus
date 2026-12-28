@@ -80,8 +80,39 @@ class Child:
     def __init__(self, new):
         self.turn, self.pending, self.busy = None, {}, new
         self.worked, self.told = new, False  # in this turn, and whether Codex said what that used
-        self.total = {} if new else None  # an older one has used tokens that were counted before
+        self.total = {}
+        self.resumed = not new  # an older one has used tokens that were counted before
         self.counts = {}  # turn -> the total it added to. That starts again when Codex begins to count from zero
+        self.current = set()  # child turns that belong to this main prompt
+        self.late_files = set()  # an open file change can finish after either thread reports the child done
+
+    def finish(self):
+        self.busy = False
+        self.late_files.update(key for key, item in self.pending.items() if item.get("type") == "fileChange")
+        self.pending.clear()
+
+    def usage(self, params, col):
+        turn = params.get("turnId") or self.turn
+        if not isinstance(turn, str) or turn not in self.counts:
+            return
+        usage = params.get("tokenUsage") or {}
+        total, last = _counts(usage.get("total") or {}), _counts(usage.get("last") or {})
+        if not total:
+            return  # it says nothing, so what is known stays
+        if self.resumed:
+            self.total.update({k: max(0, v - last.get(k, v)) for k, v in total.items()})
+            self.resumed = False
+        known = self.counts[turn]
+        if turn == self.turn:
+            # The first report may arrive after completion. A finished turn cannot then reset its count again.
+            if (self.busy or not self.told) and any(v < known.get(k, 0) for k, v in total.items()):
+                known = self.counts[turn] = self.total = {}
+            self.told = True
+        # Keep the cumulative baseline up to date, but never charge a new prompt for an earlier one's work.
+        more = {k: max(0, v - known.get(k, 0)) for k, v in total.items()}
+        known.update({k: known.get(k, 0) + v for k, v in more.items()})
+        if turn in self.current:
+            _add(col.usage, {**more, "own": providers.all_tokens("codex", more)})
 
 
 class Codex:
@@ -96,8 +127,11 @@ class Codex:
         """(thread, turn, open items) that a request belongs to: the main turn or one of its subagents."""
         child = self.children.get(params.get("threadId")) if isinstance(params, dict) else None
         if child:
-            return params["threadId"], child.turn, child.pending
+            return params["threadId"], child.turn if child.busy else None, child.pending
         return self.worker.remote, turn, pending or {}
+
+    def children_busy(self):
+        return any(child.busy for child in self.children.values())
 
     def adopt(self, event):
         """Notice a subagent of a thread that is already known here."""
@@ -109,45 +143,52 @@ class Codex:
         if item.get("type") == "subAgentActivity" and isinstance(ident, str) and ident and ident != self.worker.remote:
             child = self.children.setdefault(ident, Child(kind == "started"))
             if kind in ("completed", "interrupted"):
-                child.busy = False
+                child.finish()
         states = item.get("agentsStates")
         for ident, state in states.items() if isinstance(states, dict) else ():
             if ident in self.children and isinstance(state, dict) and state.get("status") in ENDED:
-                self.children[ident].busy = False
+                self.children[ident].finish()
 
     def child_event(self, event, col):
         """Count what a subagent changes and uses. What it says is meant for the main agent, not for the user."""
         p = event.get("params") or {}
         child, method = self.children[p["threadId"]], event.get("method")
         if method == "turn/started":
-            child.turn, child.busy, child.worked = (p.get("turn") or {}).get("id"), True, True
+            turn = (p.get("turn") or {}).get("id")
+            if not isinstance(turn, str) or not turn or turn in child.counts:
+                return
+            child.counts[turn] = child.total
+            child.current.add(turn)
+            child.turn, child.busy, child.worked = turn, True, True
+            child.late_files.clear()
             child.told = False  # what it used before says nothing about this turn
             child.pending.clear()
         elif method in ("turn/completed", "thread/closed"):
-            child.busy = False
+            ended = (p.get("turn") or {}).get("id") or p.get("turnId")
+            if isinstance(ended, str) and ended and ended not in child.counts:
+                # A completion can arrive first. Its delayed start must never grant permission.
+                child.counts[ended] = child.total
+                if child.worked and not child.turn:
+                    child.current.add(ended)
+                    child.turn = ended
+            if not ended or not child.turn or ended == child.turn:
+                child.finish()
         elif method == "thread/status/changed":
             # A subagent that failed may never report the end of its turn.
-            child.busy = child.busy and (p.get("status") or {}).get("type") not in ("idle", "systemError", "notLoaded")
+            if p.get("turnId") in (None, child.turn) and (p.get("status") or {}).get("type") in ("idle", "systemError", "notLoaded"):
+                child.finish()
         elif method == "thread/tokenUsage/updated":
-            usage = p.get("tokenUsage") or {}
-            total, last = _counts(usage.get("total") or {}), _counts(usage.get("last") or {})
-            if not total:
-                return  # it says nothing, so what is known stays
-            if child.total is None:
-                child.total = {k: max(0, v - last.get(k, v)) for k, v in total.items()}
-            turn = p.get("turnId") or child.turn
-            known = child.total if turn == child.turn else child.counts.get(turn, child.total)
-            if turn == child.turn:
-                child.told = True
-                if any(v < known.get(k, 0) for k, v in total.items()):
-                    known = child.total = {}
-            # An earlier turn may repeat itself or add its last part. What the count has by now is not added again.
-            more = {k: max(0, v - known.get(k, 0)) for k, v in total.items()}
-            known.update({k: known.get(k, 0) + v for k, v in more.items()})
-            child.counts[turn] = known
-            _add(col.usage, {**more, "own": providers.all_tokens("codex", more)})
+            child.usage(p, col)
         elif method in ("item/started", "item/completed"):
+            if not child.turn or p.get("turnId") != child.turn:
+                return
             item = p.get("item") or {}
+            if child.busy:
+                self.adopt(event)
+            else:
+                if method != "item/completed" or item.get("type") != "fileChange" or item.get("id") not in child.late_files:
+                    return
+                child.late_files.remove(item["id"])
             if item.get("id") and item.get("type") in ("commandExecution", "fileChange"):
                 if method == "item/started":
                     child.pending[item["id"]] = item
@@ -339,7 +380,11 @@ class Codex:
         w.started = True
         self.active_turn = None
         for child in self.children.values():
-            child.busy = child.worked = child.told = False
+            child.finish()
+            child.turn = None
+            child.current.clear()
+            child.late_files.clear()
+            child.worked = child.told = False
         request = self.send("turn/start", params)
         turn = None
         pending = {}
@@ -347,7 +392,7 @@ class Codex:
         ended = False
         col.check_model(w.model)
         # Subagents of Codex may outlast its answer. Their files and approvals still belong to this turn.
-        while not ended or awaiting or any(child.busy for child in self.children.values()):
+        while not ended or awaiting or self.children_busy():
             if turn and not ended and not col.fatal:
                 additions = clock.additions()
                 if additions:
@@ -384,7 +429,6 @@ class Codex:
                 clock.progress(f"Codex가 현재 작업 중 추가 요청 {len(batch)}건을 접수했습니다.")
                 continue
             p = ev.get("params") or {}
-            self.adopt(ev)
             child = p.get("threadId") in self.children
             if not child and p.get("threadId") not in (None, w.remote):
                 continue
@@ -410,6 +454,7 @@ class Codex:
             if p.get("turnId") and turn and p["turnId"] != turn:
                 continue
             if ev.get("method") in ("item/started", "item/completed") and p.get("turnId") == turn:
+                self.adopt(ev)
                 if item.get("type") == "userMessage":
                     # An older Codex gives no numbers. The first message of a turn is its request all the same, and what
                     # was added later then goes out once more with a note.

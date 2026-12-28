@@ -367,6 +367,8 @@ TEXT = {
     "전체 기록을 저장하지 못했습니다. 복구용 세션은 저장됐으며, Nexus가 열려 있는 동안 자동으로 다시 저장합니다.":
         "Nexus saved a recovery session but couldn’t save the full chat. It will try again automatically while the app is open.",
     "저장하지 못한 대화": "Unsaved chats",
+    "대화 설정을 모두 저장하지 못했습니다. 다시 열면 모델, 추론 강도 또는 권한이 이전 값으로 돌아갈 수 있습니다.":
+        "Nexus couldn’t save all chat settings. When you reopen a chat, its model, reasoning effort or permissions may revert to earlier choices.",
     "대화 1개를 저장하지 못했습니다. 지금 닫으면 저장하지 못한 내용을 잃을 수 있습니다.":
         "Nexus couldn’t save 1 chat. If you close now, you may lose what isn’t saved.",
     "대화 {num}개를 저장하지 못했습니다. 지금 닫으면 저장하지 못한 내용을 잃을 수 있습니다.":
@@ -490,6 +492,7 @@ TEXT = {
     "구독이 아닌 API 키/종량제 인증이라 사용하지 않습니다": "This account uses an API key or pay-as-you-go billing. Sign in with a subscription to continue.",
     "구독 계정 연결됨": "Connected with a subscription",
     "요청을 준비한 뒤 CLI 실행 파일이 바뀌었습니다. 서비스 연결을 다시 확인하세요.": "The CLI executable changed after this request was prepared. Check the connection again in Settings → Connections.",
+    "처음 사용한 모델이나 추론 강도를 확인할 수 없습니다. 서비스 연결과 모델 설정을 확인한 뒤 다시 시도하세요.": "Could not verify the original model or reasoning level. Check the connection and model settings before retrying.",
     "로그인 확인 후 CLI 실행 파일이 바뀌었습니다. 서비스 연결을 다시 확인하세요.": "The CLI executable changed after the sign-in check. Check the connection again in Settings → Connections.",
     "이 작업에 필요한 CLI 옵션이 없습니다. 서비스 설정에서 버전과 지원 옵션을 확인하세요.": "The CLI lacks options this task requires. Check the version and supported options in Settings → Connections.",
     "CLI 실행 옵션을 확인하지 못했습니다. 서비스 연결을 다시 확인하세요.": "Couldn’t verify the CLI launch options. Check the connection again in Settings → Connections.",

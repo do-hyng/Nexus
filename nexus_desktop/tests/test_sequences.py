@@ -20,7 +20,7 @@ from types import SimpleNamespace
 from unittest import mock
 import uuid
 
-from nexus_desktop.engine import DesktopSession, edit_preferences
+from nexus_desktop.engine import Archive, DesktopSession, edit_preferences
 from nexus_terminal import agy_acp, codex_rpc, inquiries, lead, outbox, providers, workers
 from nexus_terminal.config import PROVIDERS, ConfigError, ConfigStore
 from nexus_terminal.crew import Job
@@ -392,6 +392,29 @@ class Sequences(Base):
     def test_a_long_request_that_was_answered_may_be_shortened_for_another_ai(self):
         """Storing the answer failed, so the task stays open. The next AI gets the summary, as after any other task."""
         self.assertIsNone(self.fails([["agy", "long", [["hears", "silent"], ["sick"]]], ["codex", "new", []]], True))
+
+    def test_a_reply_after_a_saved_partial_turn_survives_a_crash_and_a_handoff(self):
+        """The first answer was archived before the helper's report prompted another question."""
+        self.run_order([["codex", "new", [["report", False, False], ["end"], ["ask", [True], True], ["kill"]]],
+                        ["agy", "new", []]])
+
+    def test_a_reply_already_archived_is_not_repeated_with_later_replies(self):
+        self.run_order([["codex", "new", [["ask", [True], True], ["report", False, False], ["end"],
+                                          ["ask", [True, True], True], ["kill"]]],
+                        ["claude", "new", []]])
+
+    def test_reopening_shows_each_reply_once_even_if_the_user_responded_the_same_way_twice(self):
+        plan = SimpleNamespace(request="Start", added=[], sizes=[], spent=[], dialog=[
+            {"at": 0, "question": {"text": text, "asked": True}, "answer": "Yes"} for text in ("First?", "Second?")])
+        chat = SimpleNamespace(journal=SimpleNamespace(rounds=0), pending=(plan, 0, []))
+        saved = [[1, "", "Yes"], [1, "codex", "First result"]]
+        expected = [*saved, (2, "", "Yes")]
+        with (mock.patch.object(Archive, "turns", return_value=({}, False)),
+              mock.patch.object(Archive, "attempt", return_value={"events": saved})):
+            for _ in range(2):
+                turns, _ = Archive.read(chat)
+                self.assertEqual(turns[0]["events"], expected)
+        self.assertEqual(len(saved), 2)
 
     def test_random_orders(self):
         first, count = map(int, os.environ.get("NEXUS_SEQUENCES", "0,60").split(","))

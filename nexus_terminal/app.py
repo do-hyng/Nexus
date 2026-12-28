@@ -25,6 +25,7 @@ CONTINUE = ("Continue the interrupted task. Check the current state first and do
 
 
 REQUEST = "[This request]"  # sets the new request apart from what goes out before it
+PREPARED_CHANGED = "요청을 준비한 뒤 CLI 실행 파일이 바뀌었습니다. 서비스 연결을 다시 확인하세요."
 
 
 def installed_cli(name: str) -> tuple:
@@ -40,6 +41,25 @@ class Catalog:
     when: float
     models: list
     fingerprint: tuple
+    client_version: str = ""
+
+
+@dataclass(frozen=True)
+class PreparedClient:
+    """Keep the CLI that supplied this plan's model list, even if a refresh replaces the shared catalog."""
+    fingerprint: tuple
+    version: str
+
+    @classmethod
+    def current(cls, name):
+        stamp = installed_cli(name)
+        return cls(stamp, providers.compatibility.checked_version(name, stamp))
+
+    def changed(self, current):
+        if self.fingerprint != getattr(current, "fingerprint", ()):
+            return True
+        version = getattr(current, "version", "")
+        return bool(self.version and version and self.version != version)
 
 
 @dataclass(frozen=True)
@@ -64,6 +84,7 @@ class Attempt:
     index: int
     results: list[dict]
     defer_inbox: bool = False
+    client: PreparedClient | None = None
 
 
 class Session:
@@ -154,13 +175,17 @@ class Session:
 
     def catalog(self, name: str) -> list:
         current = installed_cli(name)
+        version = providers.compatibility.checked_version(name, current)
         hit = self._catalogs.get(name)
-        if isinstance(hit, Catalog) and current and current == hit.fingerprint and time.monotonic() - hit.when < CATALOG_TTL:
+        if (isinstance(hit, Catalog) and current and current == hit.fingerprint
+                and (not hit.client_version or hit.client_version == version)
+                and time.monotonic() - hit.when < CATALOG_TTL):
             return hit.models
         models = providers.catalog(name, self.cwd)
-        if current != installed_cli(name):
+        if (current != installed_cli(name)
+                or (version and version != providers.compatibility.checked_version(name, current))):
             current, models = (), []  # The executable changed during the lookup. Neither list is reliable.
-        entry = Catalog(time.monotonic(), models, current)
+        entry = Catalog(time.monotonic(), models, current, version)
         if models and current:
             self._catalogs[name] = entry
         else:
@@ -274,11 +299,12 @@ class Session:
     def writer_guard(self):
         return writing(self.cwd)
 
-    def execute(self, plan: Plan, start: int = 0, results: list[dict] | None = None, *, confirm_unknown=False) -> int:
+    def execute(self, plan: Plan, start: int = 0, results: list[dict] | None = None, *, confirm_unknown=False,
+                client: PreparedClient | None = None) -> int:
         self.capture_request(plan)
         if plan.waiting or self.journal.state == "uncertain" and not confirm_unknown:
             return DECLINED
-        attempt = Attempt(plan, start, list(results or []))
+        attempt = Attempt(plan, start, list(results or []), client=client)
         try:
             exclusive = plan.writes or self.pool.full_access
             with self.writer_guard() if exclusive else nullcontext(), self.journal.own(), ExitStack() as guards:
@@ -408,6 +434,9 @@ class Session:
             if not status.ready:
                 self.pool.close(stage.provider)
                 return self._stopped(plan, i, status.detail, False)
+            if attempt.client and attempt.client.changed(status):
+                self.pool.close(stage.provider)
+                return self._stopped(plan, i, PREPARED_CHANGED, False)
             res = self.pool.run(
                 stage, actual, self.journal, status, lambda: self._prompt(plan, i, attempt.results),
                 progress=self.progress, timeout=self.timeout, cancelled=self.cancelled,

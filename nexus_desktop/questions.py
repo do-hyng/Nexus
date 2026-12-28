@@ -30,19 +30,22 @@ def legacy(pending):
     return len(plan.stages) != 1 or plan.stages[0].kind != "chat" or bool(plan.waiting)
 
 
-def transcript(plan, results):
+def transcript(plan, results, kept=()):
     """Rebuild the conversation without adding incomplete steps to the review input."""
-    answers, events = [], []
+    answers, events = [], list(kept)
+    # A crash can leave the full record at an earlier answer than the saved plan.
+    # Add only replies to later questions. Two different questions can have identical replies.
+    replied = {e[0] for e in events if isinstance(e, (list, tuple)) and len(e) == 3 and e[1] == "" and type(e[0]) is int}
     at = 0
     for item in plan.dialog:
         answers.extend(results[at:item["at"]])
         at = item["at"]
         answers.append(item["question"])
-        if "display_events" in item:
+        if not kept and "display_events" in item:
             # This is a snapshot through the question, before the user's
             # reply. It is never included in context() or a model handoff.
             events = list(item["display_events"])
-        if item["answer"] is not None:
+        if item["answer"] is not None and len(answers) not in replied:
             events.append((len(answers), "", item["answer"]))
     answers.extend(results[at:])
     return answers, events

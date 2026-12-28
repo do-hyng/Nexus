@@ -311,6 +311,7 @@ class Model:
     hidden: bool = False
     family: str = ""
     display: str = ""
+    provisional: bool = False
 
 
 def ordered_efforts(values) -> tuple[str, ...]:
@@ -355,7 +356,7 @@ def parse_agy_catalog(text: str) -> list[Model]:
 
 def claude_aliases() -> list[Model]:
     return [Model(m, CLAUDE_EFFORTS, "공식 별칭 · 버전 미확인", family=m,
-                  display=f"{m.title()} (버전 미확인)") for m in CLAUDE_MODELS]
+                  display=f"{m.title()} (버전 미확인)", provisional=True) for m in CLAUDE_MODELS]
 
 
 def parse_claude_catalog(text: str) -> list[Model]:
@@ -795,6 +796,10 @@ def cache_stats(provider, usage):
 
 
 _TITLE = re.compile(r"\A\s*< ?title>([^\n]{1,200}?)</ ?title>[ \t]*\n?\s*")  # small models may add a space
+_ACCESS_DENIED = re.compile(
+    r"\baccess (?:is )?denied\b|\bpermission denied\b|액세스가? 거부|\bos error 5\b"
+    r"|\baccess to the path '[^\r\n]+' is denied\b"
+    r"|\b(?:PermissionDenied|UnauthorizedAccessException)(?=[ \t]*(?:[:,]|\r?$))", re.I | re.M)
 
 
 def split_title(text):
@@ -978,9 +983,9 @@ class Collector:
                 self.activity(what)
                 if not finished:
                     self.say(f"명령 실행: {item.get('command', '')}")
-                elif item.get("status") == "declined" or (item.get("exit_code") not in (None, 0)
-                        and re.search(r"access (?:is )?denied|permission denied|액세스가? 거부|os error 5\b",
-                                      str(item.get("aggregated_output", "")), re.I)):
+                elif item.get("status") == "declined" or (
+                        (item.get("status") == "failed" or item.get("exit_code") not in (None, 0))
+                        and _ACCESS_DENIED.search(str(item.get("aggregated_output", "")))):
                     self.deny(item.get("command"))
             elif what == "file_change" and finished:
                 if item.get("status") in ("failed", "declined"):

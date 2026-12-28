@@ -1,4 +1,4 @@
-# Nexus v0.3.2
+# Nexus v0.3.3
 
 Use Codex, Claude Code and Antigravity in one workspace. One of them is your main AI and works the way it does in its own app. It can hand parts of a task to the others.
 
@@ -94,7 +94,7 @@ Press **Enter** to send a follow-up while work continues. **Shift+Enter** starts
 
 The **Send** arrow changes to a **Stop** square while the task runs, even when you type. Click the square or press **Esc** to end the task. You can send another message in the same chat. Changes already made to your files stay in place. Follow-ups the AI hasn’t received yet are marked **Goes along with your next message**. Nothing is sent before that. If a permission request is open, **Esc** declines it. Use **Stop** to end the whole task.
 
-A stop leaves a note in the chat. If an AI ends its work without a word, the chat says **Finished without an answer**. Files may have changed, so nothing is repeated on its own. If a helper was still working, the AI you go on with is told that it was stopped. If a service disconnects, you can send a new message straight away. To repeat the interrupted step, check your files and choose **Activity → Retry interrupted step**. If Codex reports that a session is archived before it starts the turn, Nexus leaves it archived and opens a new session with the relevant context.
+A stop leaves a note in the chat. Each retry gets a separate activity record. If saving the result fails, Nexus retries the save without running the AI again. If an AI ends its work without a word, the chat says **Finished without an answer**. Files may have changed, so nothing is repeated on its own. If a helper was still working, the AI you go on with is told that it was stopped. If a service disconnects, you can send a new message straight away. To repeat the interrupted step, check your files and choose **Activity → Retry interrupted step**. If Codex reports that a session is archived before it starts the turn, Nexus leaves it archived and opens a new session with the relevant context.
 
 ### Answer a question
 

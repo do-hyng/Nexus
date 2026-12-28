@@ -536,7 +536,7 @@ class Connection(unittest.TestCase):
     def post(self, body, path="/mcp", **headers):
         http = HTTPConnection(self.bridge.address, timeout=10)
         self.addCleanup(http.close)
-        http.request("POST", path, json.dumps(body), {"Authorization": f"Bearer {self.bridge.secret}", **headers})
+        http.request("POST", path, None if body is None else json.dumps(body), {"Authorization": f"Bearer {self.bridge.secret}", **headers})
         answer = http.getresponse()
         return answer.status, json.loads(answer.read() or b"null")
 
@@ -546,13 +546,16 @@ class Connection(unittest.TestCase):
     def test_strangers_are_refused(self):
         body = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
         self.assertEqual([t["name"] for t in self.post(body)[1]["result"]["tools"]], ["delegate", "collect"])
+        # The bridge rejects headers before reading a body. Sending a second packet after
+        # the rejection can reset the connection on Windows before the client reads the 403.
+        self.assertEqual(self.post(None)[0], 413)
         for bad in ({"Authorization": "Bearer wrong"}, {"Authorization": ""}, {"Origin": "https://example.com"}, {"Host": "example.com"}):
-            self.assertEqual(self.post(body, **bad)[0], 403)
-        self.assertEqual(self.post(body, path="/")[0], 403)
+            self.assertEqual(self.post(None, **bad)[0], 403)
+        self.assertEqual(self.post(None, path="/")[0], 403)
         self.assertEqual(self.post([1])[0], 400)
         other = Bridge(())
         self.addCleanup(other.close)
-        self.assertEqual(self.post(body, Authorization=f"Bearer {other.secret}")[0], 403)
+        self.assertEqual(self.post(None, Authorization=f"Bearer {other.secret}")[0], 403)
         self.assertIn("error", self.call("shell")[1])
 
     def test_a_call_nobody_took_was_not_started(self):

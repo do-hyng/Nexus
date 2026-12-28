@@ -68,8 +68,18 @@ class Base(unittest.TestCase):
     def state(self, **kwargs):
         (self.bin / "state.json").write_text(json.dumps(kwargs), encoding="utf-8")
 
+    @staticmethod
+    def _read_call(path):
+        # On Windows a scanner can briefly hold a newly published file. Never skip a call.
+        for delay in (0.01, 0.02, 0.04, 0.08):
+            try:
+                return json.loads(path.read_text(encoding="utf-8"))
+            except PermissionError:
+                time.sleep(delay)
+        return json.loads(path.read_text(encoding="utf-8"))
+
     def calls(self, name=None):
-        rows = [json.loads(p.read_text(encoding="utf-8")) for p in sorted((self.bin / "calls").glob("*.json"))]
+        rows = [self._read_call(p) for p in sorted((self.bin / "calls").glob("*.json"))]
         return [r for r in rows if name in (None, r["name"])]
 
     def turns(self, name=None):
@@ -82,6 +92,33 @@ class Base(unittest.TestCase):
         out, err = done.stdout.decode("utf-8"), done.stderr.decode("utf-8")
         self.assertNotIn("Traceback", out + err)
         return done.returncode, out, err
+
+
+class CallRecords(Base):
+    def test_an_exclusive_handle_delays_a_read_without_losing_or_reordering_calls(self):
+        folder = self.bin / "calls"
+        folder.mkdir()
+        for n, name in enumerate(("claude", "codex", "claude")):
+            (folder / f"{n}.json").write_text(json.dumps({"name": name, "prompt": str(n)}), encoding="utf-8")
+        read, locked = Path.read_text, 2
+
+        def temporary(path, **kwargs):
+            nonlocal locked
+            if path.name == "1.json" and locked:
+                locked -= 1
+                raise PermissionError("still open")
+            return read(path, **kwargs)
+
+        with mock.patch.object(Path, "read_text", temporary):
+            self.assertEqual([r["prompt"] for r in self.turns()], ["0", "1", "2"])
+        self.assertFalse(locked)
+        self.assertEqual([r["prompt"] for r in self.turns("codex")], ["1"])
+        with mock.patch.object(Path, "read_text", side_effect=PermissionError("still locked")):
+            with self.assertRaisesRegex(PermissionError, "still locked"):
+                self.calls()
+        (folder / "1.json").write_text("{", encoding="utf-8")
+        with self.assertRaises(json.JSONDecodeError):
+            self.calls()
 
 
 class ConfigTests(Base):

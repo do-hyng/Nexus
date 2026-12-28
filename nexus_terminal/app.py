@@ -4,7 +4,7 @@ from __future__ import annotations
 import os
 import time
 from contextlib import ExitStack, nullcontext
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from . import outbox, planner, providers, team, workspace
@@ -27,6 +27,30 @@ CONTINUE = ("Continue the interrupted task. Check the current state first and do
 REQUEST = "[This request]"  # sets the new request apart from what goes out before it
 
 
+@dataclass(frozen=True)
+class FinishedInbox:
+    """A finished turn whose last messages still need to be read. Older journals may lack its plan."""
+    plan: Plan | None = None
+    index: int = 0
+    answer: str = ""
+
+
+@dataclass
+class SessionInput:
+    """Both can exist while a new request waits for the lease of a chat with late input."""
+    draft: Plan | None = None
+    previous: FinishedInbox | None = None
+
+
+@dataclass(eq=False)
+class Attempt:
+    """These belong to one execution only. A failed final read cannot affect the next attempt."""
+    plan: Plan
+    index: int
+    results: list[dict]
+    defer_inbox: bool = False
+
+
 class Session:
     def __init__(self, store: ConfigStore, project: str, timeout_minutes: float = 60):
         self.store = store
@@ -34,16 +58,29 @@ class Session:
         self.timeout = timeout_minutes * 60
         self.history: list[tuple[str, str]] = []
         self.pending: tuple[Plan, int, list[dict]] | None = None
-        self.unclaimed = None  # a new request that has not entered the session yet
+        self._input = SessionInput()
         self.last_request = ""
         self.last_options: dict = {}
         self._catalogs: dict[str, tuple[float, list]] = {}
         self.pool = Pool()
         self._journal = None
         self.cancelled = None
-        # (plan, step, answer) of a finished task whose inbox could not be closed. An old inbox may have no plan.
-        # What is left there is older than any new request.
-        self.unclosed, self.close_failed = None, False
+
+    def capture_request(self, plan: Plan):
+        """A new request still belongs to the editor until the session takes it. A retry already belongs here."""
+        self._input.draft = None if self.pending else plan
+
+    @property
+    def unclaimed(self) -> Plan | None:
+        return self._input.draft
+
+    @unclaimed.setter
+    def unclaimed(self, plan: Plan | None):
+        self._input.draft = plan
+
+    @property
+    def unclosed(self) -> FinishedInbox | None:
+        return self._input.previous
 
     def notify(self, event: str, **data):
         """Structured events for the window. A session without one needs no listener."""
@@ -71,7 +108,8 @@ class Session:
     def reset(self, cwd=None):
         self.close()
         self.cwd = cwd or self.cwd
-        self._journal = self.unclosed = self.unclaimed = None
+        self._journal = None
+        self._input = SessionInput()
         self.history, self.pending = [], None
         self.last_request, self.last_options = "", {}
         self._catalogs.clear()
@@ -147,17 +185,16 @@ class Session:
     def _save_job(self, state, *, route=None, consume=0):
         if state == "done":
             self.settle_inbox()
+        elif state in ("paused", "uncertain") and self.pending:
+            # Also on a save retry: if the first drain failed, the retry prompt must already include late input.
+            # Journal.save consumes recovered_seq in the same transaction as the updated plan.
+            plan, i, _ = self.pending
+            self.take_over(plan, i, self.journal.incoming(close=True))
         self.journal.save(state, self.history, self.pending, self.last_options, route=route, consume=consume)
         self.notify("checkpoint", sid=self.journal.sid, state=state, route=route)
 
     def _pause_job(self, uncertain):
-        # Seal the route before writing the failure. A simultaneous add is either
-        # visible in the pending plan or explicitly refused by the inbox.
-        entries = self.journal.incoming(close=True)
-        if self.pending:
-            plan, i, _ = self.pending
-            self.take_over(plan, i, entries)
-        self._save_job("uncertain" if uncertain else "paused", consume=entries[-1][0] if entries else 0)
+        self._save_job("uncertain" if uncertain else "paused")
 
     def take_over(self, plan, i, entries):
         """Move waiting messages into the request, once, even if storing that has to be repeated."""
@@ -170,9 +207,10 @@ class Session:
 
     def settle_inbox(self):
         """Messages that came too late for a finished task go to whoever works next, before any newer request."""
-        if not self.unclosed:
+        previous = self.unclosed
+        if not previous:
             return
-        plan, i, answer = self.unclosed
+        plan, i = previous.plan, previous.index
         journal = self.journal
         entries = journal.incoming(close=True)
         texts = [text for seq, text in entries if seq > journal.recovered_seq]
@@ -182,17 +220,20 @@ class Session:
                 planner.add_requests(plan, i, texts, turn=journal.rounds)
                 rows = plan.stages[i].owed[-len(texts):]
                 # The next client receives the originals. Clients joining later read the short record.
-                self.history = planner.remember_turn(self.history[:-1], plan, answer)
+                self.history = planner.remember_turn(self.history[:-1], plan, previous.answer)
             else:
                 for text in texts:
                     outbox.add(rows, outbox.MESSAGE, text)
             journal.leave(rows)
             journal.recovered_seq = entries[-1][0]
             self.came_late(texts)
-        self.unclosed = None
+        self._input.previous = None
 
     def came_late(self, texts):
         """Hook: these messages belong to the record of the task that has just ended."""
+
+    def note_request(self, plan):
+        """Hook: the original request for this attempt, including input from a previous attempt."""
 
     def collect_due(self, stage):
         """What earlier tasks left behind goes out before the request, oldest first."""
@@ -212,10 +253,10 @@ class Session:
         return writing(self.cwd)
 
     def execute(self, plan: Plan, start: int = 0, results: list[dict] | None = None, *, confirm_unknown=False) -> int:
+        self.capture_request(plan)
         if plan.waiting or self.journal.state == "uncertain" and not confirm_unknown:
             return DECLINED
-        results = list(results or [])
-        self.unclaimed = None if self.pending else plan
+        attempt = Attempt(plan, start, list(results or []))
         try:
             exclusive = plan.writes or self.pool.full_access
             with self.writer_guard() if exclusive else nullcontext(), self.journal.own(), ExitStack() as guards:
@@ -230,12 +271,17 @@ class Session:
                     if exclusive:
                         guards.enter_context(file_lock(workspace_lock(target), timeout=0.3))
                     self.progress(f"결과물 폴더 · {target}")
-                if not self.pending and journal.rev and not self.unclosed:
-                    self.unclosed = None, 0, ""  # whatever is in the inbox now was meant for an earlier task
-                self.pending = (plan, start, results)
+                retry = self.pending is not None
+                if not retry and journal.rev and not self.unclosed:
+                    self._input.previous = FinishedInbox()
+                self.pending = (plan, start, attempt.results)
                 self.unclaimed = None
                 try:
                     self.collect_due(plan.stages[start])
+                    # The user may retry before a failed pause has been saved at all.
+                    if retry and self.take_over(plan, start, journal.incoming(close=True)):
+                        self.last_request = plan.request
+                        self.note_request(plan)  # these messages were already shown during the earlier attempt
                     self._save_job("ready")
                 except ConfigError as error:
                     code = self.ready_failed(error)
@@ -243,7 +289,7 @@ class Session:
                         raise
                     return code
                 try:
-                    code = self._execute(plan, start, results)
+                    code = self._execute(attempt)
                 except KeyboardInterrupt:
                     self.pool.close(force=True)
                     self._pause_job(self.journal.state == "running")
@@ -295,14 +341,15 @@ class Session:
         """The last turns, for a client that was not part of them. ``held``: entries that go out in full beside this."""
         return team.recap(self.history[-gap:])
 
-    def _take(self, plan, i, close):
+    def _take(self, attempt: Attempt, close):
+        plan, i = attempt.plan, attempt.index
         stage = plan.stages[i]
         try:
             entries = self.journal.incoming(close)
         except ConfigError:
             if not close:
                 raise
-            self.close_failed = True  # the answer is complete, and what is left goes out before the next request
+            attempt.defer_inbox = True
             return []
         if not entries:
             return []
@@ -314,15 +361,16 @@ class Session:
         batch = self.take_over(plan, i, entries)
         self.last_request = plan.request
         self._save_job("running", route=None if close else stage.role, consume=entries[-1][0])
-        self.notify("accepted", index=i, messages=batch, numbers=[seq for seq, _ in entries])
+        if batch:
+            self.notify("accepted", index=i, messages=batch, numbers=[seq for seq, _ in entries[-len(batch):]])
         return batch
 
-    def _execute(self, plan: Plan, i: int, results: list[dict]) -> int:
+    def _execute(self, attempt: Attempt) -> int:
         """Run the turn's only step. Nothing is retried or moved to another service."""
+        plan, i = attempt.plan, attempt.index
         stage = plan.stages[i]
-        self.close_failed = False
         started = time.monotonic()
-        self.notify("stage", index=i, stage=stage, total=len(plan.stages))
+        self.notify("stage", index=i, stage=stage, total=len(plan.stages), attempt=attempt)
         try:
             if self.cancelled and self.cancelled():
                 raise KeyboardInterrupt
@@ -339,9 +387,9 @@ class Session:
                 self.pool.close(stage.provider)
                 return self._stopped(plan, i, status.detail, False)
             res = self.pool.run(
-                stage, actual, self.journal, status, lambda: self._prompt(plan, i, results),
+                stage, actual, self.journal, status, lambda: self._prompt(plan, i, attempt.results),
                 progress=self.progress, timeout=self.timeout, cancelled=self.cancelled,
-                take=lambda close: self._take(plan, i, close),
+                take=lambda close: self._take(attempt, close),
                 context=lambda rows: planner.unheard(plan, self.journal.rounds + 1, rows),
                 checkpoint=lambda: self._save_job("running", route=stage.role))
             if res.ok and not providers.model_allowed(stage.provider, res.model, pref.get("allowed_models")):
@@ -350,9 +398,15 @@ class Session:
                               detail="허용한 모델로 실행됐는지 확인할 수 없어 중단했습니다.")
         except KeyboardInterrupt:
             res = providers.Result(False, "cancel", started=self.journal.state == "running")
+        return self._finish_attempt(attempt, res, time.monotonic() - started)
+
+    def _finish_attempt(self, attempt: Attempt, res: providers.Result, elapsed: float) -> int:
+        """Publish the result once, before handling any failure to store the turn."""
+        plan, i = attempt.plan, attempt.index
+        stage = plan.stages[i]
         if res.error and self.cancelled and self.cancelled():
             res = replace(res, kind="cancel", detail="", error=None)  # the user ended it, whatever else went wrong
-        self.notify("result", index=i, stage=stage, result=res, elapsed=time.monotonic() - started)
+        self.notify("result", index=i, stage=stage, result=res, elapsed=elapsed, attempt=attempt)
         if res.error:
             raise res.error  # its own words say why, and ``hold`` keeps the task
         if not res.ok:
@@ -363,8 +417,8 @@ class Session:
             return CANCELLED if res.kind == "cancel" else code
         self.pending = None
         answer = "\n\n".join(filter(None, (*res.earlier, res.text))) or self.last_words()
-        if self.close_failed:
-            self.unclosed = plan, i, answer
+        if attempt.defer_inbox:
+            self._input.previous = FinishedInbox(plan, i, answer)
         self.history = planner.remember_turn(self.history, plan, answer)
         return OK
 

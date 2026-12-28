@@ -7,8 +7,8 @@ import os
 import re
 import threading
 import time
-from types import SimpleNamespace
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from PySide6.QtCore import QObject, Signal, Slot, Qt
@@ -343,8 +343,65 @@ class InputTicket:
             self.event.set()
 
 
+@dataclass(slots=True, eq=False)
+class TurnRecord:
+    """One execution, including a retry. A helper holds this record even after the next turn starts."""
+
+    events: list = field(default_factory=list)
+    capture: list = field(default_factory=list)
+    usage: list = field(default_factory=list)
+    updates: list = field(default_factory=list)
+    joined: list = field(default_factory=list)  # follow-ups already in the request
+    attempt: int = 0  # first event of this attempt
+    unfinished: bool = False
+    steps: dict = field(default_factory=dict)
+    unstarted: list = field(default_factory=list)
+    files: list = field(default_factory=list)
+    unsure: list = field(default_factory=list)
+    turn_files: list = field(default_factory=list)
+    tracker: Capture | None = None
+    running: object | None = None
+    finished: set = field(default_factory=set)
+    lock: threading.Lock = field(default_factory=threading.Lock)
+
+    def finish_helper(self, job_id):
+        with self.lock:
+            if job_id in self.finished:
+                return False
+            self.finished.add(job_id)
+            return True
+
+
 class DesktopSession(app.Session):
     leases = None
+
+    @property
+    def chat_events(self):
+        return self.turn.events
+
+    @property
+    def capture(self):
+        return self.turn.capture
+
+    @property
+    def helper_usage(self):
+        return self.turn.usage
+
+    @property
+    def helper_files(self):
+        return self.turn.files
+
+    @property
+    def unstarted(self):
+        return self.turn.unstarted
+
+    @property
+    def turn_files(self):
+        return self.turn.turn_files
+
+    @property
+    def updates(self):
+        return self.turn.updates
 
     def writer_guard(self):
         if self.leases and self.journal.output:
@@ -400,8 +457,8 @@ class DesktopSession(app.Session):
             return self.drop()
         plan, index, _ = self.pending
         self.stop_helpers()
-        if not self.unfinished:  # storing failed in the middle of the work
-            self.unfinished = True
+        if not self.turn.unfinished:  # storing failed in the middle of the work
+            self.turn.unfinished = True
             plan.stop_reason = redact(str(error))
             plan.progress = self.left_behind(plan)
         self.unsaved = "paused" if self.by_user else self.unsaved or (
@@ -517,7 +574,7 @@ class DesktopSession(app.Session):
     def turn_body(self, ended):
         """The full record of a turn. ``ended``: it was cut off."""
         return {"request": self.original_request, "added": self.original_added, "sizes": self.original_sizes, "answers": self.capture,
-                "events": self.chat_events, "attempt": self.attempt, "stopped": ended,
+                "events": self.chat_events, "attempt": self.turn.attempt, "stopped": ended,
                 "picked": self.turn_picks,
                 "helpers": self.helper_usage,
                 "stop_reason": self.stopped_reason if ended else "",
@@ -530,18 +587,18 @@ class DesktopSession(app.Session):
 
     def keep_attempt(self):
         """A failed attempt stays visible after a restart. The finished turn replaces this record. False: it has to wait."""
-        if not (self.unfinished and self.pending and self.preserve):
+        if not (self.turn.unfinished and self.pending and self.preserve):
             return True
         return self.record_turns({"open": True, "answers": [], "events": self.lasting_events(), "outputs_version": 1},
                                  self.journal.rounds + 1)
 
     def lasting_events(self):
         """Messages sent during a failed attempt are part of the request by now."""
-        return [e for e in self.chat_events if not any(e is j for j in self.joined)]
+        return [e for e in self.chat_events if not any(e is j for j in self.turn.joined)]
 
     def last_words(self):
         """Some turns end with a progress update instead of an answer."""
-        return "\n".join([e[2] for e in self.chat_events[self.attempt:] if e[1] in PROVIDERS][-3:])
+        return "\n".join([e[2] for e in self.chat_events[self.turn.attempt:] if e[1] in PROVIDERS][-3:])
 
     def stop_helpers(self):
         if self.crew:
@@ -555,17 +612,11 @@ class DesktopSession(app.Session):
         self.pool.approval = self.pool.validate_access = self.pool.lead = None
         self.pool.full_access = self.pool.native_review = False
         self.manual_stop = False
-        self.updates = []
+        self.turn = TurnRecord()
         self.original_request, self.original_added, self.original_sizes = "", [], None
         self.stopped_reason = self.progress_note = self.worked = ""
         self.by_user = False
-        self.turn_files, self.unstarted = [], []
-        self.chat_events = []
-        self.unfinished, self.attempt = False, 0  # a failed attempt whose events are still here, and where the current one began
-        self.joined = []  # follow-ups that the open request already holds
         self._earlier_turn = None
-        self.helper_files, self.unsure_files, self.helper_usage = [], [], []
-        self.step_log = {}
         self.planned_mode = None
         self.choices, self.access_lost = {}, False
         # What the user changed since the last request, before this one, and while this one waited for the folder.
@@ -577,10 +628,7 @@ class DesktopSession(app.Session):
         self.held = None  # an answer that has to wait for its place among them
         self.chat_model = None
         self.chat_effort = None
-        self.capture = []
         self.preserve = False
-        self.tracker = None
-        self.created_this_run = set()
 
     def defer_access(self, selected, journal):
         """Do not mutate the permission object an in-flight worker is validating."""
@@ -710,7 +758,7 @@ class DesktopSession(app.Session):
         count = max((n for n, (number, _) in enumerate(entries, 1) if number in numbers), default=0)
         late = [(len(self.capture) - 1, "", text) for text in super().take_over(plan, i, entries[:count])]
         self.chat_events.extend(late)
-        self.joined.extend(late)
+        self.turn.joined.extend(late)
         note()
         return super().take_over(plan, i, entries[count:])
 
@@ -738,7 +786,7 @@ class DesktopSession(app.Session):
         now = time.monotonic()
         key = (job.id if job else "", step["id"])
         steps, events, capture = ((job.records.steps, job.records.events, job.records.capture) if job else
-                                  (self.step_log, self.chat_events, self.capture))
+                                  (self.turn.steps, self.chat_events, self.capture))
         since, kept = steps.setdefault(key, (now, {}))
         step["seconds"] = round(now - since, 1)
         step["title"] = self.short_title(step)
@@ -871,10 +919,9 @@ class DesktopSession(app.Session):
 
     def helper_changed(self, job):
         """Runs on whichever thread moved the job. The window only receives a snapshot."""
-        # The first call comes from the main agent's own turn. From then on it only writes into the records of that turn.
-        notes = job.records = job.records or SimpleNamespace(
-            events=self.chat_events, usage=self.helper_usage, files=self.helper_files, unsure=self.unsure_files,
-            unstarted=self.unstarted, capture=self.capture, steps=self.step_log)
+        notes = job.records
+        if job.state == "done" and not notes.finish_helper(job.id):
+            return
         data = {"id": job.id, "stage": job.stage, "state": job.state}
         answer = job.call.get("answer")
         if job.state == "done" and answer:
@@ -897,7 +944,7 @@ class DesktopSession(app.Session):
     def tell_of(self, job, event, data):
         """The window hears of a helper only while its task is on. ``crew`` lets it check that once more when it reads this."""
         if job.crew is self.crew:
-            self.send_event(event, {**data, "crew": job.crew})
+            self.send_event(event, {**data, "crew": job.crew, "turn": job.records})
 
     # --- one turn -----------------------------------------------------------
     def _prompt(self, plan, i, results):
@@ -937,7 +984,7 @@ class DesktopSession(app.Session):
 
     def left_behind(self, plan):
         """How far a turn came that did not finish, together with earlier attempts at it."""
-        events = [*self.chat_events[self.attempt:], *((0, "helper", h) for h in self.unstarted)]
+        events = [*self.chat_events[self.turn.attempt:], *((0, "helper", h) for h in self.turn.unstarted)]
         text = handover.progress({"stopped": True, "events": events, "files": self.turn_files}, 2_400)
         return clip_middle("\n".join(filter(None, (plan.progress, text))), 4_000)
 
@@ -1001,7 +1048,7 @@ class DesktopSession(app.Session):
 
     def _stopped(self, plan, index, reason, uncertain):
         if not self.manual_stop or not self.cancel.is_set():
-            self.unfinished = True
+            self.turn.unfinished = True
             plan.stop_reason = redact(reason)[:1400]
             plan.progress = self.left_behind(plan)
             return super()._stopped(plan, index, reason, uncertain)
@@ -1013,13 +1060,11 @@ class DesktopSession(app.Session):
 
     def _restore_transcript(self, plan, results):
         # Even the first save can be interrupted, before the stage starts.
-        self.turn_files, self.unstarted = [], []
         answers, events = questions.transcript(plan, results)
-        self.chat_events = self.lasting_events() if self.unfinished else events
-        self.joined = []
-        self.unfinished, self.attempt = False, len(self.chat_events)
-        self.capture = [display_answer(r) for r in answers]
-        self.helper_usage = list(plan.spent)
+        if self.turn.unfinished:
+            events = self.lasting_events()
+        self.turn = TurnRecord(events=events, attempt=len(events), capture=[display_answer(r) for r in answers],
+                               usage=list(plan.spent))
 
     def finish_paused(self, *, silent=False):
         """Let interrupted chats take a new message without retrying a step."""
@@ -1045,11 +1090,11 @@ class DesktopSession(app.Session):
             # Nothing is stored, so nothing has ended. What was moved into the request stays there.
             self.pending, self.history, self.journal.rounds, self.journal.unread = before
             self.journal.links = links
-            self.unfinished = True
+            self.turn.unfinished = True
             if not self.by_user:  # the task is open again, and its outcome is as unknown as before
                 self.unsaved = self.journal.state = state if state in ("uncertain", "waiting") else "paused"
             raise
-        self.unfinished = False  # it is over now, also when storing that took a second try
+        self.turn.unfinished = False  # it is over now, also when storing that took a second try
         self.last_options = {}
         if not silent:
             self.send_event("ended", {"sid": self.journal.sid})
@@ -1062,7 +1107,7 @@ class DesktopSession(app.Session):
         waiting = journal.incoming(close=True)
         unsent = [(len(self.capture), "", text) for text in self.take_over(plan, index, waiting)]
         self.chat_events.extend(unsent)
-        self.joined.extend(unsent)
+        self.turn.joined.extend(unsent)
         earlier, owed = outbox.split(plan.stages[index].owed)
         turn = journal.rounds + 1
         link = next((link for link in journal.links.values() if link["round"] >= turn), None)
@@ -1089,6 +1134,26 @@ class DesktopSession(app.Session):
         self.worked = plan.stages[index].provider
         self._save_job("paused", consume=waiting[-1][0] if waiting else 0)
 
+    def _record_result(self, turn, data):
+        """Settle a result once, independently of how many times its record needs saving."""
+        answer = data["answer"] = turn_record(data["stage"], data["result"], data["elapsed"])
+        self.settle_messages(data)
+        turn.turn_files = list(answer["files"])
+        self.written.update({(answer["provider"], name): True for name in answer["files"]})
+        tracker, turn.tracker = turn.tracker, None
+        if tracker:
+            try:
+                tracker.finish({**answer, "files": [*answer["files"], *turn.files, *turn.unsure],
+                                "unsure": [f for f in turn.unsure if f not in answer["files"] and f not in turn.files]})
+            except (ConfigError, Ineligible, OSError, RuntimeError, ValueError, TypeError, KeyError):
+                self.send_event("warning", {"text": "파일 생성 기록을 저장하지 못했습니다. 파일은 보호됩니다."})
+        if data["result"].ok:
+            turn.capture.append(answer)
+        elif self.pending:
+            # A turn that ends early used its tokens as well. Reopening the chat still has to show them.
+            turn.usage.append(usage_record(answer))
+            self.pending[0].spent = list(turn.usage)
+
     def notify(self, event, **data):
         if event == "checkpoint" and self._earlier_turn is not None and data["state"] == "ready":
             # Merely opening the chat never writes a record. Keep the old
@@ -1099,41 +1164,21 @@ class DesktopSession(app.Session):
         elif event == "checkpoint" and data["state"] == "ready" and self.unrecorded:
             self.record_turns()  # before the next AI reads what happened
         if event == "accepted":
-            self.joined.extend((len(self.capture) - self.asked, "", text) for text in data["messages"])
-            self.chat_events.extend(self.joined[-len(data["messages"]):])
+            self.turn.joined.extend((len(self.capture) - self.asked, "", text) for text in data["messages"])
+            self.chat_events.extend(self.turn.joined[-len(data["messages"]):])
         if event == "stage":
-            self.updates = []
-            self.step_log = {}
-            self.helper_files, self.unsure_files = [], []
-            self.helper_usage = list(self.pending[0].spent) if self.pending else []
-            self.tracker = None
+            self.turn.running = data.pop("attempt")
             if data["stage"].write:
                 try:
-                    self.tracker = Capture(self.journal, self.cwd, created_this_run=self.created_this_run)
+                    self.turn.tracker = Capture(self.journal, self.cwd)
                 except (ConfigError, Ineligible, OSError, ValueError, RuntimeError):
                     self.send_event("warning", {"text": "생성 파일을 추적할 수 없어 이번 단계의 파일은 자동 선택하지 않습니다."})
         if event == "result":
-            data["answer"] = turn_record(data["stage"], data["result"], data["elapsed"])
-            self.settle_messages(data)
-            self.turn_files = list(data["answer"]["files"])
-            self.written.update({(data["answer"]["provider"], name): True for name in data["answer"]["files"]})
-            if self.tracker:
-                try:
-                    answer = data["answer"]
-                    self.tracker.finish({**answer, "files": [*answer["files"], *self.helper_files, *self.unsure_files],
-                                         "unsure": [f for f in self.unsure_files
-                                                    if f not in answer["files"] and f not in self.helper_files]})
-                    self.created_this_run.update(self.tracker.created)
-                except (ConfigError, Ineligible, OSError, RuntimeError, ValueError, TypeError, KeyError):
-                    self.send_event("warning", {"text": "파일 생성 기록을 저장하지 못했습니다. 파일은 보호됩니다."})
-                finally:
-                    self.tracker = None
-            if data["result"].ok:
-                self.capture.append(data["answer"])
-            elif self.pending:
-                # A turn that ends early used its tokens as well. Reopening the chat still has to show them.
-                self.helper_usage.append(usage_record(data["answer"]))
-                self.pending[0].spent = list(self.helper_usage)
+            turn = self.turn
+            if turn.running is None or data.pop("attempt") is not turn.running:
+                return
+            turn.running = None
+            self._record_result(turn, data)
         ended = event == "checkpoint" and data["state"] == "paused" and self.pending is None
         if event == "checkpoint" and (data["state"] == "done" or ended) and self.preserve:
             if not self.record_turns(self.turn_body(ended)):
@@ -1147,6 +1192,7 @@ class DesktopSession(app.Session):
         return team.make_plan(text, cfg, self.enabled(cfg), self.catalog, access=self.planned_mode, **options)
 
     def execute_gui(self, plan, options, retry=False, confirmed=False, approved_mode="auto"):
+        self.capture_request(plan)
         cfg = self.config()
         prefs = preferences(cfg)
         access = self.access
@@ -1159,9 +1205,6 @@ class DesktopSession(app.Session):
         self.pool.native_review = mode == "auto"
         self.pool.approval = self.confirm if mode in (*modes.PROMPT_MODES, "full") else None
         self.pool.validate_access = lambda: self.access is access and access.mode(self.config(), self.cwd) == mode
-        self.crew = Crew(self.workdir, self.journal, self.begin_helper, self.run_helper, self.helper_changed,
-                         waiting=lambda idle: self.send_event("waiting", {"idle": idle}), parallel=team.parallel(cfg),
-                         main=stage.provider, written=self.written, instead=lambda roles: team.instead_of(self.config(), roles))
         write = plan.writes
         # A Codex conversation keeps the tools it starts with, so they name every role, also for later.
         tools = team.tools(cfg, enabled, stage.provider, write or stage.provider == "codex")
@@ -1192,8 +1235,6 @@ class DesktopSession(app.Session):
             lines.append(f"{roles} 역할을 맡긴 {providers.LABELS[who]}이(가) 꺼져 있습니다. {then}")
         if lines:
             self.send_event("warning", {"text": "\n".join(lines)})
-        self.pool.lead = Lead(mode, tools, rules, self.crew, team.always(cfg, write))
-        self.created_this_run.clear()
         self.timeout = prefs["timeout"] * 60
         self.preserve = prefs["history"]
         self.last_options = dict(options)
@@ -1209,6 +1250,16 @@ class DesktopSession(app.Session):
         self._restore_transcript(plan, results)
         self.chat_events.extend((len(self.capture), "picked", picked) for picked in self.queued_picks)
         self.queued_picks = []
+        turn = self.turn
+
+        def changed(job):
+            job.records = turn
+            self.helper_changed(job)
+
+        self.crew = Crew(self.workdir, self.journal, self.begin_helper, self.run_helper, changed,
+                         waiting=lambda idle: self.send_event("waiting", {"idle": idle, "turn": turn}), parallel=team.parallel(cfg),
+                         main=stage.provider, written=self.written, instead=lambda roles: team.instead_of(self.config(), roles))
+        self.pool.lead = Lead(mode, tools, rules, self.crew, team.always(cfg, write))
         try:
             return self.execute(plan, index, results, confirm_unknown=confirmed)
         finally:
@@ -1226,7 +1277,7 @@ class DesktopSession(app.Session):
         if self.access_lost:
             self.access.select("read", self.cwd)
         if self.pending and (kept := Archive.attempt(self)).get("events"):
-            self.chat_events, self.unfinished = kept["events"], True
+            self.turn.events, self.turn.unfinished = kept["events"], True
             if not self.pending[0].stop_reason and isinstance(kept.get("progress"), str):
                 self.pending[0].progress = kept["progress"]  # Nexus was cut off before it could note this with the task
         turns, missing = Archive.read(self)

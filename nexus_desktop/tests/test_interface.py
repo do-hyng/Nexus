@@ -593,7 +593,16 @@ class Interface(td.DesktopFixture):
             w.resize(width, 744)
             w.save(lambda data: edit_preferences(data, font_size=size))
             self.settle()
-            for view in w.thread_view.findChildren(TextView):
+            # Resizing the text posts a second layout request for the actions under it.
+            views = w.thread_view.findChildren(TextView)
+            self.assertEqual(len(views), 3)
+
+            def aligned(view):
+                button = view.parentWidget().findChildren(QPushButton)[0]
+                return 0 <= button.y() - view.geometry().bottom() < view.fontMetrics().height()
+
+            self.wait(lambda: all(aligned(view) for view in views), timeout=3)
+            for view in views:
                 doc = view.document()
                 last = doc.documentLayout().blockBoundingRect(doc.lastBlock()).bottom()
                 self.assertLessEqual(last, view.viewport().height())

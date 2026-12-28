@@ -21,7 +21,7 @@ from nexus_terminal import agy_acp, approvals, codex_rpc, inquiries, lead, plann
 from nexus_terminal.config import ConfigError, file_lock
 from nexus_terminal.crew import Crew
 from nexus_terminal.sessions import workspace_lock, writing
-from nexus_terminal.transport import Interrupted
+from nexus_terminal.transport import Clock, Interrupted
 
 CODE = {"role": "code", "task": "Fix it.", "files": ["app.py"]}
 
@@ -136,16 +136,24 @@ class Delivery(DesktopFixture):
     def test_what_the_client_took_is_not_sent_again_after_nexus_itself_was_cut_off(self):
         for name in ("codex", "claude"):
             with self.subTest(name):
-                self.state(**{name: {"delay": 2}})
+                self.state(**{name: {"mode": "await_addition"}})
                 w = self.launch(name)
                 self.send("메일을 보내", provider=name)
                 self.wait(lambda: w.accept and self.turns(name))
-                self.send("참조도 넣어")
-                self.wait(lambda: w.received and w.session.pending and not w.session.pending[0].stages[0].owed)
                 copy, db, sid = self.project / f"{name}.db", w.session.journal.db, w.session.journal.sid
-                with closing(sqlite3.connect(db)) as source, closing(sqlite3.connect(copy)) as target:
-                    source.backup(target)  # what is on the disk at this moment
-                self.idle()
+                received = Clock.received
+
+                def snapshot(clock, rows):
+                    # The in-memory list empties before the receipt is committed. Copy after that save, before the answer.
+                    received(clock, rows)
+                    if any(row["text"] == "참조도 넣어" for row in rows):
+                        with closing(sqlite3.connect(db)) as source, closing(sqlite3.connect(copy)) as target:
+                            source.backup(target)
+
+                with mock.patch.object(Clock, "received", snapshot):
+                    self.send("참조도 넣어")
+                    self.idle()
+                self.assertTrue(copy.exists())
                 w.close()
                 with closing(sqlite3.connect(copy)) as source, closing(sqlite3.connect(db)) as target:
                     source.backup(target)
@@ -153,6 +161,7 @@ class Delivery(DesktopFixture):
                 w = self.launch()
                 w.restore(sid)
                 self.idle()
+                self.assertIn("참조도 넣어", w.session.pending[0].request)
                 self.retry()
                 last = self.turns(name)[-1]
                 self.assertNotIn("메일을 보내", last["prompt"])

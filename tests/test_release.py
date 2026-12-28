@@ -32,7 +32,7 @@ class Policies(unittest.TestCase):
             return [test.id() for test in run_tests.split(suite, 1, 1)]
 
         whole = unittest.TestLoader().loadTestsFromTestCase(type(self))
-        for count in (1, 2, 3, 5):
+        for count in (1, 2, 3, 5, 12):
             parts = [names(run_tests.split(unittest.TestSuite([whole]), number, count)) for number in range(1, count + 1)]
             self.assertEqual(sorted(sum(parts, [])), sorted(names(whole)))
         self.assertEqual(run_tests.part("2/3"), (2, 3))

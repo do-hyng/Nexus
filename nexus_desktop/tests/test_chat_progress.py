@@ -240,7 +240,7 @@ class ChatProgress(DesktopFixture):
         self.assertEqual(w.received, {18, 19})
 
     def test_two_followups_and_queued_stop_in_same_antigravity_chat(self):
-        self.state(agy={"delay": 1.8})
+        self.state(agy={"mode": "await_interrupt"})
         w = self.launch("agy")
         self.send("Review the task")
         self.wait(lambda: w.accept and self.turns())
@@ -395,7 +395,8 @@ class ChatProgress(DesktopFixture):
         self.assertTrue((Path(w.session.workdir) / "자기소개.html").is_file())
 
     def test_progress_and_followup_are_in_order_when_reopened(self):
-        self.state(claude={"update": NOTE, "delay": 1.0, "text": FINAL})
+        # This case needs an in-flight addition. Give the client the next message before it answers.
+        self.state(claude={"update": NOTE, "mode": "await_addition", "text": FINAL})
         w = self.launch("claude")
         self.send("First")
         self.wait(lambda: w.accept and NOTE in self.visible_text())

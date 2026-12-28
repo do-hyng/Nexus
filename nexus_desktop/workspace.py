@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
 )
 
 from nexus_desktop.locales.interface import bind, joined, tagged, ui
+from nexus_terminal.config import ConfigError
 from nexus_terminal.planner import MAX_REQUEST
 from nexus_terminal.providers import LABELS
 from nexus_terminal.steps import PLAN
@@ -94,6 +95,13 @@ class ChoiceWriter:
                 if not left:
                     return
                 known = self.stored.get(sid) or {}
+                if "room" in left and known == {"access": "read"}:
+                    if "room" not in picked:
+                        # A retry cannot decide whether an unread value has been replaced elsewhere.
+                        raise ConfigError(ui("이전 공용 대화 설정을 확인하지 못해 변경 사항을 저장하지 못했습니다. 공용 대화를 열고 설정을 다시 저장하세요."))
+                    # We opened with the fallback. Capture the prior pin before this explicit save, so
+                    # a failed write can distinguish it from a subsequent change by another window.
+                    known = self.stored[sid] = Archive.choices(archive, sid=sid)
                 self.stored[sid] = archive.keep_choices(sid, choices, left,
                                                         {name: known.get(name) for name in left if name not in picked})
                 for mark in left.values():
@@ -142,6 +150,11 @@ class ChoiceWriter:
                 return found
             left = {name: mark for name, mark in waiting[2].items()
                     if not mark and same_choice(name, found.get(name), known.get(name))}
+            mark = waiting[2].get("room")
+            if mark == [] and {"access": "read"} in (known, found):
+                # A read failure is not a concurrent edit. Keep the pending choice and its original baseline.
+                self.stored[sid] = known
+                left["room"] = mark
             for name in waiting[2].keys() - left.keys():
                 waiting[2][name].append(True)  # the window drops it with the next result
             return {**waiting[1], **found, **{name: waiting[1][name] for name in left}} if left else found

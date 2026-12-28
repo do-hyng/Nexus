@@ -50,6 +50,8 @@ TEXT = {
     "작업 요청 입력": "Message",
     "프로젝트 파일 경로 첨부": "Attach a file from this project",
     "공용 대화": "Shared chat",
+    "이전 공용 대화 설정을 확인하지 못해 변경 사항을 저장하지 못했습니다. 공용 대화를 열고 설정을 다시 저장하세요.":
+        "Nexus couldn’t verify the previous shared chat settings. Open Shared chat and save your changes again.",
     "공용 대화 켜짐": "Shared chat on",
     "공용 대화 꺼짐": "Shared chat off",
     "이 대화에서 공유": "Share context in this chat",

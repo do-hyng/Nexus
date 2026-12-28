@@ -241,7 +241,10 @@ class Interface(td.DesktopFixture):
                                "docs": {"provider": "agy", "model": None, "effort": None, "policy": "auto"},
                                "research": {"provider": "agy", "model": None, "effort": None, "policy": "off"}}
         w.save(choose)
-        texts = lambda: [x.text() for x in w.duties.findChildren(QLabel) if x.isVisibleTo(w.duties)]
+
+        def texts():
+            return [x.text() for x in w.duties.findChildren(QLabel) if x.isVisibleTo(w.duties)]
+
         w.duties.prepare()
         shown = texts()
         for text in ("메인 AI", "Claude", "코드 작성", "Codex", "항상 맡기기", "문서 작성", "Antigravity", "필요할 때만",

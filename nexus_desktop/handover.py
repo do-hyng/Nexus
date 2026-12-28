@@ -231,10 +231,12 @@ def snapshot(note, prior, live):
     for author, text in room.public_messages(live):
         if author == "User":
             words.append(text)
-        elif provider := names.get(author.removeprefix(room.LIMITED)):
+        elif provider := names.get(author.removeprefix(room.LIMITED).removeprefix(room.RECHECK + " · ")):
             report = {"provider": provider, "report": clip_middle(text, 480)}
             if author.startswith(room.LIMITED):
                 report["state"] = "limited"
+            if room.RECHECK in author:
+                report["warning"] = room.RECHECK
             reports.append(report)
     parts = words[:1] + words[1:][-3:]
     context = {"previous": recent, "current_user": cut(parts, 1_600), "completed_helpers": reports[-4:]}

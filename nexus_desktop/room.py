@@ -17,6 +17,7 @@ from nexus_terminal.providers import LABELS
 BUDGET = 5_000
 PAGE = 8
 LIMITED = "Limited by permissions · "
+RECHECK = "Recheck concurrently changed files"
 COMPLETE = "complete"
 WHOLE = "Complete answers it had given before that:\n"
 _FINISHED = " completed answer"
@@ -141,6 +142,8 @@ def _messages(turn):
         if _visible(report):
             # A search or paged excerpt can omit the separate helper status event.
             prefix = LIMITED if report.get("state") == "limited" else ""
+            if report.get("concurrent") is True:
+                prefix += RECHECK + " · "
             yield prefix + _name(report.get("provider")) + " helper report", report.get("text")
 
 

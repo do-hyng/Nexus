@@ -392,13 +392,16 @@ class Crew:
     def _report(self, job, named=True):
         return (f"## {job.title}\n" if named else "") + job.text + self._changed_meanwhile(job)
 
-    def _changed_meanwhile(self, job):
-        """Name files whose content moved under this helper, so nobody trusts an outdated reading."""
+    def concurrent_files(self, job):
+        """Files this helper may have read or changed while someone else was editing them."""
         own = {self.path(f) for f in job.files}
         said = os.path.normcase(job.text)
         with self.lock:
-            hit = sorted(p for p in job.touched if p in own or job.claims and self.claimed_by(job, p)
-                         or not job.stage.write and os.path.basename(p) in said)
+            return sorted(p for p in job.touched if p in own or job.claims and self.claimed_by(job, p)
+                          or not job.stage.write and os.path.basename(p) in said)
+
+    def _changed_meanwhile(self, job):
+        hit = self.concurrent_files(job)
         if not hit:
             return ""
         names = ", ".join(os.path.relpath(p, self.cwd) if self.inside(p, self.path(".")) else p for p in hit[:20])

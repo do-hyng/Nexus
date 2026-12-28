@@ -210,10 +210,10 @@ class Archive:
         return choices
 
     @staticmethod
-    def choices(session):
+    def choices(session, *, sid=None):
         try:
             with session.journal.connect() as db:
-                row = (db.execute("SELECT body FROM desktop_choices WHERE sid=?", (session.journal.sid,)).fetchone()
+                row = (db.execute("SELECT body FROM desktop_choices WHERE sid=?", (sid or session.journal.sid,)).fetchone()
                        if exists_table(db, "desktop_choices") else None)
             choices = unseal(row[0]) if row else {}
         except ConfigError:
@@ -1045,6 +1045,8 @@ class DesktopSession(app.Session):
                 report = {"job": job.id, "provider": job.stage.provider, "text": job.call["report"]}
                 if answer["state"] == "limited":
                     report["state"] = "limited"
+                if job.crew.concurrent_files(job):
+                    report["concurrent"] = True
                 with notes.lock:
                     job.crew.room_reports.append(report)
             data.update(answer=answer, limits=job.call["limits"])

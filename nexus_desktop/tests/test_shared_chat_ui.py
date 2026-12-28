@@ -2,6 +2,7 @@
 from unittest.mock import patch
 
 from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QLabel
 
 from nexus_desktop import engine
 from nexus_desktop.engine import Archive, edit_preferences
@@ -32,6 +33,7 @@ class SharedChat(ChoiceFixture):
         def pin(dialog):
             self.assertEqual(dialog.windowTitle(), "Shared chat")
             self.assertIn("search", dialog.history.text())
+            self.assertTrue(any("first message" in label.text() for label in dialog.findChildren(QLabel)))
             dialog.share.click()
             dialog.note.setPlainText(note + "!")
             self.assertFalse(dialog.apply.isEnabled())
@@ -118,7 +120,7 @@ class SharedChat(ChoiceFixture):
         self.assertNotIn(note, turn["prompt"])
         self.assertTrue({"command(*)", "write_file(*)"} <= set(turn["rules"]["deny"]))
 
-    def test_save_off_after_a_transient_read_failure_overrides_the_unread_pin(self):
+    def unread_pin(self):
         w = self.launch("codex", "claude")
 
         def pin(dialog):
@@ -144,6 +146,10 @@ class SharedChat(ChoiceFixture):
             self.idle()
         self.assertTrue(failed)
         self.assertEqual(w.session.room, {"enabled": False, "note": ""})
+        return w, sid
+
+    def test_save_off_after_a_transient_read_failure_overrides_the_unread_pin(self):
+        w, sid = self.unread_pin()
         self.edit(lambda dialog: dialog.apply.click())
         self.assertEqual(Archive.choices(w.session)["room"], {"enabled": False, "note": ""})
         self.restart().restore(sid)
@@ -152,6 +158,55 @@ class SharedChat(ChoiceFixture):
         self.idle()
         self.assertNotIn("An earlier instruction", self.turns("claude")[-1]["prompt"])
         self.assertFalse(self.win.session.room["enabled"])
+
+    def test_failed_opt_out_retries_against_the_saved_pin_not_the_read_error_fallback(self):
+        w, sid = self.unread_pin()
+        with patch("nexus_desktop.workspace.SAVE_AGAIN", 60_000):
+            with patch.object(Archive, "keep_choices", side_effect=ConfigError("write failed")):
+                self.edit(lambda dialog: dialog.apply.click())
+            self.assertTrue(w.choice_writer.failed)
+            Archive(w.store.path, w.session.cwd).keep_choices(sid, {"effort": "high"}, {"effort"})
+            w.choice_writer.repeat(sid)
+            self.idle()
+        self.assertFalse(w.choice_writer.failed)
+        saved = Archive.choices(w.session)
+        self.assertEqual(saved["room"], {"enabled": False, "note": ""})
+        self.assertEqual(saved["effort"], "high")
+        self.restart().restore(sid)
+        self.idle()
+        self.chat("Continue")
+        self.assertNotIn("An earlier instruction", self.turns()[-1]["prompt"])
+
+    def test_failed_opt_out_does_not_overwrite_a_newer_room_choice(self):
+        w, sid = self.unread_pin()
+        newer = {"enabled": False, "note": "A newer note"}
+        with patch("nexus_desktop.workspace.SAVE_AGAIN", 60_000):
+            with patch.object(Archive, "keep_choices", side_effect=ConfigError("write failed")):
+                self.edit(lambda dialog: dialog.apply.click())
+            Archive(w.store.path, w.session.cwd).keep_choices(sid, {"room": newer}, {"room"})
+            w.choice_writer.repeat(sid)
+            self.idle()
+        self.assertEqual(Archive.choices(w.session)["room"], newer)
+
+    def test_unreadable_baseline_keeps_the_opt_out_pending_until_an_explicit_save(self):
+        w, sid = self.unread_pin()
+        with patch("nexus_desktop.workspace.SAVE_AGAIN", 60_000):
+            with (patch.object(Archive, "choices", return_value={"access": "read"}),
+                  patch.object(Archive, "keep_choices", side_effect=ConfigError("write failed"))):
+                self.edit(lambda dialog: dialog.apply.click())
+            w.choice_writer.repeat(sid)
+            self.idle()
+            self.assertIn(sid, w.choice_writer.pending())
+            self.assertIn("공용 대화", w.notice_label.text())
+            w.new()
+            self.idle()
+            w.restore(sid)
+            self.idle()
+            self.assertEqual(w.session.room, {"enabled": False, "note": ""})
+            self.assertIn(sid, w.choice_writer.pending())
+            self.edit(lambda dialog: dialog.apply.click())
+        self.assertFalse(w.choice_writer.pending())
+        self.assertEqual(Archive.choices(w.session)["room"], {"enabled": False, "note": ""})
 
     def test_the_current_task_locks_sharing_but_keeps_the_attachment_action(self):
         self.state(agy={"mode": "await_interrupt"})

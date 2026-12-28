@@ -78,6 +78,42 @@ class RecallChat(DesktopFixture):
         self.assertIn("Report of a helper:", prompt)
         self.assertIn("Report awaiting delivery.", self.searches("claude")[0])
 
+    def test_simultaneous_changes_follow_the_right_report_across_lookups_and_a_switch(self):
+        w = self.launch("codex", "claude", "agy")
+        w.save(lambda d: team.set_helper(d, "code", provider="claude"))
+        w.session.room = {"enabled": True, "note": ""}
+        work = {"role": "code", "task": "Set the tile color.", "files": ["app.py"], "background": True}
+        next_part = {"role": "code", "task": "Set the menu color.", "files": ["menu.py"]}
+        search = {"recall": {"query": "cyan tile"}}
+        self.state(codex={"handoffs": [work, {"edit": "app.py"}, {"collect": {}}, search, next_part]},
+                   claude={"text": "The cyan tile is complete.", "delay": .6,
+                           "then": {"text": "The menu is green."}})
+        self.ask("codex", "Update the design.")
+        original = [c["report"] for c in self.calls("codex") if "handoff" in c][1]
+        self.assertIn("at the same time: app.py.", original)
+        self.assertIn("The cyan tile is complete.", self.turns("claude")[1]["prompt"])
+        self.state(agy={"handoffs": [search, {"recall": {"query": "menu is green"}}]})
+        prompt = self.ask("agy", "Review the earlier design.")["prompt"]
+        live, = self.searches("codex")
+        past, clean = self.searches("agy")
+        for text in (live, past, prompt, self.turns("claude")[1]["prompt"]):
+            self.assertIn("Recheck concurrently changed files", text)
+            self.assertEqual(text.count("The cyan tile is complete."), 1)
+        self.assertIn("The menu is green.", clean)
+        self.assertNotIn("Recheck concurrently changed files", clean)
+
+    def test_a_limited_report_can_also_need_a_file_check(self):
+        from nexus_desktop import handover, room
+
+        body = {"reports": [{"provider": "codex", "state": "limited", "concurrent": True,
+                             "text": "before " * 200 + "late finding"}]}
+        result = room.recall({"query": "late finding"}, [(1, body)])
+        self.assertIn("Limited by permissions", result)
+        self.assertIn("Recheck concurrently changed files", result)
+        context = handover.snapshot("", {}, body)
+        self.assertIn('"state": "limited"', context)
+        self.assertIn("Recheck concurrently changed files", context)
+
     def test_codex(self):
         self.check_main("codex", "claude")
 

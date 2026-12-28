@@ -28,7 +28,7 @@ class Wording(unittest.TestCase):
         cfg = defaults()
         for name in PROVIDERS:
             cfg["providers"][name]["enabled"] = True
-        for text in (lead.TITLE, lead.READ_ONLY, app.CONTINUE, app.STOPPED_TURN, approvals.DECLINED, inquiries.ASK_IN_TEXT, team.changed_rules(""),
+        for text in (lead.TITLE, lead.READ_ONLY, app.CONTINUE, app.NEWCOMER, app.STOPPED_TURN, approvals.DECLINED, inquiries.ASK_IN_TEXT, team.changed_rules(""),
                      Worker.follow(None, [{"kind": "message", "text": "x"}]), outbox.LATE, outbox.UNSURE, outbox.EARLIER, team.LOOK_ONLY, str(team.tools(cfg, PROVIDERS, "claude")), str(team.tools(cfg, PROVIDERS, "codex"))):
             self.english(text)
         for role in team.HELPERS:

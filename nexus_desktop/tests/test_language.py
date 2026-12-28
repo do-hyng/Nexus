@@ -118,9 +118,10 @@ class Languages(td.DesktopFixture):
             QTest.qWait(45)
             tab_widths = set()
             for page in range(d.stack.count()):
-                d.go(page)
+                d.go(page) if page < len(d.tabs) else d.edit_instructions()
                 QTest.qWait(30)
-                tab = d.tabs[page]
+                self.assertEqual(d.stack.currentIndex(), page)
+                tab = d.tabs[min(page, len(d.tabs) - 1)]  # the last page, the editor, has none
                 tab_widths.add(tab.width())
                 font = tab.font()
                 font.setWeight(QFont.Weight.DemiBold)

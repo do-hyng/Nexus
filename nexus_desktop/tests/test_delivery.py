@@ -373,31 +373,30 @@ class Conversation(Chat):
         denied = self.turns("agy")[-1]["rules"]["deny"]
         self.assertTrue({"command(*)", "write_file(*)"} <= set(denied))
 
-    def test_an_older_read_only_chat_moves_over_once(self):
-        old = workers.digest
+    def test_a_chat_from_an_earlier_version_moves_over_once(self):
+        """Up to 0.4.2 Antigravity had a conversation of its own for each permission. Now one goes on whatever they are."""
         w = self.launch("agy", "codex")
-        self.access("read")
-
-        def as_before(text):  # the mark that 0.3.0 used for these chats before
-            return old(text.replace("own-folder-read", "own-folder"))
-
-        with mock.patch.object(workers, "digest", as_before):
-            self.send("첫 번째 요청", provider="agy")
-            self.idle()
-        picked = w.session.access.mode(w.session.config(), w.session.cwd), self.turns("agy")[-1]["model"]
-        for text in ("두 번째 요청", "세 번째 요청"):
-            self.send(text)
-            self.idle()
-        made = [c["connect"] for c in self.calls("agy") if "connect" in c]
-        second, third = [t for t in self.turns("agy")][-2:]
-        self.assertEqual(made.count("session/new"), 2)
-        self.assertIn("첫 번째 요청", second["prompt"])
-        self.assertNotIn("첫 번째 요청", third["prompt"])
-        self.assertEqual(second["sid"], third["sid"])
-        self.assertEqual((w.session.access.mode(w.session.config(), w.session.cwd), third["model"]), picked)
+        for mode in ("read", "full"):
+            with self.subTest(mode):
+                w.new()
+                self.idle()
+                self.access(mode)
+                with mock.patch.object(workers, "key_for", lambda stage, full=False, native=False: "earlier"):
+                    self.send("첫 번째 요청", provider="agy")
+                    self.idle()
+                picked, made = self.turns("agy")[-1]["model"], len(self.connections("agy"))
+                for text in ("두 번째 요청", "세 번째 요청"):
+                    self.send(text)
+                    self.idle()
+                first, second, third = self.turns("agy")[-3:]
+                self.assertEqual([c["connect"] for c in self.connections("agy")[made:]], ["session/new"])
+                self.assertIn("첫 번째 요청", second["prompt"])
+                self.assertEqual((third["prompt"], third["sid"], third["model"]), ("세 번째 요청", second["sid"], picked))
+                self.assertNotEqual(first["sid"], second["sid"])
+                self.assertEqual(w.session.access.mode(w.session.config(), w.session.cwd), mode)
 
     def test_antigravity_hands_over_with_full_access(self):
-        """The same interface as in the other modes, with its own folder, so that no rule reaches another mode."""
+        """The same interface, conversation and folder in every mode. The rules in it are those of the moment."""
         self.state(agy={"handoffs": [CODE]})
         (self.project / ".agents").mkdir()
         (self.project / ".agents" / "mcp_config.json").write_text('{"mcpServers": {"theirs": {"command": "x"}}}', encoding="utf-8")
@@ -421,26 +420,8 @@ class Conversation(Chat):
                     settings = json.loads((Path(folders[mode]) / "antigravity-cli" / "settings.json").read_text("utf-8"))
                     self.assertEqual(settings["allowNonWorkspaceAccess"], mode == "full")
                     self.assertEqual("mcp(theirs/*)" in settings["permissions"]["deny"], mode == "full")
-            self.assertNotEqual(folders["full"], folders["auto"])
-            self.assertEqual(folders["manual"], folders["auto"])
-
-    def test_an_older_chat_with_full_access_moves_over_once(self):
-        old, w = workers.key_for, self.launch("agy", "codex")
-        self.access("full")
-
-        def as_before(stage, full=False, native=False):
-            return old(stage, full, native) + ("-before" if full else "")
-
-        with mock.patch.object(workers, "key_for", as_before):
-            self.send("첫 번째 요청", provider="agy")
-            self.idle()
-        for text in ("두 번째 요청", "세 번째 요청"):
-            self.send(text)
-            self.idle()
-        second, third = self.turns("agy")[-2:]
-        self.assertIn("첫 번째 요청", second["prompt"])
-        self.assertNotIn("첫 번째 요청", third["prompt"])
-        self.assertEqual((second["sid"], w.session.access.mode(w.session.config(), w.session.cwd)), (third["sid"], "full"))
+            self.assertEqual(len(set(folders.values())), 1)
+        self.assertEqual(len({turn["sid"] for turn in self.turns("agy")}), 1)
 
     def test_antigravity_hears_the_rules_when_no_role_is_left(self):
         def only_code(d):
@@ -454,7 +435,7 @@ class Conversation(Chat):
         self.idle()
         made = [c for c in self.calls("agy") if "connect" in c][-1]
         self.assertIn("Do not start on it", made["rules"])
-        self.assertEqual(made["servers"], [])
+        self.assertEqual(made["tools"], ["recall"])
         # Once the user takes that back, the conversation has to hear it. The client would keep the old rules.
         w.save(lambda d: team.set_helper(d, "code", policy="off"))
         for _ in range(2):

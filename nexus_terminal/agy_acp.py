@@ -19,14 +19,15 @@ SANDBOX_HINT = ('If the sandbox refuses a command (for example "Access is denied
                 "right away instead of trying other ways first.")
 
 
-def client_folder(cwd, *, write, web, full, shared, chat_id=None):
-    """Calculate the existing 0.4.1 location without creating it or rewriting its settings."""
-    key = [path_key(cwd), write, web, *(["full"] if full else [])]
-    if shared:
-        key.append(team.RECALL)
-        if chat_id:
-            key.append(chat_id)
+def _folder(*key):
     return base_dir() / "agy" / digest(json.dumps(key))[:20]
+
+
+def chat_folders(cwd, chat_id):
+    """Where the conversations of one chat are. Nothing is created. The first is in use, whatever the user changes."""
+    earlier = ((False, True), (True, True), (True, True, "full"))  # 0.4.1 and 0.4.2 had one for each permission
+    return [_folder(path_key(cwd), "chat", chat_id),
+            *(_folder(path_key(cwd), *rights, team.RECALL, chat_id) for rights in earlier)]
 
 
 @contextmanager
@@ -42,18 +43,15 @@ def using_home(folder):
 
 
 def home(stage, cwd, full=False, tools=(), chat_id=None):
-    """A client folder that belongs to Nexus, scoped to the project, rights and shared chat.
+    """A client folder that belongs to Nexus: one for each chat, and for helpers one for each project and rights.
 
     `agy acp` ignores --settings, --mode, --model and --effort. It reads the rules from the
     settings file of its own folder only. The user's folder keeps the user's own rules.
     """
-    shared = stage.kind == "chat" and any(t["name"] == team.RECALL for t in tools)
-    folder = client_folder(cwd, write=stage.write, web=stage.web, full=full, shared=shared, chat_id=chat_id)
-    names = team.TOOLS if stage.kind == "chat" else ()
-    if shared:
-        names = [t["name"] for t in tools if t["name"] in (*team.TOOLS, team.RECALL)]
-    serve = [f"{bridge.SERVER}/{name}" for name in names]
-    settings = providers.agy_settings(cwd, write=stage.write, web=stage.web, serve=serve)
+    folder = (chat_folders(cwd, chat_id)[0] if stage.kind == "chat" else
+              _folder(path_key(cwd), stage.write, stage.web, *(["full"] if full else [])))
+    settings = providers.agy_settings(cwd, write=stage.write, web=stage.web,
+                                      serve=[f"{bridge.SERVER}/{tool['name']}" for tool in tools])
     if stage.write:
         # Commands follow the session mode: reviewed by the client in auto, asked otherwise.
         settings["permissions"]["deny"].remove("command(*)")
@@ -71,21 +69,6 @@ def home(stage, cwd, full=False, tools=(), chat_id=None):
             text = b"\n\n".join(filter(None, (text, SANDBOX_HINT.encode())))
         _save(folder / "GEMINI.md", text)
     return folder
-
-
-@contextmanager
-def legacy_settings(stage, cwd, full, tools):
-    """Keep 0.4.0 sessions in place. Windows readers can coexist but prevent replacement
-    of the file while the turn is active. Serialize only the initial write and open."""
-    try:
-        guard = base_dir() / "agy" / (digest(path_key(cwd))[:20] + ".lock")
-        with file_lock(guard, 5):
-            folder = home(stage, cwd, full, tools)
-            rules = (folder / "antigravity-cli" / "settings.json").open("rb")
-    except (PermissionError, TimeoutError):
-        raise Interrupted("session", "이 프로젝트나 대화가 사용 중입니다. 완료 후 다시 시도하세요.") from None
-    with rules:
-        yield folder
 
 
 def _project_servers(cwd):
@@ -110,8 +93,8 @@ def _save(path, data):
             fresh.unlink(missing_ok=True)
 
 
-def arguments(exe, stage, cwd, *, native=False, full=False, tools=(), chat_id=None, prepared_home=None):
-    folder = prepared_home or home(stage, cwd, full, tools, chat_id)
+def arguments(exe, stage, cwd, *, native=False, full=False, folder=None):
+    folder = folder or home(stage, cwd, full)
     return [*exe, "acp", "--gemini-dir", str(folder),
             *(["--sandbox"] if native and stage.write else []),
             *(["--dangerously-skip-permissions"] if full else []),
@@ -215,10 +198,11 @@ def _level(value):
     return "xhigh" if value in ("extra", "extrahigh") else value
 
 
-# ACP can send this client notice as its only message, then report end_turn.
+# ACP can send this client notice as its only or its last message, then report end_turn.
 # Match the entire notice, never a reference to quota in an ordinary answer.
 _QUOTA_PREFIX = "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in "
-_QUOTA_NOTICE = re.compile(re.escape(_QUOTA_PREFIX) + r"(?:<1m|(?=\d)(?:\d+d)?(?: ?\d+h)?(?: ?\d+m)?(?: ?\d+s)?)\.")
+_QUOTA_NOTICE = re.compile(r"(?:\A|\n)\s*(?P<notice>⚠\ufe0f?" + re.escape(_QUOTA_PREFIX[1:])
+                           + r"(?:<1m|(?=\d)(?:\d+d)?(?: ?\d+h)?(?: ?\d+m)?(?: ?\d+s)?)\.)\s*\Z")
 
 
 def _notice_text(text):
@@ -249,6 +233,7 @@ class Antigravity:
         self.declined = False
         # ACP usage_update is a context size, which can include earlier prompts.
         self.context_used = None if getattr(worker, "resumed", False) else 0
+        self.counted = None  # how much text of this turn the client had counted tokens for by its last count
 
     def modes(self):
         """Session modes this run may use, the wanted one first. Some accounts are not offered auto."""
@@ -313,6 +298,8 @@ class Antigravity:
                         if type(used) is int and used >= 0:
                             if collector.text and self.context_used is not None and used > self.context_used:
                                 w.bound = True
+                            if self.context_used is not None and used > self.context_used:
+                                self.counted = len(collector.text)
                             self.context_used = used
                     self.confirm(pending.get(str(update.get("toolCallId"))), clock)
                 continue
@@ -432,8 +419,12 @@ class Antigravity:
             raise Interrupted("unfinished", "지원하지 않는 Antigravity ACP 버전입니다.")
         caps = result.get("agentCapabilities") or {}
         opts = {"cwd": w.cwd, "mcpServers": [w.bridge.entry()] if w.bridge else []}
-        # A conversation holds on to the last rules it was given, so it has to hear, each time, that they are gone.
-        rules = w.lead.rules or w.told_rules and team.changed_rules("") if w.lead else ""
+        rules = w.lead.rules if w.lead else ""
+        if w.lead and not w.remote:
+            w.began = rules
+        elif w.lead and rules != w.began and (rules or w.began or w.told_rules):
+            # The rules a conversation began with stay in front of these for good, so these have to say that they replace them.
+            rules = team.changed_rules(rules)
         if rules:
             opts["_meta"] = {"antigravity": {"systemPrompt": {"append": rules}}}
         method = "session/new"
@@ -503,7 +494,7 @@ class Antigravity:
         col.check_model(w.model)
         if col.fatal:
             return
-        w.started, self.declined = True, False
+        w.started, self.declined, self.counted = True, False, None
         try:
             with w.bridge.prompt(w.remote) if getattr(w, "bridge", None) else nullcontext():
                 result = self.call(clock, "session/prompt", {"sessionId": w.remote,
@@ -519,11 +510,19 @@ class Antigravity:
         col.done = True
         col.success = result.get("stopReason") == "end_turn"
         usage = _usage(result)
-        if (col.success and not w.bound and not any(usage.values()) and not col.denials
-                and not col.delegated and _QUOTA_NOTICE.fullmatch(_notice_text(col.text))):
-            col.success = False
-            col.error = "Individual quota reached"
-            return
+        notice = _QUOTA_NOTICE.search(col.text) if col.success else None
+        if notice:
+            before = col.text[:notice.start()]
+            unused = not (w.bound or any(usage.values()) or col.denials or col.delegated or before.strip())
+            # During its work the client counts tokens after everything the model writes, but not after its own notice.
+            late = self.counted is not None and self.counted <= notice.start("notice")
+            if unused or late:
+                col.success, col.error, col.text = False, "Individual quota reached", before
+                if late:
+                    if before[col.published:].strip():
+                        col.message(before[col.published:])
+                    col.usage = {**usage, **({"unmeasured": 1} if col.delegated else {})}
+                return
         # Progress it wrote before somebody or a rule said no is not an answer.
         col.declined = bool(col.success and col.denials and not col.text[col.denied_at:].strip())
         seen = col.published

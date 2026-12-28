@@ -103,6 +103,14 @@ class DesktopFixture(Base):
     def connections(self, name="codex"):
         return [c for c in self.calls(name) if "connect" in c]
 
+    def heard(self, name):
+        """The rules this client goes by in its last conversation: those of its start or its last compaction, or told in between."""
+        sid = self.turns(name)[-1]["sid"]
+        for call in reversed(self.calls(name)):
+            if call.get("sid") == sid and ("injected" in call or "snapshot" in call):
+                return call["injected"][-1][1] if "injected" in call else call["snapshot"]
+        return next(c["rules"] for c in reversed(self.connections(name)) if c["sid"] == sid) or ""
+
     def private_folder(self):
         """A chat from an earlier version keeps the result folder it was given then."""
         session = self.win.session

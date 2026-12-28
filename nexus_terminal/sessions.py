@@ -92,13 +92,25 @@ def seal(value) -> bytes:
 
 
 class InvalidRecord(ConfigError):
-    """The stored format is invalid. An unavailable Windows key remains a separate read failure."""
+    """The stored record is damaged. An unavailable Windows key remains a separate read failure."""
+
+
+def _decrypt(data: bytes) -> bytes:
+    """Damage and an unavailable key share their error codes. Only a fresh record tells them apart."""
+    try:
+        return _dpapi(data, False)
+    except ConfigError:
+        _dpapi(_dpapi(b"Nexus", True), False)  # fails too while the key is unavailable
+    try:
+        return _dpapi(data, False)  # the key may have come back in between
+    except ConfigError:
+        raise ValueError("damaged") from None
 
 
 def unseal(blob: bytes):
     try:
         if os.name == "nt" and blob[:1] == b"W":
-            return json.loads(_dpapi(blob[1:], False))
+            return json.loads(_decrypt(blob[1:]))
         if os.name != "nt" and blob[:1] == b"J":
             return json.loads(blob[1:])
     except (ValueError, TypeError, RecursionError):

@@ -1,7 +1,9 @@
 """Synthetic JSONL peers. Exercise the real reader, handshake and turn loop without starting a client."""
 from collections import deque
 import json
+from pathlib import Path
 from queue import Empty
+import tempfile
 from types import SimpleNamespace
 from unittest import TestCase, mock
 
@@ -122,9 +124,11 @@ class ClientReplay(TestCase):
             worker.open(clock)
         else:
             stage = planner.Stage("Main", "chat", name, "gemini-test", None, write=True)
-            with mock.patch.object(agy_acp, "home", return_value="."), mock.patch.object(
+            folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+            with mock.patch.object(agy_acp, "home", return_value=folder), mock.patch.object(
                     workers, "Pipe", return_value=Replay(antigravity, fault)):
                 worker = workers.Worker(stage, ".", ["fake"], {}, interactive=True)
+            self.addCleanup(worker.profile.close)
             worker.rpc.connect(clock, None)
         for _ in range(2):
             worker.bound = False

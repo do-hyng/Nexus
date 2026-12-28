@@ -1,4 +1,4 @@
-# Nexus v0.4.2
+# Nexus v0.4.3
 
 Use Codex, Claude Code and Antigravity in one workspace. One of them is your main AI and works the way it does in its own app. It can hand parts of a task to the others.
 
@@ -53,11 +53,11 @@ How each part is chosen, in order:
 1. **Main AI:** your choice below the message box, then **Settings → Main AI and helpers**. If both are on Auto, Nexus picks a standard model at medium effort.
 2. **Helpers:** the model and effort saved for the role. On Auto, the main AI decides for each part. It asks for a small, standard or top model and an effort, and Nexus uses the matching model of that service. If it doesn’t say, Nexus uses a standard model at medium effort. A Codex chat started before v0.2.2 keeps the earlier choice of light, normal or hard until you start a new chat.
 
-- If you change who handles a role during a chat, it applies from your next message, also in a Codex chat that is already open.
+- If you change who handles a role during a chat, it applies from your next message, also in a Codex chat that is already open. Codex takes its helper roles only when a session starts. If you turn on a role it doesn’t know yet, Nexus hands the chat over to a new Codex session and says so.
 - **Effort** only offers levels available for your selection. If a saved choice becomes unavailable, pick another level or switch to Auto.
 - **Settings → Main AI and helpers → Available models** limits which models Nexus may use for each service. Auto and helpers follow this list too. If no allowed model is available, Nexus stops before sending a request. **Allow all models, including new ones** also covers future releases.
 - A Claude model listed under **Antigravity** runs through your Google account. A Claude model under **Claude Code** uses your Claude account. Google manages how Antigravity assigns work inside its own agent.
-- You can switch the main AI in the middle of a chat as often as you like. Each one remembers its own part. Nexus tells it what it missed: your requests, the answers, the files that changed and what helpers did. Recent messages come in more detail than older ones, and very old ones may be left out.
+- You can switch the main AI in the middle of a chat as often as you like. Each one remembers its own part. Nexus tells it what it missed: your requests, the answers, the files that changed and what helpers did. See [Switching AIs in a chat](#switching-ais-in-a-chat).
 - This also works after **Stop** or when a service reaches its limit. The next AI gets the last progress updates, the to-do list and the unfinished parts, so your next message can be anything you would say to the same AI: carry on, change something or do something else. It doesn’t get the other AI’s thoughts or the contents of files it read, and reads what it needs again.
 - You can pick a new model, effort, main AI or permission at any time, also while a task runs. The running task keeps what it started with. If you send a message after picking another one, it waits in the chat and starts by itself when the task ends, also if the task fails. The next AI knows what was done until then. Messages you send without changing anything still go to the AI that is working.
 - To skip the wait, press **Ctrl+Enter**. Nexus stops the running task and hands your message over right away. For a message that already waits, press it with an empty input box. If you send with Ctrl+Enter, the first press queues the message and a second one hands it over.
@@ -69,25 +69,29 @@ How each part is chosen, in order:
 
 Links in answers are blue, and a dashed underline appears below the pointer. An address on this PC, such as `http://localhost:3000`, opens right away. For any other website Nexus shows the address and asks first. Click a file to choose **Open**, **Show in folder** or **Copy path**. Programs and scripts have no **Open**, so a click can’t start them.
 
-## Shared chat
+## Switching AIs in a chat
 
-**Shared chat** is off by default. You can already switch the main AI and get a brief handover with sharing off. Turn sharing on if you want the main AI to look up an earlier decision or want several AIs to follow the same instruction.
+Pick another main AI at any time. It gets the turns it missed and goes on as if it had been there. When you go back, the earlier AI resumes its own session and hears what happened meanwhile. Changing the model, effort, permission or helpers keeps the session of that AI.
 
-1. While the chat is idle, select **Shared chat** at the left of the model controls below the message box.
-2. Turn on the switch. Optionally enter a **Pinned instruction** of up to 2,000 characters, such as “Start each week on Monday.”
-3. Select **Save**. **Shared chat on** appears below the message box. Send your next request as usual.
+Missed turns travel in full up to about 49,500 characters. A longer gap is summarized, with more room for recent turns and a list of your older requests. For anything else the **main AI** can list turns, search for words or read a particular turn in this chat. Ask it to find an earlier decision, or let it decide when to look. It cannot open another chat.
 
-The **main AI** receives the pin and relevant context. It can list recent turns, search for words or read a particular turn in this chat. You can ask it to find an earlier decision. The AI decides when to look something up. The search tool cannot open another chat.
+**Helpers** receive their assignment, your custom instructions and short excerpts from recent exchanges, the current request and completed helper reports. Only the main AI has the search tool. None of this changes file permissions or approvals.
 
-**Helpers** receive the pin with their assignment and short excerpts from recent exchanges, the current request and completed helper reports. Only the main AI has the search tool. Sharing leaves file permissions and approvals unchanged.
+If you turn off **Settings → Workspace and chats → Save full chat history**, only recovery summaries of up to four recent exchanges are available for past turns, and helper reports can’t be looked up later. Turning off history leaves existing records in place.
 
-Nexus adds a helper’s report text to the searchable chat record only if sharing and full history are on when the report arrives. Turning on sharing later cannot fill in missing reports. The main AI still receives the results of work it assigns with sharing off.
+## Custom instructions
 
-The first time you use Codex with sharing on, it starts a separate Codex session so it can use the search tool. In a shared Antigravity chat, changing only the model or effort can reuse the same Antigravity session ID if access stays the same. The Nexus chat stays together even if a client needs a new session.
+Open **Settings → Main AI and helpers** and choose **Edit** next to **Custom instructions**. Write what should apply to every chat, such as “Keep answers short” or “Use tabs in every project”, up to 4,000 characters, and select **Save**.
 
-If you turn off **Settings → Workspace and chats → Save full chat history**, sharing for past turns is limited to recovery summaries of up to four recent exchanges. The pin and relevant parts of the current work can still be shared. Turning off history leaves existing records in place.
+Every main AI and helper follows them, together with the instruction files of its own client, such as `AGENTS.md` or `CLAUDE.md`. A change also reaches chats that are already open, from your next message. The text never appears in your messages. Clear the field and save to stop using it.
 
-Nexus saves the pin with this chat’s encrypted settings starting with the first message. To pause sharing, turn the switch off and save. To remove the pin, choose **Clear instruction** and **Save**. Neither action recalls text already sent to a service.
+Pinned instructions of single chats from v0.4.0 to v0.4.2 are no longer used. Add what you still need here.
+
+## Shorten a long chat
+
+Each client shortens its conversation by itself when it gets too long. To do it earlier, type `/` and choose **`/compact`**. The AI selected below the message box summarizes its own conversation, as in its CLI, and goes on in the same one. Messages you send meanwhile wait until it is done.
+
+The chat you see stays complete, and other AIs in it are not affected. The summary itself uses tokens, and details may get lost in it. The command is available while no task is running and once the selected AI has taken part in the chat.
 
 ## Work in several chats
 
@@ -120,9 +124,9 @@ Retry uses the main service, model and reasoning level selected for that attempt
 
 If the default changes, a new message sent during the retry goes to the AI shown in the composer. Enter queues it and Ctrl+Enter hands it over immediately with the default shortcuts.
 
-If Retry opens a different client session, Nexus supplies available progress, changed files and the number of successful main commands it recorded. Check external effects before retrying. The record may be incomplete. If the model list cannot verify the original choice because discovery failed, Nexus queries the list once more.
+If Retry opens a different client session, Nexus supplies available progress, changed files and the number of successful main commands it recorded. Check external effects before retrying. The record may be incomplete. If a model list can’t be read, Nexus keeps the last one from the same client and asks again within a minute.
 
-If saved settings cannot be read, the chat opens read-only. Pending choices are kept. Nexus asks before replacing a pinned instruction it could not read. To keep the original, decline and reopen the chat once storage is available. If you cancel closing after a save warning, the chat finishes loading its saved choices.
+If the saved model and permission of a chat are damaged, it opens read-only and says so. Check both. Your next choice or message replaces the damaged entry. If storage is only unavailable for a moment, nothing is replaced and Nexus reads the entry again later. If you cancel closing after a save warning, the chat finishes loading its saved choices.
 
 ### Answer a question
 

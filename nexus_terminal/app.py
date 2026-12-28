@@ -25,6 +25,9 @@ CONTINUE = ("Continue the interrupted task. Check the current state first and do
 
 
 REQUEST = "[This request]"  # sets the new request apart from what goes out before it
+# Antigravity takes a summary for its own shortened history. It would search its logs and folders for the rest first.
+NEWCOMER = ("This is the start of your own conversation: your logs and folders hold nothing more of the summary above. "
+            "Look at files only when the request needs them.")
 PREPARED_CHANGED = "요청을 준비한 뒤 CLI 실행 파일이 바뀌었습니다. 서비스 연결을 다시 확인하세요."
 
 
@@ -177,14 +180,16 @@ class Session:
         current = installed_cli(name)
         version = providers.compatibility.checked_version(name, current)
         hit = self._catalogs.get(name)
-        if (isinstance(hit, Catalog) and current and current == hit.fingerprint
-                and (not hit.client_version or hit.client_version == version)
-                and time.monotonic() - hit.when < CATALOG_TTL):
+        same = (isinstance(hit, Catalog) and current and current == hit.fingerprint
+                and (not hit.client_version or hit.client_version == version))
+        if same and time.monotonic() - hit.when < CATALOG_TTL:
             return hit.models
         models = providers.catalog(name, self.cwd)
         if (current != installed_cli(name)
                 or (version and version != providers.compatibility.checked_version(name, current))):
             current, models = (), []  # The executable changed during the lookup. Neither list is reliable.
+        elif same and not providers.reported(models):
+            return hit.models  # The lookup failed. This very client has listed its models before.
         entry = Catalog(time.monotonic(), models, current, version)
         if models and current:
             self._catalogs[name] = entry
@@ -367,8 +372,9 @@ class Session:
         gap = rounds - link.get("round", 0)
         # What it missed in its own turns is older than the turns it was not part of.
         old = [row for row in earlier if outbox.holds(link, row)]
-        parts = (outbox.unread(old), self.recap(gap, earlier) if gap > 0 else "",
-                 outbox.unread([row for row in earlier if row not in old]))
+        recap = self.recap(gap, earlier) if gap > 0 else ""
+        parts = (outbox.unread(old), recap, outbox.unread([row for row in earlier if row not in old]),
+                 NEWCOMER if recap and plan.stages[i].provider == "agy" and not link.get("id") else "")
         before = "".join(f"{part}\n\n" for part in parts if part)
         return (f"{before}{REQUEST}\n" if before else "") + self.restated(plan) + self.reported(owed)
 

@@ -65,26 +65,16 @@ def noted(provider, ident):
 def retire_chat(db, journal, sid, saved):
     """Queue only this chat's dedicated ACP folders, in the transaction deleting the chat.
 
-    The first shared release reused a whole project's profile. Since 0.4.1 a shared
-    main chat has a different directory for each access level, with its ID in the key.
-    A matching native conversation must actually exist in that directory.
+    Its ID is in their names, so they belong to this chat, also if no answer ever began a conversation in there.
     """
     with suppress(ConfigError, OSError, RuntimeError, KeyError, TypeError, AttributeError, ValueError):
         data = unseal(saved)
         if data["id"] != sid or data["scope"] != journal.scope:
             return
-        ids = {v["id"] for v in data["links"].values() if v.get("chat_home") is True and valid_id(v["id"])}
-        if not ids:
-            return
         cwd = workspace.check(journal.project, data.get("output"))
-        for write, full in ((False, False), (True, False), (True, True)):
-            path = agy_acp.client_folder(cwd, write=write, web=True, full=full, shared=True, chat_id=sid)
+        for path in agy_acp.chat_folders(cwd, sid):
             with suppress(OSError):
                 stamp = workspace.directory(path)
-                records = path / "antigravity-cli" / "conversations"
-                with workspace.pin(records, workspace.directory(records)):
-                    if not any(p.stem in ids and _regular(p.lstat()) for p in records.glob("*.db")):
-                        continue
                 ticket = seal({"scope": journal.scope, "sid": sid, "name": path.name, "at": time.time(), "stamp": stamp})
                 db.execute("CREATE TABLE IF NOT EXISTS retired_agy (name TEXT PRIMARY KEY, ticket BLOB NOT NULL)")
                 db.execute("INSERT OR REPLACE INTO retired_agy VALUES (?,?)", (path.name, ticket))

@@ -14,6 +14,8 @@ from PySide6.QtWidgets import QApplication, QDialog, QMessageBox
 from nexus_desktop.locales.interface import activate, bind, count_ui, retranslate, ui
 from nexus_desktop.locales.notifications import notice
 from nexus_terminal import app, leftovers, planner, providers, scratch
+from nexus_terminal.lead import key_for as main_key
+from nexus_terminal.planner import COMPACT
 from nexus_terminal.config import EFFORT_NAME, PROVIDERS, ConfigError, ConfigStore
 from nexus_terminal.providers import LABELS
 from nexus_terminal.sessions import Journal
@@ -114,8 +116,7 @@ class Conversation(ConversationView):
         return not self.busy and not self.host.updating and not self.closing
 
     def has_draft(self):
-        return bool(self.composer.editor.toPlainText().strip() or self.set_aside.strip()
-                    or not self.active_id and self.session.room["note"])
+        return bool(self.composer.editor.toPlainText().strip() or self.set_aside.strip())
 
     def run_job(self, action, done):
         if self.retired:
@@ -181,6 +182,8 @@ class Conversation(ConversationView):
 
     def plan_and_run(self, text, options, retry=False, waited=False):
         """``waited``: the message was held back until now, so the input may hold something newer."""
+        for name, entry in self.host.shared.items():
+            self.session._catalogs.setdefault(name, entry)  # a new or reopened chat need not read the lists again
         self.tell()
         if not self.active_id:
             self.caption = one_line(redact(text), 100)
@@ -438,7 +441,8 @@ class Conversation(ConversationView):
             status = self.host.states.get(name)
             if (status and self.host.enabled(name) and
                     (status.fingerprint != entry.fingerprint
-                     or entry.client_version and entry.client_version != status.version)):
+                     or entry.client_version and entry.client_version != status.version
+                     or providers.reported(entry.models) and not self.host.listed(name))):
                 self.host.refresh_provider(name, recent=entry)
             return
         if isinstance(data, dict) and "turn" in data:
@@ -657,6 +661,9 @@ class Conversation(ConversationView):
                 self.stopped_marker(error or ui("실행할 수 없습니다. 같은 폴더에서 다른 작업이 진행 중인지 확인해 주세요."))
         elif any(a.get("denials") for a in pane.answers):
             desc = ui("일부 실행 제한")
+        elif questions.compacted(self.session.turn_body(False)):
+            desc = ui("대화를 압축했습니다")
+            self.compacted_marker()
         elif questions.unanswered(self.session.turn_body(False)):
             desc = ui("답변 없이 끝남")
             self.unanswered_marker()
@@ -740,6 +747,8 @@ class Window(Workspace):
         self.states, self.catalogs = {}, {}
         self.fetching, self.login_procs, self.lookups = set(), {}, {}
         self.catalog_times = {}
+        self.shared = {}  # what planners start with: each list together with the client it came from
+        self.outdated = set()  # services whose last look-up failed: an earlier list, assumed names or nothing is in use
         self.entries, self.list_version = [], 0
         self.organization = SidebarState()
         self.build(folder)
@@ -765,10 +774,7 @@ class Window(Workspace):
 
     def create_chat(self, folder):
         chat = Conversation(self, folder)
-        for name, models in self.catalogs.items():
-            status = self.states.get(name)
-            if models and status and status.fingerprint and name in self.catalog_times:
-                chat.session._catalogs[name] = app.Catalog(self.catalog_times[name], models, status.fingerprint, status.version)
+        chat.session._catalogs.update(self.shared)
         return chat
 
     def conversations(self):
@@ -1034,6 +1040,11 @@ class Window(Workspace):
 
     def share_catalog(self, name, entry):
         """Keep each chat's planner in sync with the shared model picker."""
+        if entry is None:
+            self.shared.pop(name, None)
+        else:
+            self.shared[name] = entry
+
         def update(session):
             if entry is None:
                 session._catalogs.pop(name, None)
@@ -1063,6 +1074,25 @@ class Window(Workspace):
             if self.enabled(name) and name not in self.fetching:
                 self.refresh_provider(name)
 
+    def listed(self, name):
+        """Whether the client reported its models. Without that list only the planner can check a choice."""
+        return providers.reported(self.catalogs.get(name, ()))
+
+    def take_catalog(self, name, state, models, when):
+        self.states[name] = state
+        if state.unanswered or state.ready and not providers.reported(models):
+            # A failed look-up takes nothing away: neither the models in use nor a list that a chat read by itself.
+            self.outdated.add(name)
+            if not self.listed(name):
+                self.catalogs[name] = models
+        else:
+            self.outdated.discard(name)
+            self.catalogs[name] = models
+            self.share_catalog(name, app.Catalog(when, models, state.fingerprint, state.version)
+                               if models and state.fingerprint else None)
+        if name in self.outdated or state.detail == providers.compatibility.CHANGED:
+            del self.catalog_times[name]  # look again at the next chance, not after ten minutes
+
     def refresh_provider(self, name, force=False, *, recent=None):
         if not self.enabled(name) or name in self.fetching or name in self.login_procs:
             self.refresh_services()
@@ -1081,17 +1111,12 @@ class Window(Workspace):
                 return
             self.fetching.discard(name)
             self.catalog_times[name] = time.monotonic()
-            entry = None
             if error:
-                self.states[name] = providers.Status(name, "unknown", error)
-                self.catalogs.pop(name, None)
-            elif data and self.enabled(name):
-                state, models, when = data
-                self.states[name] = state
-                self.catalogs[name] = models
-                if models and state.fingerprint:
-                    entry = app.Catalog(when, models, state.fingerprint, state.version)
-            self.share_catalog(name, entry)
+                data = providers.Status(name, "unknown", error), [], 0
+            if data and self.enabled(name):
+                self.take_catalog(name, *data)
+            else:
+                self.share_catalog(name, None)
             self.refresh_services()
             self.providerChanged.emit(name)
 
@@ -1178,7 +1203,6 @@ class Window(Workspace):
             if (auto and self.can_navigate() and not self.active_id and not self.composer.editor.toPlainText()
                     and self.chat.model_choice() == ((None, None), None)
                     and self.session.access.override is None
-                    and not self.session.room["enabled"] and not self.session.room["note"]
                     and not QApplication.activeModalWidget() and not QApplication.activePopupWidget()):
                 if rows and rows[0]["state"] != "running":
                     self.restore(rows[0]["id"])
@@ -1508,7 +1532,9 @@ class Window(Workspace):
             self.set_state("idle")
             if self.session.journal.state == "issues":
                 self.tell(ui("이 작업은 최종 검토를 통과하지 못했습니다. 남은 문제를 확인하세요."))
-            if self.session.access_lost:
+            if self.session.choices_lost:
+                self.tell(ui("이 대화의 저장된 설정이 손상되어 읽기 전용으로 열었습니다. 모델과 권한을 확인하세요."))
+            elif self.session.access_lost:
                 self.tell(ui("저장된 권한을 사용할 수 없어 읽기 전용으로 열었습니다."))
             self.reload_list()
             self.composer.editor.setFocus()
@@ -1551,6 +1577,8 @@ class Window(Workspace):
                             self.append_message({"role": ui("저장된 요약"), "text": saved_words(question, short=True)})
                         self.append_message({"text": saved_words(words, short=True)}, True)
                 self.chat.stopped_marker(notice(turn.get("stop_reason", "")))
+            elif questions.compacted(turn):
+                self.chat.compacted_marker()
             elif questions.unanswered(turn):
                 self.chat.unanswered_marker()
             for request, saved in turn.get("copies", []):  # written by versions before 0.2.0
@@ -1581,13 +1609,29 @@ class Window(Workspace):
     def run_command(self, name):
         if self.composer.editor.composing:
             return
+        if name == COMPACT and self.state in ("running", "stopping", "planning", "queued"):
+            self.tell(ui("진행 중인 작업이 끝나면 대화를 압축할 수 있습니다."))
+            return
         if not self.chat.can_choose_access():
             self.tell(ui("진행 중인 작업이 끝나면 설정을 변경할 수 있습니다."))
+            return
+        if name == COMPACT:
+            self.compact()
             return
         if name != "/permissions":
             return
         self.composer.editor.clear()
         self.open_permissions()
+
+    def compact(self):
+        """The chosen AI shortens its own conversation, the way its client does."""
+        if self.prompt is not None or not self.can_navigate():
+            return
+        name = self.composer.provider.service()
+        if not name or main_key(name) not in self.session.journal.links:
+            self.tell(ui("{client}에는 압축할 대화가 아직 없습니다.", client=LABELS[name]) if name else ui("압축할 대화가 아직 없습니다."))
+            return
+        self.launch(self.chat, COMPACT)
 
     def select_session_access(self, index):
         mode = self.composer.access.itemData(index)
@@ -1666,10 +1710,13 @@ class Window(Workspace):
             return False
         picker, effort = page.composer.provider, page.composer.effort
         provider, model = picker.choice()
-        if picker.currentData(picker.UNAVAILABLE):
+        name = picker.service()
+        # Without a list nothing speaks against the choice. The planner reads one and checks it.
+        known = not name or not self.enabled(name) or self.listed(name)
+        if known and picker.currentData(picker.UNAVAILABLE):
             page.tell(strings(self.cfg)("selectModel"))
             return False
-        if effort.currentData() and effort.currentData() not in effort.routes:
+        if known and effort.currentData() and effort.currentData() not in effort.routes:
             page.tell(strings(self.cfg)("selectEffort"))
             return False
         choice = {"provider": provider, "model": model, "effort": effort.currentData()}
@@ -1717,7 +1764,7 @@ class Window(Workspace):
             warnings.append(count_ui(len(left), "대화 1개를 저장하지 못했습니다. 지금 닫으면 저장하지 못한 내용을 잃을 수 있습니다.",
                                      "대화 {num}개를 저장하지 못했습니다. 지금 닫으면 저장하지 못한 내용을 잃을 수 있습니다."))
         if self.choice_writer.pending():
-            warnings.append(ui("대화 설정을 모두 저장하지 못했습니다. 다시 열면 모델, 추론 강도, 권한 또는 공용 대화 설정이 이전 값으로 돌아갈 수 있습니다."))
+            warnings.append(ui("대화 설정을 모두 저장하지 못했습니다. 다시 열면 모델, 추론 강도 또는 권한이 이전 값으로 돌아갈 수 있습니다."))
         if not warnings or QMessageBox.question(
                 self, ui("저장하지 못한 대화"), "\n".join([*warnings, ui("그래도 Nexus를 닫을까요?")]),
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,

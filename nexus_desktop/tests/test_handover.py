@@ -24,14 +24,39 @@ class Recap(unittest.TestCase):
     def test_the_newest_turns_keep_their_detail_and_the_size_is_bounded(self):
         turns = [{"request": f"요청 {n} " + "가" * 5000, "answers": [{"provider": "codex", "text": f"답 {n} " + "나" * 9000}]}
                  for n in range(60)]
-        text = handover.recap(turns, 80)
-        self.assertLess(len(text), handover.BUDGET + 9000)
-        self.assertIn("요청 59 ", text)
-        self.assertLess(text.index("요청 55 "), text.index("요청 59 "))
-        kept = text.count("User: ")
-        self.assertGreater(kept, 8)
-        self.assertIn(f"{80 - kept} older turns left out", text)
+        for search, size in ((False, handover.WIDE), (True, handover.BUDGET)):
+            text = handover.recap(turns, 80, numbers=range(21, 81), search=search)
+            self.assertLess(len(text), size + 2_000)
+            self.assertGreater(len(text), size * 3 // 4)  # the room is used
+            self.assertLess(text.index("요청 55 "), text.index("요청 59 "))
+            kept = text.count("User: ")
+            self.assertGreater(kept, 3 if search else 40)
+            self.assertGreater(text.count("가", text.index("요청 59 ")), 2 * text.count("가", text.index("요청 55 "), text.index("요청 56 ")))
+            self.assertEqual(handover.LOOK_UP in text, search)
+            if search:  # it can read the rest, so it hears what there is and where
+                listed = min(60 - kept, handover.LISTED)
+                self.assertIn(f"({80 - kept - listed} older turns left out)", text)
+                self.assertEqual([f"\n{n}: 요청 {n - 21} " in text for n in range(21, 81)],
+                                 [80 - kept - listed < n <= 80 - kept for n in range(21, 81)])
+                self.assertEqual([f"[Turn {n}]\nUser: 요청 {n - 21} " in text for n in range(21, 81)], [n > 80 - kept for n in range(21, 81)])
+            else:
+                self.assertIn(f"({80 - kept} older turns left out)", text)
         self.assertEqual(handover.recap([], 0), "")
+
+    def test_everything_travels_word_for_word_while_it_fits(self):
+        """Earlier versions cut a chat of two or three turns, and the next AI lacked details the one before still had."""
+        def chat(size, count=9):
+            return [{"request": f"R{n} " + "요" * size, "answers": [{"provider": "codex", "text": f"A{n} " + "답" * size * 2}],
+                     "events": [(0, "", f"F{n}-{k} " + "추" * 40) for k in range(40 if n == 3 else 2)]} for n in range(count)]
+
+        for size in (10, 900, 1_400):
+            turns = chat(size)
+            for search in (False, True):
+                text = handover.recap(turns, 9, numbers=range(1, 10), search=search)
+                for n, turn in enumerate(turns):
+                    for part in (turn["request"], turn["answers"][0]["text"], *(event[2] for event in turn["events"])):
+                        self.assertIn(part + "\n", text + "\n")
+                self.assertNotIn("left out", text)
 
     def test_a_cut_off_turn_says_how_far_it_came(self):
         plan = {"id": "p", "kind": "plan", "items": [["done", "구조 잡기"], ["active", "화면 만들기"], ["pending", "테스트"]]}
@@ -57,10 +82,11 @@ class Recap(unittest.TestCase):
         for count in (10, 30, 200):
             turn = {"request": "가" * 9000, "answers": [{"text": "질문" * 900, "asked": True}, {"text": "나" * 9000}],
                     "progress": "다" * 9000, "events": [(0, "", f"{n}번 " + "라" * 3000) for n in range(count)]}
-            text = handover.recap([turn], 1)
-            self.assertLess(len(text), handover.BUDGET)
-            self.assertIn(f"{count - 1}번 ", text)
-            self.assertEqual("earlier messages left out" in text, count > handover.FOLLOW_UPS)
+            for search, size in ((False, handover.WIDE), (True, handover.BUDGET)):
+                text = handover.recap([turn], 1, numbers=(1,), search=search)
+                self.assertLess(len(text), size + 1_500)
+                self.assertIn(f"{count - 1}번 ", text)
+                self.assertEqual("earlier messages left out" in text, count > handover.FOLLOW_UPS)
         whole = handover.recap([{"request": "a", "answers": [{"text": "나" * 3500}]}], 1)
         self.assertIn("나" * 3500, whole)  # a single answer keeps all of its room
         # A follow-up during ordinary work comes before the answer to all of it.
@@ -79,9 +105,11 @@ class Recap(unittest.TestCase):
         self.assertEqual(planner.split_request(history[0][0])[1:], [rule, more, more])
         # Many long messages share the room. A short one among them keeps all of its words.
         turn = {"request": "a", "answers": [], "events": [(0, "", rule if n == 9 else f"{n}번 " + "라" * 3000) for n in range(20)]}
-        for text in (handover.recap([turn], 1), handover.recap([turn] + [{"request": "b", "answers": []}] * 6, 7)):
-            self.assertIn("Added during the task: " + rule + "\n", text)
-            self.assertLess(len(text), handover.BUDGET)
+        for turns in ([turn], [turn] + [{"request": "b", "answers": []}] * 6):
+            for search, size in ((False, handover.WIDE), (True, handover.BUDGET)):
+                text = handover.recap(turns, len(turns), numbers=range(1, 8), search=search)
+                self.assertIn("Added during the task: " + rule + "\n", text)
+                self.assertLess(len(text), size + 1_500)
 
     def test_what_the_user_said_stays_complete_and_in_order(self):
         rule, long = "원문은 절대 바꾸지 마", "참고 " + "나" * 5000
@@ -203,6 +231,34 @@ class Switching(DesktopFixture):
             seen[who] = n + 1
         self.assertEqual([len({t["sid"] for t in self.turns(p)}) for p in PROVIDERS], [1, 1, 1])
         self.assertEqual(w.session.journal.rounds, len(order))
+
+    def test_antigravity_does_not_take_the_summary_for_its_own_shortened_history(self):
+        """Told nothing, a new conversation first searched its logs and folders for more: a minute for a one-word answer."""
+        w = self.launch(*PROVIDERS)
+
+        def write(text):
+            w.save(lambda d: edit_preferences(d, instructions=text))
+
+        def access(mode):
+            w.composer.access.pick(mode)
+            w.composer.access.activated.emit(w.composer.access.currentIndex())
+
+        steps = (("codex", None, False), ("agy", None, True),  # it joins here, and later it only lacks what others did
+                 ("agy", lambda: write("End with KIWI."), False), ("codex", None, False), ("agy", None, False),
+                 ("agy", lambda: write(""), False), ("claude", None, False), ("agy", lambda: access("read"), False))
+        for n, (who, change, told) in enumerate(steps):
+            with self.subTest(n, who=who):
+                if change:
+                    change()
+                    self.idle()
+                self.send(f"Request {n}", provider=who)
+                self.idle()
+                prompt = self.turns(who)[-1]["prompt"]
+                self.assertEqual(prompt.count(app.NEWCOMER), told, prompt)
+                if told:
+                    self.assertIn(f"Request {n - 1}", prompt.split(app.NEWCOMER)[0])
+                    self.assertTrue(prompt.endswith(f"{app.NEWCOMER}\n\n{app.REQUEST}\nRequest {n}"), prompt)
+        self.assertEqual(len({turn["sid"] for turn in self.turns("agy")}), 1)
 
     def test_a_late_switch_still_brings_the_early_turns(self):
         self.launch("codex", "claude")

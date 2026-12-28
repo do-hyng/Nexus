@@ -32,16 +32,17 @@ class RecallChat(DesktopFixture):
         self.idle()
         w.session.access.select("read", w.session.cwd)
         w.refresh_access()
-        padding = "Background notes. " * 600
+        padding = "Background notes. " * 1385  # more than can be passed on whole
         target = "Color sample in this chat is turquoise."
         self.ask(earlier, padding + target + padding)
         self.state(**{main: {"handoffs": [{"recall": {"query": "color sample"}},
                                            {"recall": {"turn": 1, "offset": len(padding)}}, {"recall": {}}]}})
-        w.session.room = {"enabled": True, "note": "Use the winter palette."}
+        w.save(lambda d: edit_preferences(d, instructions="Use the winter palette."))
         turn = self.ask(main, "Check the decision.")
         self.assertEqual(self.tools(main), ["recall"])
         self.assertNotIn(target, turn["prompt"])  # too deep for the summary sent on a switch
-        self.assertIn("winter palette", turn["prompt"])
+        self.assertNotIn("winter palette", turn["prompt"])  # a standing rule, not a part of the message
+        self.assertIn("winter palette", self.connections(main)[-1]["rules"])
         found, page, recent = self.searches(main)
         self.assertIn(target, found)
         self.assertNotIn("different chat", found)
@@ -49,23 +50,13 @@ class RecallChat(DesktopFixture):
         self.assertIn("Check the decision.", recent)
         self.assertFalse(any("handoff" in c for c in self.calls(main)))
 
-        w.session.room["note"] = "Use the summer palette."
-        again = self.ask(main, "Continue.")
-        self.assertEqual(again["pid"], turn["pid"])
-        self.assertIn("summer palette", again["prompt"])
-        self.assertNotIn("winter palette", again["prompt"])
         self.state()
-        w.session.room["enabled"] = False
-        off = self.ask(main, "Check once more.")
-        self.assertNotIn("recall", self.tools(main))
-        self.assertNotIn("summer palette", off["prompt"])
-        if main in ("codex", "agy"):
-            self.assertNotEqual(turn["sid"], off["sid"])
+        self.assertEqual(self.ask(main, "Continue.")["prompt"], "Continue.")
+        self.assertEqual({t["sid"] for t in self.turns(main)}, {turn["sid"]})
 
     def test_stopped_background_report_goes_once_to_a_different_main(self):
         w = self.launch("codex", "claude", "agy")
         w.save(lambda d: team.set_helper(d, "research", provider="agy"))
-        w.session.room = {"enabled": True, "note": ""}
         task = {"role": "research", "task": "Read sample.txt", "files": ["sample.txt"], "background": True}
         self.state(codex={"handoffs": [task], "delay": 8}, agy={"text": "Report awaiting delivery."})
         self.send("Look for notes", provider="codex")
@@ -81,7 +72,6 @@ class RecallChat(DesktopFixture):
     def test_simultaneous_changes_follow_the_right_report_across_lookups_and_a_switch(self):
         w = self.launch("codex", "claude", "agy")
         w.save(lambda d: team.set_helper(d, "code", provider="claude"))
-        w.session.room = {"enabled": True, "note": ""}
         work = {"role": "code", "task": "Set the tile color.", "files": ["app.py"], "background": True}
         next_part = {"role": "code", "task": "Set the menu color.", "files": ["menu.py"]}
         search = {"recall": {"query": "cyan tile"}}
@@ -98,7 +88,7 @@ class RecallChat(DesktopFixture):
         past, clean = self.searches("agy")
         for text in (live, past, prompt, self.turns("claude")[1]["prompt"]):
             self.assertIn("Recheck concurrently changed files", text)
-            self.assertEqual(text.count("The cyan tile is complete."), 1)
+            self.assertEqual(text.count("The cyan tile is complete."), text is not prompt)  # the summary says who did what
         self.assertIn("The menu is green.", clean)
         self.assertNotIn("Recheck concurrently changed files", clean)
 
@@ -128,7 +118,6 @@ class RecallChat(DesktopFixture):
         w.save(lambda d: team.set_helper(d, "research", provider="codex", policy="always"))
         w.session.access.select("read", w.session.cwd)
         w.refresh_access()
-        w.session.room = {"enabled": True, "note": ""}
         task = {"role": "research", "task": "Read sample.txt", "files": ["sample.txt"]}
         search = {"recall": {"query": "blue border"}}
         self.state(claude={"handoffs": [task, search, {**task, "task": "Check the spacing"}], "text": "Reviewed."},
@@ -147,23 +136,21 @@ class RecallChat(DesktopFixture):
         self.assertIn('"state": "limited"', follow)
         self.assertNotIn("Get-Content", follow)
 
-    def test_opt_out_omits_report_bodies_even_if_the_turn_had_shared_work(self):
+    def test_with_history_off_no_report_bodies_are_stored(self):
         w = self.launch("claude", "codex")
         w.save(lambda d: team.set_helper(d, "research", provider="codex"))
+        w.save(lambda d: edit_preferences(d, history=False))
         task = {"role": "research", "task": "Check sample.txt", "files": ["sample.txt"]}
         self.state(claude={"handoffs": [task]}, codex={"text": "Private helper text."})
         self.ask("claude", "Check the sample.")
         self.assertTrue(self.turns("codex"))
         self.assertNotIn("reports", Archive.read(w.session)[0][-1])
-        # A previously shared, interrupted attempt may also be finished with sharing off.
-        w.session.turn.reports = [{"provider": "codex", "text": "An earlier report."}]
         self.assertEqual(w.session.shared_reports(), {})
 
     def check_live_only(self, retry):
         w = self.launch("codex", "claude", "agy")
         w.save(lambda d: team.set_helper(d, "code", provider="claude"))
         w.save(lambda d: edit_preferences(d, history=False))
-        w.session.room = {"enabled": True, "note": ""}
         task = {"role": "code", "task": "Update the sample", "files": ["sample.py"]}
         search = {"recall": {"query": "temporary finding"}}
         self.state(codex={"handoffs": [task, search], "mode": "quota"}, claude={"text": "Temporary finding."})
@@ -204,7 +191,7 @@ class RecallChat(DesktopFixture):
         w.session.access.select("auto", w.session.cwd)
         w.refresh_access()
         self.ask("agy", "The sample needs a border.")
-        w.session.room = {"enabled": True, "note": "Keep existing spacing."}
+        w.save(lambda d: edit_preferences(d, instructions="Keep existing spacing."))
         task = {"role": "code", "task": "Update the sample", "files": ["sample.py"]}
         self.state(claude={"handoffs": [task], "text": "Updated."}, codex={"text": "Applied dotted edging."})
         self.ask("claude", "Make the change.")

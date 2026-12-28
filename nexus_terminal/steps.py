@@ -383,6 +383,15 @@ class Steps:
             about = _argument(args, "description", "query", "file_path", "url", "name", "title")
             self.start(ident, TOOL, " · ".join(filter(None, (name.removeprefix("mcp__").replace("__", " · "), about))))
 
+    def claude_compaction(self, ev):
+        """Claude shortens a long conversation by itself. That takes seconds in which nothing else happens."""
+        ident = "compaction"
+        if ev.get("subtype") == "status" and ev.get("status") == "compacting":
+            if ident not in self.open:
+                self.start(ident, TOOL, "/compact")
+        elif ev.get("subtype") == "compact_boundary" or ev.get("subtype") == "status":
+            self.end(ident, ok=ev.get("compact_result") != "failed", output=str(ev.get("compact_error") or ""))
+
     def claude_result(self, block, detail=None):
         step = self.open.get(block.get("tool_use_id"))
         if not step:

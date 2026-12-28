@@ -160,23 +160,26 @@ class Chat(td.DesktopFixture):
         self.assertEqual([r["connect"] for r in self.calls("agy") if "connect" in r],
                          ["session/new", "session/resume"])
 
-    def test_shared_antigravity_resumes_with_the_selected_model_until_permissions_change(self):
+    def test_antigravity_goes_on_in_one_conversation_whatever_the_user_changes(self):
         w = self.launch("agy")
-        w.session.room = {"enabled": True, "note": "Retain the working title."}
-        ids = []
-        for model, access in (("gemini-9-pro", "read"), ("claude-opus-9", "read"), ("gemini-9-pro", "auto")):
-            w.session.access.select(access, w.session.cwd)
-            w.refresh_access()
-            self.choose("agy", model)
-            self.send("Check the title.")
-            self.idle()
-            self.assertTrue(w.activity.answers[-1]["model"].startswith(model))
-            ids.append(self.turns("agy")[-1]["sid"])
-            self.assertIn("Retain the working title.", self.turns("agy")[-1]["prompt"])
-        self.assertEqual(ids[0], ids[1])
-        self.assertNotEqual(ids[1], ids[2])
-        self.assertEqual([r["connect"] for r in self.connections("agy")],
-                         ["session/new", "session/resume", "session/new"])
+        steps = (("gemini-9-pro", "read", False), ("claude-opus-9", "read", True), ("gemini-9-pro", "auto", True),
+                 ("gemini-9-pro", "manual", False), ("claude-opus-9", "auto", False), ("claude-opus-9", "read", False))
+        for n, (model, access, noted) in enumerate(steps):
+            with self.subTest(n, model=model, access=access, noted=noted):
+                w.save(lambda d: edit_preferences(d, instructions="Retain the working title." if noted else ""))
+                w.session.access.select(access, w.session.cwd)
+                w.refresh_access()
+                self.choose("agy", model)
+                self.send(f"Check the title {n}.")
+                self.idle()
+                self.assertTrue(w.activity.answers[-1]["model"].startswith(model))
+                turn = self.turns("agy")[-1]
+                self.assertEqual("Retain the working title." in self.connections("agy")[-1]["rules"], noted)
+                self.assertEqual("write_file(*)" in turn["rules"]["deny"], access == "read")
+                if n:
+                    self.assertEqual(turn["prompt"], f"Check the title {n}.")
+        self.assertEqual(len({turn["sid"] for turn in self.turns("agy")}), 1)
+        self.assertEqual([r["connect"] for r in self.connections("agy")], ["session/new"] + ["session/resume"] * (len(steps) - 1))
 
     def test_unavailable_pinned_model_keeps_draft_and_never_falls_back(self):
         w = self.launch("codex")

@@ -1,26 +1,31 @@
-"""The original task and the work already done must survive a change of native session."""
+"""The original task and the work already done must survive a retry, also when it goes on in another client conversation."""
+import json
 from unittest.mock import patch
 
+from nexus_desktop import engine
 from nexus_desktop.tests.test_desktop import DesktopFixture
 from nexus_desktop.tests.test_provider_events import read_file
 from nexus_desktop.tests import test_retry_identity
-from nexus_terminal import app, planner, providers
+from nexus_terminal import app, lead, planner, providers, team
+from nexus_terminal.sessions import digest
 from nexus_terminal.transport import Clock, Interrupted
 
 
 class RetryContext(DesktopFixture):
     retry = test_retry_identity.RetryIdentity.retry
 
-    def interrupted(self, name="codex", shared=False, model=None):
+    def interrupted(self, name="codex", model=None, older=False):
+        """``older``: up to 0.4.2 only shared chats gave a Codex conversation the search, and it takes no tools later."""
         w = self.launch(name)
-        w.session.room = {"enabled": shared, "note": ""}
         failure = {"mode": "quota", "update": "STEP-A-DONE"}
         if name == "codex":
             failure["events"] = [{"method": "item/completed", "params": {"item": {
                 "type": "fileChange", "id": "edit1", "status": "completed", "changes": [{"path": "processed-A.txt"}]}}}]
         self.state(**{name: failure})
-        self.send("TASK-ONE then TASK-TWO", provider=name, model=model)
-        self.idle()
+        offered = team.offered
+        with patch.object(team, "offered", lambda tools: [t for t in offered(tools) if not older or t != team.RECALL]):
+            self.send("TASK-ONE then TASK-TWO", provider=name, model=model)
+            self.idle()
         self.assertTrue(w.session.retryable)
         self.state()
         return w
@@ -35,8 +40,17 @@ class RetryContext(DesktopFixture):
         if name == "codex":
             self.assertIn("processed-A.txt", prompt)
 
-    def test_enable_shared_after_restart(self):
-        w = self.interrupted()
+    def check_same(self, w, name):
+        """The client's own conversation goes on. It needs neither the request nor its own work again."""
+        self.retry(w)
+        first, second = self.turns(name)
+        self.assertEqual(first["sid"], second["sid"])
+        self.assertTrue(second["prompt"].endswith(app.CONTINUE), second["prompt"])
+        for word in ("TASK-ONE", "STEP-A-DONE"):
+            self.assertNotIn(word, second["prompt"])
+
+    def test_an_older_chat_goes_on_after_a_restart(self):
+        w = self.interrupted(older=True)
         sid = w.active_id
         w.close()
         self.wait(lambda: w.bus.closed)
@@ -44,77 +58,56 @@ class RetryContext(DesktopFixture):
         w = self.launch()
         w.restore(sid)
         self.idle()
-        w.session.room["enabled"] = True
-        self.check_fresh(w, "codex")
-
-    def test_disable_shared(self):
-        w = self.interrupted(shared=True)
-        w.session.room["enabled"] = False
-        self.check_fresh(w, "codex")
+        self.check_same(w, "codex")
 
     def test_resume_rejected(self):
         w = self.interrupted()
         self.state(codex={"archived": True})
         self.check_fresh(w, "codex")
 
-    def test_acp_enable_shared(self):
-        w = self.interrupted("agy")
-        w.session.room["enabled"] = True
-        self.check_fresh(w, "agy")
-
-    def test_acp_disable_shared(self):
-        w = self.interrupted("agy", True)
-        w.session.room["enabled"] = False
-        self.check_fresh(w, "agy")
-
     def test_acp_permission(self):
         w = self.interrupted("agy")
         w.composer.access.pick("read")
         w.composer.access.activated.emit(w.composer.access.currentIndex())
         self.idle()
-        self.check_fresh(w, "agy")
+        self.check_same(w, "agy")
 
-    def test_round_trip_after_success_catches_up_the_interrupted_session(self):
-        w = self.interrupted()
-        w.session.room["enabled"] = True
-        self.state(codex={"text": "STEP-B-FINISHED"})
-        self.retry(w)
-        w.session.room["enabled"] = False
-        self.send("What did you finish?")
-        self.idle()
-        first, second, last = self.turns("codex")
-        self.assertNotEqual(first["sid"], second["sid"])
-        self.assertEqual(first["sid"], last["sid"])
-        self.assertEqual(last["prompt"].count("STEP-B-FINISHED"), 1, last["prompt"])
+    def test_two_codex_conversations_of_an_older_shared_chat_become_one(self):
+        """0.4.0 to 0.4.2 had a second one while the chat was shared. The one that was used last goes on, also after a stop."""
+        for order in ((False, True), (True, False)):
+            for stopped in (False, True):
+                with self.subTest(order=order, stopped=stopped):
+                    w = self.launch("codex")
+                    w.new()
+                    self.idle()
+                    before = len(self.turns("codex"))
 
-    def test_round_trip_preserves_intervening_work(self):
-        w = self.interrupted()
-        w.session.room["enabled"] = True
-        self.state(codex={"mode": "quota", "update": "STEP-B-DONE"})
-        self.retry(w)
-        self.assertTrue(w.session.retryable)
-        self.state()
-        w.session.room["enabled"] = False
-        self.retry(w)
-        first, _, last = self.turns("codex")
-        self.assertEqual(first["sid"], last["sid"])
-        self.assertNotIn("TASK-ONE", last["prompt"])
-        self.assertEqual(last["prompt"].count("STEP-B-DONE"), 1)
+                    def key(provider):
+                        return digest(json.dumps(["main", provider, *(["recall"] if second_one else [])]))
 
-    def test_returning_session_needs_even_a_correction_seen_by_the_other_session(self):
-        w = self.interrupted()
-        w.session.room["enabled"] = True
-        plan = w.session.pending[0]
-        planner.add_requests(plan, 0, ["Use orange instead"], turn=1)
-        self.state(codex={"mode": "quota", "update": "STEP-B-DONE"})
-        self.retry(w)
-        self.state()
-        w.session.room["enabled"] = False
-        self.retry(w)
-        _, second, last = self.turns("codex")
-        self.assertEqual(second["prompt"].count("Use orange instead"), 1)
-        self.assertEqual(last["prompt"].count("Use orange instead"), 1)
-        self.assertNotIn("TASK-ONE", last["prompt"])
+                    offered = team.offered
+                    with patch.object(engine, "main_key", key), patch.object(lead, "key_for", key), \
+                            patch.object(engine, "join"), \
+                            patch.object(team, "offered", lambda tools: [t for t in offered(tools) if t != "recall"]):
+                        for n, shared in enumerate(order):
+                            second_one = shared
+                            self.state(codex={"mode": "quota", "update": "HALF-DONE"} if n and stopped else {})
+                            self.send(f"REQUEST-{n}")
+                            self.idle()
+                            w.session.pool.close()
+                    first, second = self.turns("codex")[before:]
+                    self.assertNotEqual(first["sid"], second["sid"])
+                    self.assertEqual(len(w.session.journal.links), 2)
+                    self.state()
+                    if stopped:
+                        self.retry(w)
+                    self.send("LAST")
+                    self.idle()
+                    later = self.turns("codex")[before + 2:]
+                    self.assertEqual({turn["sid"] for turn in later}, {second["sid"]})
+                    self.assertEqual(len(w.session.journal.links), 1)
+                    self.assertEqual(later[-1]["prompt"], "LAST")
+                    self.assertFalse(any("REQUEST-" in turn["prompt"] for turn in later))
 
     def test_successful_command_without_prose_before_timeout(self):
         w = self.launch("codex")
@@ -135,8 +128,7 @@ class RetryContext(DesktopFixture):
             self.send("Run step A and then step B")
             self.idle()
         self.assertTrue(completed and w.session.retryable)
-        self.state()
-        w.session.room["enabled"] = True
+        self.state(codex={"archived": True})  # so a new one has to take over
         self.retry(w)
         prompt = self.turns("codex")[-1]["prompt"]
         self.assertIn(app.CONTINUE, prompt)

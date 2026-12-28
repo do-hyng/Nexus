@@ -14,6 +14,7 @@ LEVELS = ("easy", "normal", "hard")
 STRATEGIES = ("auto", "economy", "fast", "balanced", "quality")
 FINAL_CHECK = "최종 확인"
 MAX_REQUEST = 50_000
+COMPACT = "/compact"  # this request alone makes a client shorten its own conversation. It is no part of the chat
 
 
 class PlanError(Exception):

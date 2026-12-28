@@ -1,20 +1,14 @@
 """A safe permission for this opening is not a request to change the saved chat."""
 from unittest.mock import patch
 
-from PySide6.QtWidgets import QLabel, QMessageBox
-
 from nexus_desktop import engine
 from nexus_desktop.engine import Archive
-from nexus_desktop.tests import test_shared_chat_ui
 from nexus_desktop.tests.test_chat_choices import ChoiceFixture
 from nexus_desktop.tests.test_model_access import choose
 from nexus_terminal.config import ConfigError
 
 
 class ChoiceRecovery(ChoiceFixture):
-    edit = test_shared_chat_ui.SharedChat.edit
-    pin = {"enabled": True, "note": "Keep this instruction"}
-
     def trouble(self, *, pending=None, blank=False, fresh=False):
         self.enterContext(patch("nexus_desktop.workspace.SAVE_AGAIN", 60_000))
         w = self.launch("codex", "claude")
@@ -23,12 +17,6 @@ class ChoiceRecovery(ChoiceFixture):
             w.new()
             self.idle()
 
-        def enable(dialog):
-            dialog.share.click()
-            dialog.note.setPlainText(self.pin["note"])
-            dialog.apply.click()
-
-        self.edit(enable)
         self.pick(("codex", "gpt-top"), None, "auto" if pending == "access" else "manual")
         sid = self.chat("First")
         if pending:
@@ -50,7 +38,7 @@ class ChoiceRecovery(ChoiceFixture):
 
         def unread(raw):
             value = unseal(raw)
-            if isinstance(value, dict) and value.get("room") == self.pin and "model" in value:
+            if isinstance(value, dict) and value.get("model") == ["codex", "gpt-top"]:
                 raise ConfigError("temporary read failure")
             return value
 
@@ -58,44 +46,24 @@ class ChoiceRecovery(ChoiceFixture):
             w.restore(sid)
             self.idle()
         self.assertEqual(self.look()[-1], "read")
-        self.assertEqual(w.session.room, {"enabled": False, "note": ""})
-        self.dialog.reset_mock()
         return w, sid
 
-    def test_model_waiting_does_not_hide_the_read_error_or_replace_the_pin(self):
+    def test_model_waiting_does_not_hide_the_read_error(self):
         w, sid = self.trouble(pending="model")
         self.assertIn("읽기 전용으로 열었습니다", w.notice_label.text())
-        self.dialog.return_value = QMessageBox.StandardButton.No
-        self.edit(lambda d: d.apply.click())
-        self.dialog.assert_called_once()
-        self.assertEqual(self.dialog.call_args.args[-1], QMessageBox.StandardButton.No)
         self.restart().restore(sid)
         self.idle()
         self.assertEqual(self.look()[0], ("claude", "claude-opus-9-9"))
         self.assertEqual(self.look()[-1], "manual")
-        self.assertEqual(self.win.session.room, self.pin)
         self.chat("Continue")
-        self.assertIn(self.pin["note"], self.turns("claude")[-1]["prompt"])
+        self.assertEqual(len(self.turns("claude")), 1)
 
-    def test_return_from_an_empty_chat_still_warns_and_allows_an_explicit_opt_out(self):
+    def test_return_from_an_empty_chat_keeps_what_is_stored(self):
         w, sid = self.trouble(blank=True)
-        warnings = []
-
-        def save(dialog):
-            warnings.append(bool(dialog.findChildren(QLabel, "warning")))
-            dialog.apply.click()
-
-        self.edit(save)
-        self.assertEqual(warnings, [True])
-        self.dialog.assert_called_once()
-        self.assertEqual(Archive.choices(w.session)["room"], {"enabled": False, "note": ""})
         self.assertEqual(Archive.choices(w.session)["access"], "manual")
-        self.assertEqual(self.look()[-1], "read")
-        self.edit(lambda d: d.apply.click())
-        self.dialog.assert_called_once()
         self.restart().restore(sid)
         self.idle()
-        self.assertEqual(self.win.session.room, {"enabled": False, "note": ""})
+        self.assertEqual(self.look()[-1], "manual")
 
     def effort(self):
         picker = self.win.composer.effort
@@ -138,7 +106,6 @@ class ChoiceRecovery(ChoiceFixture):
         self.restart().restore(sid)
         self.idle()
         self.assertEqual(self.look()[-1], "read")
-        self.assertEqual(self.win.session.room, self.pin)
 
     def first_read_and_save_failed(self):
         w, sid = self.trouble(fresh=True)
@@ -153,7 +120,6 @@ class ChoiceRecovery(ChoiceFixture):
         w.choice_writer.repeat(sid)
         self.idle()
         self.assertEqual(Archive.choices(w.session)["access"], "read")
-        self.assertEqual(Archive.choices(w.session)["room"], self.pin)
 
     def test_recovered_first_open_respects_a_newer_permission_from_another_window(self):
         w, sid = self.first_read_and_save_failed()
@@ -165,4 +131,3 @@ class ChoiceRecovery(ChoiceFixture):
         w.choice_writer.repeat(sid)
         self.idle()
         self.assertEqual(Archive.choices(w.session)["access"], "auto")
-        self.assertEqual(Archive.choices(w.session)["room"], self.pin)

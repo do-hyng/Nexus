@@ -302,11 +302,11 @@ class UsagePanel(HoverPanel):
                 self.identities[name] = state.identity
             refresh = switched or state.fingerprint != current.fingerprint or state.version != current.version
             if not state.ready or refresh:
-                # A new chat copies models and the current CLI fingerprint together.
-                # Never label a previous catalog with the new fingerprint.
-                self.owner.catalogs.pop(name, None)
+                # Another account or client can have other models. A check that failed says nothing about them.
+                if not state.unanswered:
+                    self.owner.catalogs.pop(name, None)
+                    self.owner.share_catalog(name, None)
                 self.owner.catalog_times.pop(name, None)
-                self.owner.share_catalog(name, None)
                 self.owner.states[name] = state
                 if not state.ready:
                     self.owner.refresh_services()

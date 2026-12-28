@@ -354,7 +354,8 @@ class Codex:
         self.child_facts.clear()
         for child in self.children.values():
             child.begin_main()
-        request = self.send("turn/start", params)
+        compact = prompt == planner.COMPACT  # as text the model would only read the word
+        request = self.send("thread/compact/start", {"threadId": w.remote}) if compact else self.send("turn/start", params)
         turn = None
         pending = {}
         awaiting = {}
@@ -362,7 +363,7 @@ class Codex:
         col.check_model(w.model)
         # Subagents of Codex may outlast its answer. Their files and approvals still belong to this turn.
         while not ended or awaiting or self.children_busy():
-            if turn and not ended and not col.fatal:
+            if turn and not ended and not col.fatal and not compact:
                 additions = clock.additions()
                 if additions:
                     number = str(uuid.uuid4())
@@ -377,6 +378,9 @@ class Codex:
             if mid == request:
                 if "error" in ev:
                     _rpc_error(ev["error"])
+                if compact:
+                    w.bound = True  # the number of the turn follows
+                    continue
                 incoming = ev["result"]["turn"]["id"]
                 if turn and turn != incoming:
                     raise Interrupted("session", "Codex 작업 번호가 변경됐습니다.")

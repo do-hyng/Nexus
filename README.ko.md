@@ -8,13 +8,13 @@
 
 **한 대화에서 Codex, Claude Code, Antigravity를 바꿔 쓰고 일을 나눠 맡기세요.**
 
-<a href="https://github.com/do-hyng/Nexus/releases/download/v0.4.2/Nexus-v0.4.2-Setup.msi"><img src="docs/images/windows.ko.svg" height="50" alt="Windows 설치판" /></a> &nbsp; <a href="https://github.com/do-hyng/Nexus/releases/download/v0.4.2/Nexus-v0.4.2-portable-x64.zip"><img src="docs/images/portable.ko.svg" height="50" alt="무설치 ZIP" /></a>
+<a href="https://github.com/do-hyng/Nexus/releases/download/v0.4.3/Nexus-v0.4.3-Setup.msi"><img src="docs/images/windows.ko.svg" height="50" alt="Windows 설치판" /></a> &nbsp; <a href="https://github.com/do-hyng/Nexus/releases/download/v0.4.3/Nexus-v0.4.3-portable-x64.zip"><img src="docs/images/portable.ko.svg" height="50" alt="무설치 ZIP" /></a>
 
-Windows x64 · 영어·한국어 지원 · 코드 서명 없음 · [SHA-256](https://github.com/do-hyng/Nexus/releases/download/v0.4.2/SHA256SUMS.txt)
+Windows x64 · 영어·한국어 지원 · 코드 서명 없음 · [SHA-256](https://github.com/do-hyng/Nexus/releases/download/v0.4.3/SHA256SUMS.txt)
 
-[![Nexus v0.4.2](docs/images/version.svg)](https://github.com/do-hyng/Nexus/releases/latest) [![Windows CI](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml) [![설치와 사용만 허용](docs/images/usage.svg)](LICENSE.md)
+[![Nexus v0.4.3](docs/images/version.svg)](https://github.com/do-hyng/Nexus/releases/latest) [![Windows CI](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml) [![설치와 사용만 허용](docs/images/usage.svg)](LICENSE.md)
 
-**[주요 기능](#nexus에서-할-수-있는-일) · [처음 시작하기](#처음-시작하기) · [작동 원리](#작동-원리) · [공용 대화](#공용-대화) · [사용 가이드](nexus_desktop/README.ko.md) · [출시 안내](docs/releases/v0.4.2.md)**
+**[주요 기능](#nexus에서-할-수-있는-일) · [처음 시작하기](#처음-시작하기) · [작동 원리](#작동-원리) · [AI 바꿔 쓰기](#ai-바꿔-쓰기) · [사용 가이드](nexus_desktop/README.ko.md) · [출시 안내](docs/releases/v0.4.3.md)**
 
 </div>
 
@@ -29,7 +29,7 @@ Nexus는 PC에 설치한 공식 AI 코딩 도구를 한 창에서 쓰는 Windows
 | 하고 싶은 일 | Nexus에서는 |
 | --- | --- |
 | [한 번에 여러 AI에게 맡기기](#작동-원리) | 메인 AI가 코드와 문서 작업을 나눠 맡기고 결과를 모아 답합니다. 같은 서비스에서 서로 다른 모델로 일할 수도 있습니다. |
-| [다른 AI와 이어서 작업하기](#공용-대화) | Codex에서 Claude Code로 갔다가 돌아오면 그사이의 대화를 Nexus가 정리해 줍니다. **공용 대화**를 켜면 이전에 내린 결정도 찾아볼 수 있습니다. |
+| [다른 AI와 이어서 작업하기](#ai-바꿔-쓰기) | Codex에서 Claude Code로 갔다가 돌아오면 그사이의 대화를 Nexus가 전달합니다. 메인 AI는 이 대화에서 이전에 내린 결정도 찾아볼 수 있습니다. |
 | [역할별로 담당 정하기](#역할과-권한) | 역할마다 서비스, 모델, 추론 강도를 직접 고르거나 메인 AI에게 선택을 맡기세요. 조사와 검토는 읽기 전용으로 진행합니다. |
 | [누가 무엇을 했는지 확인하기](#자주-쓰는-기능) | 변경된 줄과 실행한 명령, 메인 AI와 도우미별 시간과 토큰을 확인하세요. 서비스별 남은 한도도 한곳에서 볼 수 있습니다. |
 
@@ -77,14 +77,14 @@ flowchart TD
 ```mermaid
 flowchart TD
     U["내 요청"] --> M["선택한 메인 AI<br/>Codex, Claude Code 또는<br/>Antigravity"]
-    K["Nexus 대화 기록<br/>공유 시 고정 지침과 검색"] -->|놓친 문답 요약| M
+    K["Nexus 대화 기록<br/>사용자 지정 지침과 검색"] -->|놓친 문답| M
     M -->|직접 처리| A["메인의 자체 도구와<br/>하위 에이전트"]
     M -->|일 맡기기| N["Nexus가 역할과 권한 확인<br/>코드 · 문서 · 조사 · 검토"]
     N --> S["메인과 같은 서비스<br/>같은 모델 또는 다른 모델"]
     N --> D["다른 서비스<br/>해당 서비스의 모델"]
     S --> H["역할별 도우미<br/>각자 별도 세션에서 작업"]
     D --> H
-    K -->|공유 시 지침과 발췌문| H
+    K -->|지침과 발췌문| H
     H -->|필요할 때| B["도우미의 자체<br/>하위 에이전트"]
     H --> R["도우미 보고"]
     B --> R
@@ -110,51 +110,38 @@ flowchart TD
 
 Nexus는 선택한 서비스의 공식 클라이언트를 PC에서 실행합니다. 메인 AI에는 Codex의 `app-server`, Claude Code의 `stream-json`, Antigravity의 `ACP`를 사용합니다. 서비스마다 로그인과 세션은 각 클라이언트가 관리합니다.
 
-메인 AI가 `delegate`로 역할과 작업 내용을 보내면 Nexus가 모델과 권한을 확인하고 도우미를 별도 세션에서 실행합니다. 결과를 바로 받거나, 다른 일을 하다가 `collect`로 보고를 받을 수 있습니다. 공용 대화를 켜면 메인 AI에 이 대화를 검색하는 `recall` 도구가 추가됩니다.
+메인 AI가 `delegate`로 역할과 작업 내용을 보내면 Nexus가 모델과 권한을 확인하고 도우미를 별도 세션에서 실행합니다. 결과를 바로 받거나, 다른 일을 하다가 `collect`로 보고를 받을 수 있습니다. 메인 AI는 `recall`로 이 대화의 이전 내용을 찾아볼 수 있습니다.
 
 </details>
 
-## 공용 대화
+## AI 바꿔 쓰기
 
-**Nexus 대화는 하나여도 각 서비스는 자체 세션을 유지합니다.** 각 공식 클라이언트가 한 번에 읽을 수 있는 분량과 자동 요약을 관리합니다. Nexus는 각 세션이 어디까지 참여했는지 기록하고, 서비스를 바꾸면 이 대화의 기록에서 놓친 부분을 짧게 정리해 전달합니다. 각 클라이언트의 내부 요약은 해당 세션에 남습니다.
+**Nexus 대화는 하나여도 각 서비스는 자체 세션을 유지합니다.** 각 공식 클라이언트가 한 번에 읽을 수 있는 분량과 자동 요약을 관리합니다. 모델, 추론 강도, 권한이나 도우미 설정을 바꿔도 Nexus는 각 세션이 어디까지 참여했는지 기록합니다. 다른 AI로 바꾸면 놓친 문답을 전달하고, 돌아오면 원래 세션을 이어갑니다.
 
-이번에는 **Antigravity를 메인 AI로** 골라 캘린더를 설계해 보세요. 다음 두 요청은 Claude Code와 Codex에 차례로 보냅니다. Antigravity로 돌아오면 기존 설계와 그사이의 검토 결과를 바탕으로 오류를 수정할 수 있습니다.
+이번에는 **Antigravity를 메인 AI로** 골라 캘린더를 설계해 보세요. 다음 두 요청은 Claude Code와 Codex에 차례로 보냅니다. Antigravity로 돌아오면 그사이의 검토 결과를 바탕으로 오류를 수정할 수 있습니다.
 
 ```mermaid
 flowchart TD
-    C["1 · Antigravity<br/>캘린더 설계"] -->|설계 요약| L["2 · Claude Code<br/>월별 필터 구현"]
-    L -->|구현 내용 요약| G["3 · Codex<br/>날짜 오류 발견"]
-    G --> H["Nexus · 2~3번 문답 요약"]
+    C["1 · Antigravity<br/>캘린더 설계"] -->|설계 문답| L["2 · Claude Code<br/>월별 필터 구현"]
+    L -->|설계와 구현 문답| G["3 · Codex<br/>날짜 오류 발견"]
+    G --> H["Nexus · 2~3번 문답 정리"]
     C -->|기존 세션 재개| M["4 · Antigravity<br/>날짜 오류 수정"]
     H -->|변경 사항과 검토 결과| M
-    M -->|공유 시 검색| R["이 대화에 저장된 문답"]
+    M -->|필요하면 검색| R["이 대화에 저장된 문답"]
     R -->|관련 원문| M
 ```
 
-| 상황 | 공유 끔 (기본) | 공유 켬 |
-| --- | --- | --- |
-| 메인 AI를 바꿀 때 | 놓친 대화 요약 전달 | 요약에 관련 대목과 고정 지침을 함께 전달 |
-| 메인 AI가 세부 내용을 확인할 때 | 대화 검색 도구 없음 | 이 대화의 최근 문답 조회, 단어 검색, 특정 차례 읽기 가능 |
-| 도우미가 일을 시작할 때 | 메인 AI가 작성한 지시문 전달 | 고정 지침과 최근 두 차례의 문답, 현재 요청, 완료된 도우미 보고에서 발췌한 내용도 전달 |
-| 도우미가 일을 마칠 때 | 메인 AI가 보고를 받음 | 메인 AI가 보고를 받고, 보관 설정에 따라 나중에 검색도 가능 |
-
-**공용 대화에서 이전 결정 찾기**
-
-1. 작업이 끝나면 입력창 아래 **공용 대화**를 켜고 “한 주는 월요일부터 시작해 줘.”를 **고정 지침**에 적은 뒤 **저장**하세요.
-2. 메인 AI에게 “주말은 파란색으로 표시하자.”라고 메시지를 보내세요.
-3. 답이 오면 입력창 아래에서 다른 서비스의 모델을 고르고 “아까 주말에 쓰기로 한 색을 대화에서 찾아줘. 그 색과 시작 요일이 달력에 반영됐는지도 확인해 줘.”라고 요청하세요.
-
-공유를 켜면 현재 메인 AI만 이 대화 안에서 검색할 수 있습니다. 언제 검색할지는 메인 AI가 판단합니다. 공유를 켜도 파일 권한은 그대로입니다. 공유를 꺼도 이미 서비스에 보낸 내용은 회수되지 않습니다.
+직접 해 보려면 메인 AI에게 “주말은 파란색으로 표시하자.”라고 보내세요. 답이 오면 입력창 아래에서 다른 서비스의 모델을 고르고 “주말에 쓰기로 한 색이 뭐였지? 달력에 반영됐는지도 확인해 줘.”라고 요청하세요.
 
 <details>
 <summary>어떤 기록을 저장하고, 얼마나 전달하며, 언제 새 세션을 여나요?</summary>
 
-- **대화 기록** — Nexus는 이 PC의 Windows 사용자 계정으로 대화 내용을 암호화해 저장합니다. **설정 → 작업 폴더와 대화 → 앱에서 전체 대화 보관**을 끄면 공용 대화에서 이전 문답은 최근 최대 4회의 복구용 요약만 사용할 수 있습니다. 이미 저장한 기록은 남습니다.
-- **도우미 보고** — 보고를 받는 시점에 공용 대화와 전체 대화 보관이 모두 켜져 있어야 나중에 보고 본문을 검색할 수 있습니다. 뒤늦게 켜도 빠진 본문은 복원되지 않습니다.
-- **인계 분량** — 공용 대화에서는 놓친 문답 중 최근 최대 60회를 바탕으로 약 16,500자 분량 안에서 요약합니다. 최근 대화에 더 많은 분량을 씁니다. 고정 지침(최대 2,000자)과 아직 전달하지 못한 메시지는 별도로 보냅니다. 추가로 검색한 내용도 입력 토큰을 쓸 수 있습니다.
-- **세션** — 공유를 켜고 처음 Codex를 쓰면 검색 도구를 위해 별도 스레드를 엽니다. Claude Code는 기존 대화를 이어갈 수 있습니다. Antigravity는 공유를 켠 상태에서 권한을 유지하고 모델이나 추론 강도만 바꾸면 같은 세션을 이어갈 수 있습니다.
+- **대화 기록** — Nexus는 이 PC의 Windows 사용자 계정으로 대화 내용을 암호화해 저장합니다. **설정 → 작업 폴더와 대화 → 앱에서 전체 대화 보관**을 끄면 이전 문답은 최근 최대 4회의 복구용 요약만 사용할 수 있습니다. 이미 저장한 기록은 남습니다.
+- **인계 분량** — 놓친 문답은 약 49,500자까지 그대로 전달합니다. 더 길면 그 3분의 1 정도로 요약합니다. 최근 대화에 더 많은 분량을 쓰고 오래된 요청은 목록으로 남깁니다. 나머지는 메인 AI가 기록에서 찾아볼 수 있습니다. 검색한 내용도 토큰을 씁니다.
+- **도우미** — 맡은 일과 사용자 지정 지침, 최근 최대 두 차례의 문답, 현재 요청, 완료된 보고에서 발췌한 내용을 받습니다. 검색은 메인 AI만, 이 대화 안에서만 할 수 있습니다.
+- **세션** — 서비스마다 대화 하나에 세션 하나를 유지합니다. Codex는 세션을 시작할 때 도우미 도구가 정해지므로, 도우미 역할을 새로 켜면 내용을 전달하고 새 Codex 세션을 열 수 있습니다. 이때 화면에 안내합니다.
 
-[공용 대화 사용법](nexus_desktop/README.ko.md#공용-대화)과 [세부 구조](docs/ARCHITECTURE.md#한국어)도 참고하세요.
+[사용 가이드](nexus_desktop/README.ko.md#대화에서-ai-바꿔-쓰기)와 [세부 구조](docs/ARCHITECTURE.md#한국어)도 참고하세요.
 
 </details>
 
@@ -198,6 +185,8 @@ Nexus 도우미는 Codex 1개, Claude Code 1개, Antigravity 2개까지 동시�
 | 추가 지시 | 설정을 그대로 두고 **Enter**를 누릅니다. Codex와 Claude Code는 작업 도중에, Antigravity는 현재 작업이 끝난 뒤에 받습니다. |
 | 중단 후 이어가기 | **중단**을 누르면 도우미도 함께 멈추고 바뀐 파일은 남습니다. **Esc**도 작업을 멈추지만, 권한 요청이 열려 있으면 그 요청만 거부합니다. |
 | [중단된 단계 다시 시도](nexus_desktop/README.ko.md#중단된-대화-복구) | 변경된 파일을 확인한 뒤 **작업 현황 → 중단된 단계 다시 시도**를 선택합니다. 원래 메인 모델과 추론 강도, 현재 권한과 도우미 설정을 씁니다. 저장이 실패해도 AI를 다시 실행하지 않고 저장만 재시도합니다. |
+| 모든 대화에 적용할 지침 쓰기 | **설정 → 메인 AI와 도우미 → 사용자 지정 지침**에 적으세요. 모든 메인 AI와 도우미가 따르며, 바꾸면 이미 열린 대화에도 적용됩니다. |
+| 긴 대화 줄이기 | `/`를 입력하고 `/compact`를 고르세요. 선택한 AI가 원래 CLI에서처럼 자기 대화를 요약하고 그 대화를 이어갑니다. |
 | 여러 대화 실행 | 다른 폴더의 대화는 동시에 실행합니다. 같은 폴더의 파일을 바꾸는 대화는 차례대로 실행합니다. |
 | 사용량 확인 | **Ctrl+J**로 **작업 현황**을 열어 시간, 토큰, 캐시 비율을 확인합니다. 오른쪽 위 **사용량**에 마우스를 올리면 남은 한도와 초기화 시각이 보입니다. 클라이언트가 보고하지 않은 사용량은 빠질 수 있습니다. |
 

@@ -8,13 +8,13 @@
 
 **Switch between Codex, Claude Code and Antigravity in one chat, or put them to work together.**
 
-<a href="https://github.com/do-hyng/Nexus/releases/download/v0.4.2/Nexus-v0.4.2-Setup.msi"><img src="docs/images/windows.svg" height="50" alt="Windows installer" /></a> &nbsp; <a href="https://github.com/do-hyng/Nexus/releases/download/v0.4.2/Nexus-v0.4.2-portable-x64.zip"><img src="docs/images/portable.svg" height="50" alt="Portable ZIP" /></a>
+<a href="https://github.com/do-hyng/Nexus/releases/download/v0.4.3/Nexus-v0.4.3-Setup.msi"><img src="docs/images/windows.svg" height="50" alt="Windows installer" /></a> &nbsp; <a href="https://github.com/do-hyng/Nexus/releases/download/v0.4.3/Nexus-v0.4.3-portable-x64.zip"><img src="docs/images/portable.svg" height="50" alt="Portable ZIP" /></a>
 
-Windows x64 &nbsp;·&nbsp; English and Korean &nbsp;·&nbsp; Unsigned downloads &nbsp;·&nbsp; [SHA-256](https://github.com/do-hyng/Nexus/releases/download/v0.4.2/SHA256SUMS.txt)
+Windows x64 &nbsp;·&nbsp; English and Korean &nbsp;·&nbsp; Unsigned downloads &nbsp;·&nbsp; [SHA-256](https://github.com/do-hyng/Nexus/releases/download/v0.4.3/SHA256SUMS.txt)
 
-[![Nexus v0.4.2](docs/images/version.svg)](https://github.com/do-hyng/Nexus/releases/latest) [![Windows CI](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml) [![Installation and use only](docs/images/usage.svg)](LICENSE.md)
+[![Nexus v0.4.3](docs/images/version.svg)](https://github.com/do-hyng/Nexus/releases/latest) [![Windows CI](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml) [![Installation and use only](docs/images/usage.svg)](LICENSE.md)
 
-**[Features](#what-you-can-do-in-nexus) · [Quick start](#quick-start) · [How it works](#how-it-works) · [Shared chat](#shared-chat) · [User guide](nexus_desktop/README.md) · [Release notes](docs/releases/v0.4.2.md)**
+**[Features](#what-you-can-do-in-nexus) · [Quick start](#quick-start) · [How it works](#how-it-works) · [Switching AIs](#switching-ais) · [User guide](nexus_desktop/README.md) · [Release notes](docs/releases/v0.4.3.md)**
 
 </div>
 
@@ -29,7 +29,7 @@ Nexus is a Windows app that runs the official AI coding clients installed on you
 | Goal | How it works |
 | --- | --- |
 | [Split a task among AIs](#how-it-works) | The main AI can assign code and documentation to helpers and combine their reports. You can also use different models from the same service. |
-| [Continue with another AI](#shared-chat) | Switch from Codex to Claude Code and back. Nexus fills in the turns each one missed. With **Shared chat** on, the main AI can look up an earlier decision. |
+| [Continue with another AI](#switching-ais) | Switch from Codex to Claude Code and back. Nexus fills in the turns each one missed, and the main AI can look up an earlier decision in the chat. |
 | [Choose who does what](#roles-and-permissions) | Pick a service, model and reasoning effort for each role, or let the main AI choose. Research and review stay read-only. |
 | [See who did the work](#everyday-use) | Inspect changed lines, commands, time and reported tokens for the main AI and its helpers. Check how much of each subscription remains. |
 
@@ -77,14 +77,14 @@ When you ask for two independent checks, the main AI can send the same research 
 ```mermaid
 flowchart TD
     U["Your request"] --> M["Selected main AI<br/>Codex, Claude Code<br/>or Antigravity"]
-    K["Nexus chat history<br/>Optional pin and search"] -->|Summary of missed turns| M
+    K["Nexus chat history<br/>Your instructions and search"] -->|Summary of missed turns| M
     M -->|Work directly| A["Main AI’s own tools<br/>and subagents"]
     M -->|Delegate| N["Nexus checks access<br/>Code, documents,<br/>research or review"]
     N --> S["Same service<br/>Same or different model"]
     N --> D["Another service<br/>One of its models"]
     S --> H["Nexus helpers<br/>One session per helper"]
     D --> H
-    K -->|Pin and excerpts if shared| H
+    K -->|Your instructions and excerpts| H
     H -->|As needed| B["Helper’s own subagents"]
     H --> R["Helper reports"]
     B --> R
@@ -110,51 +110,38 @@ Here are three example configurations. A and B stand for different models within
 
 Nexus runs the selected client on your PC. It connects to the main AI through Codex `app-server`, Claude Code `stream-json` or Antigravity `ACP`. Each client manages its sign-in and sessions.
 
-When the main AI calls `delegate` with a role and assignment, Nexus checks the model and permissions and starts a helper in a separate session. The main AI can get the result immediately or keep working and use `collect` later. Turning on Shared chat adds the `recall` tool for the main AI to search this chat.
+When the main AI calls `delegate` with a role and assignment, Nexus checks the model and permissions and starts a helper in a separate session. The main AI can get the result immediately or keep working and use `collect` later. With `recall`, the main AI can look up earlier parts of this chat.
 
 </details>
 
-## Shared chat
+## Switching AIs
 
-**One Nexus chat can span several independent client sessions.** Each official client manages its own context limit and summarization. Nexus tracks where each session left off. When you switch, it builds a short handover from this chat’s saved exchanges. The clients keep their internal summaries separate.
+**One Nexus chat can span several independent client sessions.** Each official client manages its own context limit and summarization. Nexus tracks where each session left off, whatever model, effort, permission or helper settings you change. When you switch to another AI, it gets the turns it missed. When you return, the first one resumes its own session.
 
-This time, choose **Antigravity as the main AI** to design the calendar. Switch to Claude Code to build it, then to Codex for a review. When you return to Antigravity, it can resume its own session and use the review to fix the bug.
+This time, choose **Antigravity as the main AI** to design the calendar. Switch to Claude Code to build it, then to Codex for a review. When you return to Antigravity, it can use the review to fix the bug.
 
 ```mermaid
 flowchart TD
-    C["1 · Antigravity<br/>Design the calendar"] -->|Design summary| L["2 · Claude Code<br/>Add the month filter"]
-    L -->|Implementation summary| G["3 · Codex<br/>Find a date bug"]
-    G --> H["Nexus summarizes<br/>turns 2 and 3"]
+    C["1 · Antigravity<br/>Design the calendar"] -->|Design turns| L["2 · Claude Code<br/>Add the month filter"]
+    L -->|Design and implementation| G["3 · Codex<br/>Find a date bug"]
+    G --> H["Nexus collects<br/>turns 2 and 3"]
     C -->|Resume session| M["4 · Antigravity<br/>Fix the date bug"]
     H -->|Changes and review| M
-    M -->|Shared chat lookup| R["This chat’s history"]
+    M -->|Lookup if needed| R["This chat’s history"]
     R -->|Matching passages| M
 ```
 
-| What each AI receives | Sharing off (default) | Sharing on |
-| --- | --- | --- |
-| Main AI on a switch | A summary of missed turns | A summary with relevant excerpts and your pinned instruction |
-| Main AI looking up a detail | No chat search tool | Can list recent exchanges, search this chat or read a specific turn |
-| A helper starting work | Its assignment from the main AI | Also gets the pin and excerpts from up to two recent exchanges, the current request and completed reports |
-| Main AI after delegation | The helper’s report | The same report, which can also be saved for later lookup |
-
-**Try finding an earlier decision**
-
-1. While the chat is idle, turn on **Shared chat** below the message box. Enter “Start each week on Monday” as the **Pinned instruction** and select **Save**.
-2. Send the main AI a message saying “Let’s show weekends in blue.”
-3. After the reply, select a model from another service below the message box. Ask “Find the color we chose for weekends in this chat. Check that the calendar uses that color and starts on the right day.”
-
-With sharing on, only the current main AI can search, and only within this chat. It decides when to look something up. Sharing leaves permissions unchanged. Turning it off cannot recall text already sent to a service.
+To try it, tell the main AI “Let’s show weekends in blue.” After the reply, select a model from another service below the message box and ask “Which color did we choose for weekends? Check that the calendar uses it.”
 
 <details>
 <summary>What gets saved, how much travels and when a client starts a new session</summary>
 
-- **History.** Nexus encrypts saved chat content on this PC using your Windows account. With **Settings → Workspace and chats → Save full chat history** off, Shared chat can use only recovery summaries of up to four recent exchanges for past turns. Existing records stay on disk.
-- **Reports.** A helper’s report text is searchable later only if sharing and full history were both on when it arrived. Enabling them later cannot recover omitted reports.
-- **Handover.** With sharing on, Nexus draws from up to 60 missed turns and budgets 16,500 characters for the handover. Recent turns get more space. The pin (up to 2,000 characters) and pending messages travel separately. A lookup adds context and can use more tokens.
-- **Sessions.** The first time you use Codex with sharing on, it opens a separate thread for the search tool. Claude Code can resume its conversation. With sharing on, Antigravity can keep the same session when you change only the model or effort and keep the same permissions.
+- **History.** Nexus encrypts saved chat content on this PC using your Windows account. With **Settings → Workspace and chats → Save full chat history** off, only recovery summaries of up to four recent exchanges are available for past turns. Existing records stay on disk.
+- **Handover.** Missed turns travel in full up to about 49,500 characters. Beyond that, Nexus sends a summary of about a third of that size. It gives recent turns more space and lists your older requests. The main AI can look up the rest in the history. A lookup uses more tokens.
+- **Helpers.** A helper gets its assignment, your custom instructions and short excerpts from up to two recent exchanges, the current request and completed reports. Only the main AI can search, and only within this chat.
+- **Sessions.** Each service keeps one session per chat. Codex fixes its helper tool when a session starts, so enabling another helper role can start a new Codex session with a handover. Nexus says so when that happens.
 
-See the [Shared chat guide](nexus_desktop/README.md#shared-chat) and [session architecture](docs/ARCHITECTURE.md#shared-chat).
+See the [guide](nexus_desktop/README.md#switching-ais-in-a-chat) and [session architecture](docs/ARCHITECTURE.md#one-chat-several-ais).
 
 </details>
 
@@ -198,6 +185,8 @@ Each service handles approvals differently. See [Permissions](nexus_desktop/READ
 | Add instructions | With the same settings, press **Enter**. Codex and Claude Code can take follow-ups during work. Antigravity gets them after the current turn. |
 | Stop and continue | **Stop** ends the task and its helpers. Edits stay on disk. **Esc** stops work unless a permission prompt is open, in which case it declines that prompt. |
 | [Retry an interrupted step](nexus_desktop/README.md#continue-a-task) | Check the files, then use **Activity → Retry interrupted step**. Retry keeps the original main model and effort with current permissions and helper settings. If saving fails, Nexus retries the save without running the AI again. |
+| Set rules for every chat | Write them under **Settings → Main AI and helpers → Custom instructions**. Every main AI and helper follows them, and a change also reaches chats that are already open. |
+| Shorten a long chat | Type `/` and choose **`/compact`**. The selected AI summarizes its own conversation, as in its CLI, and goes on in it. |
 | Work in several chats | Different folders can run in parallel. Chats that write to the same folder take turns. |
 | Check usage | Open **Activity** with **Ctrl+J** for time, tokens and cache use. Point at **Usage** for available balances and reset times. Clients may omit some usage. |
 

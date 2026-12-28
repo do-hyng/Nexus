@@ -172,6 +172,20 @@ def number(params):
     return {} if STATE.get("no_numbers") else {"clientId": params["clientUserMessageId"]}
 
 
+def kept_tools(sid, given=None):
+    """The real Codex keeps the tools a conversation started with, also for the process that resumes it."""
+    path = os.path.join(HERE, "threads", sid + ".json")
+    if given is not None:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(given, fh)
+        return given
+    if not os.path.exists(path):
+        return []
+    with open(path, encoding="utf-8") as fh:
+        return json.load(fh)
+
+
 def wrote(path, model, sid):
     """A file tool: first the attempt, then what the client says about it."""
     call = str(uuid.uuid4())
@@ -246,6 +260,35 @@ LEAD = NAME == "claude" and "--input-format" in ARGS and "--tools" not in ARGS
 QUOTA = "You've hit your usage limit for someone@example.com"
 
 
+def saved_prompt(sid, text=None):
+    """The rules a client saved with a conversation, or ``text`` if it has none. All three keep them, whatever a later start says."""
+    try:
+        with open(os.path.join(HERE, f"prompt-{sid}.txt"), encoding="utf-8", newline="") as fh:
+            return fh.read()
+    except FileNotFoundError:
+        return text
+
+
+def save_prompt(sid, text):
+    with open(os.path.join(HERE, f"prompt-{sid}.txt"), "w", encoding="utf-8", newline="") as fh:
+        fh.write(text or "")
+
+
+def snapshot(sid):
+    """Claude does so when a conversation begins and whenever it was compacted."""
+    save_prompt(sid, ARGS[ARGS.index("--append-system-prompt") + 1])
+    log(snapshot=saved_prompt(sid), sid=sid)
+
+
+def compaction(incoming):
+    """Wait like a client that shortens its conversation. True if it was stopped meanwhile."""
+    try:
+        incoming.get(timeout=STATE.get("compact_delay", .01))
+        return True
+    except queue.Empty:
+        return False
+
+
 def run_live():
     incoming = queue.Queue()
     claude_writes = ("--permission-mode" in ARGS and
@@ -280,7 +323,9 @@ def run_live():
                 reply = packet["response"]["mcp_response"]
                 assert reply["id"] == n
                 tools = reply["result"].get("tools", tools)
-            log(connect="initialize", sid=sid, tools=tools)
+            if "--session-id" in ARGS:
+                snapshot(sid)
+            log(connect="initialize", sid=sid, tools=tools, rules=saved_prompt(sid, ARGS[ARGS.index("--append-system-prompt") + 1]))
             continue
         if NAME == "codex":
             method, params = msg.get("method"), msg.get("params", {})
@@ -307,7 +352,7 @@ def run_live():
                 continue
             if method == "thread/inject_items":
                 if params["threadId"] == sid:
-                    log(injected=[(i["role"], i["content"][0]["text"]) for i in params["items"]])
+                    log(injected=[(i["role"], i["content"][0]["text"]) for i in params["items"]], sid=sid)
                 emit({"id": msg["id"], "result": {}})
                 continue
             if method == "thread/start" and params.get("historyMode"):
@@ -323,16 +368,20 @@ def run_live():
                                       STATE.get("native", ["workspace-write", "on-request", "auto_review"])):
                     if native:
                         params[key] = value
-                tools = params.get("dynamicTools", tools)
+                if method == "thread/resume":
+                    assert "dynamicTools" not in params
+                    sid = params["threadId"] if MODE != "badid" else sid
+                    tools = kept_tools(params["threadId"])
+                else:
+                    tools = kept_tools(sid, params.get("dynamicTools", []))
+                    save_prompt(sid, params.get("developerInstructions"))
                 can_write = params["sandbox"] in ("workspace-write", "danger-full-access")
-                if method == "thread/resume" and MODE != "badid":
-                    sid = params["threadId"]
                 model = params.get("model", "gpt-top")
                 reviewer = params.get("approvalsReviewer", "user")
                 ephemeral = bool(params.get("ephemeral"))
                 log(connect="thread/start" if method == "thread/fork" else method, hidden=method == "thread/fork",
                     brief=bool(params.get("ephemeral")), sid=sid, scope=params["sandbox"], policy=params["approvalPolicy"], reviewer=reviewer,
-                    native=native, tools=tools, rules=params.get("developerInstructions"),
+                    native=native, tools=tools, rules=saved_prompt(sid, params.get("developerInstructions")),
                     effort=params["config"].get("model_reasoning_effort"),
                     own_helpers=[params["config"].get(k) for k in ("features.multi_agent", "agents.enabled")])
                 if method == "thread/resume" and STATE.get("archived"):
@@ -361,6 +410,24 @@ def run_live():
             if method == "turn/steer":
                 emit({"id": msg["id"], "error": {"code": -32600, "message": "no active turn to steer"}})
                 continue
+            if method == "thread/compact/start":
+                assert params == {"threadId": sid}
+                log(compact=True, sid=sid, pid=os.getpid())
+                turn = str(uuid.uuid4())
+                context = {"threadId": sid, "turnId": turn}
+                emit({"id": msg["id"], "result": {}})
+                emit({"method": "turn/started", "params": {"threadId": sid, "turn": {"id": turn}}})
+                item = {"id": f"compact-{turn}", "type": "contextCompaction"}
+                emit({"method": "item/started", "params": {**context, "item": item}})
+                if compaction(incoming):
+                    log(cancelled=NAME)
+                    continue
+                failed = MODE == "quota"
+                if not failed:
+                    emit({"method": "item/completed", "params": {**context, "item": item}})
+                emit({"method": "turn/completed", "params": {"threadId": sid, "turn": {"id": turn,
+                      "status": "failed" if failed else "completed", "error": {"message": QUOTA} if failed else None}}})
+                continue
             if method != "turn/start":
                 raise ValueError(method)
             prompt = params["input"][0]["text"]
@@ -379,11 +446,34 @@ def run_live():
             log(prompt=prompt, pid=os.getpid(), sid=sid)
             if NAME == "claude":
                 ids = [msg["uuid"]]
+                if LEAD and prompt != "/compact" and "UserPromptSubmit" in hooks:  # its own command asks no hook
+                    emit({"type": "control_request", "request_id": f"prompt-{ids[0]}", "request": {
+                        "subtype": "hook_callback", "callback_id": hooks["UserPromptSubmit"][0]["hookCallbackIds"][0],
+                        "input": {"hook_event_name": "UserPromptSubmit", "prompt": prompt, "session_id": sid}}})
+                    answer = incoming.get(timeout=10)["response"]["response"]
+                    if answer:
+                        log(injected=[("hook", answer["hookSpecificOutput"]["additionalContext"])], sid=sid)
                 emit({"type": "system", "subtype": "init", "session_id": sid,
                       "apiKeySource": "ANTHROPIC_API_KEY" if MODE == "paid" else "none",
                       "permissionMode": claude_mode,
                       "model": "claude-other-1" if MODE == "switch" else claude_id(model)})
                 emit({"type": "user", "uuid": ids[0], "isReplay": True, "session_id": sid})
+                if prompt == "/compact":
+                    emit({"type": "system", "subtype": "status", "status": "compacting", "session_id": sid})
+                    if compaction(incoming):
+                        log(cancelled=NAME)
+                        continue
+                    said = QUOTA if MODE == "quota" else STATE.get("too_short", "")
+                    emit({"type": "system", "subtype": "status", "status": None, "session_id": sid,
+                          **({"compact_result": "failed", "compact_error": said} if said else {})})
+                    if not said:
+                        if LEAD:
+                            snapshot(sid)
+                        emit({"type": "system", "subtype": "compact_boundary", "session_id": sid,
+                              "compact_metadata": {"trigger": "manual", "pre_tokens": 30863, "post_tokens": 7604}})
+                    emit({"type": "result", "subtype": "success", "is_error": MODE == "quota", "session_id": sid, "result": said,
+                          "permission_denials": [], "user_message_uuids": ids, "usage": {"input_tokens": 10, "output_tokens": 9}})
+                    continue
             else:
                 emit({"event": "init", "conversation_id": sid, "init": {"model": model}})
         count += 1
@@ -796,9 +886,15 @@ def run_acp():
             if MODE != "badid":
                 sid = params.get("sessionId", sid)
             servers = params["mcpServers"]
+            given = params.get("_meta", {}).get("antigravity", {}).get("systemPrompt", {}).get("append") or ""
+            if method == "session/new":
+                save_prompt(sid, given)
+            elif "This replaces what they said before" not in given:
+                # What a conversation started with stays in front of everything that a later start appends.
+                given = "\n".join(dict.fromkeys(filter(None, (saved_prompt(sid), given))))
             log(connect=method, sid=sid, servers=[s["name"] for s in servers],
                 tools=[t["name"] for t in acp_tool(servers[0], "tools/list", {})["tools"]] if servers else [],
-                rules=params.get("_meta", {}).get("antigravity", {}).get("systemPrompt", {}).get("append"))
+                rules=given or None)
             result = {"sessionId": sid, "configOptions": settings()}
         elif method == "session/set_config_option":
             assert params["sessionId"] == sid and params["value"] in offers[params["configId"]]
@@ -815,6 +911,10 @@ def run_acp():
                 assert stop["method"] == "session/cancel" and stop["params"]["sessionId"] == sid
                 log(cancelled=NAME)
                 emit({"jsonrpc":"2.0","id":msg["id"],"result":{"stopReason":"cancelled"}})
+                continue
+            if prompt == "/compact" and MODE != "quota":
+                time.sleep(STATE.get("compact_delay", 0))
+                emit({**out, "result": {"stopReason": "end_turn", "usage": {"inputTokens": 120, "outputTokens": 9}}})
                 continue
             asked = asked + 1
             next_turn(asked)
@@ -870,12 +970,18 @@ def run_acp():
                 update("tool_call", toolCallId="blocked-1", kind="read", title="Read .env", rawInput={"Path": ".env"})
                 update("tool_call_update", toolCallId="blocked-1", status="failed", rawOutput={
                     "text": 'permission check failed for read_file ".env": Permission denied. Matches user-configured deny rule.'})
-            if MODE == "quota_notice":
-                update("usage_update", used=0, size=1048576)
+            if MODE == "quota_late":  # some steps of the work are done when the limit is reached
+                update("usage_update", used=9000, size=1048576)
+                update("tool_call", toolCallId=str(uuid.uuid4()), kind="edit", status="completed",
+                       locations=[{"path": "app.py"}])
+            if MODE in ("quota_notice", "quota_late"):
+                if MODE == "quota_notice":
+                    update("usage_update", used=0, size=1048576)
                 update("agent_message_chunk", content={"type": "text", "text": (
                     "\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. "
                     "Resets in 28m55s.\n")})
-                emit({**out, "result": {"stopReason": "end_turn"}})
+                emit({**out, "result": {"stopReason": "end_turn", **(
+                    {"usage": {"inputTokens": 9000, "outputTokens": 30}} if MODE == "quota_late" else {})}})
                 continue
             if MODE == "quota":
                 emit({**out, "error": {"code": -32001, "message": QUOTA}})

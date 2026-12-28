@@ -49,26 +49,12 @@ TEXT = {
     "대화만 삭제했습니다. 파일은 유지됩니다.": "Chat deleted. Your files are still in place.",
     "작업 요청 입력": "Message",
     "프로젝트 파일 경로 첨부": "Attach a file from this project",
-    "공용 대화": "Shared chat",
-    "이전 공용 대화 설정을 확인하지 못해 변경 사항을 저장하지 못했습니다. 공용 대화를 열고 설정을 다시 저장하세요.":
-        "Nexus couldn’t verify the previous shared chat settings. Open Shared chat and save your changes again.",
-    "공용 대화 켜짐": "Shared chat on",
-    "공용 대화 꺼짐": "Shared chat off",
-    "이 대화에서 공유": "Share context in this chat",
-    "켜면 선택한 메인 AI와 작업을 맡은 도우미에게 이 대화의 고정 지침과 관련 대화 내용, 작업 결과를 보냅니다.":
-        "When sharing is on, Nexus sends the pinned instruction, relevant messages and results from this chat to your selected main AI and the helpers it uses.",
-    "메인 AI는 이 대화에 저장된 기록을 검색할 수 있습니다.": "The main AI can search the saved history of this chat.",
-    "전체 기록이 꺼져 있어 이전 대화는 최근 요약만 공유할 수 있습니다. 전체 기록은 검색할 수 없습니다.":
-        "Full history is off. Only recent summaries are available for earlier turns. Nexus can’t search the full chat.",
-    "고정 지침": "Pinned instruction",
-    "이 대화에서 AI들이 함께 따를 지침을 입력하세요.": "Enter an instruction for the AIs working in this chat.",
-    "공용 대화 설정을 읽지 못해 공유를 껐습니다. 저장하면 지금 보이는 설정이 이전 설정을 대체합니다.":
-        "Nexus couldn’t read the shared chat settings, so sharing is off. Saving replaces the previous settings with what you see here.",
-    "이전 설정을 읽지 못했습니다. 지금 저장하면 기존 고정 지침이 지워지거나 바뀔 수 있습니다. 이전 설정을 대체할까요?":
-        "Nexus couldn’t read the previous settings. Saving now may erase or change the pinned instruction. Replace the previous settings?",
-    "고정 지침은 첫 메시지를 보낸 뒤부터 저장됩니다. 공유를 꺼도 남으므로 삭제하려면 지침을 지우고 저장하세요.":
-        "The pin is saved from your first message onward. Turning sharing off keeps it. To remove it, clear the instruction and save.",
-    "지침 지우기": "Clear instruction",
+    "사용자 지정 지침": "Custom instructions",
+    "모든 대화에 적용할 추가 지침과 맥락을 AI에게 제공하세요.": "Give the AIs extra instructions and context for all of your chats.",
+    "예: 답변은 짧게 해줘": "Example: Keep your answers short",
+    "편집": "Edit",
+    "  뒤로": "  Back",
+    "저장하지 않은 내용이 있습니다. 저장하지 않고 나갈까요?": "You have unsaved changes. Leave without saving?",
     "원하는 작업을 입력하세요": "Ask Nexus anything",
     "중단": "Stop",
     "현재 작업 중단": "Stop this task",
@@ -176,6 +162,13 @@ TEXT = {
     "현재 세션 · {mode}": "This session · {mode}",
     "{mode} · 기본값": "{mode} · Default",
     "직접 승인": "Ask for approval",
+    "지금까지의 대화를 요약해 압축": "Summarize the conversation so far to free up context",
+    "대화를 압축했습니다": "Conversation compacted",
+    "AI가 지금까지의 대화를 요약해 기억합니다. 화면의 기록은 그대로입니다.": "The AI now remembers a summary of the conversation. The messages on screen stay as they are.",
+    "진행 중인 작업이 끝나면 대화를 압축할 수 있습니다.": "You can compact the conversation once the current task ends.",
+    "{client}에는 압축할 대화가 아직 없습니다.": "{client} has no conversation to compact yet.",
+    "압축할 대화가 아직 없습니다.": "There is no conversation to compact yet.",
+    "압축이 끝나면 전송 · Ctrl+Enter 지금 시작 · ↑ 되돌리기": "Sends after compacting · Ctrl+Enter to start now · ↑ to take back",
     "현재 세션 권한 변경": "Change permissions for this session",
     "확인 없이 프로젝트 밖의 파일을 변경하거나 명령을 실행할 수 있어요.": "Agents can run commands and change files outside this project without asking.",
     "공식 CLI 자동 업데이트": "Update CLIs automatically",
@@ -387,8 +380,8 @@ TEXT = {
     "전체 기록을 저장하지 못했습니다. 복구용 세션은 저장됐으며, Nexus가 열려 있는 동안 자동으로 다시 저장합니다.":
         "Nexus saved a recovery session but couldn’t save the full chat. It will try again automatically while the app is open.",
     "저장하지 못한 대화": "Unsaved chats",
-    "대화 설정을 모두 저장하지 못했습니다. 다시 열면 모델, 추론 강도, 권한 또는 공용 대화 설정이 이전 값으로 돌아갈 수 있습니다.":
-        "Nexus couldn’t save all chat settings. When you reopen a chat, its model, reasoning effort, permissions or shared chat settings may revert to earlier choices.",
+    "대화 설정을 모두 저장하지 못했습니다. 다시 열면 모델, 추론 강도 또는 권한이 이전 값으로 돌아갈 수 있습니다.":
+        "Nexus couldn’t save all chat settings. When you reopen a chat, its model, reasoning effort, permissions or pinned instruction may revert to earlier choices.",
     "대화 1개를 저장하지 못했습니다. 지금 닫으면 저장하지 못한 내용을 잃을 수 있습니다.":
         "Nexus couldn’t save 1 chat. If you close now, you may lose what isn’t saved.",
     "대화 {num}개를 저장하지 못했습니다. 지금 닫으면 저장하지 못한 내용을 잃을 수 있습니다.":
@@ -595,6 +588,7 @@ TEXT = {
     "판정: 수정 필요": "Changes requested",
     "실행 중인 CLI와 대화를 재사용합니다.": "Reusing the running CLI and chat session.",
     "저장된 공식 CLI 대화로 이어갑니다.": "Resuming the saved CLI session.",
+    "이 AI의 대화를 이어갈 수 없어 압축하지 않았습니다.": "This AI’s conversation can’t be continued, so nothing was compacted.",
     "보관된 Codex 대화는 그대로 두고 새 세션에서 이어갑니다.": "The Codex chat is archived. Continuing in a new session without changing the archive.",
     "도우미가 끝나기를 기다립니다.": "Waiting for the helpers to finish.",
     "자체 하위 에이전트가 끝나기를 기다립니다.": "Waiting for its own subagents to finish.",
@@ -750,7 +744,7 @@ TEXT = {
     "작성 중인 답변": "Reply in progress",
     "이 폴더나 하위 폴더에서 다른 대화가 작업 중입니다. 끝난 뒤 다시 시도하세요.": "Another chat is working in this folder or one inside it. Try again when it finishes.",
     "파일 저장": "Saved files",
-    "이 Codex 대화는 도우미 없이 시작했습니다. 도우미는 새 대화부터 사용할 수 있습니다.": "This Codex chat started without helpers. Start a new chat to use them.",
+    "Codex는 도우미 구성을 대화를 시작할 때만 받습니다. 바뀐 구성을 쓰도록 지금까지의 내용을 전달하고 새 Codex 세션에서 이어갑니다.": "Codex only takes its helpers when a session starts. To use the changed setup, this chat goes on in a new Codex session that gets what was said so far.",
     "Codex가 직접 승인 대신 자동 승인으로 시작되어 중단했습니다. Codex의 권한 설정을 확인하세요.": "Codex started with automatic approval instead of asking you, so Nexus stopped. Check your Codex permission settings.",
     "체크한 모델만 자동 배정과 직접 선택에 사용합니다. 추론 강도는 입력창 아래에서 고릅니다.": "Only checked models are used for Auto and for your own picks. Choose the effort below the message box.",
     "이 폴더에서 해당 세션을 찾을 수 없습니다. 최근 대화를 확인하세요.": "Couldn’t find the session in this folder. Check Recent chats.",
@@ -764,10 +758,10 @@ TEXT = {
     "메인 AI가 직접 처리": "Done by the main AI",
     "동시에 작업 · 켜짐": "Work side by side · On",
     "동시에 작업 · 꺼짐": "Work side by side · Off",
-    "이 Codex 대화는 시작할 때의 도우미 구성을 그대로 씁니다. 새로 켠 역할이나 동시 작업은 새 대화부터 사용할 수 있습니다.": "This Codex chat keeps the helpers it started with. Start a new chat to use a role or side-by-side work you turned on later.",
     "거부 1개": "1 denied",
     "거부 {num}개": "{num} denied",
     "저장된 권한을 사용할 수 없어 읽기 전용으로 열었습니다.": "The stored permission can’t be used, so this chat opened as read-only.",
+    "이 대화의 저장된 설정이 손상되어 읽기 전용으로 열었습니다. 모델과 권한을 확인하세요.": "The stored settings of this chat are damaged, so it opened as read-only. Check its model and permission.",
     "{mode} 권한으로 대기 중 · Ctrl+Enter 지금 시작 · ↑ 되돌리기": "Waiting to start with {mode} · Ctrl+Enter to start now · ↑ to take back",
     "다음 메시지는 {mode} 권한으로 이어서 시작해요 · Ctrl+Enter로 지금 시작": "The next message starts after this task with {mode} · Ctrl+Enter to start now",
     "다음 메시지는 {mode} 권한으로 이어서 시작해요 · 한 번 더 누르면 지금 시작": "The next message starts after this task with {mode} · Press again to start now",

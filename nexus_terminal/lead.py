@@ -48,9 +48,10 @@ class Lead:
     always: tuple = ()  # roles the user never leaves to the main agent
 
 
-def key_for(provider):
+def key_for(provider, shared=False):
     """One conversation per client. Changing the model or a permission continues it."""
-    return digest(json.dumps(["main", provider]))
+    # A resumed Codex thread keeps its original dynamic tools.
+    return digest(json.dumps(["main", provider, *([team.RECALL] if provider == "codex" and shared else [])]))
 
 
 def launch_key(stage, lead):
@@ -62,8 +63,9 @@ def launch_key(stage, lead):
 def _serve(worker, name, args, clock, reply, ref):
     """Pass a tool call to the crew. The answer may follow while the main agent keeps working."""
     lead = worker.lead
-    if not lead.crew or not lead.tools:
-        reply(False, "No helper is available. " + team.unaided(lead.always))
+    if not lead.crew or not any(t["name"] == name for t in lead.tools):
+        reply(False, "Chat history is unavailable for this request." if name == team.RECALL else
+              "No helper is available. " + team.unaided(lead.always))
     else:
         lead.crew.call(name, args, clock, worker, reply, ref)
 
@@ -81,8 +83,9 @@ class NativeCodex(codex_rpc.Codex):
                         "contentItems": [{"type": "inputText", "text": text}], "success": ok}})
                 if here and thread != self.worker.remote:
                     reply(False, team.not_yours(self.worker.lead.always))
-                elif here and p.get("tool") in team.TOOLS and not p.get("namespace"):
-                    _serve(self.worker, p["tool"], p.get("arguments"), clock, reply, p.get("callId"))
+                elif here and not p.get("namespace") and (p.get("tool") in team.TOOLS or (
+                        p.get("tool") == team.RECALL and p.get("turnId") == own_turn)):
+                    _serve(self.worker, p["tool"], p.get("arguments", {}), clock, reply, p.get("callId"))
                 else:
                     reply(False, "Unsupported tool")
                 return {}
@@ -166,7 +169,8 @@ class LeadWorker(Worker):
     def __init__(self, stage, cwd, exe, link, lead, journal):
         self.lead = lead
         self.stage, self.cwd, self.exe = stage, cwd, exe
-        self.key, self.launch = key_for(stage.provider), launch_key(stage, lead)
+        self.key = key_for(stage.provider, any(t["name"] == team.RECALL for t in lead.tools))
+        self.launch = launch_key(stage, lead)
         self.name = stage.provider
         self.full = lead.access == "full"
         self.interactive = True
@@ -259,7 +263,12 @@ class LeadWorker(Worker):
     def control(self, ev, clock):
         data = ev.get("request")
         if isinstance(data, dict) and data.get("subtype") == "hook_callback":
-            return self._success(ev, self._tool_check(data))
+            return self._success(ev, self._tool_check(data, ev))
+        if (isinstance(data, dict) and data.get("subtype") == "can_use_tool"
+                and data.get("tool_name") == f"mcp__{SERVER}__{team.RECALL}"
+                and (not self.started or not self._ours(ev, data) or not team.recall_sender(self.remote, ev, data))):
+            return self._success(ev, {"behavior": "deny", "message": "Chat history is unavailable for this request.",
+                                      "toolUseID": data.get("tool_use_id")})
         if self._ours(ev, data):
             return self._success(ev, {"behavior": "allow", "updatedInput": data["input"], "toolUseID": data.get("tool_use_id")})
         if not isinstance(data, dict) or data.get("subtype") != "mcp_message":
@@ -278,13 +287,22 @@ class LeadWorker(Worker):
         elif method == "tools/list":
             out["result"] = {"tools": list(self.lead.tools)}
             self.listed = True
-        elif method == "tools/call" and params.get("name") in team.TOOLS and self.started:
+        elif method == "tools/call" and params.get("name") in (*team.TOOLS, team.RECALL) and self.started:
             def reply(ok, text):
                 out["result"] = {"content": [{"type": "text", "text": text}], "isError": not ok}
                 self.pipe.send(self._success(ev, {"mcp_response": out}))
             meta = params.get("_meta") if isinstance(params.get("_meta"), dict) else {}
-            self.calls[meta.get("claudecode/toolUseId")] = ev.get("request_id")
-            _serve(self, params["name"], params.get("arguments"), clock, reply, ev.get("request_id"))
+            if params["name"] == team.RECALL:
+                if not team.recall_sender(self.remote, ev, data, msg, params, meta):
+                    reply(False, "Only the main agent may read this chat's history.")
+                    return None
+                # A history result cannot acknowledge a helper report with the same wire number.
+                use = meta.get("claudecode/toolUseId")
+                if isinstance(use, str):
+                    self.calls[use] = (team.RECALL, use)
+            else:
+                self.calls[meta.get("claudecode/toolUseId")] = ev.get("request_id")
+            _serve(self, params["name"], params.get("arguments", {}), clock, reply, ev.get("request_id"))
             return None
         elif "id" in msg and method != "ping":
             out.pop("result")
@@ -308,9 +326,11 @@ class LeadWorker(Worker):
         if self.lead.crew:
             self.lead.crew.drop(ev.get("request_id"))
 
-    def _tool_check(self, data):
+    def _tool_check(self, data, envelope=None):
         """Refuse our tools to a subagent, and an edit of a file that a helper is changing. Anything else is not our decision."""
         event = data.get("input") if isinstance(data.get("input"), dict) else {}
+        if event.get("tool_name") == f"mcp__{SERVER}__{team.RECALL}" and not team.recall_sender(self.remote, envelope, data, event):
+            return self._deny("Only the main agent may read this chat's history.")
         if str(event.get("tool_name")).startswith(f"mcp__{SERVER}__"):
             # Only the subagent hears this. The turn and the main agent's own calls go on.
             return self._deny(team.not_yours(self.lead.always)) if event.get("agent_id") else {}

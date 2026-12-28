@@ -160,6 +160,24 @@ class Chat(td.DesktopFixture):
         self.assertEqual([r["connect"] for r in self.calls("agy") if "connect" in r],
                          ["session/new", "session/resume"])
 
+    def test_shared_antigravity_resumes_with_the_selected_model_until_permissions_change(self):
+        w = self.launch("agy")
+        w.session.room = {"enabled": True, "note": "Retain the working title."}
+        ids = []
+        for model, access in (("gemini-9-pro", "read"), ("claude-opus-9", "read"), ("gemini-9-pro", "auto")):
+            w.session.access.select(access, w.session.cwd)
+            w.refresh_access()
+            self.choose("agy", model)
+            self.send("Check the title.")
+            self.idle()
+            self.assertTrue(w.activity.answers[-1]["model"].startswith(model))
+            ids.append(self.turns("agy")[-1]["sid"])
+            self.assertIn("Retain the working title.", self.turns("agy")[-1]["prompt"])
+        self.assertEqual(ids[0], ids[1])
+        self.assertNotEqual(ids[1], ids[2])
+        self.assertEqual([r["connect"] for r in self.connections("agy")],
+                         ["session/new", "session/resume", "session/new"])
+
     def test_unavailable_pinned_model_keeps_draft_and_never_falls_back(self):
         w = self.launch("codex")
         self.choose("codex", "gpt-top")

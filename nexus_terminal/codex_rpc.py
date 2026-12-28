@@ -5,7 +5,7 @@ import re
 import uuid
 from collections import deque
 
-from . import __version__, approvals, inquiries, leftovers, outbox, planner, providers
+from . import __version__, approvals, inquiries, leftovers, outbox, planner, providers, team
 from .codex_children import Child, ChildFact, tag
 from .process import WINDOWS
 from .sessions import digest, path_key
@@ -408,7 +408,7 @@ class Codex:
                 pass
             elif item.get("type") == "userMessage" and item.get("clientId") in clock.replied:
                 clock.arrived(item["clientId"])
-            elif item.get("type") == "dynamicToolCall" and item.get("contentItems") is not None:
+            elif item.get("type") == "dynamicToolCall" and item.get("tool") != team.RECALL and item.get("contentItems") is not None:
                 said = "\n".join(str(part.get("text") or "") for part in item["contentItems"])
                 clock.ended(item.get("id"), None if item.get("success") is True and said else said)
             if child:

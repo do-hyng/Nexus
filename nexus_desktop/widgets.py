@@ -386,6 +386,8 @@ class Composer(QFrame):
         self.controls = frame("composerControls")
         layout.addWidget(self.controls)
         tools = row(self.controls, (5, 0, 5, 0), 4)
+        self.room = button(ui("공용 대화"), "flat", "pin", ui("공용 대화 꺼짐"), 15, "muted")
+        tools.addWidget(self.room)
         tools.addStretch()
         self.provider = ChatModel()
         self.provider.activated.connect(self.service_change)

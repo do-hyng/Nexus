@@ -1,7 +1,7 @@
 """Antigravity's ACP interface for local, per-tool decisions in an interactive host."""
 from __future__ import annotations
 
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 import json
 import os
 from pathlib import Path
@@ -19,15 +19,19 @@ SANDBOX_HINT = ('If the sandbox refuses a command (for example "Access is denied
                 "right away instead of trying other ways first.")
 
 
-def home(stage, cwd, full=False):
+def home(stage, cwd, full=False, tools=()):
     """A client folder that belongs to Nexus, one per project and set of rights.
 
     `agy acp` ignores --settings, --mode, --model and --effort. It reads the rules from the
     settings file of its own folder only. The user's folder keeps the user's own rules.
     """
-    folder = base_dir() / "agy" / digest(json.dumps([path_key(cwd), stage.write, stage.web, *(["full"] if full else [])]))[:20]
-    # The main agent may use Nexus's own two tools and no others.
-    serve = [f"{bridge.SERVER}/{name}" for name in team.TOOLS] if stage.kind == "chat" else ()
+    key = [path_key(cwd), stage.write, stage.web, *(["full"] if full else [])]
+    names = team.TOOLS if stage.kind == "chat" else ()
+    if stage.kind == "chat" and any(t["name"] == team.RECALL for t in tools):
+        key.append(team.RECALL)  # never change an ordinary client's saved allowlist
+        names = [t["name"] for t in tools if t["name"] in (*team.TOOLS, team.RECALL)]
+    folder = base_dir() / "agy" / digest(json.dumps(key))[:20]
+    serve = [f"{bridge.SERVER}/{name}" for name in names]
     settings = providers.agy_settings(cwd, write=stage.write, web=stage.web, serve=serve)
     if stage.write:
         # Commands follow the session mode: reviewed by the client in auto, asked otherwise.
@@ -70,8 +74,8 @@ def _save(path, data):
             fresh.unlink(missing_ok=True)
 
 
-def arguments(exe, stage, cwd, *, native=False, full=False):
-    return [*exe, "acp", "--gemini-dir", str(home(stage, cwd, full)), *(["--sandbox"] if native and stage.write else []),
+def arguments(exe, stage, cwd, *, native=False, full=False, tools=()):
+    return [*exe, "acp", "--gemini-dir", str(home(stage, cwd, full, tools)), *(["--sandbox"] if native and stage.write else []),
             *(["--dangerously-skip-permissions"] if full else []),
             "--disable-telemetry"]
 
@@ -268,6 +272,9 @@ class Antigravity:
         of a long reply the client first gets no more than the name of a file, and reads that with another tool."""
         if not tool or not clock.crew or tool.get("status") not in ("completed", "failed"):
             return
+        args = tool.get("rawInput")
+        if isinstance(args, dict) and args.get("ServerName") == bridge.SERVER and args.get("ToolName") == team.RECALL:
+            return  # quoted history is never a delivery receipt for another tool
         for said in steps.outputs(tool):
             for call in list(clock.crew.handed):
                 clock.arrived(call, call.came_back(said))
@@ -434,8 +441,9 @@ class Antigravity:
             return
         w.started, self.declined = True, False
         try:
-            result = self.call(clock, "session/prompt", {"sessionId": w.remote,
-                               "prompt": [{"type": "text", "text": prompt}]}, collector=col)
+            with w.bridge.prompt(w.remote) if getattr(w, "bridge", None) else nullcontext():
+                result = self.call(clock, "session/prompt", {"sessionId": w.remote,
+                                   "prompt": [{"type": "text", "text": prompt}]}, collector=col)
         except KeyboardInterrupt:
             w.pipe.interrupt({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": w.remote}},
                              lambda e: (e.get("result") or {}).get("stopReason") == "cancelled")

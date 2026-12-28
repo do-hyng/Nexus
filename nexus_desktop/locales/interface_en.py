@@ -49,6 +49,22 @@ TEXT = {
     "대화만 삭제했습니다. 파일은 유지됩니다.": "Chat deleted. Your files are still in place.",
     "작업 요청 입력": "Message",
     "프로젝트 파일 경로 첨부": "Attach a file from this project",
+    "공용 대화": "Shared chat",
+    "공용 대화 켜짐": "Shared chat on",
+    "공용 대화 꺼짐": "Shared chat off",
+    "이 대화에서 공유": "Share context in this chat",
+    "켜면 선택한 메인 AI와 작업을 맡은 도우미에게 이 대화의 고정 지침과 관련 대화 내용, 작업 결과를 보냅니다.":
+        "When sharing is on, Nexus sends the pinned instruction, relevant messages and results from this chat to your selected main AI and the helpers it uses.",
+    "메인 AI는 이 대화에 저장된 기록을 검색할 수 있습니다.": "The main AI can search the saved history of this chat.",
+    "전체 기록이 꺼져 있어 이전 대화는 최근 요약만 공유할 수 있습니다. 전체 기록은 검색할 수 없습니다.":
+        "Full history is off. Only recent summaries are available for earlier turns. Nexus can’t search the full chat.",
+    "고정 지침": "Pinned instruction",
+    "이 대화에서 AI들이 함께 따를 지침을 입력하세요.": "Enter an instruction for the AIs working in this chat.",
+    "공용 대화 설정을 읽지 못해 공유를 껐습니다. 저장하면 지금 보이는 설정이 이전 설정을 대체합니다.":
+        "Nexus couldn’t read the shared chat settings, so sharing is off. Saving replaces the previous settings with what you see here.",
+    "고정 지침은 첫 메시지를 보낸 뒤부터 저장됩니다. 공유를 꺼도 남으므로 삭제하려면 지침을 지우고 저장하세요.":
+        "The pin is saved from your first message onward. Turning sharing off keeps it. To remove it, clear the instruction and save.",
+    "지침 지우기": "Clear instruction",
     "원하는 작업을 입력하세요": "Ask Nexus anything",
     "중단": "Stop",
     "현재 작업 중단": "Stop this task",
@@ -367,8 +383,8 @@ TEXT = {
     "전체 기록을 저장하지 못했습니다. 복구용 세션은 저장됐으며, Nexus가 열려 있는 동안 자동으로 다시 저장합니다.":
         "Nexus saved a recovery session but couldn’t save the full chat. It will try again automatically while the app is open.",
     "저장하지 못한 대화": "Unsaved chats",
-    "대화 설정을 모두 저장하지 못했습니다. 다시 열면 모델, 추론 강도 또는 권한이 이전 값으로 돌아갈 수 있습니다.":
-        "Nexus couldn’t save all chat settings. When you reopen a chat, its model, reasoning effort or permissions may revert to earlier choices.",
+    "대화 설정을 모두 저장하지 못했습니다. 다시 열면 모델, 추론 강도, 권한 또는 공용 대화 설정이 이전 값으로 돌아갈 수 있습니다.":
+        "Nexus couldn’t save all chat settings. When you reopen a chat, its model, reasoning effort, permissions or shared chat settings may revert to earlier choices.",
     "대화 1개를 저장하지 못했습니다. 지금 닫으면 저장하지 못한 내용을 잃을 수 있습니다.":
         "Nexus couldn’t save 1 chat. If you close now, you may lose what isn’t saved.",
     "대화 {num}개를 저장하지 못했습니다. 지금 닫으면 저장하지 못한 내용을 잃을 수 있습니다.":

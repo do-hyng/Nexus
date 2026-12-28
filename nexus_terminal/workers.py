@@ -8,7 +8,7 @@ import json
 import time
 import uuid
 
-from . import agy_acp, approvals, codex_rpc, compatibility, leftovers, outbox, planner, process, providers
+from . import agy_acp, approvals, codex_rpc, compatibility, leftovers, outbox, planner, process, providers, team
 from .bridge import Bridge
 from .config import ConfigError
 from .sessions import Journal, Superseded, digest, valid_id
@@ -25,9 +25,16 @@ def _can_ask(stage):
     return approvals.can_prompt(stage) or stage.provider == "agy" and stage.kind == "chat"
 
 
-def key_for(stage, full=False, native=False):
+def _shared(lead):
+    return bool(lead and any(tool["name"] == team.RECALL for tool in lead.tools))
+
+
+def key_for(stage, full=False, native=False, shared=False):
     # Isolate both role and execution rights, including on a single service.
     spec = [stage.provider, stage.kind, stage.model, stage.effort, stage.write, stage.web]
+    if shared and stage.provider == "agy" and stage.kind == "chat":
+        # ACP selects the model again on resume. Retain separate histories for different rights.
+        spec[2:4] = ["shared-chat"]
     if planner.uses_full(stage, full):
         spec.append("full-access")
     elif native and stage.write:
@@ -100,7 +107,7 @@ class Worker:
         self.native_review = bool(native and self.interactive and stage.write)
         self.can_write, self.reviewed = stage.write, self.native_review  # what a helper may have as well
         self.stage, self.cwd, self.exe = stage, cwd, exe
-        self.key = key_for(stage, self.full, self.native_review)
+        self.key = key_for(stage, self.full, self.native_review, _shared(lead))
         self.name = stage.provider
         self.initialized = self.started = False
         self.brief = bool(journal and journal.brief and self.name != "agy")
@@ -129,7 +136,8 @@ class Worker:
                 self.lead = lead
                 if lead.tools:
                     self.bridge = Bridge(lead.tools)
-            argv = agy_acp.arguments(exe, stage, cwd, native=self.native_review, full=self.full)
+            argv = agy_acp.arguments(exe, stage, cwd, native=self.native_review, full=self.full,
+                                     tools=lead.tools if lead else ())
             self.rpc = agy_acp.Antigravity(self)
         else:
             argv, _, _ = providers.build(self.name, exe, model=stage.model, effort=stage.effort, cwd=cwd,
@@ -590,8 +598,8 @@ class Pool:
     def link_key(self, stage):
         if self.lead_for(stage):
             from .lead import key_for as main_key
-            return main_key(stage.provider)
-        return key_for(stage, self.full_access, self.uses_native_review(stage))
+            return main_key(stage.provider, _shared(self.lead))
+        return key_for(stage, self.full_access, self.uses_native_review(stage), _shared(self.lead))
 
     def uses_native_review(self, stage):
         # Child processes may make decisions without consulting the host. Never
@@ -605,7 +613,7 @@ class Pool:
         clock.on_input, self.fetch = self.on_input, clock.fetch
         full = planner.uses_full(stage, self.full_access)
         native = self.uses_native_review(stage)
-        name, key = stage.provider, key_for(stage, full, native)
+        name, key = stage.provider, self.link_key(stage)
         # Read-only, Antigravity has nothing to ask the user, but takes helpers and rules only through this interface.
         interactive = (_host_approval(stage, self.approval, self.full_access)
                        or bool(self.lead and name == "agy" and stage.kind == "chat" and not stage.write))
@@ -613,14 +621,16 @@ class Pool:
         launch = None
         if lead:
             from . import lead as main
-            key, launch = main.key_for(name), main.launch_key(stage, lead)
+            launch = main.launch_key(stage, lead)
             interactive = True
         crew = lead.crew if lead else None
         served = None
         if name == "agy" and stage.kind == "chat" and interactive and self.lead and (
                 self.lead.tools or self.lead.rules or journal.links.get(key, {}).get("rules")):
             served, crew = self.lead, self.lead.crew
-            launch = digest(json.dumps([served.tools, served.rules], sort_keys=True))
+            # Never reuse a running process that was configured for a different model.
+            choice = [stage.model, stage.effort] if _shared(served) else []
+            launch = digest(json.dumps([served.tools, served.rules, *choice], sort_keys=True))
         clock.crew = crew
         if crew:
             crew.record(stage.owed, clock.store)

@@ -1,4 +1,4 @@
-# Nexus v0.3.5
+# Nexus v0.3.6
 
 Use Codex, Claude Code and Antigravity in one workspace. One of them is your main AI and works the way it does in its own app. It can hand parts of a task to the others.
 
@@ -148,6 +148,8 @@ Chats made with an earlier version may have their own folder, such as `Nexus-YYY
 Point at **Usage** at the top right. It closes when the pointer leaves. With the keyboard, Tab opens it and Esc closes it. The percentage shows how much of your limit is **left**. Reset times use your PC’s time zone. Each service has its own color here and wherever its name appears: green for Codex, orange for Claude and blue for Antigravity. A bar turns red at 10% or less. Nexus checks connected services at startup and about every five minutes. Use the refresh button to check sooner.
 
 When available, Claude Code’s built-in usage command supplies a local reading. Nexus accepts it only if the client reports no model calls, tokens or charges. An asterisk marks an earlier reading retained briefly after a failed refresh. If the service doesn’t provide a limit, you’ll see the tokens it reported during this app session or **No usage yet**.
+
+During a Codex subagent turn, Nexus counts a repeated usage report once. It compares both the running totals and the latest increment. The displayed count can differ from the service’s own records when the client omits information or resets its counters.
 
 ## Chats and storage
 

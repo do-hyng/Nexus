@@ -10,6 +10,7 @@
 - Late Codex subagent activity stays out of the next turn. Nexus keeps a completed parent answer when a child stops, identifies policy blocks in Antigravity, and marks missing Claude usage.
 - Cancelling a close after a save error lets the chat finish opening with its saved model and reasoning level. Usage refresh remains available. Reopened chats show follow-ups in their original order.
 - Retry checks Claude Code again if its last model lookup returned temporary aliases. Codex keeps file results reported after the parent stops waiting and ignores replayed usage from earlier tasks. A PowerShell access error can mark a helper as limited.
+- Within one request, Codex can finish an earlier edit after its subagent starts another turn. Repeated parent notifications leave the new turn open.
 
 ## [v0.3.4](docs/releases/v0.3.4.md) · 2026-12-28
 

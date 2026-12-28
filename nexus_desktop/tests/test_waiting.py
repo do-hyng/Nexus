@@ -285,7 +285,7 @@ class Waiting(DesktopFixture):
                 w.close()
 
     def test_the_same_permission_again_lets_messages_join(self):
-        self.state(codex={"text": "결과", "delay": 2})
+        self.state(codex={"text": "결과", "mode": "await_addition"})
         w = self.launch("codex")
         self.send("첫 작업")
         self.wait(lambda: w.accept and self.turns("codex"))
@@ -295,6 +295,7 @@ class Waiting(DesktopFixture):
         self.assertIsNone(w.chat.waiting)
         self.idle()
         self.assertEqual(w.session.journal.rounds, 1)
+        self.assertEqual([r["addition"] for r in self.calls("codex") if "addition" in r], ["이것도"])
 
     def test_a_message_the_stopped_task_never_got_goes_along_with_the_next(self):
         for history in (True, False):

@@ -466,7 +466,9 @@ class SideBySide(DesktopFixture):
         self.assertEqual(len(self.turns("claude")), 1)
 
     def test_a_stopped_helper_leaves_its_reason_in_the_conversation(self):
-        for state, reason in (({"mode": "noend"}, "공식 CLI 프로그램이 종료됐습니다"), ({"mode": "quota"}, "사용 한도에 도달했습니다")):
+        for state, reason in (({"mode": "noend"}, "공식 CLI 프로그램이 종료됐습니다"),
+                              ({"mode": "quota"}, "사용 한도에 도달했습니다"),
+                              ({"mode": "quota_notice"}, "사용 한도에 도달했습니다")):
             with self.subTest(reason):
                 self.state(codex={"handoffs": [DOCS]}, agy=state)
                 w = self.launch("codex", "agy")

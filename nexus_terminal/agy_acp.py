@@ -177,6 +177,16 @@ def _level(value):
     return "xhigh" if value in ("extra", "extrahigh") else value
 
 
+# ACP can send this client notice as its only message, then report end_turn.
+# Match the entire notice, never a reference to quota in an ordinary answer.
+_QUOTA_PREFIX = "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in "
+_QUOTA_NOTICE = re.compile(re.escape(_QUOTA_PREFIX) + r"(?=\d)(?:\d+d)?(?:\d+h)?(?:\d+m)?(?:\d+s)?\.")
+
+
+def _notice_text(text):
+    return text.strip().replace("⚠\ufe0f", "⚠", 1)
+
+
 def _usage(result):
     meta = result.get("_meta")
     agy = meta.get("antigravity") if isinstance(meta, dict) else None
@@ -246,11 +256,21 @@ class Antigravity:
                     self.reply(rid, name, body, collector, pending, answered, clock)
                 elif name == "session/update" and collector is not None and body.get("sessionId") == w.remote:
                     update = body.get("update") or {}
-                    if update.get("sessionUpdate") in ("tool_call", "agent_thought_chunk", "agent_message_chunk"):
-                        w.bound = True  # it works on this prompt: there is no other one in this conversation
-                    if update.get("sessionUpdate") in ("tool_call", "tool_call_update", "agent_thought_chunk"):
+                    kind = update.get("sessionUpdate")
+                    if kind in ("tool_call", "agent_thought_chunk"):
+                        w.bound = True
+                    if kind in ("tool_call", "tool_call_update", "agent_thought_chunk"):
                         publish()
                     self.update(update, collector, pending)
+                    # Clock.watch can persist delivery before the next read. A split
+                    # client warning is not evidence that the model saw the prompt.
+                    if kind == "agent_message_chunk" and not w.bound:
+                        text = _notice_text(collector.text)
+                        if not (_QUOTA_PREFIX.startswith(text) or text.startswith(_QUOTA_PREFIX)):
+                            w.bound = True
+                    elif (kind == "usage_update" and collector.text
+                          and type(update.get("used")) is int and update["used"] > 0):
+                        w.bound = True
                     self.confirm(pending.get(str(update.get("toolCallId"))), clock)
                 continue
             if type(rid) is not int or rid != self.counter:
@@ -436,6 +456,7 @@ class Antigravity:
 
     def turn(self, prompt, clock, col):
         w = self.worker
+        w.bound = False
         col.check_model(w.model)
         if col.fatal:
             return
@@ -454,13 +475,19 @@ class Antigravity:
             col.check_model(result["modelId"])
         col.done = True
         col.success = result.get("stopReason") == "end_turn"
+        usage = _usage(result)
+        if (col.success and not w.bound and not any(usage.values()) and not col.denials
+                and not col.delegated and _QUOTA_NOTICE.fullmatch(_notice_text(col.text))):
+            col.success = False
+            col.error = "Individual quota reached"
+            return
         # Progress it wrote before somebody or a rule said no is not an answer.
         col.declined = bool(col.success and col.denials and not col.text[col.denied_at:].strip())
         seen = col.published
         if col.success and col.published and col.text[col.published:].strip():
             # Do not send the same progress text back in a subsequent handoff.
             col.text, seen = col.text[col.published:], 0
-        col.usage = {**_usage(result), **({"unmeasured": 1} if col.delegated else {})}  # it does not say what they used
+        col.usage = {**usage, **({"unmeasured": 1} if col.delegated else {})}  # it does not say what they used
         if col.declined:
             col.text = "\n\n".join(filter(None, (col.text[seen:].strip(), DECLINED if self.declined else BLOCKED)))
         if not col.success:

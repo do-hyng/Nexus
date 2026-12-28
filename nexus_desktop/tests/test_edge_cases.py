@@ -217,28 +217,51 @@ class Delivery(DesktopFixture):
         used = w.activity.answers[-1]["usage"]
         self.assertEqual(next(iter(w.session.journal.links.values()))["total"], used)
 
-    def test_a_chat_without_helpers_stays_without_them(self):
+    def test_a_codex_chat_without_helpers_gets_them_in_a_new_session(self):
+        """Codex only takes tools when a session starts. The chat goes on, and the user hears why once."""
         w = self.launch("codex")
-        self.send("하나")
-        self.idle()
+        for text in ("하나", "하나 더"):
+            self.send(text)
+            self.idle()
+        self.assertEqual([[t["name"] for t in c["tools"]] for c in self.connections()], [["recall"]])
+        self.assertEqual(self.connections()[0]["rules"], lead.TITLE)
         w.save(lambda d: d["providers"]["claude"].update(enabled=True))
         w.refresh_provider("claude", True)
         self.idle()
-        self.send("둘")
-        self.idle()
-        self.assertFalse(any(c.get("tools") or c.get("rules") != lead.TITLE for c in self.connections()))
-        self.assertIn("도우미는 새 대화부터", w.activity.logs.toPlainText() + w.notice_label.text())
+        self.state(codex={"handoffs": [CODE]})
+        for text, told in (("둘", True), ("셋", False)):
+            self.send(text)
+            self.idle()
+            self.assertEqual("새 Codex 세션에서 이어갑니다" in w.notice_label.text(), told)
+        first, again, second, third = self.turns("codex")
+        self.assertEqual((first["sid"], second["sid"]), (again["sid"], third["sid"]))
+        self.assertNotEqual(first["sid"], second["sid"])
+        self.assertTrue("하나 더" in second["prompt"] and second["prompt"].endswith("둘"), second["prompt"])
+        self.assertEqual(third["prompt"], "셋")
+        self.assertEqual([c["handoff"] for c in self.calls() if "handoff" in c], [True])
+        self.assertEqual(len(self.turns("claude")), 1)
 
-    def test_a_codex_chat_says_when_a_new_role_needs_a_new_chat(self):
+    def test_a_codex_chat_uses_a_role_that_is_switched_on_later(self):
         w = self.launch("codex", "claude")
-        w.save(lambda d: d.update(helpers={r: {"provider": "claude", "policy": "off"} for r in ("docs", "research", "review")}))
+        w.save(lambda d: d.update(parallel=False, helpers={
+            r: {"provider": "claude", "policy": "off"} for r in ("docs", "research", "review")}))
+        docs = {"role": "docs", "task": "Write it.", "files": ["guide.md"], "background": True}
+        self.state(codex={"handoffs": [docs]})
         self.send("하나", provider="codex")
         self.idle()
-        self.assertNotIn("새 대화부터", w.activity.logs.toPlainText())
-        w.save(lambda d: d["helpers"].update(docs={"provider": "claude", "policy": "auto"}))
-        self.send("둘", provider="codex")
+        self.assertFalse(self.turns("claude"))  # switched off
+        w.save(lambda d: (d.update(parallel=True), d["helpers"].update(docs={"provider": "claude", "policy": "auto"})))
+        self.state(codex={"handoffs": [docs, {"collect": {}}]})
+        self.send("둘")
         self.idle()
-        self.assertIn("시작할 때의 도우미 구성", w.activity.logs.toPlainText() + w.notice_label.text())
+        first, second = self.turns("codex")
+        self.assertEqual((second["sid"], second["prompt"]), (first["sid"], "둘"))
+        refused, accepted = [c for c in self.calls() if "handoff" in c][:2]
+        self.assertEqual((refused["handoff"], accepted["handoff"], len(self.turns("claude"))), (False, True, 1))
+        self.assertIn("is working now", accepted["report"])
+        (_, told), = [row for call in self.calls() for row in call.get("injected", ())]
+        self.assertIn("(code, docs)", told)
+        self.assertNotIn("새 Codex 세션", w.activity.logs.toPlainText() + w.notice_label.text())
 
 
 class Access(DesktopFixture):

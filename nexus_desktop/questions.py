@@ -62,6 +62,15 @@ def readable(text, *, request=False, sizes=None, short=False):
     return _LEFT_OUT.sub(lambda m: ui("…[가운데 {count}자 생략]…", count=m[1] or m[2]), text)
 
 
+def compacting(plan):
+    return plan.request == planner.COMPACT
+
+
+def compacted(turn):
+    """The client shortened its conversation. If it could not, it said why instead."""
+    return turn.get("request") == planner.COMPACT and unanswered(turn)
+
+
 def unanswered(turn):
     """The AI finished properly but said nothing at all. It may still have changed files, so nothing is repeated."""
     answers = [a for a in turn.get("answers") or () if isinstance(a, dict)]

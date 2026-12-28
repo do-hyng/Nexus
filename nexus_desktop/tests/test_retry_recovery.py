@@ -17,6 +17,7 @@ class RetryAfterLookup(DesktopFixture):
         self.assertTrue(w.session.retryable)
         self.state()
         w.session._catalogs.clear()
+        w.shared.clear()
         capture = providers.process.capture
         attempts = []
 

@@ -1,3 +1,3 @@
 """Nexus engine: runs the official codex, claude and agy clients for the desktop app."""
 
-__version__ = "0.4.2"
+__version__ = "0.4.3"

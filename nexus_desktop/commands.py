@@ -1,10 +1,12 @@
-"""Local composer commands. A command never becomes a provider turn."""
+"""Local composer commands. None of them reaches a model as text."""
 from __future__ import annotations
 
 from dataclasses import dataclass
 
 from PySide6.QtCore import QEvent, Qt, Signal
 from PySide6.QtWidgets import QFrame, QSizePolicy
+
+from nexus_terminal.planner import COMPACT
 
 from . import modes
 from .locales.interface import ui
@@ -20,6 +22,7 @@ class Command:
 
 COMMANDS = (
     Command("/permissions", "현재 세션 권한 변경", ("/permissioins",)),
+    Command(COMPACT, "지금까지의 대화를 요약해 압축"),
 )
 
 

@@ -178,6 +178,11 @@ class Status:
     def ready(self) -> bool:
         return self.state == "ready"
 
+    @property
+    def unanswered(self) -> bool:
+        """The check itself failed. That says nothing about the account, the client's version or its models."""
+        return self.state == "unknown" and not self.compatibility and self.detail != compatibility.CHANGED
+
 
 def probe(provider: str, cwd: str, *, refresh=False) -> Status:
     """Ask the CLI itself whether a subscription login is active. Never returns account details."""
@@ -312,6 +317,11 @@ class Model:
     family: str = ""
     display: str = ""
     provisional: bool = False
+
+
+def reported(models) -> bool:
+    """Whether the client listed its models. Names that Nexus only assumes do not count."""
+    return any(not model.provisional for model in models)
 
 
 def ordered_efforts(values) -> tuple[str, ...]:
@@ -1017,6 +1027,8 @@ class Collector:
                 self.fatal = ("paid", "API 키 인증")
                 return
             self.check_model(ev.get("model"))
+        elif kind == "system":
+            self.steps.claude_compaction(ev)
         elif kind == "stream_event":
             part = ev.get("event") if isinstance(ev.get("event"), dict) else {}
             delta = part.get("delta") if isinstance(part.get("delta"), dict) else {}

@@ -4,14 +4,14 @@ from __future__ import annotations
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer, Signal, Slot
-from PySide6.QtWidgets import (QButtonGroup, QDialog, QFileDialog, QFrame, QLabel, QMessageBox,
+from PySide6.QtWidgets import (QButtonGroup, QDialog, QFileDialog, QFrame, QLabel, QMessageBox, QPlainTextEdit,
                                QStackedWidget, QWidget)
 
 from nexus_desktop.locales.interface import choices, language, ui
 from nexus_terminal import planner, providers, team
 from nexus_terminal.config import ConfigError, PROVIDERS
 from nexus_terminal.providers import LABELS
-from .engine import (client_name, effort_label, effort_routes, preferences, edit_preferences, model_options, model_title,
+from .engine import (INSTRUCTIONS_LIMIT, client_name, effort_label, effort_routes, preferences, edit_preferences, model_options, model_title,
                      selected_key, strings)
 from .model_access import ModelAccess
 from .visuals import Page, PathText, Spin, label, button, box, frame, row, scroll, Switch, Combo, service_label, set_role
@@ -32,6 +32,7 @@ PAGES = [
 ]
 SERVICES, AGENTS, ACCESS = range(3)
 GUIDE = len(PAGES) - 1
+EDITOR = len(PAGES)  # behind the pages, reached from the row in the page on the AIs
 # What each client actually does in a mode. The values it receives are in nexus_terminal/lead.py and agy_acp.py.
 ACCESS_DETAIL = {
     "auto": {
@@ -52,6 +53,7 @@ ACCESS_DETAIL = {
         "agy": "모든 요청을 묻지 않고 승인합니다. .git과 .env 같은 파일을 직접 읽거나 고치는 일은 계속 막습니다."},
 }
 POLICIES = [("auto", "필요할 때만"), ("always", "항상 맡기기"), ("off", "메인 AI가 직접")]
+INSTRUCTIONS = "모든 대화에 적용할 추가 지침과 맥락을 AI에게 제공하세요."
 HELPER_GUIDE = {
     "code": "나눠 맡길 수 있는 구현 작업",
     "docs": "문서, README, 글 정리",
@@ -258,7 +260,7 @@ class Settings(QFrame):
         left = box(nav, (10, 12, 10, 10), 2)
         self.back = button(ui("  앱으로 돌아가기"), "nav", "back", ui("앱으로 돌아가기  Esc"), 17)
         self.back.setFixedHeight(36)
-        self.back.clicked.connect(self.left)
+        self.back.clicked.connect(self.leave)
         left.addWidget(self.back)
         heading = label(ui("설정"), "navLabel")
         heading.setContentsMargins(9, 14, 0, 6)
@@ -280,14 +282,7 @@ class Settings(QFrame):
         outer.addWidget(self.stack, 1)
         for (_, name, about), make in zip(PAGES, (self.service_page, self.role_page, self.permission_page,
                                                   self.display_page, self.history_page, self.update_page, self.guide_page)):
-            body = Page()
-            column = QWidget()
-            column.setMaximumWidth(self.COLUMN)
-            side = row(body, (32, 0, 32, 0))
-            side.addStretch(1)
-            side.addWidget(column, 1000)
-            side.addStretch(1)
-            layout = box(column, (0, 26, 0, 24), 0)
+            layout, add = self.sheet()
             title = label(ui(name), "title")
             self.titles.append(title)
             layout.addWidget(title)
@@ -296,13 +291,11 @@ class Settings(QFrame):
             layout.addSpacing(12)
             make(layout)
             layout.addStretch()
-            area = scroll(body)
-            bar = area.verticalScrollBar()
-            # Keep the column in place on pages with and without a scroll bar.
-            gap = bar.sizeHint().width()
-            area.setViewportMargins(0, 0, gap, 0)
-            bar.rangeChanged.connect(lambda low, high, a=area, g=gap: a.setViewportMargins(0, 0, 0 if high > low else g, 0))
-            self.stack.addWidget(area)
+            add()
+        layout, add = self.sheet()
+        self.instructions_page(layout)
+        layout.addStretch()
+        add()
         self.group.idClicked.connect(self.go)
         self.locked = False
         self.go(page)
@@ -316,6 +309,107 @@ class Settings(QFrame):
                 QTimer.singleShot(0, panel[0], lambda: area.ensureWidgetVisible(panel[0]))
                 panel[1].setFocus()
 
+    def sheet(self):
+        """An empty page: its layout, and what adds it to the stack once it is filled."""
+        body = Page()
+        column = QWidget()
+        column.setMaximumWidth(self.COLUMN)
+        side = row(body, (32, 0, 32, 0))
+        side.addStretch(1)
+        side.addWidget(column, 1000)
+        side.addStretch(1)
+
+        def add():
+            area = scroll(body)
+            bar = area.verticalScrollBar()
+            # Keep the column in place on pages with and without a scroll bar.
+            gap = bar.sizeHint().width()
+            area.setViewportMargins(0, 0, gap, 0)
+            bar.rangeChanged.connect(lambda low, high: area.setViewportMargins(0, 0, 0 if high > low else gap, 0))
+            self.stack.addWidget(area)
+
+        return box(column, (0, 26, 0, 24), 0), add
+
+    # --- the user's own instructions ---------------------------------------
+    def instructions_page(self, layout):
+        top = row(spacing=8)
+        back = button(ui("  뒤로"), "flat", "back")
+        back.clicked.connect(self.close_editor)
+        top.addWidget(back)
+        top.addStretch()
+        cancel = button(ui("취소"), "outline")
+        cancel.clicked.connect(lambda: self.close_editor(ask=False))
+        top.addWidget(cancel)
+        self.apply = button(ui("저장"), "primary")
+        self.apply.clicked.connect(self.save_instructions)
+        top.addWidget(self.apply)
+        layout.addLayout(top)
+        layout.addSpacing(18)
+        title = label(ui("사용자 지정 지침"), "title")
+        self.titles.append(title)
+        layout.addWidget(title)
+        layout.addSpacing(6)
+        layout.addWidget(label(ui(INSTRUCTIONS), "desc", True))
+        layout.addSpacing(16)
+        field = frame("card")
+        self.instructions = QPlainTextEdit()
+        self.instructions.setAccessibleName(ui("사용자 지정 지침"))
+        self.instructions.setPlaceholderText(ui("예: 답변은 짧게 해줘"))
+        self.instructions.setTabChangesFocus(True)
+        self.instructions.setFixedHeight(260)
+        self.instructions.textChanged.connect(self.check_instructions)
+        box(field, 8).addWidget(self.instructions)
+        layout.addWidget(field)
+        self.count = label("", "small")
+        layout.addSpacing(6)
+        layout.addWidget(self.count, 0, Qt.AlignmentFlag.AlignRight)
+        self.fill_instructions()
+
+    def fill_instructions(self):
+        self.known = preferences(self.owner.cfg)["instructions"]
+        self.instructions.setPlainText(self.known)
+        self.check_instructions()
+
+    def written(self):
+        # PlainText replaces non-breaking spaces. Keep the user's exact spacing.
+        text = self.instructions.document().toRawText().replace("\u2029", "\n")
+        return text if text.strip() else ""
+
+    def check_instructions(self):
+        text = self.written()
+        self.count.setText(f"{len(text):,} / {INSTRUCTIONS_LIMIT:,}")
+        set_role(self.count, "bad" if len(text) > INSTRUCTIONS_LIMIT else "small")
+        self.apply.setEnabled(text != self.known and len(text) <= INSTRUCTIONS_LIMIT)
+
+    def edit_instructions(self):
+        self.fill_instructions()
+        self.stack.setCurrentIndex(EDITOR)
+        self.instructions.setFocus()
+
+    def save_instructions(self):
+        if self.setting("instructions", self.written()):
+            self.close_editor(ask=False)
+
+    def close_editor(self, _=False, *, ask=True):
+        if self.discard(ask):
+            self.go(AGENTS)
+            self.edit.setFocus()
+
+    def discard(self, ask=True):
+        """Whether the page may change. Unsaved words are only dropped when the user says so."""
+        if self.stack.currentIndex() == EDITOR and self.written() != self.known:
+            if ask and QMessageBox.question(
+                    self, ui("사용자 지정 지침"), ui("저장하지 않은 내용이 있습니다. 저장하지 않고 나갈까요?"),
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+                return False
+            self.fill_instructions()
+        return True
+
+    def leave(self):
+        if self.discard():
+            self.left.emit()
+
     @property
     def title(self):
         return self.titles[self.stack.currentIndex()]
@@ -324,7 +418,7 @@ class Settings(QFrame):
         if event.key() == Qt.Key.Key_Escape and not event.modifiers():
             event.accept()
             if not event.isAutoRepeat():
-                self.left.emit()
+                self.close_editor() if self.stack.currentIndex() == EDITOR else self.leave()
             return
         super().keyPressEvent(event)
 
@@ -358,6 +452,9 @@ class Settings(QFrame):
         self.guide_layout.insertWidget(self.guide_layout.count() - 1, self.guide)
 
     def go(self, index):
+        if not self.discard():
+            self.tabs[AGENTS].setChecked(True)
+            return
         self.tabs[index].setChecked(True)
         self.stack.setCurrentIndex(index)
         if index == GUIDE and self.guide is None:
@@ -482,7 +579,7 @@ class Settings(QFrame):
         manage, note, reload_btn = self.model_access[name]
         manage.setEnabled(enabled and not busy and resolved)
         note.setText(ui("확인 중…") if busy else ui("서비스 꺼짐") if not enabled else
-                     ui("목록 확인 필요") if not resolved else
+                     ui("목록 확인 필요") if not resolved or name in self.owner.outdated else
                      ui("{num}/{total}개 허용", num=count, total=total) if allowed is not None else
                      ui("모델 1개" if total == 1 else "모델 {total}개", total=total))
         reload_btn.setEnabled(enabled and not busy)
@@ -498,6 +595,10 @@ class Settings(QFrame):
         self.main_note = label("", "small", True)
         layout.addSpacing(8)
         layout.addWidget(self.main_note)
+        layout.addSpacing(12)
+        self.edit = button(ui("편집"), "outline")
+        self.edit.clicked.connect(self.edit_instructions)
+        layout.addWidget(detail_row(ui("사용자 지정 지침"), ui(INSTRUCTIONS), self.edit))
         layout.addWidget(section(ui("도우미")))
         layout.addWidget(label(ui("메인 AI가 일을 나눌 때 부르는 AI입니다. 자동으로 둔 서비스, 모델, 추론 강도는 메인 AI가 일마다 정합니다. "
                                   "짧은 일은 메인 AI가 직접 하는 편이 빠르고 사용량도 적습니다."),

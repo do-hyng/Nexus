@@ -3,7 +3,7 @@ import re
 from unittest import TestCase
 
 from nexus_desktop import handover, room
-from nexus_terminal import outbox, planner
+from nexus_terminal import planner
 
 
 def guarded(*rows):
@@ -133,55 +133,32 @@ class SharedHandover(TestCase):
         return {"request": request, "answers": [{"provider": "codex", "text": answer}],
                 "events": [(0, "", correction)] if correction else []}
 
-    def test_short_constraints_and_latest_long_request_fit_together(self):
+    def test_the_latest_long_request_stays_whole_beside_many_older_ones(self):
         short = "배포는 내가 말할 때까지 보류"
         latest = "Keep this exactly: " + "한" * 3200 + "end"
-        self.assertEqual(len(latest), 3222)
         rows = {n: self.turn(short, "a" * 1000) for n in range(1, 61)}
         rows[61] = self.turn(latest, "a" * 1000, "latest correction")
-        text = handover.shared(rows, 61, [], "question")
+        numbers = sorted(rows)
+        text = handover.recap([rows[n] for n in numbers], len(rows), numbers=numbers, search=True)
         self.assertLessEqual(len(text), handover.BUDGET)
-        self.assertEqual(text.count(short), 60)
-        self.assertLess(text.index("[Turn 1]"), text.index("[Turn 61]"))
+        self.assertGreaterEqual(text.count(short), handover.LISTED)
+        self.assertLess(text.index("[Turn 60]"), text.index("[Turn 61]"))
         self.assertLess(text.index(latest), text.index("latest correction"))
 
-    def test_middle_match_and_all_short_corrections_with_many_long_turns(self):
-        request = "x" * 6000 + " MATCHME important " + "z" * 6000
-        turns = {n: self.turn(request, "a" * 15_000, f"correction {n}") for n in range(1, 61)}
-        text = handover.shared(turns, 60, [], "matchme")
-        self.assertLessEqual(len(text), handover.BUDGET)
-        self.assertEqual(text.count("User: correction "), 60)
-        self.assertLess(text.index("[Turn 60 | earlier user excerpt]"), text.index("User: correction 60"))
-        self.assertIn("MATCHME important", text)
-
-    def test_same_match_position_in_different_messages_and_numbered_held_words(self):
-        def body(tag):
-            return "x" * 8000 + " MATCHME " + tag + " " + "z" * 8000
-        turns = {1: self.turn(body("Z-early"), correction=body("A-later"))}
-        text = handover.shared(turns, 1, [], "matchme")
-        self.assertLess(text.index("Z-early"), text.index("A-later"))
-        pending = outbox.add([], outbox.MESSAGE, body("Z-early"), outbox.name(0, 1))
-        text = handover.shared(turns, 1, [pending], "matchme")
-        self.assertNotIn("Z-early", text)
-        self.assertLess(text.index(handover.HELD), text.index("A-later"))
-
-    def test_held_reports_match_by_job_and_turn_even_when_words_repeat(self):
+    def test_reports_with_the_same_words_all_count(self):
         reports = [{"job": job, "provider": "agy", "text": "same result"} for job in ("research-1", "research-2")]
-        turns = {n: {"request": "check", "reports": reports} for n in (1, 2)}
-        row = outbox.add([], outbox.REPORT, "same result", outbox.name("research-1", 2))
-        earlier, latest = handover.shared(turns, 2, [row], "").split("[Turn 2]")
-        self.assertEqual((earlier.count("same result"), latest.count("same result")), (2, 1))
+        turns = {2: {"request": "check", "reports": reports}}
         text = room.recall({"turn": 2}, [(2, turns[2])])
         self.assertEqual(text.count("same result"), 2)
         self.assertNotIn("research-", text)
 
-    def test_handoff_and_helper_context_use_only_public_fields(self):
+    def test_the_context_of_a_helper_uses_only_public_fields(self):
         turn = self.turn("password=private-token", "password=private-secret", "updated request")
         turn.update(stopped=True, progress="private-recovery",
                     reports=[{"private": True, "text": "private-report"}, {"provider": "agy", "text": "public report"}])
         turn["events"].extend([(0, "step", {"output": "private-output"}), (0, "tool", "private-args"),
                                (0, "helper", {"provider": "claude", "task": "private-task", "reason": "private-reason"})])
-        for text in (handover.shared({1: turn}, 1, [], "private"), handover.snapshot("", {1: turn}, turn)):
-            self.assertNotIn("private-", text)
-            self.assertIn("updated request", text)
-            self.assertIn("public report", text)
+        text = handover.snapshot("", {1: turn}, turn)
+        self.assertNotIn("private-", text)
+        self.assertIn("updated request", text)
+        self.assertIn("public report", text)

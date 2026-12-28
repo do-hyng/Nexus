@@ -341,7 +341,7 @@ class SideBySide(DesktopFixture):
             self.send("만들어줘", provider="agy")
             self.idle()
         seen = self.connections("agy")[-1]
-        self.assertEqual((seen["servers"], seen["tools"]), (["nexus"], ["delegate", "collect"]))
+        self.assertEqual((seen["servers"], seen["tools"]), (["nexus"], ["delegate", "collect", "recall"]))
         self.assertIn("helper: docs", seen["rules"])
         reports = [c["report"] for c in self.answers()]
         self.assertGreaterEqual(len(reports), 2)
@@ -349,7 +349,7 @@ class SideBySide(DesktopFixture):
         self.assertIn("코드 완료", reports[-1])
         self.assertEqual(len(self.turns("claude")), 1)  # never sent twice
         rules = self.turns("agy")[-1]["rules"]
-        self.assertEqual([r for r in rules["allow"] if r.startswith("mcp")], ["mcp(nexus/delegate)", "mcp(nexus/collect)"])
+        self.assertEqual([r for r in rules["allow"] if r.startswith("mcp")], ["mcp(nexus/delegate)", "mcp(nexus/collect)", "mcp(nexus/recall)"])
         self.assertTrue(w.session.capture[-1]["ok"])
         self.assertIsNotNone(w.session.pool.hot["agy"].bridge)
         bridge = w.session.pool.hot["agy"].bridge
@@ -386,17 +386,31 @@ class SideBySide(DesktopFixture):
         self.assertEqual([e[2]["ok"] for e in w.session.chat_events if e[1] == "helper"], [False])
         self.assertFalse(self.answers()[-1]["handoff"])
 
-    def test_turning_it_off_leaves_one_waiting_tool(self):
+    def test_turned_off_every_part_is_waited_for_until_it_is_turned_on_again(self):
+        def ask(main, name):
+            self.state(**{main: {"handoffs": [{"together": [side(LOOK, task=f"part-{name}-{n}") for n in "ab"]}, ALL]}, "agy": {"delay": .6}})
+            before = len(self.answers())
+            self.send("찾아줘", provider=main)
+            self.idle()
+            spans = [span for prompt, span in self.spans("agy").items() if f"part-{name}-" in prompt]
+            self.assertEqual(len(spans), 2)
+            return self.overlap(*spans) > 0, any("working now" in a["report"] for a in self.answers()[before:])
+
         ConfigStore(self.config).update(lambda d: d.update(parallel=False))
-        self.state(codex={"handoffs": [{"together": [side(LOOK), side(LOOK, task="Other")]}]}, agy={"delay": .6})
-        self.launch("codex", "agy")
-        self.send("찾아줘")
-        self.idle()
-        tools = self.connections()[0]["tools"]
-        self.assertEqual([t["name"] for t in tools], ["delegate"])
-        self.assertNotIn("background", json.dumps(tools))
-        self.assertTrue(all("working now" not in a["report"] for a in self.answers()))
-        self.assertLessEqual(self.overlap(*self.spans("agy").values()), 0)
+        w = self.launch("codex", "claude", "agy")
+        for main in ("claude", "codex"):
+            self.assertEqual(ask(main, f"off-{main}"), (False, False), main)
+        # Codex keeps the tools a conversation starts with, so its rules say what has no effect now.
+        tools = [self.connections(main)[-1]["tools"] for main in ("claude", "codex")]
+        self.assertEqual([[t["name"] for t in known] for known in tools], [["delegate", "recall"], ["delegate", "collect", "recall"]])
+        self.assertEqual(["background" in json.dumps(known) for known in tools], [False, True])
+        self.assertIn(team.ONE_BY_ONE, self.connections("codex")[-1]["rules"])
+        w.save(lambda d: d.update(parallel=True))
+        self.assertEqual(ask("codex", "on"), (True, True))
+        first, second = self.turns("codex")
+        self.assertEqual((second["sid"], second["prompt"]), (first["sid"], "찾아줘"))
+        (_, told), = [row for call in self.calls("codex") for row in call.get("injected", ())]
+        self.assertNotIn(team.ONE_BY_ONE, told)
 
     def test_research_is_read_only_with_web_access_everywhere(self):
         for who in ("agy", "claude", "codex"):
@@ -468,7 +482,8 @@ class SideBySide(DesktopFixture):
     def test_a_stopped_helper_leaves_its_reason_in_the_conversation(self):
         for state, reason in (({"mode": "noend"}, "공식 CLI 프로그램이 종료됐습니다"),
                               ({"mode": "quota"}, "사용 한도에 도달했습니다"),
-                              ({"mode": "quota_notice"}, "사용 한도에 도달했습니다")):
+                              ({"mode": "quota_notice"}, "사용 한도에 도달했습니다"),
+                              ({"mode": "quota_late", "update": "Working"}, "사용 한도에 도달했습니다")):
             with self.subTest(reason):
                 self.state(codex={"handoffs": [DOCS]}, agy=state)
                 w = self.launch("codex", "agy")

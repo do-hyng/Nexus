@@ -1,4 +1,5 @@
-"""Antigravity clients owned by one shared chat. Real journals, no real client or home."""
+"""The Antigravity folders of one chat. Real journals, no real client or home."""
+import json
 import os
 import sqlite3
 import time
@@ -9,7 +10,7 @@ from unittest.mock import patch
 
 from nexus_desktop.outputs import Removal
 from nexus_terminal import agy_acp, config, lead, leftovers, planner, team, workers
-from nexus_terminal.sessions import Journal
+from nexus_terminal.sessions import Journal, digest, path_key
 from nexus_terminal.tests.test_nexus_terminal import Base
 
 
@@ -25,14 +26,18 @@ class ChatHomes(Base):
         self.owner = Journal(self.config, self.project)
         self.removal = Removal(self.config, self.project)
 
-    def client(self, journal=None, *, full=False):
-        """Seed the same directory, link and per-client files an installed 0.4.1 left."""
+    def before(self, sid, *rights):
+        """The name that 0.4.1 and 0.4.2 gave the folder of a chat with these rights."""
+        return config.base_dir() / "agy" / digest(json.dumps([path_key(self.project), *rights, "recall", sid]))[:20]
+
+    def client(self, journal=None, *, rights=None):
+        """The folder, link and files a client leaves. ``rights``: in one that 0.4.1 or 0.4.2 made for them."""
         journal = journal or self.owner
         ident = str(uuid.uuid4())
         with journal.own():
-            path = agy_acp.home(self.stage, self.project, full, self.tools, journal.sid)
-            journal.links[workers.key_for(self.stage, full=full, shared=True)] = {
-                "chat_home": True, "id": ident, "round": 1, "total": {}}
+            path = self.before(journal.sid, *rights) if rights else agy_acp.home(self.stage, self.project, False, self.tools, journal.sid)
+            journal.links[digest(json.dumps(["earlier", rights])) if rights else workers.key_for(self.stage)] = {
+                "id": ident, "round": 1, "total": {}}
             journal.save("done", [], None, {})
         cli = path / "antigravity-cli"
         for name in (f"conversations/{ident}.db", f"brain/{ident}/record", "conversation_summaries.db", "log/example"):
@@ -49,26 +54,65 @@ class ChatHomes(Base):
         with patch.object(leftovers.time, "time", return_value=now):
             leftovers.sweep(self.fail, ["agy"] if enabled else [])
 
-    def test_delete_all_rights_after_grace_only_for_that_chat(self):
-        home, _ = self.client()
-        other, _ = self.client(Journal(self.config, self.project))
-        legacy = agy_acp.home(self.stage, self.project, tools=self.tools)
-        ordinary = agy_acp.home(self.stage, self.project)
-        self.stage.write = True
-        writable, _ = self.client()
-        full, _ = self.client(full=True)
+    def test_one_folder_whatever_the_rights_are(self):
+        homes = set()
+        for self.stage.write, full in ((False, False), (True, False), (True, True)):
+            for tools in ((), self.tools):
+                homes.add(agy_acp.home(self.stage, self.project, full, tools, self.owner.sid))
+        self.assertEqual(homes, {agy_acp.chat_folders(self.project, self.owner.sid)[0]})
+        self.assertNotIn(agy_acp.home(self.stage, self.project, chat_id="another"), homes)
+
+    def test_delete_all_folders_after_grace_only_for_that_chat(self):
+        earlier = (False, True), (True, True), (True, True, "full")
+        deleted = [self.client()[0], *(self.client(rights=rights)[0] for rights in earlier)]
+        self.assertEqual(deleted, agy_acp.chat_folders(self.project, self.owner.sid))
+        peer = Journal(self.config, self.project)
+        kept = [self.client(peer)[0], self.client(peer, rights=(True, True))[0]]
         self.stage.kind, self.stage.web = "docs", False
-        helper = agy_acp.home(self.stage, self.project)
+        kept.append(agy_acp.home(self.stage, self.project))
         self.delete()
         self.sweep(2)
         self.sweep(enabled=False)
-        deleted = home, writable, full
         for directory in deleted:
             self.assertTrue((directory / "antigravity-cli/log/example").exists())
         self.sweep()
-        self.assertTrue(all(not folder.exists() for folder in deleted))
-        self.assertTrue(all(folder.exists() for folder in (legacy, ordinary, helper, other)))
-        self.assertTrue((other / "antigravity-cli/log/example").exists())
+        self.assertFalse(any(folder.exists() for folder in deleted))
+        self.assertTrue(all(folder.exists() for folder in kept))
+        self.assertTrue((kept[0] / "antigravity-cli/log/example").exists())
+
+    def test_a_chat_that_never_got_an_answer_leaves_no_folder_behind(self):
+        """Its limit was used up, for one. The folder then holds settings, but no conversation or link."""
+        with self.owner.own():
+            self.owner.save("paused", [], None, {})
+        homes = [agy_acp.home(self.stage, self.project, chat_id=self.owner.sid),
+                 *(self.before(self.owner.sid, *rights) for rights in ((True, True), (False, True)))]
+        for home in homes[1:]:
+            (home / "antigravity-cli").mkdir(parents=True)
+            (home / "antigravity-cli/settings.json").write_text("{}")
+        self.assertTrue(all(any(home.iterdir()) for home in homes))
+        other = Journal(self.config, self.project)
+        with other.own():
+            other.save("paused", [], None, {})
+        kept = agy_acp.home(self.stage, self.project, False, self.tools, other.sid)
+        # A conversation in it that began a moment ago, or that some other chat continues, still protects it.
+        _, linked = self.client(other)
+        for home, ident in zip(homes, (linked, str(uuid.uuid4()))):
+            file = leftovers._agy_file(home, ident)
+            file.parent.mkdir(parents=True)
+            file.write_text("in use")
+        newer = time.time() + 7 * 3600
+        os.utime(file, (newer, newer))
+        self.delete()
+        self.sweep(2)
+        self.assertTrue(all(home.exists() for home in homes))
+        self.sweep()
+        self.assertEqual([home.exists() for home in homes], [True, True, False])
+        with other.own():
+            other.links = {}
+            other.save("done", [], None, {})
+        self.sweep(30)
+        self.assertFalse(any(home.exists() for home in homes))
+        self.assertTrue(kept.exists())
 
     def test_other_live_link_delays_removal(self):
         home, _ = self.client()

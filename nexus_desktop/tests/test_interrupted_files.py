@@ -49,10 +49,8 @@ class InterruptedFiles(cases.Answers):
         for main, other in (("codex", "claude"), ("claude", "agy"), ("agy", "codex")):
             with self.subTest(main=main):
                 w = self.begin()
-                w.session.room["enabled"] = True
                 self.stop_after_edit(w, main)
                 w = self.reopen()
-                w.session.room["enabled"] = True
                 self.assertIn((main, "app.py"), w.session.written)
                 review = {"role": "review", "task": "Inspect layout", "files": ["app.py"], "service": main}
                 self.state(**{other: {"handoffs": [{"recall": {"turn": 1}}, {"recall": {"query": "app.py"}}, review]}})
@@ -61,7 +59,7 @@ class InterruptedFiles(cases.Answers):
                 self.idle()
                 new = self.turns()[start:]
                 self.assertEqual(new[0]["prompt"].count("app.py"), 1)
-                self.assertIn(LABELS[main] + " files: app.py", new[0]["prompt"])
+                self.assertIn(LABELS[main] + " was cut off before the end", new[0]["prompt"])
                 reports = [c["report"] for c in self.calls(other) if "recall" in c]
                 self.assertEqual(len(reports), 2)
                 for report in reports:
@@ -75,7 +73,6 @@ class InterruptedFiles(cases.Answers):
             return room.recall({"turn": 1}, engine.Archive.searchable(session, 1))
 
         w = self.begin()
-        w.session.room["enabled"] = True
         self.stop_after_edit(w, "codex")
         self.assertTrue(w.session.cancel.is_set())
         self.assertNotIn("app.py", lookup(w.session))
@@ -84,14 +81,12 @@ class InterruptedFiles(cases.Answers):
         w = self.reopen()
         self.assertFalse(w.session.preserve)
         self.assertNotIn("app.py", lookup(w.session))
-        w.session.room["enabled"] = True
         self.state(claude={"handoffs": [{"recall": {"turn": 1}}]})
         self.ask("claude", "Which file changed?")
         self.assertIn("app.py", [c["report"] for c in self.calls("claude") if "recall" in c][-1])
 
     def interrupted(self, *, history=True):
         w = self.begin(history=history)
-        w.session.room["enabled"] = False
         self.state(codex={"mode": "quota", "events": edits("prior.py", "again.py")})
         self.send("Update the app", provider="codex")
         self.idle()
@@ -103,7 +98,6 @@ class InterruptedFiles(cases.Answers):
         self.interrupted()
         w = self.reopen()
         self.assertIn(("codex", "prior.py"), w.session.written)
-        w.session.room["enabled"] = True
         self.state(codex={"handoffs": [{"recall": {"turn": 1}}], "events": edits("again.py", "last.py")})
         self.retry(w)
         self.assertIn("prior.py", [c["report"] for c in self.calls("codex") if "recall" in c][-1])
@@ -126,7 +120,6 @@ class InterruptedFiles(cases.Answers):
     def test_a_new_request_instead_of_retry_finishes_the_open_record(self):
         self.interrupted()
         w = self.reopen()
-        w.session.room["enabled"] = True
         self.state(claude={"handoffs": [{"recall": {"query": "prior.py"}}]})
         prompt = self.ask("claude", "Which files changed before the failure?")
         self.assertIn("prior.py", prompt)
@@ -137,7 +130,6 @@ class InterruptedFiles(cases.Answers):
         w = self.interrupted(history=False)
         self.assertFalse(engine.Archive.attempt(w.session))
         w.save(lambda cfg: engine.edit_preferences(cfg, history=True))
-        w.session.room["enabled"] = True
         self.state(codex={"events": edits("last.py")})
         self.retry(w)
         turn = engine.Archive.read(w.session)[0][-1]

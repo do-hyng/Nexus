@@ -10,7 +10,7 @@ WARNING = "⚠ Individual quota reached. Please upgrade your subscription to inc
 
 
 class Quota(unittest.TestCase):
-    def play(self, *parts, usage=None, update=False, initial=False, resumed=False, previous=None):
+    def play(self, *parts, usage=None, update=False, initial=False, resumed=False, previous=None, messages=None):
         stage = NS(kind="chat", effort="low")
         worker = NS(model="model-low", remote="a" * 28, stage=stage, started=False, bound=False, bridge=None,
                     link=lambda journal: {}, resumed=resumed)
@@ -20,20 +20,27 @@ class Quota(unittest.TestCase):
         run = workers._Run(stage, NS(links={}), "agy", clock, lambda: None, worker)
         run.travelling = list(owed)
         col = providers.Collector("agy", worker.model)
+        if messages is not None:
+            col.on_message = lambda provider, text: messages.append(text) or True
         run.answer = workers._Answer(col)
         clock.confirmed, clock.watch = run.noted, run.accepted
         packets, pending = deque(), []
 
-        def event(kind, **fields):
+        def event(name, **fields):
             packets.append({"method": "session/update", "params": {
-                "sessionId": worker.remote, "update": {"sessionUpdate": kind, **fields}}})
+                "sessionId": worker.remote, "update": {"sessionUpdate": name, **fields}}})
 
         if previous is not None:
             event("usage_update", used=previous, size=8000)
         elif initial:
             event("usage_update", used=0, size=8000)
         for part in parts:
-            event("agent_message_chunk", content={"type": "text", "text": part})
+            if isinstance(part, int):
+                event("usage_update", used=part, size=8000)
+            elif isinstance(part, dict):
+                event("tool_call", **part)
+            else:
+                event("agent_message_chunk", content={"type": "text", "text": part})
         if update:
             event("usage_update", used=84, size=8000)
         result = {"stopReason": "end_turn"}
@@ -77,6 +84,40 @@ class Quota(unittest.TestCase):
                 result, _, owed = self.play(text, **options)
                 self.assertTrue(result.ok)
                 self.assertEqual(result.text, text.strip())
+                self.assertFalse(owed)
+
+    def test_the_limit_can_be_reached_in_the_middle_of_the_work(self):
+        edit = {"toolCallId": "edit-1", "kind": "edit", "status": "completed", "locations": [{"path": "app.py"}]}
+        spent = {"inputTokens": 900, "outputTokens": 30}
+        for resumed, previous in ((False, None), (True, None), (True, 500)):
+            for work, said in (((700, edit), []),
+                               (("Go on.", 700, edit), ["Go on."]),
+                               (("Go on.\n", 700, edit, 800, edit, "Almost done.\n", 900), ["Go on.", "Almost done."]),
+                               (("A sample:\n" + WARNING, 700, edit, 800), ["A sample:\n" + WARNING])):
+                for ending in (("\n" + WARNING + "\n",), ("\n⚠", "\ufe0f" + WARNING[1:30], WARNING[30:])):
+                    with self.subTest(resumed=resumed, previous=previous, work=work, ending=len(ending)):
+                        shown = []
+                        result, _, owed = self.play(600, *work, *ending, resumed=resumed, previous=previous, usage=spent,
+                                                    messages=shown)
+                        self.assertEqual((result.ok, result.kind, result.text), (False, "quota", ""))
+                        self.assertEqual([text.strip() for text in shown], said)
+                        self.assertEqual(result.files, ["app.py"])
+                        self.assertEqual((result.usage["input"], result.usage["output"]), (900, 30))
+                        self.assertFalse(owed)  # the model had the request
+
+    def test_words_of_the_model_are_never_taken_for_the_notice_of_the_client(self):
+        edit = {"toolCallId": "edit-1", "kind": "edit", "status": "completed", "locations": [{"path": "app.py"}]}
+        for parts in ((600, "Look.", 700, edit, "It shows:\n" + WARNING, 800),  # counted, so the model wrote it
+                      (600, edit, WARNING, 800),
+                      (600, edit, "\n" + WARNING + "\n", 700, "\nThat was all.", 800),
+                      (600, edit, 700, "It says " + WARNING),
+                      (600, edit, 700, "\n" + WARNING + " Bye."),
+                      (edit, "It shows:\n" + WARNING)):  # a client that counts nothing
+            with self.subTest(parts=parts):
+                shown = []
+                result, _, owed = self.play(*parts, usage={"inputTokens": 900, "outputTokens": 30}, messages=shown)
+                self.assertTrue(result.ok, result)
+                self.assertIn(WARNING, result.text)
                 self.assertFalse(owed)
 
     def test_a_resumed_context_is_not_proof_of_new_work(self):

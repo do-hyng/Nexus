@@ -25,6 +25,8 @@ TITLE = ("Nexus shows this conversation in a list. Begin your very first message
 READ_ONLY = ("This chat is read-only. Answer in the chat itself, also when you are asked for a plan. "
              "Do not write a plan file or ask for a plan to be approved.")
 OURS = {"matcher": f"mcp__{SERVER}__.*", "hookCallbackIds": ["nexus-tools"]}
+WRITABLE = "This chat is not read-only any more. Anything said about answering only in the chat no longer applies."
+RULES = {"hookCallbackIds": ["nexus-rules"]}
 EDITS = {"matcher": "Edit|MultiEdit|Write|NotebookEdit", "hookCallbackIds": ["nexus-files"]}
 ACCESS = ("auto", "manual", "read", "full")
 CODEX_ACCESS = {
@@ -48,10 +50,21 @@ class Lead:
     always: tuple = ()  # roles the user never leaves to the main agent
 
 
-def key_for(provider, shared=False):
-    """One conversation per client. Changing the model or a permission continues it."""
-    # A resumed Codex thread keeps its original dynamic tools.
-    return digest(json.dumps(["main", provider, *([team.RECALL] if provider == "codex" and shared else [])]))
+def key_for(provider):
+    """One conversation per client. Whatever the user changes, it goes on."""
+    return digest(json.dumps(["main", provider]))
+
+
+def join(links, spent=()):
+    """0.4.0 to 0.4.2 had a second Codex conversation for a shared chat. The one that was used last goes on."""
+    old, key = digest(json.dumps(["main", "codex", team.RECALL])), key_for("codex")
+    shared = links.pop(old, None)
+    if shared and shared["round"] >= links.get(key, shared)["round"]:
+        tools = shared.get("tools")
+        links[key] = {**shared, "tools": [*(tools if isinstance(tools, list) else ()), team.RECALL]}
+        for row in spent:
+            if row.get("source") == old:
+                row["source"] = key
 
 
 def launch_key(stage, lead):
@@ -166,10 +179,12 @@ class NativeCodex(codex_rpc.Codex):
 class LeadWorker(Worker):
     """A Worker whose restrictions come from the user's client, not from a Nexus role."""
 
+    news = None  # rules given to Claude during this turn
+
     def __init__(self, stage, cwd, exe, link, lead, journal):
         self.lead = lead
         self.stage, self.cwd, self.exe = stage, cwd, exe
-        self.key = key_for(stage.provider, any(t["name"] == team.RECALL for t in lead.tools))
+        self.key = key_for(stage.provider)
         self.launch = launch_key(stage, lead)
         self.name = stage.provider
         self.full = lead.access == "full"
@@ -208,17 +223,22 @@ class LeadWorker(Worker):
                      "--allowedTools", ",".join(f"mcp__{SERVER}__{tool['name']}" for tool in lead.tools)]
         if lead.access == "read":
             argv += ["--disallowedTools", "ExitPlanMode"]
-        argv += ["--append-system-prompt",
-                 "\n\n".join(filter(None, (TITLE, READ_ONLY if lead.access == "read" else "", lead.rules)))]
+        argv += ["--append-system-prompt", "\n\n".join(filter(None, (TITLE, self.standing)))]
         if st.model:
             argv += ["--model", st.model]
         if st.effort:
             argv += ["--effort", st.effort]
         if self.remote:
             return argv + ["--resume", self.remote]
+        self.told_rules = self.standing
         self.remote = str(uuid.uuid4())
         leftovers.note("claude", self.remote)
         return argv + ["--session-id", self.remote]
+
+    @property
+    def standing(self):
+        """What Claude always has to know, besides the title."""
+        return "\n\n".join(filter(None, (READ_ONLY if self.lead.access == "read" else "", self.lead.rules)))
 
     def adopt(self, stage, lead):
         """Reuse a running client for a new turn. The launch digest already matched."""
@@ -226,8 +246,8 @@ class LeadWorker(Worker):
         self.started = self.bound = False
 
     def link(self, journal):
-        # A Codex conversation keeps the tools it was created with, and has to be told about new rules.
-        extra = {"tools": self.has_tools, "rules": self.told_rules} if self.name == "codex" else {}
+        # A Codex conversation keeps the tools it started with. Both have to be told about new rules.
+        extra = {"tools": self.has_tools, "rules": self.told_rules} if self.name == "codex" else {"rules": self.told_rules}
         return {**super().link(journal), **extra}
 
     def follow(self, rows):
@@ -241,7 +261,8 @@ class LeadWorker(Worker):
         self.listed = not self.lead.tools
         rid = str(uuid.uuid4())
         self.pipe.send({"type": "control_request", "request_id": rid, "request": {
-            "subtype": "initialize", "hooks": {"PreToolUse": [EDITS, OURS]} if self.lead.tools else {},
+            "subtype": "initialize", "hooks": {"UserPromptSubmit": [RULES],
+                                               **({"PreToolUse": [EDITS, OURS]} if self.lead.tools else {})},
             "sdkMcpServers": [SERVER] if self.lead.tools else []}})
         ready, limit = False, time.monotonic() + 45
         while not (ready and self.listed):
@@ -263,6 +284,8 @@ class LeadWorker(Worker):
     def control(self, ev, clock):
         data = ev.get("request")
         if isinstance(data, dict) and data.get("subtype") == "hook_callback":
+            if data.get("callback_id") in RULES["hookCallbackIds"]:
+                return self._success(ev, self._news())
             return self._success(ev, self._tool_check(data, ev))
         if (isinstance(data, dict) and data.get("subtype") == "can_use_tool"
                 and data.get("tool_name") == f"mcp__{SERVER}__{team.RECALL}"
@@ -339,6 +362,25 @@ class LeadWorker(Worker):
         job = self.lead.crew.holder(path) if self.lead.crew and isinstance(path, str) and path else None
         return self._deny(f"{job.title} was given this file and is not done yet. Work on something else, "
                           f"or call {team.COLLECT} first.") if job else {}
+
+    def _news(self):
+        """Claude saves the system prompt of a conversation and sends it again until it is compacted, whatever a later start says.
+
+        A changed rule therefore goes along with the next message, where it also leaves the cached part as it is.
+        What a conversation from before 0.4.3 was told is unknown, so it hears the current rules once."""
+        if self.news is not None or self.standing == self.told_rules:
+            return {}
+        self.news = self.standing
+        access = (READ_ONLY if self.lead.access == "read" else
+                  WRITABLE if self.told_rules is None or READ_ONLY in self.told_rules else "")
+        return {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext":
+                                       "\n\n".join(filter(None, (team.changed_rules(self.lead.rules), access)))}}
+
+    def turn(self, prompt, clock, col):
+        self.news = None
+        super().turn(prompt, clock, col)
+        if self.news is not None:  # after a turn that was cut short they are told again
+            self.told_rules = self.news
 
     @staticmethod
     def _deny(reason):

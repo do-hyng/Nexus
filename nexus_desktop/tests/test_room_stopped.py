@@ -10,7 +10,7 @@ class StoppedRoom(TestCase):
     def check_context(self, row, expected, hidden):
         pairs = [(1, row)]
         contexts = (room.recall({}, pairs), room.recall({"turn": 1}, pairs),
-                    room.recall({"query": expected}, pairs), handover.shared(dict(pairs), 1, [], ""),
+                    room.recall({"query": expected}, pairs),
                     handover.snapshot("", dict(pairs), {"request": "Continue"}))
         for text in contexts:
             self.assertEqual(text.count(expected), 1, text)
@@ -40,9 +40,9 @@ class StoppedRoom(TestCase):
         self.assertEqual(full.count("Codex completed answer"), 2)
         self.assertEqual(full.count("Codex progress"), 2)
         self.assertLess(full.index("First part"), full.index("Second part"))
-        summary = handover.shared({1: row}, 1, [], "")
-        self.assertIn("Codex completed answer: Second part", summary)
-        self.assertIn("Codex progress: Draft B", summary)
+        summary = handover.recap([row], 1)
+        self.assertIn("Complete answers it had given before that:\nFirst part\n\nSecond part", summary)
+        self.assertIn("Last progress:\nDraft A\nDraft B", summary)
         for text in (room.recall({}, [(1, row)]), handover.snapshot("", {1: row}, {})):
             self.assertIn("Second part", text)
             self.assertNotIn("Draft B", text)
@@ -57,7 +57,6 @@ class StoppedChat(Answers):
                 self.idle()
                 self.assertIn(ANSWER, w.session.history[-1][1])
                 w = self.reopen()
-                w.session.room = {"enabled": True, "note": ""}
                 other = self.other(main)
                 self.state(**{other: {"handoffs": [{"recall": {"turn": 1}}, {"recall": {"query": ANSWER}}]}})
                 prompt = self.ask(other)

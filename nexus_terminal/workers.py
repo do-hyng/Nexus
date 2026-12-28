@@ -25,26 +25,20 @@ def _can_ask(stage):
     return approvals.can_prompt(stage) or stage.provider == "agy" and stage.kind == "chat"
 
 
-def _shared(lead):
-    return bool(lead and any(tool["name"] == team.RECALL for tool in lead.tools))
-
-
-def key_for(stage, full=False, native=False, shared=False):
+def key_for(stage, full=False, native=False):
+    if stage.provider == "agy" and stage.kind == "chat":
+        # One conversation, as ``lead.key_for`` has it for the other AIs. The client takes the model, the rules and the
+        # rights anew each time it starts. Before 0.4.3 there was one for each of them, in a folder shared with other
+        # chats. Such a chat goes on once in a new conversation, with a summary.
+        return digest(json.dumps(["main", "agy"]))
     # Isolate both role and execution rights, including on a single service.
     spec = [stage.provider, stage.kind, stage.model, stage.effort, stage.write, stage.web]
-    if shared and stage.provider == "agy" and stage.kind == "chat":
-        # ACP selects the model again on resume. Retain separate histories for different rights.
-        spec[2:4] = ["shared-chat"]
     if planner.uses_full(stage, full):
         spec.append("full-access")
     elif native and stage.write:
         spec.append("native-review")
-    if stage.provider == "agy" and stage.kind == "chat" and "full-access" in spec:
-        spec.append("own-folder")  # before 0.3.0 it worked in the user's client folder, where it takes no helpers
-    elif stage.provider == "agy" and "full-access" not in spec and _can_ask(stage):
-        # Conversations from before 0.2.0, and read-only chats from before Antigravity had helpers there, live in the
-        # user's client folder. Under a mark of their own they go on once in a new conversation, with a summary.
-        spec.append("own-folder" if stage.write or stage.kind != "chat" else "own-folder-read")
+    if stage.provider == "agy" and "full-access" not in spec and _can_ask(stage):
+        spec.append("own-folder")  # conversations from before 0.2.0 live in the user's client folder
     return digest(json.dumps(spec))
 
 
@@ -96,20 +90,21 @@ class Worker:
     launch = claude_mode = calls = None
     open_tools = bound = brief = False
     told_rules = ""
+    began = None  # the rules an Antigravity conversation started with; unknown before 0.4.3
     bridge = lead = None  # Antigravity as the main agent takes Nexus's tools from a server
-    chat_home = None
     profile = None
     asks_edits = False
+    kept = None  # while the client shortens its conversation: what it still has not heard, see ``link``
     untitled = False  # the main agent has not written its first message, which may name the chat
 
     def __init__(self, stage, cwd, exe, link, interactive=False, full=False, journal=None, *, native=False, questions=False,
-                 lead=None, prepared_home=None):
+                 lead=None):
         self.full = planner.uses_full(stage, full)
         self.interactive = _host_approval(stage, interactive, full)
         self.native_review = bool(native and self.interactive and stage.write)
         self.can_write, self.reviewed = stage.write, self.native_review  # what a helper may have as well
         self.stage, self.cwd, self.exe = stage, cwd, exe
-        self.key = key_for(stage, self.full, self.native_review, _shared(lead))
+        self.key = key_for(stage, self.full, self.native_review)
         self.name = stage.provider
         self.initialized = self.started = False
         self.brief = bool(journal and journal.brief and self.name != "agy")
@@ -119,10 +114,10 @@ class Worker:
         self.resumed = bool(self.remote)
         self.total, self.loose = link.get("total", {}), link.get("loose", {})
         self.model = link.get("model")
-        self.told_rules = link.get("rules", "")  # Antigravity keeps them with the conversation
+        self.told_rules, self.began = link.get("rules", ""), link.get("began")  # Antigravity keeps them with the conversation
         self.rpc = None
         try:
-            self._start(exe, link, journal, questions, lead, prepared_home)
+            self._start(exe, journal, questions, lead)
         except BaseException:
             if self.profile:
                 self.profile.close()
@@ -130,25 +125,22 @@ class Worker:
                 self.bridge.close()
             raise
 
-    def _start(self, exe, link, journal, questions, lead, prepared_home):
+    def _start(self, exe, journal, questions, lead):
         stage, cwd = self.stage, self.cwd
         if self.name == "codex":
             argv = codex_rpc.arguments(exe, stage, self.interactive, self.full)
             self.rpc = codex_rpc.Codex(self)
         elif self.name == "agy" and self.interactive:
-            if lead:
+            folder = None
+            if stage.kind == "chat":
+                tools = lead.tools if lead else ()
                 self.lead = lead
-                if lead.tools:
-                    self.bridge = Bridge(lead.tools)
-                # Existing 0.4.0 sessions live in the original project directory.
-                if _shared(lead) and (not self.remote or link.get("chat_home") is True):
-                    self.chat_home = getattr(journal, "sid", None)
-                    if self.chat_home:
-                        prepared_home = agy_acp.home(stage, cwd, self.full, lead.tools, self.chat_home)
-                        self.profile = ExitStack()
-                        self.profile.enter_context(agy_acp.using_home(prepared_home))
-            argv = agy_acp.arguments(exe, stage, cwd, native=self.native_review, full=self.full,
-                                     tools=lead.tools if lead else (), chat_id=self.chat_home, prepared_home=prepared_home)
+                if tools:
+                    self.bridge = Bridge(tools)
+                folder = agy_acp.home(stage, cwd, self.full, tools, getattr(journal, "sid", None))
+                self.profile = ExitStack()
+                self.profile.enter_context(agy_acp.using_home(folder))
+            argv = agy_acp.arguments(exe, stage, cwd, native=self.native_review, full=self.full, folder=folder)
             self.rpc = agy_acp.Antigravity(self)
         else:
             argv, _, _ = providers.build(self.name, exe, model=stage.model, effort=stage.effort, cwd=cwd,
@@ -230,9 +222,14 @@ class Worker:
 
     def link(self, journal):
         """What the next turn needs to continue this conversation."""
-        return {"id": self.remote, "round": journal.rounds + 1, "model": self.model, "total": self.total,
-                **({"chat_home": True} if self.chat_home else {}),
+        tools = team.offered(self.lead.tools) if self.lead else ()
+        kept = self.kept or {}
+        behind = kept.get("round", journal.rounds) < journal.rounds
+        return {"id": self.remote, "round": kept["round"] if behind else journal.rounds + 1, "model": self.model, "total": self.total,
+                **({"missed": kept["missed"]} if kept.get("missed") else {}),
+                **({"tools": tools} if tools else {}),
                 **({"rules": self.told_rules} if self.told_rules else {}),
+                **({"began": self.began} if self.began is not None else {}),
                 **({"loose": self.loose} if self.loose else {}), **({"untitled": True} if self.untitled else {})}
 
     def follow(self, rows):
@@ -612,8 +609,8 @@ class Pool:
     def link_key(self, stage):
         if self.lead_for(stage):
             from .lead import key_for as main_key
-            return main_key(stage.provider, _shared(self.lead))
-        return key_for(stage, self.full_access, self.uses_native_review(stage), _shared(self.lead))
+            return main_key(stage.provider)
+        return key_for(stage, self.full_access, self.uses_native_review(stage))
 
     def uses_native_review(self, stage):
         # Child processes may make decisions without consulting the host. Never
@@ -632,20 +629,18 @@ class Pool:
         interactive = (_host_approval(stage, self.approval, self.full_access)
                        or bool(self.lead and name == "agy" and stage.kind == "chat" and not stage.write))
         lead = self.lead_for(stage)
-        launch = None
+        launch = served = None
         if lead:
             from . import lead as main
             launch = main.launch_key(stage, lead)
             interactive = True
-        crew = lead.crew if lead else None
-        served = None
-        if name == "agy" and stage.kind == "chat" and interactive and self.lead and (
-                self.lead.tools or self.lead.rules or journal.links.get(key, {}).get("rules")):
-            served, crew = self.lead, self.lead.crew
-            # Never reuse a running process that was configured for a different model.
-            choice = [stage.model, stage.effort] if _shared(served) else []
-            launch = digest(json.dumps([served.tools, served.rules, *choice], sort_keys=True))
-        clock.crew = crew
+        elif name == "agy" and stage.kind == "chat":
+            served = self.lead if interactive else None
+            # The conversation stays the same. A running process only knows the choices it was started with.
+            launch = digest(json.dumps([stage.model, stage.effort, stage.write, full, native,
+                                        *([served.tools, served.rules] if served else [])], sort_keys=True))
+        main_agent = lead or served
+        clock.crew = crew = main_agent.crew if main_agent else None
         if crew:
             crew.record(stage.owed, clock.store)
         if interactive:
@@ -655,7 +650,6 @@ class Pool:
             worker.started = worker.bound = False  # an earlier turn proves nothing about this one
         link = journal.links.get(key, {})
         run = _Run(stage, journal, key, clock, checkpoint, worker)
-        settings = ExitStack()
         clock.confirmed, clock.watch = run.noted, run.accepted
 
         try:
@@ -679,10 +673,6 @@ class Pool:
                                                    lead=bool(lead), tools=bool(lead and lead.tools))
             if reason:
                 raise Interrupted("permission", reason)
-            prepared_home = None
-            if _shared(served) and link.get("id") and link.get("chat_home") is not True:
-                prepared_home = settings.enter_context(agy_acp.legacy_settings(stage, cwd, full, served.tools))
-                clock.check_cancel()
             if worker and (worker.pipe.proc.poll() is not None or worker.key != key or worker.exe != exe
                            or worker.client_version != version
                            or worker.fingerprint != current or worker.cwd != cwd or worker.remote != link.get("id")
@@ -703,11 +693,10 @@ class Pool:
                     raise Interrupted("session", compatibility.CHANGED)
                 worker = (main.LeadWorker(stage, cwd, exe, link, lead, journal) if lead else
                           Worker(stage, cwd, exe, link, interactive, full, journal, native=native,
-                                 questions=self.on_input is not None, lead=served, prepared_home=prepared_home))
+                                 questions=self.on_input is not None, lead=served))
                 worker.fingerprint = current
                 worker.client_version = version
-                if served:
-                    worker.launch = launch
+                worker.launch = launch
                 # Antigravity is asked for a title only with the first request of a chat.
                 worker.untitled = stage.kind == "chat" and (
                     link.get("untitled") is True if link else name != "agy" or not journal.rounds)
@@ -721,6 +710,11 @@ class Pool:
             # A rejected archived link may have changed the context required.
             if callable(prompt):
                 prompt = prompt()
+            worker.kept = None
+            if prompt == planner.COMPACT:
+                if key not in journal.links:
+                    raise Interrupted("session", "이 AI의 대화를 이어갈 수 없어 압축하지 않았습니다.")
+                worker.kept = dict(link)
             for row in stage.owed:
                 row["state"] = outbox.SENT
             run.travelling = list(stage.owed)
@@ -821,6 +815,5 @@ class Pool:
         except (KeyError, TypeError, ValueError, AttributeError, RecursionError):
             run.result = run.interrupted("unfinished", "CLI의 세션 응답 형식을 확인할 수 없습니다.")
         finally:
-            with settings:
-                run.finish(self)
+            run.finish(self)
         return run.result

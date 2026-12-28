@@ -6,9 +6,10 @@ import os
 import subprocess
 import sys
 import time
+import unittest
 from unittest import mock
 
-from nexus_terminal import app, planner, providers, workers
+from nexus_terminal import app, planner, providers, sessions, workers
 from nexus_terminal.config import ConfigError
 from nexus_terminal.sessions import Journal, seal, unseal
 from nexus_terminal.tests import test_nexus_terminal as baseline
@@ -223,6 +224,33 @@ class Continuity(baseline.Base):
         self.assertEqual(unseal(seal({"ok": 1})), {"ok": 1})
         with self.assertRaises(ConfigError):
             unseal(b"?bad")
+
+    @unittest.skipUnless(os.name == "nt", "Windows user key")
+    def test_damage_is_told_apart_from_a_key_that_is_unavailable(self):
+        value = {"model": ["codex", "gpt-top"], "room": {"enabled": True, "note": "한글 지침"}}
+        blob, real = seal(value), sessions._dpapi
+        for n in range(1, len(blob)):
+            for damaged in (blob[:n], blob[:n] + bytes([blob[n] ^ 0x41]) + blob[n + 1:]):
+                # The error codes differ from byte to byte. Windows even ignores some of them.
+                with contextlib.suppress(sessions.InvalidRecord):
+                    self.assertEqual(unseal(damaged), value)
+
+        def failing(times):
+            left = iter(range(times))
+
+            def call(data, encrypt):
+                if next(left, None) is not None:
+                    raise ConfigError("key unavailable")
+                return real(data, encrypt)
+
+            return mock.patch.object(sessions, "_dpapi", call)
+
+        for record in (blob, blob[:99]):  # nothing is damaged for good as long as the key itself is in doubt
+            with self.assertRaises(ConfigError) as caught, failing(2):
+                unseal(record)
+            self.assertNotIsInstance(caught.exception, sessions.InvalidRecord)
+        with failing(1):  # the key came back in between
+            self.assertEqual(unseal(blob), value)
 
     def test_unread_addition_recovered_once(self):
         j = self.journal()

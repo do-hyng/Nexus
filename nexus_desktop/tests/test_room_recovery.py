@@ -18,7 +18,6 @@ def previous(turn):
 class RoomHistory(Answers):
     def test_one_bad_row_does_not_lose_earlier_or_later_matches(self):
         w = self.launch("claude", "codex")
-        w.session.room = {"enabled": True, "note": ""}
         for n in range(1, 4):
             self.send(f"Find tile-{n}", provider="claude")
             self.idle()
@@ -52,7 +51,6 @@ class RoomHistory(Answers):
 
     def test_stop_after_a_retry_answer_then_reopen_and_switch_without_full_history(self):
         w = self.begin(history=False)
-        w.session.room = {"enabled": True, "note": ""}
         self.state(codex={"mode": "quota", "update": "Earlier progress", "text": "Interrupted"})
         self.ask("codex", "Check the calendar")
         self.assertTrue(w.session.retryable)
@@ -76,14 +74,14 @@ class RoomHistory(Answers):
             self.idle()
         self.assertIn("Monday confirmed", w.session.history[-1][1])
         w = self.reopen()
-        w.session.room = {"enabled": True, "note": ""}
         self.state(claude={"handoffs": [{"recall": {"query": "Monday confirmed"}}]})
         prompt = self.ask("claude")
         found, = [c["report"] for c in self.calls("claude") if "recall" in c]
         for text in (prompt, found):
             self.assertEqual(text.count("Monday confirmed"), 1)
-            self.assertNotIn("Earlier progress", text)
-            self.assertNotIn("Second part", text)
+        for text in ("Earlier progress", "Second part"):  # the next AI hears how far it came, a search only finds answers
+            self.assertNotIn(text, found)
+            self.assertLess(prompt.index("Monday confirmed"), prompt.index(text))
 
 
 class RoomExcerpts(TestCase):
@@ -102,8 +100,7 @@ class RoomExcerpts(TestCase):
                 history = planner.remember_stopped([], plan, app.STOPPED_TURN, plan.progress)
                 session = SimpleNamespace(journal=SimpleNamespace(rounds=1), history=history, preserve=False)
                 turns = dict(engine.Archive.searchable(session))
-                for text in (room.recall({"turn": 1}, turns.items()), handover.shared(turns, 1, [], ""),
-                             previous(turns[1])["answer"]):
+                for text in (room.recall({"turn": 1}, turns.items()), previous(turns[1])["answer"]):
                     self.assertEqual(text.count("Latest answer"), 1)
                     self.assertNotIn("private", text)
                     if earlier:

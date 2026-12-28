@@ -2,6 +2,33 @@
 
 [Releases and downloads](https://github.com/do-hyng/Nexus/releases) · [Release procedure](docs/RELEASING.md)
 
+## [v0.4.3](docs/releases/v0.4.3.md) · 2026-12-29
+
+- Every chat now keeps one session per AI, whatever model, effort, permission or helper settings you change. Before, Antigravity could start over after such a change. Turns an AI missed reach it in full up to about 49,500 characters. Longer gaps are summarized, and it can look up the rest.
+- The **Shared chat** switch is gone. Its history lookup is always available. Write **Custom instructions** for every chat under **Settings → Main AI and helpers**. They replace the pinned instruction of single chats, which is no longer used.
+- Type **`/compact`** to let the selected AI shorten its own conversation. The chat also shows when Codex or Claude Code does this by itself.
+- Changed rules now reach Claude Code and Antigravity in a running chat. Both kept the ones a conversation had started with, such as an earlier helper assignment or a read-only note.
+- If a model list can’t be read, Nexus keeps the last one and asks again within a minute. Retry, helpers and waiting messages go on with it.
+- Damaged settings of a chat no longer block it. It opens read-only with a notice, and your next choice replaces the damaged entry.
+- A limit that Antigravity reaches during its work now ends the task as interrupted, with its progress and a retry.
+- Codex can use a helper role that you turn on during a chat.
+- With code, documents and review all set to **Always**, the review is no longer forgotten once the work is done.
+
+<details>
+<summary>한국어</summary>
+
+- 모델, 추론 강도, 권한이나 도우미 설정을 바꿔도 대화마다 AI당 세션 하나를 유지합니다. 이전에는 Antigravity가 새로 시작할 때가 있었습니다. AI가 놓친 문답은 약 49,500자까지 그대로 전달합니다. 더 길면 요약하고 나머지는 AI가 찾아볼 수 있습니다.
+- **공용 대화** 스위치를 없앴습니다. 대화 기록 검색은 항상 쓸 수 있습니다. 모든 대화에 적용할 **사용자 지정 지침**은 **설정 → 메인 AI와 도우미**에 적으세요. 대화마다 적던 고정 지침은 더 이상 쓰지 않습니다.
+- `/compact`를 입력하면 고른 AI가 자기 대화를 요약해 줄입니다. Codex나 Claude Code가 스스로 줄일 때도 대화에 표시합니다.
+- 바뀐 규칙이 진행 중인 대화의 Claude Code와 Antigravity에도 전달됩니다. 이전에는 처음의 도우미 지정이나 읽기 전용 안내가 계속 남았습니다.
+- 모델 목록을 읽지 못하면 마지막 목록을 유지하고 1분 안에 다시 조회합니다. 다시 시도, 도우미, 대기 중인 메시지도 이 목록으로 이어갑니다.
+- 대화 설정이 손상되어도 대화를 쓸 수 있습니다. 읽기 전용으로 열어 알려 주고, 다음에 고르는 값이 손상된 기록을 대신합니다.
+- Antigravity가 작업 도중 한도에 도달하면 완료가 아니라 중단으로 표시하고, 진행 내용과 다시 시도를 남깁니다.
+- 대화 도중 켠 도우미 역할을 Codex도 쓸 수 있습니다.
+- 코드, 문서, 검토를 모두 **항상 맡기기**로 정해도 작업이 끝난 뒤의 검토를 빠뜨리지 않습니다.
+
+</details>
+
 ## [v0.4.2](docs/releases/v0.4.2.md) · 2026-12-29
 
 - Retry keeps the original main AI. If the default changes, a new message sent during the retry goes to the AI shown in the composer. Enter queues it and Ctrl+Enter hands it over immediately with the default shortcuts.

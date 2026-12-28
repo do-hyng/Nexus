@@ -27,7 +27,6 @@ from .visuals import (C, ActivityRing, Elided, box, button, fit_window, frame, i
                       set_role, tint_titlebar, tone, wipe)
 from .engine import Archive, effort_label, preferences, same_choice, strings
 from .recent import RecentList
-from .room_ui import RoomDialog
 from .timeline import ACTIONS, FEW, Draft, HelperWork, Notes, PlanView, Work
 from .widgets import Activity, Composer, Request, message, update_message
 from .usage_panel import UsagePanel
@@ -36,7 +35,6 @@ from .role_panel import RolePanel
 CENTER = Qt.AlignmentFlag.AlignHCenter
 HOME = "https://github.com/do-hyng/Nexus"
 SAVE_AGAIN = 5_000  # ms until a choice that could not be stored is written once more
-_UNREAD_ROOM = object()  # an unknown baseline must stay distinct from a chat without a pin
 
 
 class About(QLabel):
@@ -111,27 +109,10 @@ class ChoiceWriter:
                 if not left:
                     return
                 known = self.baseline(sid)
-                unread = "room" in left and known.get("room") is _UNREAD_ROOM
-                defer = unread and "room" not in picked
-                if unread and not defer:
-                    # An explicit save can replace the pin. A later retry must compare against
-                    # the prior pin, without replacing the baselines of the other pending picks.
-                    prior = Archive.choices(archive, sid=sid, fallback=False)
-                    if prior is not None and (not prior or "model" in prior or "room" in prior):
-                        known = self.stored[sid] = {**known, "room": prior.get("room")}
-                saving = choices
-                if defer:
-                    left.pop("room")
-                    saving = {k: v for k, v in choices.items() if k != "room"}
-                if left:
-                    seen = {name: known.get(name) for name in left if name not in picked}
-                    stored = archive.keep_choices(sid, saving, left, seen, defer)
-                    self.stored[sid] = {**stored, "room": _UNREAD_ROOM} if defer else stored
-                    for mark in left.values():
-                        mark.append(True)
-                if defer:
-                    # Only the pin is still pending, including at shutdown.
-                    raise ConfigError(ui("이전 공용 대화 설정을 확인하지 못해 변경 사항을 저장하지 못했습니다. 공용 대화를 열고 설정을 다시 저장하세요."))
+                seen = {name: known.get(name) for name in left if name not in picked}
+                self.stored[sid] = archive.keep_choices(sid, choices, left, seen)
+                for mark in left.values():
+                    mark.append(True)
 
         def done(_, error):
             if error:
@@ -182,8 +163,6 @@ class ChoiceWriter:
                 # A failed read says nothing about concurrent edits. Leave all pending marks and
                 # their baselines intact. Never restore wider permissions from unverified data.
                 pending = {k: waiting[1][k] for k, mark in waiting[2].items() if not mark} if waiting else {}
-                if "room" not in pending:
-                    self.stored[sid] = {**known, "room": _UNREAD_ROOM}
                 return {**pending, "access": "read"}
             self.deferred.pop(sid, None)
             self.stored[sid] = found
@@ -191,11 +170,6 @@ class ChoiceWriter:
                 return found
             left = {name: mark for name, mark in waiting[2].items()
                     if not mark and same_choice(name, found.get(name), known.get(name))}
-            mark = waiting[2].get("room")
-            if mark == [] and known.get("room") is _UNREAD_ROOM:
-                # Learning what is stored now cannot establish what preceded this pending edit.
-                self.stored[sid] = {**found, "room": _UNREAD_ROOM}
-                left["room"] = mark
             for name in waiting[2].keys() - left.keys():
                 waiting[2][name].append(True)  # the window drops it with the next result
             return {**waiting[1], **found, **{name: waiting[1][name] for name in left}} if left else found
@@ -353,7 +327,6 @@ class ConversationView(QWidget):
         self.composer.commands.requested.connect(self.host.run_command)
         self.composer.stopped.connect(self.stop)
         self.composer.choose.connect(self.host.attach)
-        self.composer.room.clicked.connect(self.edit_room)
         self.composer.provider.opening.connect(self.host.refresh_catalogs)
         self.composer.effort.opening.connect(self.host.refresh_catalogs)
         self.composer.provider.refreshed.connect(self.refresh_efforts)
@@ -475,7 +448,12 @@ class ConversationView(QWidget):
         if self.state != "running":
             return False
         # Once a message waits, later ones follow it, also when the user goes back to the first model.
-        return self.waiting is not None or self.other_model() or self.session.next_access is not None
+        return self.waiting is not None or self.compacting() or self.other_model() or self.session.next_access is not None
+
+    def compacting(self):
+        """A client takes no message while it shortens its conversation."""
+        pending = self.session.pending
+        return bool(pending) and questions.compacting(pending[0])
 
     def other_model(self):
         choice = self.model_choice()
@@ -487,7 +465,8 @@ class ConversationView(QWidget):
         (provider, model), effort = choice
         try:
             target = team.main_target(self.cfg, self.session.enabled(self.cfg),
-                                      lambda name: self.host.catalogs.get(name, []),
+                                      lambda name: self.host.catalogs.get(name) or getattr(
+                                          self.session._catalogs.get(name), "models", []),
                                       provider=provider, model=model, effort=effort)
         except PlanError:
             return True  # keep it separate until the next plan can verify the selection
@@ -519,6 +498,7 @@ class ConversationView(QWidget):
         if self.waiting:
             access = self.session.next_access
             self.waiting.set_delivery(
+                ui("압축이 끝나면 전송 · Ctrl+Enter 지금 시작 · ↑ 되돌리기") if self.compacting() and not self.other_model() else
                 ui("{mode} 권한으로 대기 중 · Ctrl+Enter 지금 시작 · ↑ 되돌리기", mode=ui(modes.ACCESS_NAMES[access.override]))
                 if access and access.override and not self.other_model() else
                 ui("{client} 차례 대기 중 · Ctrl+Enter 지금 넘기기 · ↑ 되돌리기", client=self.next_client()))
@@ -552,49 +532,9 @@ class ConversationView(QWidget):
         self.handing_over = True
         self.stop()
 
-    def edit_room(self):
-        if not self.foreground or not self.can_navigate() or self.prompt is not None:
-            return
-        sid = self.session.journal.sid
-        missing = self.session.pin_unread
-        dialog = RoomDialog(self.host, self.session.room, preferences(self.cfg)["history"], missing=missing)
-        try:
-            if not dialog.exec():
-                return
-            if missing and QMessageBox.question(
-                    self.host, ui("공용 대화"),
-                    ui("이전 설정을 읽지 못했습니다. 지금 저장하면 기존 고정 지침이 지워지거나 바뀔 수 있습니다. 이전 설정을 대체할까요?"),
-                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                    QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
-                return
-            if self.foreground and self.can_navigate() and self.prompt is None and self.session.journal.sid == sid:
-                self.session.room = dialog.value()
-                self.session.pin_unread = False
-                self.keep_choices(save_room=True)
-                self.refresh_room()
-        finally:
-            dialog.deleteLater()
-
-    def refresh_room(self):
-        ctrl = self.composer.room
-        ctrl.setEnabled(self.can_navigate() and self.prompt is None)
-        enabled = self.session.room["enabled"]
-        style = "active" if enabled else "flat"
-        if ctrl.objectName() != style:
-            bind(ctrl, "text", ui("공용 대화 켜짐") if enabled else ui("공용 대화"), pad=True)
-            bind(ctrl, "accessibleName", ui("공용 대화 켜짐") if enabled else ui("공용 대화 꺼짐"))
-            ctrl.setProperty("symbolColor", "accent" if enabled else "muted")
-            set_role(ctrl, style)
-
     def picked_choices(self):
         model, effort = self.model_choice()
-        picked = {"model": list(model), "effort": effort, "access": (self.session.next_access or self.session.access).override}
-        # Keep older chats untouched. Once edited, an explicit opt-out or deletion must be written too.
-        room = self.session.room
-        if (room["enabled"] or room["note"] or "room" in self.session.choices
-                or self.kept and self.kept[0] == self.session.journal.sid and "room" in self.kept[1]):
-            picked["room"] = dict(room)
-        return picked
+        return {"model": list(model), "effort": effort, "access": (self.session.next_access or self.session.access).override}
 
     def opened(self):
         """What the chat was opened with is what is stored. Only a later pick is written."""
@@ -602,7 +542,7 @@ class ConversationView(QWidget):
         if self.session.access_lost and not self.session.choices_unread:
             self.kept[1].pop("access")  # repair an invalid permission, but never persist a temporary fallback
 
-    def keep_choices(self, *, save_room=False, save_access=False):
+    def keep_choices(self, *, save_access=False):
         """Reopening a chat brings back its model, effort and permission, also when no message followed."""
         session = self.session
         sid = session.journal.sid
@@ -613,11 +553,6 @@ class ConversationView(QWidget):
         changed = [name for name, value in picked.items() if name not in known or known[name] != value]
         if save_access and "access" not in changed:
             changed.append("access")
-        if save_room:
-            # Off with an empty pin can be the fallback after a read error. An explicit Save still counts.
-            picked["room"] = dict(session.room)
-            if "room" not in changed:
-                changed.append("room")
         self.kept = sid, picked
         self.host.choice_writer.write(Archive(self.host.store.path, session.cwd), sid,
                                       {**picked, "access": (session.next_access or session.access).stored()}, changed)
@@ -894,6 +829,9 @@ class ConversationView(QWidget):
     def stopped_marker(self, reason=""):
         self.app_line(ui("작업 중단") if reason else ui("응답 중지됨"), reason)
 
+    def compacted_marker(self):
+        self.app_line(ui("대화를 압축했습니다"), ui("AI가 지금까지의 대화를 요약해 기억합니다. 화면의 기록은 그대로입니다."))
+
     def unanswered_marker(self):
         self.app_line(ui("답변 없이 끝남"), ui("AI가 답을 남기지 않고 마쳤습니다. 바뀐 파일이 있을 수 있으니 확인한 뒤 다시 물어보세요."))
 
@@ -1001,7 +939,6 @@ class ConversationView(QWidget):
         question = {"question": self.inquiry.question} if self.inquiry and self.state == "running" else None
         client = LABELS[question["question"]["provider"]] if question and self.prompt is None else None
         self.composer.enable_run(self.state, reply_to=client)
-        self.refresh_room()
         for ctrl in (self.composer.provider, self.composer.effort, self.composer.access):
             ctrl.setEnabled(self.can_choose_access())  # during a task they are for the message after it
         if self.choices:

@@ -2,7 +2,7 @@
 from unittest import mock
 
 from nexus_desktop.tests.test_desktop import DesktopFixture
-from nexus_terminal import providers, team
+from nexus_terminal import app, providers, team
 
 
 class RetryIdentity(DesktopFixture):
@@ -125,6 +125,40 @@ class RetryIdentity(DesktopFixture):
         self.check_same()
         self.assertIn("Check the decision", self.turns()[1]["prompt"])
         self.assertFalse(w.session.pending)
+
+    def test_a_limit_reached_during_the_work_of_antigravity_keeps_the_progress_and_the_retry(self):
+        for follow in ("retry", "codex"):
+            with self.subTest(follow):
+                w = self.launch("agy", "codex")
+                before = len(self.turns())
+                self.state(agy={"mode": "quota_late", "update": "I start with app.py."})
+                self.send("Change app.py and test it", provider="agy")
+                self.idle()
+                self.assertEqual(w.activity.phase.text().split(" ")[:2], ["작업", "중단"])
+                self.assertIn("사용 한도에 도달했습니다", w.session.pending[0].stop_reason)
+                self.assertTrue(w.session.retryable)
+                self.assertFalse(w.session.capture)
+                self.assertEqual(w.session.turn_files, ["app.py"])
+                self.assertEqual([e[2] for e in w.session.chat_events if e[1] == "agy"], ["I start with app.py."])
+                self.state()
+                w.session.pool.close()  # the imitated client reads its state when it starts
+                if follow == "retry":
+                    self.retry(w)
+                else:
+                    self.send("Finish it", provider="codex")
+                    self.idle()
+                first, second = self.turns()[before:]
+                self.assertNotIn("⚠ Individual quota", second["prompt"])  # no answer of the AI
+                if follow == "retry":
+                    self.assertEqual((second["name"], second["sid"], second["model"]), ("agy", first["sid"], first["model"]))
+                    self.assertTrue(second["prompt"].startswith(app.CONTINUE))
+                else:
+                    self.assertIn("Status: Antigravity was cut off before the end (You’ve reached your usage limit", second["prompt"])
+                    self.assertIn("I start with app.py.", second["prompt"])
+                    self.assertIn("Changed files: app.py", second["prompt"])
+                self.assertFalse(w.session.pending)
+                w.close()
+                self.wait(lambda: w.bus.closed)
 
     def missing(self, pinned):
         w = self.failed(pinned=pinned)

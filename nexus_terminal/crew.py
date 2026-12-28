@@ -123,7 +123,7 @@ class Crew:
         self.jobs, self.seats, self.waiters = {}, [], []
         self.lock = threading.RLock()
         self.closed = False
-        self.recall = None  # current chat only, installed by the desktop for an opted-in main turn
+        self.recall = None  # current chat only, installed by the desktop for a main turn that may search it
         self.batches = 0
         self.owed, self._store = [], lambda: None
         self.handed = {}  # open call -> reports in our reply to it, until the client shows that it has them

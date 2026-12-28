@@ -39,11 +39,12 @@ class Choices(DesktopFixture):
                          {"code": (("claude",), "auto"), "docs": (("agy",), "auto"),
                           "research": (("agy",), "auto"), "review": (("claude", "agy", "codex"), "auto")})
         self.assertNotIn("assign", team.rules(cfg, enabled, "codex"))
-        self.assertEqual(team.rules(cfg, enabled, "codex", ()), "")
         for main in enabled:
             self.assertEqual([t["name"] for t in team.tools(cfg, enabled, main)], ["delegate", "collect"])
         cfg["parallel"] = False  # Antigravity ends a call after three minutes, so it still needs a way to wait on
-        self.assertEqual([len(team.tools(cfg, enabled, main)) for main in ("codex", "claude", "agy")], [1, 1, 2])
+        self.assertEqual([len(team.tools(cfg, enabled, main)) for main in ("codex", "claude", "agy")], [2, 1, 2])
+        # Codex keeps the tools a conversation starts with. The rules say what applies now, and change with the settings.
+        self.assertEqual([team.ONE_BY_ONE in team.rules(cfg, enabled, main) for main in ("codex", "claude", "agy")], [True, False, False])
 
     def test_a_fixed_choice_is_never_replaced_in_silence(self):
         cfg = self.configured("codex", "agy")
@@ -86,8 +87,12 @@ class Choices(DesktopFixture):
         team.set_helper(cfg, "docs", policy="always")
         team.set_helper(cfg, "code", policy="off")
         self.assertIn("docs", team.rules(cfg, enabled, "codex"))
-        self.assertNotIn("code", team.tools(cfg, enabled, "codex")[0]["inputSchema"]["properties"]["parts"]["items"]["properties"]
-                         ["role"]["enum"])
+        for main in ("claude", "agy", "codex"):
+            tool = team.tools(cfg, enabled, main)[0]
+            roles = tool["inputSchema"]["properties"]["parts"]["items"]["properties"]["role"]["enum"]
+            later = main == "codex"  # its conversation keeps this definition, so it names what can be switched on later
+            self.assertEqual(("code" in roles, "- code: " in tool["description"], "(switched off now)" in tool["description"]), (later,) * 3)
+            self.assertNotIn("(docs, code", team.rules(cfg, enabled, main))
         cfg["main"] = {"provider": "nobody", "model": "--flag", "effort": 3}
         cfg["helpers"] = {"docs": ["bad"], "code": {"policy": "sometimes", "provider": 7}}
         self.assertEqual(team.main_choice(cfg), {"provider": None, "model": None, "effort": None})
@@ -334,7 +339,9 @@ class Delegation(DesktopFixture):
             self.assertIn("파서를 추가했습니다.", done["report"])
             turn = self.turns(helper)[before]
             self.assertIn(CODE["task"], turn["prompt"])
-            self.assertNotIn("설정 기능 만들어줘", turn["prompt"])
+            excerpt, _, assigned = turn["prompt"].partition("You are taking one part")
+            self.assertIn("설정 기능 만들어줘", excerpt)
+            self.assertNotIn("설정 기능 만들어줘", assigned)
             self.assertEqual([a["provider"] for a in w.activity.answers], [helper, main])
             self.assertFalse(w.activity.open)
             self.assertIsNone(w.session.crew)

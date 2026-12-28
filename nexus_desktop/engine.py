@@ -188,12 +188,13 @@ class Archive:
             elif exists_table(db, "desktop_unread"):
                 db.execute("DELETE FROM desktop_unread WHERE sid=? AND rev<=?", (sid, revision))
 
-    def keep_choices(self, sid, choices, changed=None, seen=None):
+    def keep_choices(self, sid, choices, changed=None, seen=None, preserve_room=False):
         """The model, effort and permission picked for a chat.
 
         With ``changed`` only those replace what is stored: another window may have set the rest.
         ``seen`` holds what this window last saw stored, for choices whose write failed. A value that
-        another window has stored meanwhile stays. Both happen in one transaction. Returns what is stored now.
+        another window has stored meanwhile stays. A partial save with an unknown pin must read the old
+        row before replacing it. Both happen in one transaction. Returns what is stored now.
         """
         with self.journal.connect(True) as db:
             db.execute("CREATE TABLE IF NOT EXISTS desktop_choices (sid TEXT PRIMARY KEY, body BLOB NOT NULL)")
@@ -202,6 +203,8 @@ class Archive:
                 try:
                     stored = unseal(row[0])
                 except ConfigError:
+                    if preserve_room:
+                        raise
                     stored = None
                 if isinstance(stored, dict):
                     ours = [n for n in changed if n not in (seen or {}) or same_choice(n, stored.get(n), seen[n])]
@@ -210,7 +213,7 @@ class Archive:
         return choices
 
     @staticmethod
-    def choices(session, *, sid=None):
+    def choices(session, *, sid=None, fallback=True):
         try:
             with session.journal.connect() as db:
                 row = (db.execute("SELECT body FROM desktop_choices WHERE sid=?", (sid or session.journal.sid,)).fetchone()
@@ -219,7 +222,9 @@ class Archive:
         except ConfigError:
             choices = None
         # The last message still says which model it used. The permission is lost, and it may have been a strict one.
-        return choices if isinstance(choices, dict) else {"access": "read"}
+        if isinstance(choices, dict):
+            return choices
+        return {"access": "read"} if fallback else None
 
     def index(self):
         sessions = self.journal.sessions()
@@ -269,7 +274,11 @@ class Archive:
         missing = False
         if saved:
             try:
-                turns.update(Archive.saved(journal, since, limit))
+                for number, body in Archive.saved(journal, since, limit):
+                    if body is None:
+                        missing = True
+                    else:
+                        turns[number] = body
             except ConfigError:
                 missing = True
             for owner, sid, number, body in getattr(session, "unrecorded", ()):
@@ -292,7 +301,12 @@ class Archive:
             if Archive.exists(db):
                 for row in db.execute("""SELECT round,body FROM desktop_turns WHERE sid=? AND round<=? AND round>?
                                       ORDER BY round DESC LIMIT ?""", (journal.sid, high, since, limit)):
-                    body = unseal(row[1])
+                    try:
+                        body = unseal(row[1])
+                    except ConfigError:
+                        # A single damaged transcript must not invalidate unrelated turns.
+                        yield row[0], None
+                        continue
                     if isinstance(body, dict) and isinstance(body.get("answers"), list) and not body.get("open"):
                         yield row[0], body
 
@@ -321,7 +335,10 @@ class Archive:
                     yield i, pending.get(i) or short[i]
                 if extra and extra[-1] == n:
                     extra.pop()
-                yield n, pending.get(n, body)
+                if body is None and n not in pending:
+                    yield n, {**short.get(n, {}), "unreadable": True}
+                else:
+                    yield n, pending.get(n, body)
         for i in reversed(extra):
             yield i, pending.get(i) or short[i]
 
@@ -400,6 +417,7 @@ class TurnRecord:
     updates: list = field(default_factory=list)
     joined: list = field(default_factory=list)  # follow-ups already in the request
     attempt: int = 0  # first event of this attempt
+    recovering: bool = False  # the previous client might already have acted
     unfinished: bool = False
     steps: dict = field(default_factory=dict)
     unstarted: list = field(default_factory=list)
@@ -906,12 +924,10 @@ class DesktopSession(app.Session):
         def snapshot():
             # A queued helper sees earlier results when it actually starts, even in a later batch.
             if not current():
-                raise KeyboardInterrupt
+                return None
             prior, _ = Archive.turns(self, max(0, journal.rounds - 2), 2, saved=self.preserve)
             text = handover.snapshot(note, prior, live())
-            if not current():
-                raise KeyboardInterrupt
-            return text
+            return text if current() else None
 
         crew.recall, crew.snapshot = recall, snapshot
 
@@ -993,11 +1009,16 @@ class DesktopSession(app.Session):
 
         seat = job.crew.seat(stage, prepare)
         started = time.monotonic()
-        job.started = True
         try:
             prompt = team.helper_prompt(stage, call, folder)
             if getattr(job.crew, "snapshot", None):
-                prompt = job.crew.snapshot() + prompt
+                context = job.crew.snapshot()
+                if context is None:  # the turn ended while its shared history was being read
+                    return job.halt()
+                prompt = context + prompt
+            if stopped():
+                return job.halt()
+            job.started = True
             result = seat.pool.run(
                 stage, folder, seat.journal, status, prompt,
                 progress=lambda text: self.tell_of(job, "progress", {"text": text, "provider": stage.provider}),
@@ -1071,11 +1092,38 @@ class DesktopSession(app.Session):
             self.send_event(event, {**data, "crew": job.crew, "turn": job.records})
 
     # --- one turn -----------------------------------------------------------
+    def _retry_context(self, plan, i, continuing):
+        """Only bridge work the target conversation may not have seen."""
+        if not self.turn.recovering:
+            return "", None
+        key = self.pool.link_key(plan.stages[i])
+        attempts = [row for row in plan.spent if row.get("source")]
+        since = None
+        if continuing:
+            if attempts:
+                if attempts[-1]["source"] == key:
+                    return "", None
+            elif sum(link["round"] > self.journal.rounds for link in self.journal.links.values()) < 2:
+                return "", None  # before 0.4.1 only the links tell us which clients participated
+            known = next((a.get("heard") for a in reversed(attempts) if a["source"] == key), None)
+            since = known if type(known) is int and known >= 1 else 1
+        commands = sum(a["commands"] for a in attempts if type(a.get("commands")) is int)
+        lines = [] if continuing else [app.CONTINUE]
+        lines.append("[Nexus · earlier attempts, incomplete record]")
+        if commands:
+            lines.append(f"Successful commands recorded: {commands}.")
+        if plan.progress:
+            lines.append(clip_middle(room.public_text(plan.progress), 4_000))
+        lines.append("Verify what remains. If you cannot tell whether a side effect already happened, ask before repeating it.")
+        return "\n".join(lines) + "\n\n", since
+
     def _prompt(self, plan, i, results):
-        text = super()._prompt(plan, i, results)
+        continuing = self.continues(plan, i)
+        context, since = self._retry_context(plan, i, continuing)
+        text = context + super()._prompt(plan, i, results, since=since)
         if self.room["enabled"]:
             text = handover.pin(self.room["note"]) + text
-        if self.continues(plan, i):
+        if continuing:
             return text
         if plan.stages[i].provider == "agy" and not self.journal.rounds:
             # Antigravity takes no standing instructions, and its own titles are always in English.
@@ -1114,8 +1162,9 @@ class DesktopSession(app.Session):
     def left_behind(self, plan):
         """How far a turn came that did not finish, together with earlier attempts at it."""
         events = [*self.chat_events[self.turn.attempt:], *((0, "helper", h) for h in self.turn.unstarted)]
-        text = handover.progress({"stopped": True, "events": events, "files": self.turn_files}, 2_400)
-        return clip_middle("\n".join(filter(None, (plan.progress, text))), 4_000)
+        text = handover.progress({"stopped": True, "events": events, "files": self.turn_files}, 2_400,
+                                 earlier=plan.progress)
+        return clip_middle(text, 4_000)
 
     def public_message(self, provider, text):
         """Mirror public prose to the GUI only. Never put previews into handoffs or usage."""
@@ -1229,6 +1278,16 @@ class DesktopSession(app.Session):
         if not silent:
             self.send_event("ended", {"sid": self.journal.sid})
 
+    def _last_participant(self, key):
+        """Only the session that finished this turn knows its outcome. Other attempts need a recap."""
+        active = {k: v for k, v in self.journal.links.items() if v["round"] > self.journal.rounds}
+        if len(active) > 1:
+            for other, link in active.items():
+                if other != key:
+                    link["round"] = self.journal.rounds
+            return active.get(key)
+        return next(iter(active.values()), None)
+
     def _end_turn(self, plan, index):
         journal = self.journal
         self.pool.close(plan.stages[index].provider, force=True)
@@ -1240,7 +1299,8 @@ class DesktopSession(app.Session):
         self.turn.joined.extend(unsent)
         earlier, owed = outbox.split(plan.stages[index].owed)
         turn = journal.rounds + 1
-        link = next((link for link in journal.links.values() if link["round"] >= turn), None)
+        source = next((a["source"] for a in reversed(plan.spent) if a.get("source")), None)
+        link = self._last_participant(source)
         if not link:
             # No client has shown that it has the request itself either. A summary may shorten it, so it goes along in full.
             first = planner.split_request(plan.request, plan.sizes)[0]
@@ -1278,10 +1338,23 @@ class DesktopSession(app.Session):
             except (ConfigError, Ineligible, OSError, RuntimeError, ValueError, TypeError, KeyError):
                 self.send_event("warning", {"text": "파일 생성 기록을 저장하지 못했습니다. 파일은 보호됩니다."})
         if data["result"].ok:
+            if turn.recovering:
+                self._last_participant(self.pool.link_key(data["stage"]))
             turn.capture.append(answer)
         elif self.pending:
             # A turn that ends early used its tokens as well. Reopening the chat still has to show them.
-            turn.usage.append(usage_record(answer))
+            record = usage_record(answer)
+            if data["result"].started:
+                # Store only counts and the local link key. Never copy command bodies or output.
+                plan = self.pending[0]
+                missed = [n for row in data["stage"].owed if (t := outbox.place(row))[0] == self.journal.rounds + 1
+                          and (n := t[1]) is not None]
+                commands = sum(1 for _, kind, event in turn.events[turn.attempt:] if kind == "step"
+                               and not event.get("helper") and event["step"]["kind"] == COMMAND
+                               and event["step"]["state"] == "ok")
+                record.update(source=self.pool.link_key(data["stage"]), heard=min(missed, default=planner.said(plan)),
+                              commands=commands)
+            turn.usage.append(record)
             self.pending[0].spent = list(turn.usage)
 
     def notify(self, event, **data):
@@ -1340,13 +1413,22 @@ class DesktopSession(app.Session):
                 client = app.PreparedClient.current(name)
                 available = stage.effort is None
             else:
-                # An alias-only fallback after a failed Claude lookup cannot verify a pinned
-                # version. Try discovery once on this explicit retry, without changing the pin.
+                # A failed lookup is different from a successful list without the original model.
                 hit = self._catalogs.get(name)
                 if isinstance(hit, app.Catalog) and any(item.provisional for item in hit.models):
                     self._catalogs.pop(name, None)
-                available = any((item.name == stage.model or name == "claude" and item.family == stage.model)
-                                and (not stage.effort or stage.effort in item.efforts) for item in models(name))
+                client = app.PreparedClient.current(name)
+                for attempt in range(2):
+                    choices = self.catalog(name)
+                    if client.changed(app.PreparedClient.current(name)):
+                        raise ConfigError(app.PREPARED_CHANGED)
+                    available = any((item.name == stage.model or name == "claude" and item.family == stage.model)
+                                    and (not stage.effort or stage.effort in item.efforts) for item in choices)
+                    if available or any(not item.provisional for item in choices):
+                        break
+                    self._catalogs.pop(name, None)
+                else:
+                    raise planner.PlanError("모델 목록을 읽지 못했습니다. 서비스 연결을 확인한 뒤 다시 시도하세요.")
             if not available or not providers.model_allowed(name, stage.model, allowed):
                 raise planner.PlanError("처음 사용한 모델이나 추론 강도를 확인할 수 없습니다. 서비스 연결과 모델 설정을 확인한 뒤 다시 시도하세요.")
             stage.write = self.planned_mode != "read"
@@ -1420,6 +1502,9 @@ class DesktopSession(app.Session):
                               "이어갈 단계가 있습니다. 먼저 이어서 실행하거나 새 대화를 열어 주세요.")
         index, results = self.pending[1:] if retry else (0, [])
         self._restore_transcript(plan, results)
+        self.turn.recovering = retry and bool(plan.progress or self.journal.state == "uncertain"
+                                              or any(row.get("source") for row in plan.spent)
+                                              or any(link["round"] > self.journal.rounds for link in self.journal.links.values()))
         self.chat_events.extend((len(self.capture), "picked", picked) for picked in self.queued_picks)
         self.queued_picks = []
         turn = self.turn

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 from dataclasses import dataclass, field
 import json
 import time
@@ -97,11 +97,12 @@ class Worker:
     open_tools = bound = brief = False
     told_rules = ""
     bridge = lead = None  # Antigravity as the main agent takes Nexus's tools from a server
+    chat_home = None
     asks_edits = False
     untitled = False  # the main agent has not written its first message, which may name the chat
 
     def __init__(self, stage, cwd, exe, link, interactive=False, full=False, journal=None, *, native=False, questions=False,
-                 lead=None):
+                 lead=None, prepared_home=None):
         self.full = planner.uses_full(stage, full)
         self.interactive = _host_approval(stage, interactive, full)
         self.native_review = bool(native and self.interactive and stage.write)
@@ -120,13 +121,13 @@ class Worker:
         self.told_rules = link.get("rules", "")  # Antigravity keeps them with the conversation
         self.rpc = None
         try:
-            self._start(exe, link, journal, questions, lead)
+            self._start(exe, link, journal, questions, lead, prepared_home)
         except BaseException:
             if self.bridge:
                 self.bridge.close()
             raise
 
-    def _start(self, exe, link, journal, questions, lead):
+    def _start(self, exe, link, journal, questions, lead, prepared_home):
         stage, cwd = self.stage, self.cwd
         if self.name == "codex":
             argv = codex_rpc.arguments(exe, stage, self.interactive, self.full)
@@ -136,8 +137,11 @@ class Worker:
                 self.lead = lead
                 if lead.tools:
                     self.bridge = Bridge(lead.tools)
+                # Existing 0.4.0 sessions live in the original project directory.
+                if _shared(lead) and (not self.remote or link.get("chat_home") is True):
+                    self.chat_home = getattr(journal, "sid", None)
             argv = agy_acp.arguments(exe, stage, cwd, native=self.native_review, full=self.full,
-                                     tools=lead.tools if lead else ())
+                                     tools=lead.tools if lead else (), chat_id=self.chat_home, prepared_home=prepared_home)
             self.rpc = agy_acp.Antigravity(self)
         else:
             argv, _, _ = providers.build(self.name, exe, model=stage.model, effort=stage.effort, cwd=cwd,
@@ -218,6 +222,7 @@ class Worker:
     def link(self, journal):
         """What the next turn needs to continue this conversation."""
         return {"id": self.remote, "round": journal.rounds + 1, "model": self.model, "total": self.total,
+                **({"chat_home": True} if self.chat_home else {}),
                 **({"rules": self.told_rules} if self.told_rules else {}),
                 **({"loose": self.loose} if self.loose else {}), **({"untitled": True} if self.untitled else {})}
 
@@ -641,6 +646,7 @@ class Pool:
             worker.started = worker.bound = False  # an earlier turn proves nothing about this one
         link = journal.links.get(key, {})
         run = _Run(stage, journal, key, clock, checkpoint, worker)
+        settings = ExitStack()
         clock.confirmed, clock.watch = run.noted, run.accepted
 
         try:
@@ -664,6 +670,10 @@ class Pool:
                                                    lead=bool(lead), tools=bool(lead and lead.tools))
             if reason:
                 raise Interrupted("permission", reason)
+            prepared_home = None
+            if _shared(served) and link.get("id") and link.get("chat_home") is not True:
+                prepared_home = settings.enter_context(agy_acp.legacy_settings(stage, cwd, full, served.tools))
+                clock.check_cancel()
             if worker and (worker.pipe.proc.poll() is not None or worker.key != key or worker.exe != exe
                            or worker.client_version != version
                            or worker.fingerprint != current or worker.cwd != cwd or worker.remote != link.get("id")
@@ -684,7 +694,7 @@ class Pool:
                     raise Interrupted("session", compatibility.CHANGED)
                 worker = (main.LeadWorker(stage, cwd, exe, link, lead, journal) if lead else
                           Worker(stage, cwd, exe, link, interactive, full, journal, native=native,
-                                 questions=self.on_input is not None, lead=served))
+                                 questions=self.on_input is not None, lead=served, prepared_home=prepared_home))
                 worker.fingerprint = current
                 worker.client_version = version
                 if served:
@@ -802,5 +812,6 @@ class Pool:
         except (KeyError, TypeError, ValueError, AttributeError, RecursionError):
             run.result = run.interrupted("unfinished", "CLI의 세션 응답 형식을 확인할 수 없습니다.")
         finally:
-            run.finish(self)
+            with settings:
+                run.finish(self)
         return run.result

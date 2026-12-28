@@ -162,20 +162,23 @@ def in_order(plan: Plan) -> tuple[str, list[str], list[tuple[dict | None, str]]]
     return first, [text for text, place in zip(added, places) if not place], later
 
 
-def unheard(plan: Plan, turn: int, rows: list[dict]) -> list[dict]:
+def unheard(plan: Plan, turn: int, rows: list[dict], *, since=None) -> list[dict]:
     """``rows`` of this turn that are still open, and all that the user said there after the first word that is missing.
 
     The client may have had an answer, but not the message before it. On its own that message would look like the newest word."""
     left = {outbox.place(row)[1]: n for n, row in enumerate(rows) if outbox.place(row)[0] == turn}
     left.pop(None, None)
-    if not left:
+    # A session returning after another attempt has missed even the words that
+    # the other session acknowledged. Include these as context, never as new debt.
+    if not left and since is None:
         return rows
+    start = min(left) if since is None else min([since, *left])
     first, early, later = in_order(plan)
     out, at = [], 0
     for number, (item, text) in enumerate([(None, first), *((None, text) for text in early), *later]):
         if number in left:
             out, at = out + rows[at:left[number] + 1], left[number] + 1
-        elif number > min(left):
+        elif number >= start:
             text = f"Question: {item['question']['text']}{outbox.ANSWERED}{text}" if item else text
             outbox.add(out, outbox.ANSWER if item else outbox.MESSAGE, text, outbox.name(number, turn), outbox.SENT)
     return out + rows[at:]

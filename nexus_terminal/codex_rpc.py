@@ -144,8 +144,9 @@ class Codex:
             child.lifecycle(self._fact("turn-end", thread, turn), turn)
         elif method == "thread/status/changed":
             # A subagent that failed may never report the end of its turn.
-            if (p.get("status") or {}).get("type") in ("idle", "systemError", "notLoaded"):
-                child.lifecycle(self._fact("idle", thread, turn), turn)
+            status = (p.get("status") or {}).get("type")
+            if status in ("active", "idle", "systemError", "notLoaded"):
+                child.lifecycle(self._fact(status, thread, turn), turn)
         elif method == "thread/tokenUsage/updated":
             usage = p.get("tokenUsage") or {}
             fact = self._fact("usage", thread, turn or child.turn)

@@ -35,6 +35,7 @@ from .role_panel import RolePanel
 CENTER = Qt.AlignmentFlag.AlignHCenter
 HOME = "https://github.com/do-hyng/Nexus"
 SAVE_AGAIN = 5_000  # ms until a choice that could not be stored is written once more
+_UNREAD_ROOM = object()  # an unknown baseline must stay distinct from a chat without a pin
 
 
 class About(QLabel):
@@ -95,17 +96,27 @@ class ChoiceWriter:
                 if not left:
                     return
                 known = self.stored.get(sid) or {}
-                if "room" in left and known == {"access": "read"}:
-                    if "room" not in picked:
-                        # A retry cannot decide whether an unread value has been replaced elsewhere.
-                        raise ConfigError(ui("이전 공용 대화 설정을 확인하지 못해 변경 사항을 저장하지 못했습니다. 공용 대화를 열고 설정을 다시 저장하세요."))
-                    # We opened with the fallback. Capture the prior pin before this explicit save, so
-                    # a failed write can distinguish it from a subsequent change by another window.
-                    known = self.stored[sid] = Archive.choices(archive, sid=sid)
-                self.stored[sid] = archive.keep_choices(sid, choices, left,
-                                                        {name: known.get(name) for name in left if name not in picked})
-                for mark in left.values():
-                    mark.append(True)
+                unread = "room" in left and known.get("room") is _UNREAD_ROOM
+                defer = unread and "room" not in picked
+                if unread and not defer:
+                    # An explicit save can replace the pin. A later retry must compare against
+                    # the prior pin, without replacing the baselines of the other pending picks.
+                    prior = Archive.choices(archive, sid=sid, fallback=False)
+                    if prior is not None and (not prior or "model" in prior or "room" in prior):
+                        known = self.stored[sid] = {**known, "room": prior.get("room")}
+                saving = choices
+                if defer:
+                    left.pop("room")
+                    saving = {k: v for k, v in choices.items() if k != "room"}
+                if left:
+                    seen = {name: known.get(name) for name in left if name not in picked}
+                    stored = archive.keep_choices(sid, saving, left, seen, defer)
+                    self.stored[sid] = {**stored, "room": _UNREAD_ROOM} if defer else stored
+                    for mark in left.values():
+                        mark.append(True)
+                if defer:
+                    # Only the pin is still pending, including at shutdown.
+                    raise ConfigError(ui("이전 공용 대화 설정을 확인하지 못해 변경 사항을 저장하지 못했습니다. 공용 대화를 열고 설정을 다시 저장하세요."))
 
         def done(_, error):
             if error:
@@ -143,17 +154,24 @@ class ChoiceWriter:
         """The choices of a chat that opens. What was picked here counts, also while it is not stored yet."""
         sid = session.journal.sid
         with self.lock:
-            found, known = Archive.choices(session), self.stored.get(sid) or {}
-            self.stored[sid] = found
+            found, known = Archive.choices(session, fallback=False), self.stored.get(sid) or {}
             waiting = self.wanted.get(sid)  # only the window changes this, so a worker looks once
+            if found is None:
+                # A failed read says nothing about concurrent edits. Leave all pending marks and
+                # their baselines intact. Never restore wider permissions from unverified data.
+                pending = {k: waiting[1][k] for k, mark in waiting[2].items() if not mark} if waiting else {}
+                if "room" not in pending:
+                    self.stored[sid] = {**known, "room": _UNREAD_ROOM}
+                return {**pending, "access": "read"}
+            self.stored[sid] = found
             if not waiting:
                 return found
             left = {name: mark for name, mark in waiting[2].items()
                     if not mark and same_choice(name, found.get(name), known.get(name))}
             mark = waiting[2].get("room")
-            if mark == [] and {"access": "read"} in (known, found):
-                # A read failure is not a concurrent edit. Keep the pending choice and its original baseline.
-                self.stored[sid] = known
+            if mark == [] and known.get("room") is _UNREAD_ROOM:
+                # Learning what is stored now cannot establish what preceded this pending edit.
+                self.stored[sid] = {**found, "room": _UNREAD_ROOM}
                 left["room"] = mark
             for name in waiting[2].keys() - left.keys():
                 waiting[2][name].append(True)  # the window drops it with the next result

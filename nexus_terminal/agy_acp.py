@@ -1,14 +1,14 @@
 """Antigravity's ACP interface for local, per-tool decisions in an interactive host."""
 from __future__ import annotations
 
-from contextlib import nullcontext, suppress
+from contextlib import contextmanager, nullcontext, suppress
 import json
 import os
 from pathlib import Path
 import re
 
 from . import __version__, approvals, bridge, providers, steps, team
-from .config import base_dir
+from .config import base_dir, file_lock
 from .sessions import digest, path_key
 from .transport import Interrupted
 
@@ -19,8 +19,8 @@ SANDBOX_HINT = ('If the sandbox refuses a command (for example "Access is denied
                 "right away instead of trying other ways first.")
 
 
-def home(stage, cwd, full=False, tools=()):
-    """A client folder that belongs to Nexus, one per project and set of rights.
+def home(stage, cwd, full=False, tools=(), chat_id=None):
+    """A client folder that belongs to Nexus, scoped to the project, rights and shared chat.
 
     `agy acp` ignores --settings, --mode, --model and --effort. It reads the rules from the
     settings file of its own folder only. The user's folder keeps the user's own rules.
@@ -29,6 +29,10 @@ def home(stage, cwd, full=False, tools=()):
     names = team.TOOLS if stage.kind == "chat" else ()
     if stage.kind == "chat" and any(t["name"] == team.RECALL for t in tools):
         key.append(team.RECALL)  # never change an ordinary client's saved allowlist
+        if chat_id:
+            # Read-only chats can run together with different tools. The same chat
+            # owns its folder across changes to its model and helper choices.
+            key.append(chat_id)
         names = [t["name"] for t in tools if t["name"] in (*team.TOOLS, team.RECALL)]
     folder = base_dir() / "agy" / digest(json.dumps(key))[:20]
     serve = [f"{bridge.SERVER}/{name}" for name in names]
@@ -50,6 +54,21 @@ def home(stage, cwd, full=False, tools=()):
             text = b"\n\n".join(filter(None, (text, SANDBOX_HINT.encode())))
         _save(folder / "GEMINI.md", text)
     return folder
+
+
+@contextmanager
+def legacy_settings(stage, cwd, full, tools):
+    """Keep 0.4.0 sessions in place. Windows readers can coexist but prevent replacement
+    of the file while the turn is active. Serialize only the initial write and open."""
+    try:
+        guard = base_dir() / "agy" / (digest(path_key(cwd))[:20] + ".lock")
+        with file_lock(guard, 5):
+            folder = home(stage, cwd, full, tools)
+            rules = (folder / "antigravity-cli" / "settings.json").open("rb")
+    except (PermissionError, TimeoutError):
+        raise Interrupted("session", "이 프로젝트나 대화가 사용 중입니다. 완료 후 다시 시도하세요.") from None
+    with rules:
+        yield folder
 
 
 def _project_servers(cwd):
@@ -74,8 +93,10 @@ def _save(path, data):
             fresh.unlink(missing_ok=True)
 
 
-def arguments(exe, stage, cwd, *, native=False, full=False, tools=()):
-    return [*exe, "acp", "--gemini-dir", str(home(stage, cwd, full, tools)), *(["--sandbox"] if native and stage.write else []),
+def arguments(exe, stage, cwd, *, native=False, full=False, tools=(), chat_id=None, prepared_home=None):
+    folder = prepared_home or home(stage, cwd, full, tools, chat_id)
+    return [*exe, "acp", "--gemini-dir", str(folder),
+            *(["--sandbox"] if native and stage.write else []),
             *(["--dangerously-skip-permissions"] if full else []),
             "--disable-telemetry"]
 
@@ -180,7 +201,7 @@ def _level(value):
 # ACP can send this client notice as its only message, then report end_turn.
 # Match the entire notice, never a reference to quota in an ordinary answer.
 _QUOTA_PREFIX = "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in "
-_QUOTA_NOTICE = re.compile(re.escape(_QUOTA_PREFIX) + r"(?=\d)(?:\d+d)?(?:\d+h)?(?:\d+m)?(?:\d+s)?\.")
+_QUOTA_NOTICE = re.compile(re.escape(_QUOTA_PREFIX) + r"(?:<1m|(?=\d)(?:\d+d)?(?: ?\d+h)?(?: ?\d+m)?(?: ?\d+s)?)\.")
 
 
 def _notice_text(text):
@@ -209,6 +230,8 @@ class Antigravity:
         self.worker = worker
         self.counter = 0
         self.declined = False
+        # ACP usage_update is a context size, which can include earlier prompts.
+        self.context_used = None if getattr(worker, "resumed", False) else 0
 
     def modes(self):
         """Session modes this run may use, the wanted one first. Some accounts are not offered auto."""
@@ -268,9 +291,12 @@ class Antigravity:
                         text = _notice_text(collector.text)
                         if not (_QUOTA_PREFIX.startswith(text) or text.startswith(_QUOTA_PREFIX)):
                             w.bound = True
-                    elif (kind == "usage_update" and collector.text
-                          and type(update.get("used")) is int and update["used"] > 0):
-                        w.bound = True
+                    elif kind == "usage_update":
+                        used = update.get("used")
+                        if type(used) is int and used >= 0:
+                            if collector.text and self.context_used is not None and used > self.context_used:
+                                w.bound = True
+                            self.context_used = used
                     self.confirm(pending.get(str(update.get("toolCallId"))), clock)
                 continue
             if type(rid) is not int or rid != self.counter:

@@ -20,10 +20,10 @@ class RetryAfterLookup(DesktopFixture):
         capture = providers.process.capture
         attempts = []
 
-        def unavailable_once(command, *args, **kwargs):
+        def unavailable_twice(command, *args, **kwargs):
             if "--safe-mode" in command:
                 attempts.append(True)
-                if len(attempts) == 1:
+                if len(attempts) <= 2:
                     return 1, ""
             return capture(command, *args, **kwargs)
 
@@ -34,13 +34,14 @@ class RetryAfterLookup(DesktopFixture):
                 w.prompt.yes.click()
             self.idle()
 
-        with mock.patch.object(providers.process, "capture", unavailable_once):
+        with mock.patch.object(providers.process, "capture", unavailable_twice):
             retry()
             self.assertTrue(w.session.retryable)
             self.assertEqual(len(self.turns()), 1)
-            self.assertEqual(len(attempts), 1)
-            retry()
             self.assertEqual(len(attempts), 2)
+            self.assertIn("모델 목록을 읽지 못했습니다", w.notice_label.text())
+            retry()
+            self.assertEqual(len(attempts), 3)
         first, last = self.turns("claude")
         for flag, value in (("--model", "claude-sonnet-9-9"), ("--effort", "high")):
             for turn in (first, last):

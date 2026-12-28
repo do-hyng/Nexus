@@ -31,11 +31,11 @@ class Child:
         self.before_reset = {}
         self.reset_turn = None
         self.begin_main()
-        self.busy = self.worked = new
+        self.busy = self.worked = self.starting = new
 
     def begin_main(self):
         self.turn = None
-        self.busy = self.worked = self.told = False
+        self.busy = self.worked = self.told = self.starting = False
         self.pending = {}  # original wire IDs and details needed for approval, only while active
         self.current = set()
         self.notices = set()
@@ -49,6 +49,12 @@ class Child:
         return self.busy and self.turn is not None and fact.turn == tag(self.turn)
 
     def lifecycle(self, fact, turn):
+        if fact.kind == "active":
+            # An idle announcement can precede the first turn. Only the new child
+            # can resume this wait. No turn ID means no permission to ask yet.
+            if self.starting and turn is None:
+                self.busy = True
+            return
         if fact.kind == "turn-start":
             if fact.turn in self.counts:
                 return  # even a completion received before its start keeps the turn closed
@@ -61,7 +67,7 @@ class Child:
                     return  # both halves of one parent item may announce the same end
                 self.notices.add(fact.item)
             self.busy = False
-        elif fact.kind == "idle" and turn not in (None, self.turn):
+        elif fact.kind in ("idle", "systemError", "notLoaded") and turn not in (None, self.turn):
             return  # a tagged status cannot end the wait before we know the child's turn
         else:
             if fact.kind == "turn-end" and fact.turn and fact.turn not in self.counts:
@@ -72,6 +78,8 @@ class Child:
             if turn and self.turn and turn != self.turn:
                 return
             self.busy = False
+        if fact.kind != "idle":
+            self.starting = False
         self.pending.clear()
 
     def item(self, fact, item):

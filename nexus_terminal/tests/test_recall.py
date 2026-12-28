@@ -1,12 +1,13 @@
 """A local history lookup belongs only to the active main agent, independently of helper permissions."""
 from pathlib import Path
 import json
+import os
 import tempfile
 from types import SimpleNamespace as NS
-from unittest import TestCase
+from unittest import TestCase, skipUnless
 from unittest.mock import Mock, patch
 
-from nexus_terminal import agy_acp, bridge, crew, lead, planner, team
+from nexus_terminal import agy_acp, bridge, crew, lead, planner, team, workers
 
 
 class Recall(TestCase):
@@ -83,6 +84,68 @@ class Recall(TestCase):
             self.assertEqual(reply["result"]["isError"], error)
         self.crew.recall.assert_called_once_with({"query": "sample"})
         self.assertNotEqual(w.calls["use"], "r")
+
+    def test_concurrent_read_only_chats_keep_separate_antigravity_rules_across_resume(self):
+        stage = planner.Stage("Main", "chat", "agy", "model", None, write=False)
+        search = (team.recall_tool(),)
+        helpers = ({"name": "delegate"}, {"name": "collect"}, *search)
+
+        def launch(sid, tools, link=None):
+            journal = NS(sid=sid, brief=False, rounds=1)
+            worker = workers.Worker(stage, tmp, ["agy"], link or {}, interactive=True,
+                                    journal=journal, lead=lead.Lead("read", tools))
+            worker.bind((link or {}).get("id", "remote-" + sid))
+            args = pipe.call_args.args[0]
+            return Path(args[args.index("--gemini-dir") + 1]), worker.link(journal)
+
+        def allowed(folder):
+            settings = json.loads((folder / "antigravity-cli" / "settings.json").read_text("utf-8"))
+            return [p for p in settings["permissions"]["allow"] if p.startswith("mcp(")]
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(agy_acp, "base_dir", return_value=Path(tmp)), \
+                patch.object(Path, "home", return_value=Path(tmp)), patch.object(workers, "Bridge"), \
+                patch.object(workers, "Pipe") as pipe:
+            one, link = launch("first", helpers)
+            two, second = launch("second", search)
+            self.assertNotEqual(one, two)
+            self.assertEqual(allowed(one), ["mcp(nexus/delegate)", "mcp(nexus/collect)", "mcp(nexus/recall)"])
+            self.assertEqual(allowed(two), ["mcp(nexus/recall)"])
+            stage.model = "another"
+            resumed, again = launch("second", helpers, second)
+            self.assertEqual((resumed, again["id"]), (two, second["id"]))
+            self.assertEqual(allowed(two), allowed(one))
+            self.assertEqual(launch("first", search, link)[0], one)
+            self.assertEqual(allowed(one), ["mcp(nexus/recall)"])
+            self.assertIn("mcp(nexus/delegate)", allowed(two))
+
+            # A saved conversation from the first shared-chat release still belongs to its original directory.
+            legacy = agy_acp.home(stage, tmp, tools=search)
+            self.assertEqual(launch("older", search, {"id": "old-chat"})[0], legacy)
+            self.assertNotIn(legacy, {one, two})
+
+    @skipUnless(os.name == "nt", "Windows settings file sharing")
+    def test_two_active_legacy_chats_can_share_only_matching_rules(self):
+        stage = planner.Stage("Main", "chat", "agy", "model", None, write=False)
+        search = (team.recall_tool(),)
+        helpers = ({"name": "delegate"}, {"name": "collect"}, *search)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(agy_acp, "base_dir", return_value=Path(tmp)), \
+                patch.object(Path, "home", return_value=Path(tmp)):
+            folder = agy_acp.home(stage, tmp, tools=helpers)
+            rules = folder / "antigravity-cli" / "settings.json"
+            with agy_acp.legacy_settings(stage, tmp, False, helpers):
+                with agy_acp.legacy_settings(stage, tmp, False, helpers):
+                    with self.assertRaises(agy_acp.Interrupted):
+                        with agy_acp.legacy_settings(stage, tmp, False, search):
+                            self.fail("A live session lost its rules")
+                self.assertIn("mcp(nexus/delegate)", rules.read_text(encoding="utf-8"))
+            with patch.object(agy_acp.providers, "secret_paths", side_effect=[[".env"]]) as scan, \
+                    patch.object(workers, "Bridge"), patch.object(workers, "Pipe") as pipe, \
+                    agy_acp.legacy_settings(stage, tmp, False, search) as ready:
+                workers.Worker(stage, tmp, ["agy"], {"id": "old-chat"}, interactive=True,
+                               lead=lead.Lead("read", search), prepared_home=ready)
+                scan.assert_called_once()
+                pipe.assert_called_once()
+                self.assertNotIn("mcp(nexus/delegate)", rules.read_text(encoding="utf-8"))
 
     def test_antigravity_scopes_the_server_and_does_not_confirm_quoted_reports(self):
         tools = (team.recall_tool(),)

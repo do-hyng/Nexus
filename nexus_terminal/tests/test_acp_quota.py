@@ -10,10 +10,10 @@ WARNING = "⚠ Individual quota reached. Please upgrade your subscription to inc
 
 
 class Quota(unittest.TestCase):
-    def play(self, *parts, usage=None, update=False, initial=False):
+    def play(self, *parts, usage=None, update=False, initial=False, resumed=False, previous=None):
         stage = NS(kind="chat", effort="low")
         worker = NS(model="model-low", remote="a" * 28, stage=stage, started=False, bound=False, bridge=None,
-                    link=lambda journal: {})
+                    link=lambda journal: {}, resumed=resumed)
         owed = [{"id": "m", "kind": outbox.MESSAGE, "text": "correct this", "state": outbox.SENT},
                 {"id": "r", "kind": outbox.REPORT, "text": "helper report", "state": outbox.SENT}]
         clock = transport.Clock(10, lambda text: None, lambda close: [], owed=owed)
@@ -28,7 +28,9 @@ class Quota(unittest.TestCase):
             packets.append({"method": "session/update", "params": {
                 "sessionId": worker.remote, "update": {"sessionUpdate": kind, **fields}}})
 
-        if initial:
+        if previous is not None:
+            event("usage_update", used=previous, size=8000)
+        elif initial:
             event("usage_update", used=0, size=8000)
         for part in parts:
             event("agent_message_chunk", content={"type": "text", "text": part})
@@ -76,3 +78,20 @@ class Quota(unittest.TestCase):
                 self.assertTrue(result.ok)
                 self.assertEqual(result.text, text.strip())
                 self.assertFalse(owed)
+
+    def test_a_resumed_context_is_not_proof_of_new_work(self):
+        for duration in ("28m55s.", "1h 28m.", "<1m."):
+            warning = WARNING.replace("28m55s.", duration)
+            for previous in (None, 84, 128):
+                with self.subTest(duration=duration, previous=previous):
+                    result, pending, owed = self.play(warning[:4], warning[4:], resumed=True,
+                                                      previous=previous, update=True)
+                    self.assertEqual(result.kind, "quota")
+                    self.assertTrue(all(rows == ["m", "r"] for rows in pending))
+                    self.assertEqual([row["id"] for row in owed], ["m", "r"])
+            result, _, owed = self.play(warning, resumed=True, previous=70, update=True)
+            self.assertTrue(result.ok)
+            self.assertFalse(owed)
+        for suffix in ("1h 28m. Example", "<1m.\nSee details", "1h later.", "1h. 28m."):
+            result, _, _ = self.play(WARNING.replace("28m55s.", suffix))
+            self.assertTrue(result.ok)

@@ -282,7 +282,7 @@ class SideBySide(DesktopFixture):
         self.send("둘로 나눠서 해", provider="claude")
         self.idle()
         self.assertEqual(w.session.capture[-1]["text"], "task-1 완료")
-        self.assertEqual(w.session.capture[-1]["usage"], {"input": 12, "write": 20, "cached": 90, "output": 11})
+        self.assertEqual(w.session.capture[-1]["usage"], {"input": 12, "write": 20, "cached": 90, "output": 11, "unmeasured": 1})
 
     def test_a_background_server_or_a_silent_subagent_does_not_hold_the_answer(self):
         for state in ({"server": True}, {"background": 1, "silent": True}):
@@ -293,6 +293,7 @@ class SideBySide(DesktopFixture):
                 self.send("해줘", provider="claude")
                 self.idle()
                 self.assertEqual(w.session.capture[-1]["text"], "끝")
+                self.assertEqual(bool(w.session.capture[-1]["usage"].get("unmeasured")), "background" in state)
                 self.assertLess(time.monotonic() - start, 12)
                 w.close()
 

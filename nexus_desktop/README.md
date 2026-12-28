@@ -1,4 +1,4 @@
-# Nexus v0.3.4
+# Nexus v0.3.5
 
 Use Codex, Claude Code and Antigravity in one workspace. One of them is your main AI and works the way it does in its own app. It can hand parts of a task to the others.
 
@@ -96,6 +96,10 @@ The **Send** arrow changes to a **Stop** square while the task runs, even when y
 
 A stop leaves a note in the chat. Each retry gets a separate activity record. If saving the result fails, Nexus retries the save without running the AI again. If an AI ends its work without a word, the chat says **Finished without an answer**. Files may have changed, so nothing is repeated on its own. If a helper was still working, the AI you go on with is told that it was stopped. If a service disconnects, you can send a new message straight away. To repeat the interrupted step, check your files and choose **Activity → Retry interrupted step**. If Codex reports that a session is archived before it starts the turn, Nexus leaves it archived and opens a new session with the relevant context.
 
+Retry uses the main service, model and reasoning level selected for that attempt, even if the original choice was automatic. Current permissions and helper settings still apply. If the original model cannot be verified, check the connection and model list before trying again. You can also start a new request with another model. If the CLI originally used a model alias or its own default, Nexus keeps that choice. The service can change the underlying model.
+
+When Claude Code returns only temporary model aliases, Retry requests the list again. If you cancel closing after a save warning, the chat finishes loading its saved choices.
+
 ### Answer a question
 
 Work pauses when the main AI asks you something. Use **↑** and **↓** or a number to highlight an option. Press **Enter** to send it. For multiple choices, toggle each with **Space**, then press **Enter**. You can also click an option. For a custom reply, type in the message box. Choose **Write your own answer** first if the reply starts with a number. Press **Esc** with an empty message box to stop.
@@ -162,5 +166,7 @@ Deleting a chat keeps your files by default. To move outputs to the Recycle Bin,
 Nexus keeps temporary worker files in separate `Temp/NexusWork/runs` folders. It retries cleanup on startup. Each service manages its own data.
 
 Open **Settings → Connections** to see the version and launch options Nexus checked for a connected client. Refresh the connection after an update if an option is missing or the check is incomplete. A task that needs an unavailable option stops before Nexus sends the request. Nexus never changes your permission mode to get around this. An update during a task takes effect on the next request. If the client changes while the request is still waiting for its folder, check the model and send the draft again. These local checks use no model tokens and do not test every client behavior.
+
+A waiting helper stops before it starts if its client has changed. The main AI receives the reason and follows your role settings. A manual connection refresh also checks the reported version when the launcher file stays the same.
 
 Settings and local recovery records live in `%LOCALAPPDATA%\nexus-terminal`. Uninstalling Nexus leaves the local profile and project files in place. For client updates, open **Settings → Updates and about**.

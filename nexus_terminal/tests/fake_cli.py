@@ -460,7 +460,9 @@ def run_live():
             if "pause" in event:
                 time.sleep(event["pause"])
             elif NAME == "codex":
-                emit({"method": event["method"], "params": {**context, **event["params"]}})
+                emit({**event, "params": {**context, **event["params"]}})
+                if event["method"] == "item/commandExecution/requestApproval" and "id" in event:
+                    log(approval=incoming.get(timeout=10)["result"]["decision"])
             else:
                 emit({"session_id": sid, **event})
         if note := STATE.get("update"):

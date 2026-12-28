@@ -96,56 +96,58 @@ def _outcome(option=None):
     return {"outcome": {"outcome": "selected", "optionId": option}}
 
 
-def _permission(worker, clock, params, pending):
-    """Only answer a complete, current tool call with a provider-offered one-shot option."""
+def _permission(worker, clock, params, pending) -> tuple[dict, bool | None]:
+    """Return the one-shot wire response and the user's decision, if anyone was asked."""
     if not worker.interactive or not worker.remote or params.get("sessionId") != worker.remote:
-        return _outcome()
+        return _outcome(), None
     call = params.get("toolCall")
     options = params.get("options")
     if not isinstance(call, dict) or not isinstance(options, list):
-        return _outcome()
+        return _outcome(), None
     ident = call.get("toolCallId")
     if not isinstance(ident, str) or not approvals._valid_id(ident):
-        return _outcome()
+        return _outcome(), None
     ids, choices = set(), {}
     for opt in options:
         if not isinstance(opt, dict):
-            return _outcome()
+            return _outcome(), None
         oid, kind = opt.get("optionId"), opt.get("kind")
         if not isinstance(oid, str) or not approvals._valid_id(oid) or oid in ids or not isinstance(kind, str):
-            return _outcome()
+            return _outcome(), None
         ids.add(oid)
         if kind in ("allow_once", "reject_once"):
             if kind in choices:
-                return _outcome()
+                return _outcome(), None
             choices[kind] = oid
     denied = _outcome(choices.get("reject_once"))
     old = pending.get(ident, {})
     if ("allow_once" not in choices or old.get("status") in ("completed", "failed")
             or call.get("status") in ("completed", "failed")
             or old.get("kind") and call.get("kind") and old["kind"] != call["kind"]):
-        return denied
+        return denied, None
     current = {**old, **{k: v for k, v in call.items() if v is not None}}
     kind, raw = current.get("kind"), current.get("rawInput")
     if not isinstance(raw, dict) or not raw or not isinstance(kind, str):
-        return denied
+        return denied, None
     category = {"execute": "command", "read": "read", "search": "read", "edit": "write",
                 "delete": "write", "move": "write", "fetch": "network"}.get(kind)
     if not category or not approvals.can_prompt(worker.stage):
-        return denied
+        return denied, None
     if category != "read" and not worker.stage.write or category == "network" and not worker.stage.web:
-        return denied
+        return denied, None
     commands = [raw[k] for k in ("command", "CommandLine", "commandLine") if k in raw]
     if category == "command":
         if len(commands) != 1 or not isinstance(commands[0], str) or not commands[0].strip():
-            return denied
+            return denied, None
     elif commands:
-        return denied
+        return denied, None
     # Tool IDs change on every call. Scope repeat grants to all action parameters instead.
     payload = {k: current[k] for k in ("kind", "rawInput", "locations", "content") if k in current}
     accepted = approvals._present(clock, "agy", kind, worker.cwd, payload,
                                   current.get("title"), (category,), repeatable=not getattr(worker, "full", False))
-    return _outcome(choices["allow_once"]) if accepted else denied
+    if accepted is True:
+        return _outcome(choices["allow_once"]), True
+    return denied, False if accepted is False else None
 
 
 def _model_options(result):
@@ -276,21 +278,16 @@ class Antigravity:
         if name != "session/request_permission":
             # No host file IO, terminal, external auth or arbitrary client-side tools.
             reply["error"] = {"code": -32601, "message": "Unsupported client request"}
-        elif collector is None or not approvals._valid_id(rid) or rid in answered:
+        elif collector is None or body.get("sessionId") != w.remote or not approvals._valid_id(rid) or rid in answered:
             reply["result"] = _outcome()
         else:
             answered.add(rid)
             try:
-                reply["result"] = _permission(w, clock, body, pending)
+                reply["result"], decision = _permission(w, clock, body, pending)
             except KeyboardInterrupt:
                 w.pipe.send({**reply, "result": _outcome()})
                 raise
-            outcome = reply["result"]["outcome"]
-            choices = body.get("options")
-            granted = "optionId" in outcome and isinstance(choices, list) and any(
-                isinstance(item, dict) and item.get("kind") == "allow_once"
-                and item.get("optionId") == outcome["optionId"] for item in choices)
-            if not granted:
+            if decision is not True:
                 call = body.get("toolCall") if isinstance(body.get("toolCall"), dict) else {}
                 title = call.get("title") or pending.get(str(call.get("toolCallId")), {}).get("title")
                 if approvals._valid_id(call.get("toolCallId")):
@@ -298,7 +295,7 @@ class Antigravity:
                     tool.update({k: v for k, v in call.items() if v is not None}, _refused=True)
                     collector.steps.agy(tool)
                 collector.deny(title if isinstance(title, str) and title.strip() else "Antigravity")
-                self.declined = True
+                self.declined = decision is False
         w.pipe.send(reply)
 
     def configure(self, clock, result):
@@ -412,6 +409,7 @@ class Antigravity:
             tool.update({k: v for k, v in update.items() if v is not None})
             col.steps.agy(tool)
             if not tool.get("_refused") and steps.blocked(tool):
+                self.declined = False
                 col.deny(tool.get("title") or tool.get("kind"))
             col.delegated = col.delegated or "invoke_subagent" in str(tool.get("title"))
             if tool.get("status") in (None, "pending", "in_progress") or tool.get("kind") == "execute":

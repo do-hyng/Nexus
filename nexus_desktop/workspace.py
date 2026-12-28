@@ -108,7 +108,7 @@ class ChoiceWriter:
                 where, latest, left = self.wanted[sid]
                 self.settle(sid, where, latest, {name: mark for name, mark in left.items() if marks.get(name) is not mark})
 
-        self.host.bus.submit(action, done)
+        return self.host.bus.submit(action, done)
 
     def settle(self, sid, archive, choices, marks):
         if marks:
@@ -121,10 +121,14 @@ class ChoiceWriter:
         if sid in self.wanted:
             self.submit(sid, again=False)
 
+    def pending(self):
+        # Workers set marks before their Qt callbacks arrive. Those callbacks cannot run
+        # while the window is waiting for its final writes.
+        return [sid for sid, (_, _, marks) in self.wanted.items() if any(not mark for mark in marks.values())]
+
     def flush(self):
-        """The last chance before the window closes."""
-        for sid in list(self.wanted):
-            self.submit(sid, again=False)
+        """Retry after earlier writes on the same queue. Keep newer choices made elsewhere."""
+        return [self.submit(sid, again=False) for sid in self.pending()]
 
     def read(self, session):
         """The choices of a chat that opens. What was picked here counts, also while it is not stored yet."""

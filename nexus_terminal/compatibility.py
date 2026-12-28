@@ -63,6 +63,13 @@ _locks = {name: threading.Lock() for name in HELP}
 _checks = {}
 
 
+def checked_version(name, stamp):
+    """Last version observed behind this launcher, without starting a process."""
+    # A refresh publishes the whole tuple at once. Don't block planning on a help command.
+    hit = _checks.get(name)
+    return hit[2].version if hit and stamp and hit[0] == stamp else ""
+
+
 def forget(name):
     with _locks[name]:
         _checks.pop(name, None)

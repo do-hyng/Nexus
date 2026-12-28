@@ -43,7 +43,7 @@ def key_for(stage, full=False, native=False):
 
 def _sum(usage, added):
     for key, value in added.items():
-        usage[key] = usage.get(key, 0) + value
+        usage[key] = 1 if key == "unmeasured" else usage.get(key, 0) + value
 
 
 def _host_approval(stage, interactive, full):
@@ -85,6 +85,7 @@ def _results(ev):
 
 class Worker:
     fingerprint: tuple = ()  # files this process was started from, never part of the saved conversation
+    client_version = ""  # the payload can change without the launcher changing
     launch = claude_mode = calls = None
     open_tools = bound = brief = False
     told_rules = ""
@@ -312,14 +313,19 @@ class Worker:
                 if ev.get("uuid") in outstanding:
                     echoed.add(ev["uuid"])
                     ack_deadline = None
-            for call, error in _results(ev) if ev.get("session_id") in (None, self.remote) else ():
-                clock.ended(self.calls.get(call, call), error)
             if kind == "system" and ev.get("subtype") == "init" or kind == "result" and not ev.get("is_error"):
                 self.bind(ev.get("session_id"))
                 if kind == "system":
                     self.observed(ev)
+            # A tool or task id only belongs to the session that issued it, including its subagents.
+            if kind in ("user", "system", "stream_event") and ev.get("session_id") not in (None, self.remote):
+                continue
+            for call, error in _results(ev):
+                clock.ended(self.calls.get(call, call), error)
             if kind == "system":
                 self._notice_agents(ev)
+                if self.agents:
+                    col.delegated = True  # background agents need not emit a parent_tool_use_id
                 if resting:
                     resting = resting[0], time.monotonic()
             if kind == "assistant" and ev.get("session_id") and ev["session_id"] != self.remote:
@@ -635,13 +641,21 @@ class Pool:
             # Check only at a run boundary. An update must not interrupt a prompt or its follow-ups.
             checked = getattr(status, "fingerprint", ())
             current = providers.fingerprint(exe)
-            if checked and current != checked:
+            version = getattr(status, "version", "")
+
+            def changed(stamp):
+                # A manual refresh can discover a new payload during approval or process shutdown.
+                latest = compatibility.checked_version(name, stamp)
+                return checked != stamp or (version and latest and version != latest)
+
+            if checked and changed(current):
                 raise Interrupted("session", compatibility.CHANGED)
             reason = providers.compatibility_error(status, stage, full=full, native=native, interactive=interactive,
                                                    lead=bool(lead), tools=bool(lead and lead.tools))
             if reason:
                 raise Interrupted("permission", reason)
             if worker and (worker.pipe.proc.poll() is not None or worker.key != key or worker.exe != exe
+                           or worker.client_version != version
                            or worker.fingerprint != current or worker.cwd != cwd or worker.remote != link.get("id")
                            or worker.interactive != interactive or worker.launch != launch):
                 self.close(name)
@@ -656,12 +670,13 @@ class Pool:
                 if link:
                     progress("저장된 공식 CLI 대화로 이어갑니다.")
                 # Closing the old client can take time. The replacement still needs its own login check.
-                if checked and providers.fingerprint(exe) != checked:
+                if checked and changed(providers.fingerprint(exe)):
                     raise Interrupted("session", compatibility.CHANGED)
                 worker = (main.LeadWorker(stage, cwd, exe, link, lead, journal) if lead else
                           Worker(stage, cwd, exe, link, interactive, full, journal, native=native,
                                  questions=self.on_input is not None, lead=served))
                 worker.fingerprint = current
+                worker.client_version = version
                 if served:
                     worker.launch = launch
                 # Antigravity is asked for a title only with the first request of a chat.
@@ -695,6 +710,12 @@ class Pool:
                 except KeyboardInterrupt:
                     if stage.kind == "chat" or not answer.complete:
                         raise
+                    if isinstance(worker.rpc, codex_rpc.Codex) and worker.rpc.children_busy():
+                        # Codex answered, but the work it started was still running. Preserve both facts.
+                        run.result = answer.assess(False)
+                        run.result.ok, run.result.kind = False, "cancel"
+                        col.success = False  # close any still-open steps as stopped
+                        break
                 finally:
                     answer.ended = True
                     col.steps.close(col.success)

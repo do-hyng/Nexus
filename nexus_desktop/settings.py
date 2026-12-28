@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import Qt, QTimer, Signal, Slot
 from PySide6.QtWidgets import (QButtonGroup, QDialog, QFileDialog, QFrame, QLabel, QMessageBox,
                                QStackedWidget, QWidget)
 
@@ -229,9 +229,14 @@ class Settings(QFrame):
         self.setObjectName("page")
         self.owner = owner
         self.shell = box(self)
-        self.owner.providerChanged.connect(self.refresh)
-        self.owner.providerChanged.connect(lambda _: self.refresh_roles())
+        self.owner.providerChanged.connect(self.provider_changed)
         self.build_pages(page, provider)
+
+    @Slot(str)
+    def provider_changed(self, name):
+        # Qt disconnects this receiver when the settings page is destroyed.
+        self.refresh(name)
+        self.refresh_roles()
 
     def build_pages(self, page, provider=None):
         # Recreate only the settings content. Keep the live chat and its draft intact.
@@ -304,7 +309,8 @@ class Settings(QFrame):
         if provider:
             panel = self.services.get(provider)
             if panel and page == SERVICES:
-                QTimer.singleShot(0, lambda: self.stack.currentWidget().ensureWidgetVisible(panel[0]))
+                area = self.stack.currentWidget()
+                QTimer.singleShot(0, panel[0], lambda: area.ensureWidgetVisible(panel[0]))
                 panel[1].setFocus()
 
     @property

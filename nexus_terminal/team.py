@@ -312,7 +312,7 @@ def halted(started, write) -> str:
 
 def reopened(rows) -> list:
     """What a retry says about the helpers of this same task. The words of an AI stay as they are."""
-    return [{**row, "text": row["text"].replace(ONLY_IF_ASKED, ASKED)} if outbox.halted(row) else row for row in rows]
+    return [{**row, "text": row["text"].replace(ONLY_IF_ASKED, ASKED, 1)} if outbox.halted(row) else row for row in rows]
 
 
 def always(cfg, write=True) -> tuple:

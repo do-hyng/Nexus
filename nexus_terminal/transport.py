@@ -181,15 +181,16 @@ class Clock:
         if self.confirmed:
             self.confirmed()
 
-    def ask(self, request):
+    def ask(self, request) -> bool | None:
+        """Only True grants access. False records a refusal, None means no decision was made."""
         if not self.approval:
-            return False
+            return None
         self.check_cancel()
         before = time.monotonic()
         try:
             response = self.approval(request)
             self.check_cancel()
-            return response is True
+            return response if response is True or response is False else None
         finally:
             pause = time.monotonic() - before
             self.deadline += pause

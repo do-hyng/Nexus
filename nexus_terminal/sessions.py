@@ -91,6 +91,10 @@ def seal(value) -> bytes:
     return b"W" + _dpapi(raw, True) if os.name == "nt" else b"J" + raw
 
 
+class InvalidRecord(ConfigError):
+    """The stored format is invalid. An unavailable Windows key remains a separate read failure."""
+
+
 def unseal(blob: bytes):
     try:
         if os.name == "nt" and blob[:1] == b"W":
@@ -99,7 +103,7 @@ def unseal(blob: bytes):
             return json.loads(blob[1:])
     except (ValueError, TypeError, RecursionError):
         pass
-    raise ConfigError("세션 기록을 읽을 수 없습니다. 기존 기록은 그대로 두었습니다.")
+    raise InvalidRecord("세션 기록을 읽을 수 없습니다. 기존 기록은 그대로 두었습니다.")
 
 
 def unpack(data: dict):

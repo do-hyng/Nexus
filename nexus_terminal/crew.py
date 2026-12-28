@@ -233,9 +233,13 @@ class Crew:
                 raise PlanError("This turn is ending. Nothing was started.")
             self.batches += 1
             for claim, (stage, call) in zip(claims, parts):
-                # The same open work is never paid for twice.
+                # Two researchers can independently check the same question. Keep
+                # coalescing repeats to one researcher and all duplicate writes.
                 job = next((j for j in self.jobs.values() if j.state != "done" and j.stage.kind == stage.kind
-                            and (j.call["task"], j.call["files"]) == (call["task"], call["files"])), None)
+                            and (j.call["task"], j.call["files"]) == (call["task"], call["files"])
+                            and (stage.kind != "research" or
+                                 (j.stage.provider, j.stage.model, j.stage.effort) ==
+                                 (stage.provider, stage.model, stage.effort))), None)
                 if not job:
                     job = Job(stage, call, background, self, claims=claim, batch=self.batches)
                     while not job.id or job.id in self.jobs:

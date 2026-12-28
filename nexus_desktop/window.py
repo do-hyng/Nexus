@@ -189,6 +189,11 @@ class Conversation(ConversationView):
         self.ignore_plan = False
         # What this task runs with. A later pick is for the next message, and a retry keeps the first choice.
         self.sent_choice = (options.get("provider"), options.get("model")), options.get("effort")
+        # Automatic can denote a different main AI by the time the user retries.
+        self.retry_target = None
+        if retry:
+            stage = self.session.pending[0].stages[0]
+            self.retry_target = stage.provider, stage.model, stage.effort
         picks, self.session.picks = self.session.picks, []
         self.set_state("planning", ui("작업 준비 중"))
         unknown = retry and self.session.journal.state == "uncertain"

@@ -98,6 +98,7 @@ class Worker:
     told_rules = ""
     bridge = lead = None  # Antigravity as the main agent takes Nexus's tools from a server
     chat_home = None
+    profile = None
     asks_edits = False
     untitled = False  # the main agent has not written its first message, which may name the chat
 
@@ -123,6 +124,8 @@ class Worker:
         try:
             self._start(exe, link, journal, questions, lead, prepared_home)
         except BaseException:
+            if self.profile:
+                self.profile.close()
             if self.bridge:
                 self.bridge.close()
             raise
@@ -140,6 +143,10 @@ class Worker:
                 # Existing 0.4.0 sessions live in the original project directory.
                 if _shared(lead) and (not self.remote or link.get("chat_home") is True):
                     self.chat_home = getattr(journal, "sid", None)
+                    if self.chat_home:
+                        prepared_home = agy_acp.home(stage, cwd, self.full, lead.tools, self.chat_home)
+                        self.profile = ExitStack()
+                        self.profile.enter_context(agy_acp.using_home(prepared_home))
             argv = agy_acp.arguments(exe, stage, cwd, native=self.native_review, full=self.full,
                                      tools=lead.tools if lead else (), chat_id=self.chat_home, prepared_home=prepared_home)
             self.rpc = agy_acp.Antigravity(self)
@@ -192,6 +199,8 @@ class Worker:
         try:
             self.pipe.close(force)
         finally:
+            if self.profile:
+                self.profile.close()
             if self.bridge:
                 self.bridge.close()
             if kept:

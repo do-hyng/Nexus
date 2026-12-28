@@ -145,7 +145,9 @@ def _messages(turn):
             yield author + " files", ", ".join(_files(answer.get("files")))
     if turn.get("short") and turn.get("stopped") and isinstance(turn.get("progress"), str):
         yield from _summary(turn["progress"], _name(turn.get("provider")), stopped=True)
-    yield "Changed files", ", ".join(_files(turn.get("files")))
+    if files := ", ".join(_files(turn.get("files"))):
+        label = _name(turn["provider"]) + " files" if turn.get("provider") else "Changed files"
+        yield label, files
     for report in _rows(turn.get("reports")):
         if _visible(report):
             # A search or paged excerpt can omit the separate helper status event.

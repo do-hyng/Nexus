@@ -1,4 +1,4 @@
-# Nexus v0.4.1
+# Nexus v0.4.2
 
 Use Codex, Claude Code and Antigravity in one workspace. One of them is your main AI and works the way it does in its own app. It can hand parts of a task to the others.
 
@@ -17,7 +17,7 @@ Use Codex, Claude Code and Antigravity in one workspace. One of them is your mai
 Open **Settings → Main AI and helpers**.
 
 - **Main AI** handles every message. It reads your files, edits, runs commands and answers. Set it to Codex, Claude Code or Antigravity. **Auto** uses the first connected service, starting with Codex.
-- **Helpers** take a part of the work when the main AI hands it over. There are four roles: writing code, writing documents, research and review. Nexus starts with Claude for code and Antigravity for documents and research, if those services are on.
+- **Helpers** take a part of the work when the main AI hands it over. There are four roles: writing code, writing documents, research and review. Nexus starts with Claude for code and Antigravity for documents and research, if those services are on. Research helpers can check identical instructions and files independently when their service, model or reasoning level differs. Repeated requests to the same researcher still share one open job.
 - Set a role’s service to **Auto** and the main AI picks the service, the size of the model and the effort for each part. Anything you choose yourself stays as you set it.
 - On **Auto**, a review goes to an AI that didn’t write the files in question. That can be the main AI’s service in a new conversation. If all of them changed those files, the helper that changed the fewest reviews them, and its line says **Also an author**.
 - For each role, choose **When needed**, **Always** or **Never**. With **When needed**, the main AI decides. Short tasks are usually faster and use less of your allowance when it does them itself. **Always** tells it to hand over that kind of work every time, also when it is small, and to ask you first if that AI isn’t available.
@@ -114,13 +114,15 @@ Press **Enter** to send a follow-up while work continues. **Shift+Enter** starts
 
 The **Send** arrow changes to a **Stop** square while the task runs, even when you type. Click the square or press **Esc** to end the task. You can send another message in the same chat. Changes already made to your files stay in place. Follow-ups the AI hasn’t received yet are marked **Goes along with your next message**. Nothing is sent before that. If a permission request is open, **Esc** declines it. Use **Stop** to end the whole task.
 
-A stop leaves a note in the chat. Each retry gets a separate activity record. If saving the result fails, Nexus retries the save without running the AI again. If an AI ends its work without a word, the chat says **Finished without an answer**. Files may have changed, so nothing is repeated on its own. If a helper was still working, the AI you go on with is told that it was stopped. If a service disconnects, you can send a new message straight away. To repeat the interrupted step, check your files and choose **Activity → Retry interrupted step**. If Codex reports that a session is archived before it starts the turn, Nexus leaves it archived and opens a new session with the relevant context.
+A stop leaves a note in the chat. Each retry gets a separate activity record. If saving the result fails, Nexus retries the save without running the AI again. If an AI ends its work without a word, the chat says **Finished without an answer**. Files may have changed, so nothing is repeated on its own. If a helper was still working, the AI you go on with is told that it was stopped. If a service disconnects, you can send a new message straight away. To repeat the interrupted step, check your files and choose **Activity → Retry interrupted step**. If Codex reports that a session is archived before it starts the turn, Nexus leaves it archived and opens a new session with the relevant context. With full history enabled, Nexus keeps the files the main AI reported before an interruption and remembers which service edited them. A later review can take that into account.
 
 Retry uses the main service, model and reasoning level selected for that attempt, even if the original choice was automatic. Current permissions and helper settings still apply. If the original model cannot be verified, check the connection and model list before trying again. You can also start a new request with another model. If the CLI originally used a model alias or its own default, Nexus keeps that choice. The service can change the underlying model.
 
+If the default changes, a new message sent during the retry goes to the AI shown in the composer. Enter queues it and Ctrl+Enter hands it over immediately with the default shortcuts.
+
 If Retry opens a different client session, Nexus supplies available progress, changed files and the number of successful main commands it recorded. Check external effects before retrying. The record may be incomplete. If the model list cannot verify the original choice because discovery failed, Nexus queries the list once more.
 
-If saved settings cannot be read, the chat opens read-only. Pending choices are kept. If Nexus asks you to confirm the pinned instruction, open **Shared chat** and save it again. If you cancel closing after a save warning, the chat finishes loading its saved choices.
+If saved settings cannot be read, the chat opens read-only. Pending choices are kept. Nexus asks before replacing a pinned instruction it could not read. To keep the original, decline and reopen the chat once storage is available. If you cancel closing after a save warning, the chat finishes loading its saved choices.
 
 ### Answer a question
 
@@ -181,7 +183,9 @@ Use **Ctrl+K** to search and **Ctrl+N** for a new chat. The folder button create
 
 ### Records Nexus creates
 
-Chats that you start in Nexus stay out of the chat lists of Codex, the ChatGPT app and Claude Code. An older Codex that can’t hide them still lists them. Codex and Claude helpers leave no chat behind. When you delete a chat in Nexus, the conversation that Nexus created for it in the AI is deleted too. On startup, Nexus also clears conversations it created more than six hours ago that no chat uses, and archives visible Codex records left by earlier versions. Chats you started in an AI yourself are never part of this, and Nexus doesn’t list them.
+Chats that you start in Nexus stay out of the chat lists of Codex, the ChatGPT app and Claude Code. An older Codex that can’t hide them still lists them. Codex and Claude helpers leave no chat behind. When you delete a chat in Nexus, Nexus also schedules cleanup of the conversation it created in the client. On startup, Nexus also clears conversations it created more than six hours ago that no chat uses, and archives visible Codex records left by earlier versions. Chats you started in an AI yourself are never part of this, and Nexus doesn’t list them.
+
+Deleting a chat schedules cleanup of verified Antigravity profiles dedicated to that chat. Cleanup runs with Antigravity enabled after a grace period of at least six hours. Profiles in use, shared across chats or of uncertain ownership stay in place. This applies to chats deleted with this version.
 
 If the chat comes from an earlier version, its Codex record moves to the archive instead, where you can restore it. Claude’s files always go to the Recycle Bin.
 

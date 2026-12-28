@@ -46,7 +46,7 @@ def _make(path, hidden=False):
     return key
 
 
-def _empty(path, key, *, profiles_only=False, depth=0):
+def empty_owned(path, key, *, profiles_only=False, depth=0):
     """Never traverse a link or remove a shared file. Leave busy items for the next sweep."""
     if depth > 80:
         return
@@ -66,7 +66,7 @@ def _empty(path, key, *, profiles_only=False, depth=0):
                             if not ((child / "Default" / "Preferences").is_file()
                                     or (child / "Local State").is_file()):
                                 continue
-                    _empty(child, stamp(info), depth=depth+1)
+                    empty_owned(child, stamp(info), depth=depth+1)
                     if directory(child) == stamp(info):
                         child.rmdir()  # empty only, including after races and partial failures
                 elif not profiles_only and stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
@@ -90,7 +90,7 @@ def _clean(data, token, *, profiles_only=False):
     target = base / token
     try:
         with pin(base, data["parent_id"]):
-            _empty(target, data["id"], profiles_only=profiles_only)
+            empty_owned(target, data["id"], profiles_only=profiles_only)
             if profiles_only:
                 return False
             if directory(target) != data["id"]:

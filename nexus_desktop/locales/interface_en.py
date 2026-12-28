@@ -64,6 +64,8 @@ TEXT = {
     "이 대화에서 AI들이 함께 따를 지침을 입력하세요.": "Enter an instruction for the AIs working in this chat.",
     "공용 대화 설정을 읽지 못해 공유를 껐습니다. 저장하면 지금 보이는 설정이 이전 설정을 대체합니다.":
         "Nexus couldn’t read the shared chat settings, so sharing is off. Saving replaces the previous settings with what you see here.",
+    "이전 설정을 읽지 못했습니다. 지금 저장하면 기존 고정 지침이 지워지거나 바뀔 수 있습니다. 이전 설정을 대체할까요?":
+        "Nexus couldn’t read the previous settings. Saving now may erase or change the pinned instruction. Replace the previous settings?",
     "고정 지침은 첫 메시지를 보낸 뒤부터 저장됩니다. 공유를 꺼도 남으므로 삭제하려면 지침을 지우고 저장하세요.":
         "The pin is saved from your first message onward. Turning sharing off keeps it. To remove it, clear the instruction and save.",
     "지침 지우기": "Clear instruction",

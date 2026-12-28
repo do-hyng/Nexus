@@ -8,13 +8,13 @@
 
 **한 대화에서 Codex, Claude Code, Antigravity를 바꿔 쓰고 일을 나눠 맡기세요.**
 
-<a href="https://github.com/do-hyng/Nexus/releases/download/v0.4.1/Nexus-v0.4.1-Setup.msi"><img src="docs/images/windows.ko.svg" height="50" alt="Windows 설치판" /></a> &nbsp; <a href="https://github.com/do-hyng/Nexus/releases/download/v0.4.1/Nexus-v0.4.1-portable-x64.zip"><img src="docs/images/portable.ko.svg" height="50" alt="무설치 ZIP" /></a>
+<a href="https://github.com/do-hyng/Nexus/releases/download/v0.4.2/Nexus-v0.4.2-Setup.msi"><img src="docs/images/windows.ko.svg" height="50" alt="Windows 설치판" /></a> &nbsp; <a href="https://github.com/do-hyng/Nexus/releases/download/v0.4.2/Nexus-v0.4.2-portable-x64.zip"><img src="docs/images/portable.ko.svg" height="50" alt="무설치 ZIP" /></a>
 
-Windows x64 · 영어·한국어 지원 · 코드 서명 없음 · [SHA-256](https://github.com/do-hyng/Nexus/releases/download/v0.4.1/SHA256SUMS.txt)
+Windows x64 · 영어·한국어 지원 · 코드 서명 없음 · [SHA-256](https://github.com/do-hyng/Nexus/releases/download/v0.4.2/SHA256SUMS.txt)
 
-[![Nexus v0.4.1](docs/images/version.svg)](https://github.com/do-hyng/Nexus/releases/latest) [![Windows CI](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml) [![설치와 사용만 허용](docs/images/usage.svg)](LICENSE.md)
+[![Nexus v0.4.2](docs/images/version.svg)](https://github.com/do-hyng/Nexus/releases/latest) [![Windows CI](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml) [![설치와 사용만 허용](docs/images/usage.svg)](LICENSE.md)
 
-**[주요 기능](#nexus에서-할-수-있는-일) · [처음 시작하기](#처음-시작하기) · [작동 원리](#작동-원리) · [공용 대화](#공용-대화) · [사용 가이드](nexus_desktop/README.ko.md) · [출시 안내](docs/releases/v0.4.1.md)**
+**[주요 기능](#nexus에서-할-수-있는-일) · [처음 시작하기](#처음-시작하기) · [작동 원리](#작동-원리) · [공용 대화](#공용-대화) · [사용 가이드](nexus_desktop/README.ko.md) · [출시 안내](docs/releases/v0.4.2.md)**
 
 </div>
 
@@ -71,6 +71,8 @@ flowchart TD
 **Codex, Claude Code, Antigravity 모두 메인 AI가 될 수 있습니다.** 입력창 아래에서 이번 대화를 이끌 모델을 고르세요. 메인 AI가 요청을 직접 처리하거나 역할에 맞는 부분을 Nexus 도우미에게 맡깁니다.
 
 **같은 서비스에서 모델만 다르게 지정할 수도 있습니다.** 예를 들어 메인과 조사 담당을 모두 Claude Code로 정하고 서로 다른 모델을 선택할 수 있습니다. 같은 모델을 골라도 도우미는 메인과 별도 세션에서 일합니다. 구현은 아래 [파일별 구조](#내부-구조)에서 확인할 수 있습니다.
+
+두 곳에 독립적인 조사를 요청하면 메인 AI가 같은 질문을 서로 다른 서비스나 모델에 맡기고 보고서를 각각 받을 수 있습니다. 같은 조사 담당에게 진행 중인 요청을 그대로 다시 보내면 기존 작업을 함께 사용합니다.
 
 ```mermaid
 flowchart TD

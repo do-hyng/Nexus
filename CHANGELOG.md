@@ -2,6 +2,20 @@
 
 [Releases and downloads](https://github.com/do-hyng/Nexus/releases) · [Release procedure](docs/RELEASING.md)
 
+## [v0.3.2](docs/releases/v0.3.2.md) · 2026-12-28
+
+- If you stop a task while a helper works, the AI that goes on is told so once. Before, Claude and Codex didn't know, and could hand the same work over again.
+- A helper result that was ready at the very moment you stopped is passed on.
+- Stopping while Nexus asks whether a helper may start no longer counts as declining it.
+- If saving fails during a task, the answer, tokens, changed files and the real reason for the end stay. A task you stopped no longer offers a retry.
+- An answer that was already complete stays when you stop while its helpers still work or while the AI goes on with a message you added. Before, Codex and Antigravity could lose it.
+- A message that arrives just as an answer ends goes out before your next request, also when the chat file is locked at that moment and after a restart.
+- A helper that ends late no longer reaches into the next task, and a stop waits about 12 seconds at most instead of 24.
+- **Retry** tells the AI to take up a stopped helper's work as well.
+- A timeout closes the old client. Different questions can have identical answers, and a reply marked for another Claude request is discarded.
+- If a chat is busy before the first save, your unsent request goes back into the editor. Unread instructions survive another failed save and an AI switch with full history off.
+- A task stopped before it starts no longer lists the previous task’s files. Moving the progress bar now releases its previous layout item to avoid a window error.
+
 ## [v0.3.1](docs/releases/v0.3.1.md) · 2026-12-27
 
 - Claude can hand over research and reviews in a read-only chat. Before, every attempt was refused without asking you.

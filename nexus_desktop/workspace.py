@@ -346,7 +346,11 @@ class ConversationView(QWidget):
 
     def place_progress(self, inside):
         """Without a conversation, such as during an update, the status stays above the composer."""
-        (self.thread_slot if inside else self.home_slot).insertWidget(1, self.progress, 10000)
+        source, target = (self.home_slot, self.thread_slot) if inside else (self.thread_slot, self.home_slot)
+        if target.indexOf(self.progress) < 0:
+            # Explicit removal invalidates PySide's old QWidgetItem before Qt can reuse its address.
+            source.removeWidget(self.progress)
+            target.insertWidget(1, self.progress, 10000)
         self.progress.setMaximumWidth(740 if inside else 730)
 
     @property
@@ -741,12 +745,13 @@ class ConversationView(QWidget):
             if self.phase.full != status:
                 self.set_phase(status)
 
-    def settle_updates(self, *, echo=False):
+    def settle_updates(self, *, echo=0):
+        """``echo``: how many of the last messages the answer repeats."""
         self.settle_work()
         self.live_step = None
         self.phase_icon.set_service(None)
-        if echo and self.stage_updates:
-            self.remove_panel(self.stage_updates[-1])
+        for panel in self.stage_updates[-echo:] if echo else ():
+            self.remove_panel(panel)
         self.stage_updates.clear()
 
     def followup(self, number, text, *, received=False):

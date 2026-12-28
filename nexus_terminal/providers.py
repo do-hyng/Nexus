@@ -797,6 +797,7 @@ class Collector:
     delegated: bool = field(default=False, init=False, repr=False)  # the client started subagents of its own
     published: int = field(default=0, init=False, repr=False)
     shown: str = field(default="", init=False, repr=False)  # last text the host displayed on its own
+    retract: str = field(default="", init=False, repr=False)  # a displayed reply the client attributed to another request
     on_activity: Callable[[str, str], None] | None = field(default=None, repr=False)
     on_step: Callable[[str, dict], None] | None = field(default=None, repr=False)
     on_draft: Callable[[str, str], None] | None = field(default=None, repr=False)
@@ -1133,6 +1134,9 @@ class Result:
     started: bool = False
     usage: dict = field(default_factory=dict)
     limits: dict = field(default_factory=dict, repr=False)
+    error: Exception | None = field(default=None, repr=False)  # what broke on the side of Nexus, and not in the client
+    earlier: list[str] = field(default_factory=list, repr=False)  # answers of this turn that are in the conversation already
+    retract: str = field(default="", repr=False)  # remove this echo from the live transcript, never treat it as an answer
 
 
 def run(provider: str, *, model: str | None, effort: str | None, write: bool, web: bool, cwd: str, prompt: str,

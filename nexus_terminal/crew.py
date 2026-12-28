@@ -10,6 +10,7 @@ Rules kept here, so that no caller has to repeat them:
 - who changed which file is remembered, so that a review can go to someone else;
 - a finished result is always delivered, once, and an unfinished one is never replayed. It is kept with the request until the
   main agent's client went on with it, see ``outbox``;
+- a helper that was cut off by the end of the turn is reported as well, or the main agent would take it for still at work;
 - one request gets one review;
 - a helper that waits for the user says so, so that nobody takes it for stuck.
 """
@@ -25,9 +26,11 @@ import time
 import uuid
 
 from . import outbox
+from .config import ConfigError
 from .planner import PlanError
 from .providers import LABELS
-from .team import COLLECT, TOOL, TURN_PARTS
+from .sessions import Superseded
+from .team import COLLECT, TOOL, TURN_PARTS, halted
 from .workers import Pool
 
 LIMITS = {"codex": 1, "claude": 1, "agy": 2}
@@ -58,14 +61,18 @@ class Job:
     stage: object
     call: dict
     background: bool = False
+    crew: Crew | None = None  # it belongs to this task, also when the next one has begun
     id: str = ""
     state: str = "queued"  # queued, running, done
+    started: bool = False  # its client got the task, so files may have changed
     ok: bool = False
     text: str = ""
     files: list = field(default_factory=list)
     delivered: bool = False
     claims: tuple = ()
     touched: set = field(default_factory=set)  # files someone else changed meanwhile
+    halted: bool = False  # the report is a note of Nexus about how it ended
+    records: object = None  # where the host notes what it did, see ``changed``
     asking: float = 0  # when it began to wait for the user
     told: bool = False  # the main agent knows that it may wait
     batch: int = 0  # parts of one call share it
@@ -73,7 +80,16 @@ class Job:
     thread: threading.Thread | None = None
 
     def finish(self, ok, text, files=()):
-        self.ok, self.text, self.files = ok, text, list(files)
+        self.ok, self.text, self.files, self.halted = ok, text, list(files), False
+
+    def halt(self, files=()):
+        """It ended with the task, and not because of anything it did or the user said about it."""
+        self.finish(False, halted(self.started, self.stage.write), files)
+        self.halted = True
+
+    @property
+    def report_id(self):
+        return self.id + outbox.HALTED if self.halted else self.id
 
     @property
     def title(self):
@@ -122,11 +138,16 @@ class Crew:
         """Put finished reports on the list. True when there was a new one."""
         new = [j for j in self.jobs.values() if j.state == "done" and not j.delivered and not self._noted(j)]
         for job in new:
-            outbox.add(self.owed, outbox.REPORT, self._report(job), job.id, outbox.KEPT)
+            outbox.add(self.owed, outbox.REPORT, self._report(job), job.report_id, outbox.KEPT)
         return bool(new)
 
     def _noted(self, job):
-        return any(row["id"] == job.id for row in self.owed)
+        return any(row["id"] == job.report_id for row in self.owed)
+
+    def undelivered(self):
+        """Whether the turn cannot end yet, because the main agent still has to hear from a helper."""
+        with self.lock:
+            return any(not job.delivered for job in self.jobs.values())
 
     def _keep(self):
         """A finished report must survive a stop or a crash until it is delivered. Runs in the main agent's own loop."""
@@ -137,7 +158,7 @@ class Crew:
 
     def _mark(self, jobs, state):
         """Where the reports of these helpers are now."""
-        rows = [row for row in self.owed if any(row["id"] == job.id for job in jobs)]
+        rows = [row for row in self.owed if any(row["id"] == job.report_id for job in jobs)]
         for row in rows:
             row["state"] = state
         return rows
@@ -193,7 +214,7 @@ class Crew:
                 job = next((j for j in self.jobs.values() if j.state != "done" and j.stage.kind == stage.kind
                             and (j.call["task"], j.call["files"]) == (call["task"], call["files"])), None)
                 if not job:
-                    job = Job(stage, call, background, claims=claim, batch=self.batches)
+                    job = Job(stage, call, background, self, claims=claim, batch=self.batches)
                     while not job.id or job.id in self.jobs:
                         job.id = f"{stage.kind}-{uuid.uuid4().hex[:4]}"
                     self.jobs[job.id] = job
@@ -231,8 +252,15 @@ class Crew:
         if unknown:
             raise PlanError("Unknown id: " + ", ".join(unknown) + ". A helper ends with the turn that started it. "
                             "Check the files themselves instead of sending the work again.")
-        if not jobs:
-            reply(True, "No helper is working and every report was delivered.")
+        with self.lock:
+            sent = [j for j in self.jobs.values() if self._noted(j)] if not jobs else []
+        if sent:
+            reply(True, "No helper is working. These reports went out with an earlier reply: " + ", ".join(j.title for j in sent)
+                  + f". If you do not see one of them, call {COLLECT} once with its id in ids. Do not hand the same work over again.")
+        elif not jobs:
+            reply(True, "No helper is working and every report was delivered." if self.jobs else
+                  "No helper is working. A helper ends with the task that started it, so there is nothing to wait for from an earlier "
+                  "one. If you have no report of it here, check the files themselves.")
         else:
             self._wait(ref, jobs, reply, patience, tuple(j for j in jobs if j.delivered))
 
@@ -247,7 +275,7 @@ class Crew:
         with self.lock:
             lost = {row["id"] for row in self.handed.pop(ref, ())}
             lost -= {row["id"] for rows in self.handed.values() for row in rows}  # still on its way with another call
-            self._undo([job for job in self.jobs.values() if job.id in lost and self._noted(job)])
+            self._undo([job for job in self.jobs.values() if job.report_id in lost and self._noted(job)])
 
     def _undo(self, jobs):
         """These reports did not arrive after all."""
@@ -262,9 +290,9 @@ class Crew:
         if left := [row for row in rows if row not in there]:
             self.handed[ref] = left
         with self.lock:
-            for row in there:  # also when the turn had ended meanwhile and this report counted as lost
-                if row["id"] in self.jobs:
-                    self.jobs[row["id"]].delivered = True
+            ids = {row["id"] for row in there}
+            for job in self.jobs.values():  # also when the turn had ended meanwhile and this report counted as lost
+                job.delivered = job.delivered or job.report_id in ids
         return there
 
     def echoed(self, ref, said):
@@ -276,7 +304,7 @@ class Crew:
         with self.lock:
             left = {row["id"] for row in self.owed}
             rows = [row for sent in self.handed.values() for row in sent if row["id"] in left]
-            jobs = [job for job in self.jobs.values() if any(row["id"] == job.id for row in rows)]
+            jobs = [job for job in self.jobs.values() if any(row["id"] == job.report_id for row in rows)]
             for job in jobs:
                 job.delivered = False
         return rows
@@ -498,8 +526,11 @@ class Crew:
             self._work(job)
         except (Exception, KeyboardInterrupt) as exc:
             # A lost thread must never look like a helper that is still working.
-            job.finish(False, f"This helper stopped unexpectedly ({type(exc).__name__}). Check its files before going on. "
-                              + self._instead([job.stage.kind]))
+            if isinstance(exc, KeyboardInterrupt) and job.stop.is_set():
+                job.halt()
+            else:
+                job.finish(False, f"This helper stopped unexpectedly ({type(exc).__name__}). Check its files before going on. "
+                                  + self._instead([job.stage.kind]))
         finally:
             with self.lock:
                 job.state = "done"
@@ -532,25 +563,50 @@ class Crew:
     def finish(self, force=False):
         """End with the turn. A helper that is still working is stopped and never sent again."""
         with self.lock:
-            new = not self.closed and self._note()  # the reports so far are for the next attempt
+            if self.closed:
+                return  # who did not end in time then will not do so now
             self.closed = True
+            new = self._note()  # the reports so far are for the next attempt
             self.waiters.clear()
             left = self.active()
             for job in left:
                 job.stop.set()
                 if job.state == "queued":
-                    job.finish(False, "Not started.")
+                    job.halt()
                     job.state = "done"
                     self._changed(job)
             seats, self.seats = self.seats, []
         self._show(False)
+        failed = None
         try:
             if new:
-                self._store()
-        finally:
+                failed = self._save()
             limit = time.monotonic() + CLOSING
-            for job in left:
+            for job in list(self.jobs.values()):  # one that is done may still be noting what it did
                 if job.thread and job.thread is not threading.current_thread() and job.thread.ident:
                     job.thread.join(max(0, limit - time.monotonic()))
+            # Once someone else has stored a newer state, nothing of this one may follow.
+            if self._note_cut_off(left) and not isinstance(failed, Superseded):
+                failed = self._save()  # with everything that the first one may have missed
+        finally:
             for seat in seats:
                 seat.pool.close(force=force or bool(left))
+        if failed:
+            raise failed
+
+    def _save(self):
+        """Cleaning up goes on when this fails. Returns the error."""
+        try:
+            self._store()
+        except ConfigError as exc:
+            return exc
+
+    def _note_cut_off(self, jobs):
+        """What became of the helpers that were open when the turn ended. One may have finished at that very moment."""
+        with self.lock:
+            new = [j for j in jobs if not j.delivered and not self._noted(j)]
+            for job in new:
+                if job.state != "done":
+                    job.halt()  # its client takes too long to close
+                outbox.add(self.owed, outbox.REPORT, self._report(job), job.report_id, outbox.KEPT)
+        return bool(new)

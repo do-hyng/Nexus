@@ -34,12 +34,16 @@ class Session:
         self.timeout = timeout_minutes * 60
         self.history: list[tuple[str, str]] = []
         self.pending: tuple[Plan, int, list[dict]] | None = None
+        self.unclaimed = None  # a new request that has not entered the session yet
         self.last_request = ""
         self.last_options: dict = {}
         self._catalogs: dict[str, tuple[float, list]] = {}
         self.pool = Pool()
         self._journal = None
         self.cancelled = None
+        # (plan, step, answer) of a finished task whose inbox could not be closed. An old inbox may have no plan.
+        # What is left there is older than any new request.
+        self.unclosed, self.close_failed = None, False
 
     def notify(self, event: str, **data):
         """Structured events for the window. A session without one needs no listener."""
@@ -67,7 +71,7 @@ class Session:
     def reset(self, cwd=None):
         self.close()
         self.cwd = cwd or self.cwd
-        self._journal = None
+        self._journal = self.unclosed = self.unclaimed = None
         self.history, self.pending = [], None
         self.last_request, self.last_options = "", {}
         self._catalogs.clear()
@@ -141,6 +145,8 @@ class Session:
 
     # --- run --------------------------------------------------------------
     def _save_job(self, state, *, route=None, consume=0):
+        if state == "done":
+            self.settle_inbox()
         self.journal.save(state, self.history, self.pending, self.last_options, route=route, consume=consume)
         self.notify("checkpoint", sid=self.journal.sid, state=state, route=route)
 
@@ -162,6 +168,42 @@ class Session:
             self.journal.recovered_seq = entries[-1][0]
         return texts
 
+    def settle_inbox(self):
+        """Messages that came too late for a finished task go to whoever works next, before any newer request."""
+        if not self.unclosed:
+            return
+        plan, i, answer = self.unclosed
+        journal = self.journal
+        entries = journal.incoming(close=True)
+        texts = [text for seq, text in entries if seq > journal.recovered_seq]
+        if texts:
+            rows = []
+            if plan:  # they keep their numbers among the words of that task
+                planner.add_requests(plan, i, texts, turn=journal.rounds)
+                rows = plan.stages[i].owed[-len(texts):]
+                # The next client receives the originals. Clients joining later read the short record.
+                self.history = planner.remember_turn(self.history[:-1], plan, answer)
+            else:
+                for text in texts:
+                    outbox.add(rows, outbox.MESSAGE, text)
+            journal.leave(rows)
+            journal.recovered_seq = entries[-1][0]
+            self.came_late(texts)
+        self.unclosed = None
+
+    def came_late(self, texts):
+        """Hook: these messages belong to the record of the task that has just ended."""
+
+    def collect_due(self, stage):
+        """What earlier tasks left behind goes out before the request, oldest first."""
+        self.settle_inbox()
+        known = {row["id"] for row in stage.owed}
+        due = outbox.due(self.journal.links.get(self.pool.link_key(stage), {}), self.journal.unread)
+        stage.owed[:0], self.journal.unread = [row for row in due if row["id"] not in known], []
+
+    def ready_failed(self, error):
+        """Storing the request failed, so nothing was sent. Returns a code if the task could be ended after all."""
+
     def hold(self, error):
         """The state could not be stored. Returns a code if that worked out after all."""
         self.drop()  # it must be opened again from its last durable checkpoint
@@ -173,6 +215,7 @@ class Session:
         if plan.waiting or self.journal.state == "uncertain" and not confirm_unknown:
             return DECLINED
         results = list(results or [])
+        self.unclaimed = None if self.pending else plan
         try:
             exclusive = plan.writes or self.pool.full_access
             with self.writer_guard() if exclusive else nullcontext(), self.journal.own(), ExitStack() as guards:
@@ -187,12 +230,18 @@ class Session:
                     if exclusive:
                         guards.enter_context(file_lock(workspace_lock(target), timeout=0.3))
                     self.progress(f"결과물 폴더 · {target}")
+                if not self.pending and journal.rev and not self.unclosed:
+                    self.unclosed = None, 0, ""  # whatever is in the inbox now was meant for an earlier task
                 self.pending = (plan, start, results)
-                stage = plan.stages[start]
-                known = {row["id"] for row in stage.owed}
-                due = outbox.due(journal.links.get(self.pool.link_key(stage), {}), journal.unread)
-                stage.owed[:0], journal.unread = [row for row in due if row["id"] not in known], []
-                self._save_job("ready")
+                self.unclaimed = None
+                try:
+                    self.collect_due(plan.stages[start])
+                    self._save_job("ready")
+                except ConfigError as error:
+                    code = self.ready_failed(error)
+                    if code is None:
+                        raise
+                    return code
                 try:
                     code = self._execute(plan, start, results)
                 except KeyboardInterrupt:
@@ -215,6 +264,7 @@ class Session:
         """The user's own words. A client that already holds the conversation needs nothing else."""
         rounds = self.journal.rounds
         earlier, owed = outbox.split(plan.stages[i].owed)
+        owed = team.reopened(owed)
         if self.continues(plan, i):
             # The client already has the request. Only what it never received is new.
             return "\n\n".join(filter(None, (CONTINUE, outbox.unread(earlier), outbox.again(planner.unheard(plan, rounds + 1, owed)))))
@@ -247,7 +297,13 @@ class Session:
 
     def _take(self, plan, i, close):
         stage = plan.stages[i]
-        entries = self.journal.incoming(close)
+        try:
+            entries = self.journal.incoming(close)
+        except ConfigError:
+            if not close:
+                raise
+            self.close_failed = True  # the answer is complete, and what is left goes out before the next request
+            return []
         if not entries:
             return []
         pref = self.config()["providers"][stage.provider]
@@ -264,6 +320,7 @@ class Session:
     def _execute(self, plan: Plan, i: int, results: list[dict]) -> int:
         """Run the turn's only step. Nothing is retried or moved to another service."""
         stage = plan.stages[i]
+        self.close_failed = False
         started = time.monotonic()
         self.notify("stage", index=i, stage=stage, total=len(plan.stages))
         try:
@@ -293,7 +350,11 @@ class Session:
                               detail="허용한 모델로 실행됐는지 확인할 수 없어 중단했습니다.")
         except KeyboardInterrupt:
             res = providers.Result(False, "cancel", started=self.journal.state == "running")
+        if res.error and self.cancelled and self.cancelled():
+            res = replace(res, kind="cancel", detail="", error=None)  # the user ended it, whatever else went wrong
         self.notify("result", index=i, stage=stage, result=res, elapsed=time.monotonic() - started)
+        if res.error:
+            raise res.error  # its own words say why, and ``hold`` keeps the task
         if not res.ok:
             reason = providers.ADVICE[res.kind] + (f"\n  내용: {res.detail}" if res.detail else "")
             unknown = res.started and (stage.write or planner.uses_full(stage, self.pool.full_access)
@@ -301,7 +362,10 @@ class Session:
             code = self._stopped(plan, i, reason, unknown)
             return CANCELLED if res.kind == "cancel" else code
         self.pending = None
-        self.history = planner.remember_turn(self.history, plan, res.text or self.last_words())
+        answer = "\n\n".join(filter(None, (*res.earlier, res.text))) or self.last_words()
+        if self.close_failed:
+            self.unclosed = plan, i, answer
+        self.history = planner.remember_turn(self.history, plan, answer)
         return OK
 
     def _stopped(self, plan: Plan, index: int, reason: str, uncertain: bool) -> int:

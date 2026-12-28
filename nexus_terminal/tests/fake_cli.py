@@ -131,6 +131,12 @@ def claude_id(model):
     return model if model.startswith("claude-") else f"claude-{model}-9-9"
 
 
+def next_turn(count):
+    """``then``: how it behaves from its second prompt on."""
+    if count == 2:
+        STATE.update(STATE.pop("then", {}))
+
+
 def response(prompt):
     if STATE.get("question") and "[The user's answers]" not in prompt:
         return STATE["question"]
@@ -367,6 +373,7 @@ def run_live():
             else:
                 emit({"event": "init", "conversation_id": sid, "init": {"model": model}})
         count += 1
+        next_turn(count)
         if MODE in ("native_question", "foreign_question", "secret_question") and count == 1:
             questions = [{"question": "Which style?", "header": "Style",
                           "options": [{"label":"Minimal", "description":"Keep it simple"},
@@ -662,7 +669,9 @@ def run_live():
             log(finished=prompt)
         text = response(prompt)
         if NAME == "codex":
-            emit({"method": "item/completed", "params": {**context, "item": {"type": "agentMessage", "text": text}}})
+            # The real client marks its last words. ``plain_end`` is how a turn could end without such a sign.
+            last = {} if STATE.get("plain_end") else {"phase": "commentary" if MODE == "quota" else "final_answer"}
+            emit({"method": "item/completed", "params": {**context, "item": {"type": "agentMessage", "text": text, **last}}})
             emit({"method": "thread/tokenUsage/updated", "params": {**context, "tokenUsage": {
                   "total": {"inputTokens": 120 * count, "cachedInputTokens": 90 * count, "outputTokens": 9 * count}}}})
             emit({"method": "turn/completed", "params": {"threadId": sid, "turn": {"id": turn,
@@ -671,7 +680,8 @@ def run_live():
             if STATE.get("subagents"):
                 codex_child(sid, turn, count, incoming, True)
         elif NAME == "claude":
-            if STATE.get("update"):
+            # The real client sends its last words as a message, and then once more with the result.
+            if STATE.get("update") or text and MODE != "quota" and not STATE.get("plain_end"):
                 emit({"type": "assistant", "session_id": sid, "message": {"model": claude_id(model),
                       "content": [{"type": "text", "text": text}]}})
             for info in STATE.get("limit_events", []):
@@ -788,6 +798,8 @@ def run_acp():
                 log(cancelled=NAME)
                 emit({"jsonrpc":"2.0","id":msg["id"],"result":{"stopReason":"cancelled"}})
                 continue
+            asked = asked + 1
+            next_turn(asked)
             note = STATE.get("update", "")
             if note:
                 update("agent_thought_chunk", content={"type": "text", "text": "private thought"})
@@ -797,7 +809,6 @@ def run_acp():
                 for part in (note[:3], note[3:]):
                     update("agent_message_chunk", content={"type": "text", "text": part})
                 update("tool_call", toolCallId="read-1", kind="read", rawInput={"path": "raw-command"})
-            asked = asked + 1
             if servers and asked == 1 and STATE.get("handoffs"):  # the real client thinks before it calls a tool
                 emit({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {
                     "sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "…"}}}})

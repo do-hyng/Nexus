@@ -288,9 +288,9 @@ class Journal:
             if data.get("scope") != self.scope or data.get("id") != row["id"]:
                 raise ConfigError("선택한 작업 폴더와 세션 기록이 다릅니다.")
             last = 0
+            stored = [(q["seq"], unseal(q["body"])) for q in
+                      c.execute("SELECT seq,body FROM inbox WHERE sid=? ORDER BY seq", (row["id"],))]
             if pending:
-                stored = [(q["seq"], unseal(q["body"])) for q in
-                          c.execute("SELECT seq,body FROM inbox WHERE sid=? ORDER BY seq", (row["id"],))]
                 if row["state"] == "running":
                     # Nexus was cut off. Whatever was still open may have gone out a moment before.
                     for entry in pending[0].stages[pending[1]].owed:
@@ -300,14 +300,23 @@ class Journal:
                     add_requests(pending[0], pending[1], [text for _, text in stored], turn=data.get("rounds", 0) + 1)
         self.sid, self.rev = row["id"], row["rev"]
         self.output = data.get("output")
-        self.recovered_seq = last
         self.links, self.accounts, self.rounds = data["links"], data["accounts"], data.get("rounds", 0)
         self.unread = data.get("unread", [])
+        late, self.recovered_seq = (stored, stored[-1][0]) if stored and not pending else ([], last)
         taken = pending[0].stages[pending[1]].owed if pending else []
         outbox.dated([*self.unread, *outbox.split(taken)[0]], self.links, self.rounds)
+        self.leave([outbox.add([], outbox.MESSAGE, text) for _, text in late])
         self.stored_rounds = self.rounds
         self.state = "uncertain" if row["state"] == "running" else row["state"]
         return [tuple(p) for p in data["history"]], pending, data.get("options", {})
+
+    def leave(self, rows):
+        """The last task has ended without these. They go to whoever works next, after what was left before them."""
+        rows = outbox.carried(rows, self.rounds)
+        self.unread = [*self.unread, *rows]
+        for link in self.links.values():
+            if rows and link["round"] >= self.rounds:  # it counts as knowing that task, so it has to be told
+                link["missed"] = [*link.get("missed", []), *(dict(row) for row in rows)]
 
     @contextlib.contextmanager
     def own(self):

@@ -50,6 +50,10 @@ class DesktopFixture(Base):
                 win.close()
             win.bus.lane.shutdown(wait=True)
             win.bus.info.shutdown(wait=True)
+            # Each chat closes its client on a separate executor. Drain it before destroying its window.
+            for chat in win.conversations():
+                if chat.lane is not None:
+                    chat.lane.shutdown(wait=True)
             win.deleteLater()
         QTest.qWait(30)
         self.assertEqual(self.errors, [])

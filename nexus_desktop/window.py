@@ -256,6 +256,15 @@ class Conversation(ConversationView):
                 self.set_state("queued", ui("폴더 사용 대기 중"))
 
         def execute(plan, mode):
+            def completed(code, error):
+                if not retry and self.session.unclaimed is plan:
+                    # The lease or a local check failed. Nothing was sent or queued for a retry.
+                    self.session.unclaimed = None
+                    if self.waiting:
+                        self.take_back()
+                    self.undo_submission(sent, text if waited else draft)
+                self.finished(code, error)
+
             self.session.manual_stop = False
             self.session.turn_picks = [*(self.session.turn_picks if retry else ()), *picks]
             self.session.queued_picks, self.session.picks = self.session.picks, []
@@ -280,7 +289,7 @@ class Conversation(ConversationView):
                 self.host.panel(True)
             self.focus_editor()
             self.run_job(lambda: self.session.execute_gui(
-                plan, options, retry, confirmed=unknown, approved_mode=mode), self.finished)
+                plan, options, retry, confirmed=unknown, approved_mode=mode), completed)
 
         self.run_job(prepare, ready)
 
@@ -395,6 +404,8 @@ class Conversation(ConversationView):
             return
         if self.bus.closed:
             return
+        if isinstance(data, dict) and data.get("crew") and self.session.crew not in (None, data["crew"]):
+            return  # a helper of an earlier task that took too long to end
         pane = self.activity
         if event == "access":
             self.clear_permissions()
@@ -449,13 +460,13 @@ class Conversation(ConversationView):
             self.show_draft(data["provider"], data["text"])
         elif event == "message":
             text = data["text"]
-            if self.state == "running":
+            if self.state in ("running", "stopping"):  # the engine takes none after a stop, so this one is on record
                 self.stage_updates.append(self.show_update(data["provider"], text))
         elif event == "result":
             self.accept = False
             self.refresh_controls()
             answer = data["answer"]
-            self.settle_updates(echo=data.get("echo", False))
+            self.settle_updates(echo=data.get("echo", 0))
             ok = answer["ok"]
             pane.finish_step(ui("{seconds:.1f}초", seconds=answer["elapsed"]) if ok else ui("중단"), "ok" if ok else "warning")
             if answer["text"] or answer["denials"]:
@@ -543,7 +554,7 @@ class Conversation(ConversationView):
 
     def request_permission(self, ticket):
         if (self.closing or self.bus.closed or self.state != "running" or self.session.cancel.is_set()
-                or self.prompt is not None or ticket.event.is_set()):
+                or self.prompt is not None or ticket.event.is_set() or ticket.expired()):
             if not ticket.event.is_set():
                 ticket.finish(False)
             return

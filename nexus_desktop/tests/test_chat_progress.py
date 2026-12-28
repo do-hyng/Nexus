@@ -4,6 +4,7 @@ from unittest import TestCase
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QLabel, QPushButton
+from shiboken6 import isValid
 
 from nexus_desktop import modes
 from nexus_desktop.engine import Archive, edit_preferences
@@ -48,6 +49,18 @@ class PublicMessages(TestCase):
 
 
 class ChatProgress(DesktopFixture):
+    def test_moving_progress_releases_the_old_layout_item(self):
+        chat = self.launch().chat
+        for inside in (True, False, True, False):
+            source, target = (chat.home_slot, chat.thread_slot) if inside else (chat.thread_slot, chat.home_slot)
+            old = source.itemAt(1)
+            self.assertIs(old.widget(), chat.progress)
+            chat.show_chat(inside)
+            self.assertFalse(isValid(old))
+            self.assertEqual(source.indexOf(chat.progress), -1)
+            self.assertEqual(target.indexOf(chat.progress), 1)
+            self.assertEqual(chat.progress.maximumWidth(), 740 if inside else 730)
+
     def visible_text(self):
         return "\n".join(w.toPlainText() for w in self.win.thread_view.findChildren(TextView) if w.isVisible())
 

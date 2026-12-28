@@ -690,9 +690,14 @@ class CrewRules(unittest.TestCase):
         job, = self.crew.jobs.values()
         self.release(job)
         self.assertIn("report of", self.call({"ids": [job.id]}, "collect")[0][1])
-        self.assertIn("every report was delivered", self.call({}, "collect")[0][1])
+        text = self.call({}, "collect")[0][1]  # nobody knows yet whether it arrived
+        self.assertNotIn("every report was delivered", text)
+        self.assertIn(job.id, text)
+        self.assertIn("report of", self.call({"ids": [job.id]}, "collect")[0][1])
         self.crew.settle(self.clock())
         self.assertEqual([row["state"] for row in self.crew.owed], ["sent"])  # on its way, and not a second time
+        self.crew.owed.clear()  # the client went on with it
+        self.assertIn("every report was delivered", self.call({}, "collect")[0][1])
 
     def test_a_withdrawn_call_still_delivers_its_report(self):
         out = []

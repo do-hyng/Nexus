@@ -8,7 +8,8 @@ import uuid
 
 from . import agy_acp, approvals, codex_rpc, leftovers, outbox, planner, process, providers
 from .bridge import Bridge
-from .sessions import digest, valid_id
+from .config import ConfigError
+from .sessions import Superseded, digest, valid_id
 from .textutil import one_line, redact
 from .transport import Clock, Interrupted, Pipe
 
@@ -342,11 +343,18 @@ class Worker:
                 resting = col.text or resting and resting[0] or "", time.monotonic()
                 col.text, col.done, col.success = "", False, False
                 continue
-            ids = set(ev.get("user_message_uuids") or [])
-            if ev.get("user_message_uuid"):
-                ids.add(ev["user_message_uuid"])
-            matched = outstanding.intersection(ids or echoed)
+            ids = ev.get("user_message_uuids") or []
+            ids = [item for item in ids if isinstance(item, str)] if isinstance(ids, list) else []
+            if isinstance(ev.get("user_message_uuid"), str):
+                ids.append(ev["user_message_uuid"])
+            matched = outstanding.intersection(ids if own else echoed)
             if not matched:
+                # Claude can send the text twice, first as an assistant block and then with its request ids.
+                # Neither copy is ours. In particular, broken() must not rescue this as a finished answer.
+                col.success = False
+                if col.shown:
+                    title, rest = providers.split_title(col.text)
+                    col.retract = rest if title and title == col.opening else col.text
                 raise Interrupted("unfinished", "Claude 결과가 보낸 요청과 일치하지 않습니다.")
             for uid in matched:
                 taken(uid)
@@ -422,6 +430,8 @@ class Pool:
         self.native_review = False
         self.validate_access = None
         self.on_message = None
+        self.on_answer = None  # a complete answer that the turn does not end with, see ``run``
+        self.on_followup = None  # a new prompt within this same turn
         self.on_step = None
         self.on_draft = None
         self.on_activity = None
@@ -453,8 +463,9 @@ class Pool:
             context=lambda rows: rows):
         """``context`` adds what the user said after an entry that goes out late."""
         clock = Clock(timeout, progress, take, cancelled, stage.owed)
-        clock.confirmed = checkpoint
         col, spent, files = None, {}, []
+        over = False  # the client is done with the prompt, whatever came of it
+        earlier = []  # answers that are in the conversation already
         travelling = []  # entries that go with the next prompt
         clock.on_input, self.fetch = self.on_input, clock.fetch
         full = planner.uses_full(stage, self.full_access)
@@ -486,6 +497,18 @@ class Pool:
         link = journal.links.get(key, {})
         keep = joined = False
 
+        def noted():
+            """Store what arrived. Once the answer is there, a failed save must not take it away: how the turn ended is stored next."""
+            try:
+                checkpoint()
+            except Superseded:
+                raise
+            except ConfigError:
+                if not (over or col and col.done):
+                    raise
+
+        clock.confirmed = noted
+
         def accepted():
             """The client took the last prompt, so a retry must not send that text again."""
             nonlocal joined
@@ -498,7 +521,7 @@ class Pool:
                 if sent:
                     clock.received(sent)
                 elif first:
-                    checkpoint()
+                    noted()
 
         def named():
             """The first message is there. A later one that starts with a title means it."""
@@ -509,15 +532,25 @@ class Pool:
 
         clock.watch = accepted
 
-        def broken(kind, detail=""):
+        def reported():
+            """A helper that has given its last word. A stop that comes a moment later does not undo it."""
+            return stage.kind != "chat" and col.done and col.success
+
+        def broken(kind, detail="", error=None):
             """A turn that ended early still used tokens and may have changed files."""
             if col:
+                if self.on_answer and stage.kind == "chat" and col.done and col.success:
+                    # The answer itself was complete. Only the turn did not get to its end.
+                    done = process.Outcome()
+                    done.returncode = 0
+                    if (said := providers.assessed(col, done, False)).ok:
+                        self.on_answer(name, said.text)
                 _sum(spent, col.usage)
                 if col.delegated:
                     spent["unmeasured"] = 1  # its own subagents worked, and nobody said for how much until the end
             return providers.Result(False, kind, detail=detail, usage=spent,
                                     files=list(dict.fromkeys((*files, *(col.files if col else ())))),
-                                    started=bool(worker and worker.started))
+                                    started=bool(worker and worker.started), error=error, retract=col.retract if col else "")
 
         try:
             clock.check_cancel()
@@ -568,17 +601,22 @@ class Pool:
                                           on_activity=self.on_activity, on_step=self.on_step, on_draft=self.on_draft,
                                           on_touch=crew.touched if crew else None,
                                           on_title=self.on_title if worker.untitled else None)
-                worker.bound = False
+                worker.bound = over = False
                 try:
                     worker.turn(prompt, clock, col)
+                except KeyboardInterrupt:
+                    if not reported():
+                        raise
                 finally:
+                    over = True
                     col.steps.close(col.success)
                     named()
                     accepted()
                 # Whoever answered a prompt had it. A turn that failed, or a result that is not for this prompt, proves nothing.
                 worker.bound = worker.bound or col.success
                 accepted()
-                clock.check_cancel()
+                if not reported():
+                    clock.check_cancel()
                 out = process.Outcome()
                 out.returncode = 0
                 # A blocked action fails a helper that could not ask. In a chat, or where the user
@@ -595,6 +633,8 @@ class Pool:
                 limits.update(result.limits)
                 result.limits = limits
                 if not result.ok:
+                    if reported():
+                        clock.check_cancel()  # nothing to keep, so the stop is what ended it
                     _sum(spent, result.usage)
                     result.usage, col = spent, None
                     result.files = list(dict.fromkeys((*files, *result.files)))
@@ -606,18 +646,36 @@ class Pool:
                 files.extend(p for p in result.files if p not in files)
                 denials.extend(p for p in result.denials if p not in denials)
                 _sum(usage, result.usage)
-                echoed = col.shown == result.text.strip()
-                col = None
+                shown = col.shown == result.text.strip()
+                col, kept = None, False
                 parts.append(result.text)
+
+                def keep_answer():
+                    """This answer is complete, whatever happens to the turn now. It goes into the conversation as a message."""
+                    nonlocal kept, shown
+                    if not kept and self.on_answer:
+                        shown = self.on_answer(name, result.text)
+                    kept = True
+
                 clock.doubt()
-                if crew and not clock.waiting():
-                    crew.settle(clock)
-                clock.fetch(True)
-                travelling = clock.outgoing()
+                try:
+                    if crew and crew.undelivered():
+                        keep_answer()  # the wait for the helpers may take long
+                    if crew and not clock.waiting():
+                        crew.settle(clock)
+                    clock.fetch(True)
+                    travelling = clock.outgoing()
+                    if travelling:
+                        keep_answer()
+                        checkpoint()
+                except Superseded:
+                    raise
+                except (ConfigError, Interrupted, KeyboardInterrupt):
+                    keep_answer()
+                    raise
                 if travelling:
-                    if lead and echoed:
-                        parts.pop()  # already in the conversation as its own message
-                    checkpoint()
+                    if shown and (lead or self.on_answer):
+                        earlier.append(parts.pop())  # already in the conversation as its own message
                     if not outbox.reports(travelling):
                         progress("이전 응답이 끝나 같은 대화에 남은 추가 요청만 전달합니다.")
                     # Of a message sent during a question, a note says already that the answer is newer.
@@ -625,15 +683,23 @@ class Pool:
                     prompt = worker.follow(rows)
                     if len(rows) > len(travelling) or any(row["id"] in clock.unsure for row in travelling):
                         prompt = f"{outbox.UNSURE}\n\n{prompt}"
+                    if self.on_followup:
+                        self.on_followup()
                     continue
                 keep = True
                 result.files, result.denials, result.usage = files, denials, usage
                 result.model = worker.model
                 if stage.kind != "review":
                     result.text = "\n\n".join(parts)
+                result.earlier = earlier
                 return result
         except KeyboardInterrupt:
             return broken("cancel")
+        except Superseded:
+            raise
+        except ConfigError as exc:
+            # The client worked until now. What it used and changed counts, also when Nexus could not go on.
+            return broken("unfinished", one_line(redact(str(exc)), 400), exc)
         except Interrupted as exc:
             return broken(exc.kind, one_line(redact(str(exc)), 400))
         except (providers.CliMissing, OSError) as exc:
@@ -641,6 +707,7 @@ class Pool:
         except (KeyError, TypeError, ValueError, AttributeError, RecursionError):
             return broken("unfinished", "CLI의 세션 응답 형식을 확인할 수 없습니다.")
         finally:
+            over = True
             if crew:
                 crew.finish(force=not keep)
             if not keep:

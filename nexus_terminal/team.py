@@ -5,6 +5,7 @@ hand-off helps; this module only turns saved choices into an exact model.
 """
 from __future__ import annotations
 
+from . import outbox
 from .config import EFFORT_NAME, MODEL_NAME, PROVIDERS
 from .planner import CHAT, MAX_REQUEST, Plan, PlanError, Stage
 from .providers import LABELS, pick_model, project_files
@@ -293,6 +294,25 @@ def instead_of(cfg, roles) -> str:
     for role in dict.fromkeys(roles):
         said.setdefault(instead(cfg, role), []).append(role)
     return next(iter(said)) if len(said) == 1 else "\n".join(f"{', '.join(names)}: {text}" for text, names in said.items())
+
+
+# To take up the work of a stopped helper is the user's decision. Retrying the task is one.
+ONLY_IF_ASKED = " Take up this work again only if the user asks for it. Then do only what is left of it,"
+ASKED = " The user has asked to continue this task, so take up this work again. Do only what is left of it,"
+
+
+def halted(started, write) -> str:
+    """For a helper that ended with its task. It says what may be left, and starts nothing by itself."""
+    changed = " It may already have changed some files." if started and write else " It changed no files."
+    return (("The task ended early and this helper was stopped before it was done." if started else
+             "The task ended early, and this helper never started.") + changed
+            + ONLY_IF_ASKED + " and follow the role and permission settings that apply now."
+            + (" Whoever takes it over checks the current state of the files first." if write else ""))
+
+
+def reopened(rows) -> list:
+    """What a retry says about the helpers of this same task. The words of an AI stay as they are."""
+    return [{**row, "text": row["text"].replace(ONLY_IF_ASKED, ASKED)} if outbox.halted(row) else row for row in rows]
 
 
 def always(cfg, write=True) -> tuple:

@@ -58,6 +58,7 @@ class World:
         self.test, self.history, self.count = test, history, 0
         self.heard = {}  # conversation -> [(words of one message, whether it was marked as uncertain)]
         self.confirmed = {}  # conversation -> words whose receipt Nexus was shown
+        self.replied = set()  # words of a prompt that a client answered, also if storing that failed. A summary may shorten them.
         self.said = []  # every word that Nexus has accepted, in order
         self.long, self.worked = set(), {}  # what may be shortened, and the conversation that worked on the turn of a word
         self.turns = {}  # word -> the number of its turn
@@ -173,6 +174,7 @@ class World:
         if prompt:
             self.hear(worker, prompt, True)
         self.answered += self.prompted
+        self.replied.update(self.prompted)
         while worker.name != "agy" and self.take(worker, clock, True):
             pass
         col.text, col.done, col.success = "Fine.", True, True
@@ -284,7 +286,7 @@ class World:
         if code == 0:
             self.worked.update(dict.fromkeys(self.said[first:], self.at))
             heard = {word for words in self.heard[self.at] for word in words}
-            passed = {word for known in self.confirmed.values() for word in known}
+            passed = self.replied.union(*self.confirmed.values())
             gone = [word for word in self.said if word not in heard
                     and not (word in self.long & passed and self.worked.get(word) != self.at)
                     # Without the full record only the last four turns are left.
@@ -386,6 +388,10 @@ class Sequences(Base):
                     order, changed = found, True
                     break
         return order
+
+    def test_a_long_request_that_was_answered_may_be_shortened_for_another_ai(self):
+        """Storing the answer failed, so the task stays open. The next AI gets the summary, as after any other task."""
+        self.assertIsNone(self.fails([["agy", "long", [["hears", "silent"], ["sick"]]], ["codex", "new", []]], True))
 
     def test_random_orders(self):
         first, count = map(int, os.environ.get("NEXUS_SEQUENCES", "0,60").split(","))

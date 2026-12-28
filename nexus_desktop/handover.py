@@ -13,7 +13,7 @@ from nexus_terminal.providers import LABELS
 from nexus_terminal.steps import PLAN, restored
 from nexus_terminal.team import HELPERS, OWN_WORK
 from nexus_terminal.planner import as_typed, placed, split_answer, split_request
-from nexus_terminal.textutil import clip_middle, fair_limit, one_line
+from nexus_terminal.textutil import clip_middle, cut, fair_limit, one_line
 from .locales.notifications import english
 from .questions import unanswered
 
@@ -27,6 +27,7 @@ HEAD = ("[Summary of the conversation so far, for reference]\nOther AIs did this
         "had been there from the start. This request may continue the remaining work, correct or redirect it, ask a question or be "
         "about something else entirely: judge what it means in this light. Do not repeat what is done, and read the files you need "
         "again as they are now. Answer in the language of this request, or of the user's earlier messages if it has none.")
+COMPLETE = "complete"  # an event: the last messages before it were a whole answer, although the turn went on after it
 HELD = "(in full outside this summary)"  # words the client has not received yet travel on their own, uncut
 _STATES = {"done": "done", "active": "in progress", "failed": "failed"}
 # Records name a role in Korean, the way the window does.
@@ -78,17 +79,35 @@ def _helper(data):
     return f"- {who}: {state}" + (f" · {task}" if task else "")
 
 
+def _messages(turn):
+    """What the main AI wrote besides its last answer: (whole answers, notes on the way)."""
+    whole, notes = [], []
+    for event in turn.get("events") or ():
+        if len(event) != 3:
+            continue
+        if event[1] in PROVIDERS and isinstance(event[2], str):
+            notes.append(event[2])
+        elif event[1] == COMPLETE and notes:
+            count = event[2].get("messages") if isinstance(event[2], dict) else 1
+            count = count if type(count) is int and 0 < count <= len(notes) else 1
+            whole.append("\n\n".join(notes[-count:]))
+            del notes[-count:]
+    return whole, notes
+
+
 def progress(turn, size=1_800):
-    """What a turn left behind, apart from its answer: files, helpers and, without an answer, how far it came."""
+    """What a turn left behind, apart from its last answer: earlier ones, files, helpers and, without an answer, how far it came."""
     helpers = [h for h in _events(turn, "helper") if isinstance(h, dict)]
     files = [f for a in turn.get("answers") or () if isinstance(a, dict) for f in a.get("files") or ()]
     files += [*(turn.get("files") or ()), *(f for h in helpers for f in h.get("changed") or ())]
     lines = []
     answers = [a for a in turn.get("answers") or () if isinstance(a, dict)]
+    whole, said = _messages(turn)
+    if whole:
+        lines.append("Complete answers it had given before that:\n" + "\n\n".join(cut(whole, size)))
     if turn.get("stopped") or answers and not str(answers[-1].get("text") or "").strip():
-        said = [e[2] for e in turn.get("events") or () if len(e) == 3 and e[1] in PROVIDERS and isinstance(e[2], str)]
         if said:
-            lines.append("Last progress:\n" + clip_middle("\n".join(said[-3:]), size))
+            lines.append("Last progress:\n" + clip_middle("\n".join(said[-3:]), min(size, 1_800) // (2 if whole else 1)))
         plans = [s for d in _events(turn, "step") if isinstance(d, dict) and not d.get("helper")
                  and (s := restored(d.get("step"))) and s["kind"] == PLAN and s["items"]]
         if plans:

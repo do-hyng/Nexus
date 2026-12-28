@@ -49,6 +49,14 @@ def add(rows, kind, text, ident="", state=WAITING):
     return row
 
 
+HALTED = "+halted"  # ends the id of a report that Nexus wrote itself, about a helper that ended with its task
+
+
+def halted(row):
+    """Known by its id, never by its words: a report of an AI may quote anything."""
+    return row["kind"] == REPORT and row["id"].partition("@")[0].endswith(HALTED)
+
+
 def drop(rows, gone):
     """Take out what arrived. True when something was still there."""
     ids = {row["id"] for row in gone}

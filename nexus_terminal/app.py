@@ -354,14 +354,15 @@ class Session:
         except TimeoutError:
             return FAILED
 
-    def _prompt(self, plan, i, results):
+    def _prompt(self, plan, i, results, *, since=None):
         """The user's own words. A client that already holds the conversation needs nothing else."""
         rounds = self.journal.rounds
         earlier, owed = outbox.split(plan.stages[i].owed)
         owed = team.reopened(owed)
         if self.continues(plan, i):
             # The client already has the request. Only what it never received is new.
-            return "\n\n".join(filter(None, (CONTINUE, outbox.unread(earlier), outbox.again(planner.unheard(plan, rounds + 1, owed)))))
+            messages = planner.unheard(plan, rounds + 1, owed, since=since)
+            return "\n\n".join(filter(None, (CONTINUE, outbox.unread(earlier), outbox.again(messages))))
         link = self.journal.links.get(self.pool.link_key(plan.stages[i]), {})
         gap = rounds - link.get("round", 0)
         # What it missed in its own turns is older than the turns it was not part of.

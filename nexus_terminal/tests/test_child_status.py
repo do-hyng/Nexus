@@ -31,6 +31,26 @@ class ChildStatus(TestCase):
         self.assertEqual(len(pipe.queue), 0)
         return col.files, [p["result"]["decision"] for p in pipe.answers], clock.approval.call_count
 
+    def test_initial_idle_then_active_waits_but_cannot_grant_rights_by_itself(self):
+        idle = event("thread/status/changed", status={"type": "idle"})
+        active = event("thread/status/changed", status={"type": "active"})
+        answer = event("turn/completed", threadId=MAIN, turn={"id": "main", "status": "completed"})
+        start = event("turn/started", turn={"id": "new"})
+        ask = event("item/fileChange/requestApproval", turnId="new", itemId="edit")
+        for adapter in (codex_rpc.Codex, lead.NativeCodex):
+            with self.subTest(adapter=adapter.__name__):
+                self.assertEqual(self.play(adapter, idle, active, answer, {"id": "early", **ask},
+                                           start, edit("new", False), {"id": "open", **ask},
+                                           edit("new", True), end("new")),
+                                 (["new.py"], ["decline", "accept"], 1))
+                for closed in (end("new"), activity("done", "completed", True),
+                               event("thread/closed"), event("thread/status/changed", status={"type": "systemError"})):
+                    self.assertEqual(self.play(adapter, idle, closed, active, answer), ([], [], 0))
+                self.assertEqual(self.play(adapter, start, idle, active, {"id": "late", **ask},
+                                           edit("new", True), answer), ([], ["decline"], 0))
+                self.assertEqual(self.play(adapter, idle, event("thread/status/changed", turnId="old",
+                                           status={"type": "active"}), answer), ([], [], 0))
+
     def test_only_a_matching_or_untagged_status_can_end_the_wait(self):
         def ask(turn):
             return {"id": turn, **event("item/fileChange/requestApproval", turnId=turn, itemId="edit")}

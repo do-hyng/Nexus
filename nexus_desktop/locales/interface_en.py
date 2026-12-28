@@ -510,6 +510,7 @@ TEXT = {
     "구독이 아닌 API 키/종량제 인증이라 사용하지 않습니다": "This account uses an API key or pay-as-you-go billing. Sign in with a subscription to continue.",
     "구독 계정 연결됨": "Connected with a subscription",
     "요청을 준비한 뒤 CLI 실행 파일이 바뀌었습니다. 서비스 연결을 다시 확인하세요.": "The CLI executable changed after this request was prepared. Check the connection again in Settings → Connections.",
+    "모델 목록을 읽지 못했습니다. 서비스 연결을 확인한 뒤 다시 시도하세요.": "Could not read the model list. Check the service connection and try again.",
     "처음 사용한 모델이나 추론 강도를 확인할 수 없습니다. 서비스 연결과 모델 설정을 확인한 뒤 다시 시도하세요.": "Could not verify the original model or reasoning level. Check the connection and model settings before retrying.",
     "로그인 확인 후 CLI 실행 파일이 바뀌었습니다. 서비스 연결을 다시 확인하세요.": "The CLI executable changed after the sign-in check. Check the connection again in Settings → Connections.",
     "이 작업에 필요한 CLI 옵션이 없습니다. 서비스 설정에서 버전과 지원 옵션을 확인하세요.": "The CLI lacks options this task requires. Check the version and supported options in Settings → Connections.",

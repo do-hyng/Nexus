@@ -99,7 +99,15 @@ def _messages(turn):
     return whole, notes
 
 
-def progress(turn, size=1_800):
+def _bounded(text, size):
+    """Leave room for the next excerpt. A middle gap inside a public excerpt is not a recovery boundary."""
+    if len(text) <= size:
+        return text
+    head = size * 2 // 3
+    return text[:head] + "…" + text[len(text) - (size - head - 1):]
+
+
+def progress(turn, size=1_800, *, earlier=""):
     """What a turn left behind, apart from its last answer: earlier ones, files, helpers and, without an answer, how far it came."""
     helpers = [h for h in _events(turn, "helper") if isinstance(h, dict)]
     files = [f for a in turn.get("answers") or () if isinstance(a, dict) for f in a.get("files") or ()]
@@ -107,7 +115,18 @@ def progress(turn, size=1_800):
     lines = []
     answers = [a for a in turn.get("answers") or () if isinstance(a, dict)]
     whole, said = _messages(turn)
-    if whole:
+    if whole and earlier:
+        # A stopped retry gets one public block before any private notes. Keep the newest answer
+        # inside even the leading portion of the 2,000-character recovery record after clipping.
+        old, notes = room.answer_block(earlier)
+        replies = [room.public_text(t) for t in (old, "\n\n".join(whole)) if t]
+        each = fair_limit(replies, 1_200)
+        lines.append(room.WHOLE + "\n\n".join(_bounded(t, each) for t in replies))
+        if notes:
+            lines.append(room.EARLIER + notes.removeprefix(room.EARLIER))
+    elif earlier:
+        lines.append(earlier)
+    elif whole:
         lines.append(room.WHOLE + "\n\n".join(cut(whole, size)))
     if turn.get("stopped") or answers and not str(answers[-1].get("text") or "").strip():
         if said:
@@ -218,14 +237,27 @@ def snapshot(note, prior, live):
     """A helper sees the last two public exchanges and current user messages, without any tool inputs."""
     recent = []
     for n in sorted(prior)[-2:]:
-        user = reply = ""
+        user = later = reply = progress = ""
         for author, text in room.public_messages(prior[n]):
             if author == "User":
-                user = text
+                if not user:
+                    user = text
+                else:
+                    later = text
             elif room.is_reply(author):
                 reply = text
-        if user or reply:
-            recent.append({"turn": n, "user": clip_middle(user, 420), "answer": clip_middle(reply, 320)})
+            elif author.endswith(" progress") and not prior[n].get("stopped"):
+                progress = text
+        if user or reply or progress:
+            each = fair_limit((user, later), 420)
+            row = {"turn": n, "user": _bounded(user, each)}
+            if later:
+                row["later_user"] = _bounded(later, each)
+            if reply or not progress:
+                row["answer"] = clip_middle(reply, 320)
+            else:
+                row["progress"] = clip_middle(progress, 320)
+            recent.append(row)
     words, reports = [], []
     names = {name + " helper report": key for key, name in LABELS.items()}
     for author, text in room.public_messages(live):

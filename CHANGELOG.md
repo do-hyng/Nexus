@@ -2,6 +2,13 @@
 
 [Releases and downloads](https://github.com/do-hyng/Nexus/releases) · [Release procedure](docs/RELEASING.md)
 
+## [v0.4.1](docs/releases/v0.4.1.md) · 2026-12-28
+
+- Retry carries interrupted work into a different client session and lets earlier sessions catch up. It retries failed model discovery once.
+- Preserve pending chat settings across failed reads. Keep unstarted helpers distinct from failed ones.
+- Recover readable search results, distinguish completed answers from progress and keep the first request alongside later corrections in helper excerpts.
+- Handle early Codex subagent status changes, isolate Antigravity shared chat settings and recognize more quota notices.
+
 ## [v0.4.0](docs/releases/v0.4.0.md) · 2026-12-28
 
 - Shared chat starts disabled. Turn it on for one chat to pin instructions, let the main AI search that chat and give helpers short excerpts with their assignments.

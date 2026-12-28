@@ -62,6 +62,8 @@ Only the active main AI receives `recall`. The crew checks the worker, current t
 
 Codex fixes the tool list when a thread starts. The first shared turn on Codex therefore opens a separate thread under the same Nexus chat. In shared Antigravity chats the session key retains access boundaries but omits model and effort. A changed selection starts a new process and can resume the same session ID with the selected model and effort. Claude Code can continue its conversation with the tools for the current turn. A different client session can still use the Nexus handover.
 
+A failed attempt records the local session key, a count of user messages and the number of successful main commands. On explicit retry, a new session gets the original request and bounded progress. A returning session gets any intervening work and corrections. Only the session that finished the turn is current. The retry context excludes raw command output. New shared Antigravity profiles include the Nexus chat ID in their folder key. Existing profiles retain their location. Windows holds the settings file open during an older shared turn to prevent a conflicting replacement.
+
 ## Showing the work
 
 `nexus_terminal.steps` turns what each client already reports into one kind of record: a read, search, edit, command, web lookup, thought summary, to-do list or other tool. It asks the clients for nothing extra except Claude Code's partial messages, which carry the answer as it is written and use no additional tokens. `nexus_desktop.timeline` draws the records.
@@ -186,6 +188,8 @@ Windows 앱은 대화마다 메인 AI 하나를 실행합니다. 메인 AI는 �
 **기록 검색** — `recall`은 현재 메인 AI에만 제공합니다. 실행 중인 작업과 도구 목록을 확인하고 현재 대화에 연결된 요청만 처리합니다. 최근 문답 목록, 문자열 검색, 특정 차례 읽기를 지원하며 결과가 길면 나누어 읽습니다. 경로나 다른 대화를 지정할 수 없습니다. 현재 작업과 이전 문답에서 추가 요청, 답변과 저장된 도우미 결과를 확인할 수 있습니다. 전체 대화 보관을 끄면 이전 문답은 최근 복구용 요약만 조회합니다. 도우미에게는 검색 도구를 제공하지 않습니다.
 
 **클라이언트 세션** — Codex는 처음 시작할 때 도구 목록이 정해지므로 공용 대화에서 처음 쓸 때 같은 Nexus 대화 안에 별도 스레드를 엽니다. Antigravity의 공용 대화는 세션을 구분할 때 권한은 유지하고 모델과 추론 강도는 제외합니다. 두 선택 중 하나가 바뀌면 새 프로세스에서 같은 세션 번호로 이어가며 새 설정을 적용할 수 있습니다. Claude Code는 현재 차례에 허용된 도구로 기존 대화를 이어갈 수 있습니다. 클라이언트 세션이 바뀌어도 Nexus의 인수인계 내용은 사용할 수 있습니다.
+
+실패한 시도에는 로컬 세션 구분값과 사용자 발화 수, 메인 AI가 성공한 명령 수를 기록합니다. 사용자가 다시 시도하면 새 세션에는 원래 요청과 길이를 제한한 진행 요약을 전달합니다. 돌아온 세션에는 사이에 진행한 작업과 정정 사항을 전달합니다. 마지막까지 참여한 세션만 해당 결과를 안다고 봅니다. 재시도 요약에 명령 출력 원문은 넣지 않습니다. 새 Antigravity 공용 대화의 폴더 구분값에는 Nexus 대화 번호를 포함합니다. 기존 대화는 원래 위치에서 이어가며 Windows에서 실행 중 설정 파일을 열어 두어 다른 대화가 덮어쓰지 못하게 합니다.
 
 **창 하나, 여러 대화** — `nexus_desktop/single.py`가 설정 파일마다 창을 하나만 엽니다. 다시 실행하면 열린 창을 앞으로 부르고 끝납니다. 그 창이 닫히는 중이면 기다렸다가 새로 엽니다. 20초 동안 응답이 없으면 안내만 하고 열지 않습니다. 잠금은 프로세스에 속하므로 비정상 종료 뒤에 남지 않습니다. 이 제한은 창에만 적용합니다. 엔진은 대화와 쓰기 폴더마다 따로 잠그고 저장할 때마다 변경 번호를 확인하므로, 나중에 명령줄처럼 터미널 여러 개에서 쓰는 화면이 추가돼도 그대로 동작합니다. 작업의 끝을 저장하지 못하면 전체를 메모리에 두고 바로 한 번, 이후 5초마다, 다음 메시지 전과 종료할 때 다시 저장합니다. 그동안에는 다른 대화를 열어도 그 대화의 화면을 유지합니다. 차례와 실패한 시도의 전체 기록도 대화마다 최근 100개까지 같은 방식으로 다시 저장합니다. 저장된 뒤에만 메모리에서 지우고, 그사이 다른 프로그램이 저장한 차례는 덮어쓰지 않습니다. 결과를 알 수 없는 작업은 이후 저장에 실패해도 그 상태를 유지합니다. 이 과정에서 AI를 실행하지 않습니다. 창을 닫을 때 모든 대화를 마지막으로 저장해 보고, 실패하면 닫기 전에 묻습니다. 작업 중 추가한 메시지는 하나씩, 앞에 있던 질문 수와 함께 저장하므로 요약에서도, 클라이언트가 새 대화를 시작해야 할 때의 요청에서도 사용자가 말한 순서를 유지합니다. 짧은 기록에서는 답마다 질문과 AI의 글을 구분해 둡니다.
 

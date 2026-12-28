@@ -1,4 +1,4 @@
-# Nexus v0.4.0
+# Nexus v0.4.1
 
 Use Codex, Claude Code and Antigravity in one workspace. One of them is your main AI and works the way it does in its own app. It can hand parts of a task to the others.
 
@@ -118,7 +118,9 @@ A stop leaves a note in the chat. Each retry gets a separate activity record. If
 
 Retry uses the main service, model and reasoning level selected for that attempt, even if the original choice was automatic. Current permissions and helper settings still apply. If the original model cannot be verified, check the connection and model list before trying again. You can also start a new request with another model. If the CLI originally used a model alias or its own default, Nexus keeps that choice. The service can change the underlying model.
 
-When Claude Code returns only temporary model aliases, Retry requests the list again. If you cancel closing after a save warning, the chat finishes loading its saved choices.
+If Retry opens a different client session, Nexus supplies available progress, changed files and the number of successful main commands it recorded. Check external effects before retrying. The record may be incomplete. If the model list cannot verify the original choice because discovery failed, Nexus queries the list once more.
+
+If saved settings cannot be read, the chat opens read-only. Pending choices are kept. If Nexus asks you to confirm the pinned instruction, open **Shared chat** and save it again. If you cancel closing after a save warning, the chat finishes loading its saved choices.
 
 ### Answer a question
 

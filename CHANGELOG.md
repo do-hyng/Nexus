@@ -2,12 +2,41 @@
 
 [Releases and downloads](https://github.com/do-hyng/Nexus/releases) · [Release procedure](docs/RELEASING.md)
 
+## [v0.4.2](docs/releases/v0.4.2.md) · 2026-12-29
+
+- Retry keeps the original main AI. If the default changes, a new message sent during the retry goes to the AI shown in the composer. Enter queues it and Ctrl+Enter hands it over immediately with the default shortcuts.
+- Research helpers can check identical instructions and files independently when their service, model or reasoning level differs. Repeated requests to the same researcher still share one open job.
+- With full history enabled, Nexus keeps the files the main AI reported before an interruption and remembers which service edited them. A later review can take that into account.
+- If saved settings cannot be read, a pending model choice no longer hides the warning. Nexus asks before replacing an unreadable shared chat instruction.
+- Deleting a chat schedules cleanup of verified Antigravity profiles dedicated to that chat. Cleanup runs with Antigravity enabled after a grace period of at least six hours. Profiles in use, shared across chats or of uncertain ownership stay in place.
+
+<details>
+<summary>한국어</summary>
+
+- 다시 시도할 때는 원래 메인 AI를 유지합니다. 기본 AI를 바꾼 뒤 재시도 중 새 요청을 보내면 입력창에 표시된 AI가 받습니다. 기본 단축키에서 Enter는 다음 차례에 예약하고 Ctrl+Enter는 바로 넘깁니다.
+- 같은 질문과 파일도 조사 담당의 서비스, 모델 또는 추론 강도가 다르면 각각 조사합니다. 같은 담당에게 진행 중인 요청을 반복하면 기존 작업을 함께 사용합니다.
+- 전체 대화를 보관하면 중단 전에 메인 AI가 보고한 변경 파일과 수정한 서비스를 기록합니다. 대화를 다시 열고 검토를 맡길 때도 이 기록을 참고합니다.
+- 모델 설정을 저장하는 중에도 이전 설정을 읽지 못하면 경고를 표시합니다. 확인할 수 없는 공용 대화 고정 지침을 덮어쓰기 전에 사용자에게 묻습니다.
+- 대화를 삭제하면 해당 대화 전용으로 확인된 Antigravity 폴더를 정리 대상으로 등록합니다. 최소 6시간이 지나고 Antigravity가 켜져 있을 때 정리합니다. 사용 중이거나 여러 대화가 함께 쓰거나 소유를 확인할 수 없는 폴더는 남겨 둡니다.
+
+</details>
+
 ## [v0.4.1](docs/releases/v0.4.1.md) · 2026-12-28
 
 - Retry carries interrupted work into a different client session and lets earlier sessions catch up. It retries failed model discovery once.
 - Preserve pending chat settings across failed reads. Keep unstarted helpers distinct from failed ones.
 - Recover readable search results, distinguish completed answers from progress and keep the first request alongside later corrections in helper excerpts.
 - Handle early Codex subagent status changes, isolate Antigravity shared chat settings and recognize more quota notices.
+
+<details>
+<summary>한국어</summary>
+
+- 다시 시도할 때 다른 세션에도 끊긴 작업의 진행 상황을 전달합니다. 모델 목록 조회에 실패하면 한 번 더 확인합니다.
+- 설정을 읽지 못해도 저장 대기 중인 선택을 유지하고, 시작 전에 중단한 도우미를 실행 오류와 구분합니다.
+- 일부 기록이 손상돼도 읽을 수 있는 내용을 검색합니다. 완료 답변과 진행 메모를 구분하고 도우미에게 첫 요청과 최신 정정을 함께 전달합니다.
+- Codex 하위 에이전트의 초기 상태 변화를 처리하고, Antigravity 공용 대화별 설정을 분리하며 더 다양한 사용 한도 안내를 인식합니다.
+
+</details>
 
 ## [v0.4.0](docs/releases/v0.4.0.md) · 2026-12-28
 

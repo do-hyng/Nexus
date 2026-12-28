@@ -8,13 +8,13 @@
 
 **Switch between Codex, Claude Code and Antigravity in one chat, or put them to work together.**
 
-<a href="https://github.com/do-hyng/Nexus/releases/download/v0.4.1/Nexus-v0.4.1-Setup.msi"><img src="docs/images/windows.svg" height="50" alt="Windows installer" /></a> &nbsp; <a href="https://github.com/do-hyng/Nexus/releases/download/v0.4.1/Nexus-v0.4.1-portable-x64.zip"><img src="docs/images/portable.svg" height="50" alt="Portable ZIP" /></a>
+<a href="https://github.com/do-hyng/Nexus/releases/download/v0.4.2/Nexus-v0.4.2-Setup.msi"><img src="docs/images/windows.svg" height="50" alt="Windows installer" /></a> &nbsp; <a href="https://github.com/do-hyng/Nexus/releases/download/v0.4.2/Nexus-v0.4.2-portable-x64.zip"><img src="docs/images/portable.svg" height="50" alt="Portable ZIP" /></a>
 
-Windows x64 &nbsp;·&nbsp; English and Korean &nbsp;·&nbsp; Unsigned downloads &nbsp;·&nbsp; [SHA-256](https://github.com/do-hyng/Nexus/releases/download/v0.4.1/SHA256SUMS.txt)
+Windows x64 &nbsp;·&nbsp; English and Korean &nbsp;·&nbsp; Unsigned downloads &nbsp;·&nbsp; [SHA-256](https://github.com/do-hyng/Nexus/releases/download/v0.4.2/SHA256SUMS.txt)
 
-[![Nexus v0.4.1](docs/images/version.svg)](https://github.com/do-hyng/Nexus/releases/latest) [![Windows CI](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml) [![Installation and use only](docs/images/usage.svg)](LICENSE.md)
+[![Nexus v0.4.2](docs/images/version.svg)](https://github.com/do-hyng/Nexus/releases/latest) [![Windows CI](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml) [![Installation and use only](docs/images/usage.svg)](LICENSE.md)
 
-**[Features](#what-you-can-do-in-nexus) · [Quick start](#quick-start) · [How it works](#how-it-works) · [Shared chat](#shared-chat) · [User guide](nexus_desktop/README.md) · [Release notes](docs/releases/v0.4.1.md)**
+**[Features](#what-you-can-do-in-nexus) · [Quick start](#quick-start) · [How it works](#how-it-works) · [Shared chat](#shared-chat) · [User guide](nexus_desktop/README.md) · [Release notes](docs/releases/v0.4.2.md)**
 
 </div>
 
@@ -71,6 +71,8 @@ flowchart TD
 **Codex, Claude Code and Antigravity can each lead the work.** Pick a model below the message box for this chat. The main AI can handle your request directly or assign parts of it to Nexus helpers.
 
 **The main AI and a helper can use different models from the same service.** For example, choose Claude Code for both the main AI and research, then pick a different model for each. Even if you pick the same model twice, the helper works in a separate session. See [Inside Nexus](#inside-nexus) for the files behind this workflow.
+
+When you ask for two independent checks, the main AI can send the same research question to different services or models. Each returns its own report. Repeating the same request to the same researcher while it is running shares the work.
 
 ```mermaid
 flowchart TD

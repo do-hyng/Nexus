@@ -18,7 +18,7 @@ from nexus_terminal.agy_acp import NOTICES
 from nexus_terminal.approvals import ToolRequest
 from nexus_terminal.config import ConfigError, ConfigStore, PROVIDERS
 from nexus_terminal.steps import COMMAND, EDIT, READ, compact
-from nexus_terminal.sessions import Journal, Superseded, seal, unseal, unpack
+from nexus_terminal.sessions import InvalidRecord, Journal, Superseded, seal, unseal, unpack
 from nexus_terminal.lead import TITLE, Lead, key_for as main_key
 from nexus_terminal.textutil import clean, clip_middle, one_line, redact
 from nexus_terminal.transport import Interrupted
@@ -193,8 +193,8 @@ class Archive:
 
         With ``changed`` only those replace what is stored: another window may have set the rest.
         ``seen`` holds what this window last saw stored, for choices whose write failed. A value that
-        another window has stored meanwhile stays. A partial save with an unknown pin must read the old
-        row before replacing it. Both happen in one transaction. Returns what is stored now.
+        another window has stored meanwhile stays. Read and merge in one transaction. A temporary
+        failure to read the old row leaves the whole change pending. Returns what is stored now.
         """
         with self.journal.connect(True) as db:
             db.execute("CREATE TABLE IF NOT EXISTS desktop_choices (sid TEXT PRIMARY KEY, body BLOB NOT NULL)")
@@ -202,7 +202,8 @@ class Archive:
             if row and changed is not None:
                 try:
                     stored = unseal(row[0])
-                except ConfigError:
+                except InvalidRecord:
+                    # A malformed record can be repaired with the safe defaults on the next pick.
                     if preserve_room:
                         raise
                     stored = None
@@ -213,18 +214,24 @@ class Archive:
         return choices
 
     @staticmethod
-    def choices(session, *, sid=None, fallback=True):
+    def choices(session, *, sid=None, fallback=True, deferred=None):
+        row = None
         try:
             with session.journal.connect() as db:
                 row = (db.execute("SELECT body FROM desktop_choices WHERE sid=?", (sid or session.journal.sid,)).fetchone()
                        if exists_table(db, "desktop_choices") else None)
             choices = unseal(row[0]) if row else {}
-        except ConfigError:
+        except InvalidRecord:
             choices = None
+        except ConfigError:
+            if row and deferred is not None:
+                # Retry decoding this exact row, never a newer window's choices, as the baseline.
+                deferred.setdefault(session.journal.sid, lambda: unseal(row[0]))
+            return {"access": "read"} if fallback else None
         # The last message still says which model it used. The permission is lost, and it may have been a strict one.
         if isinstance(choices, dict):
             return choices
-        return {"access": "read"} if fallback else None
+        return {"access": "read"}
 
     def index(self):
         sessions = self.journal.sessions()
@@ -424,6 +431,7 @@ class TurnRecord:
     files: list = field(default_factory=list)
     unsure: list = field(default_factory=list)
     turn_files: list = field(default_factory=list)
+    interrupted_files: list[str] = field(default_factory=list)  # main edits with no successful answer to carry them
     tracker: Capture | None = None
     running: object | None = None
     finished: set = field(default_factory=set)
@@ -641,7 +649,7 @@ class DesktopSession(app.Session):
         return {"request": self.original_request, "added": self.original_added, "sizes": self.original_sizes, "answers": self.capture,
                 "events": self.chat_events, "attempt": self.turn.attempt, "stopped": ended,
                 "picked": self.turn_picks,
-                "helpers": self.helper_usage, **self.shared_reports(),
+                "helpers": self.helper_usage, **self.shared_reports(), **self.main_edits(),
                 "stop_reason": self.stopped_reason if ended else "",
                 "by_user": ended and self.by_user,
                 **({"provider": self.worked, "progress": self.progress_note} if ended else {}),
@@ -649,6 +657,12 @@ class DesktopSession(app.Session):
                 "chat_effort": self.chat_effort,
                 "output_root": Path(self.workdir).relative_to(self.cwd).as_posix(),
                 "outputs_version": 1}
+
+    def main_edits(self):
+        """Only full history has structured files. Never parse paths out of private progress notes."""
+        if self.preserve and self.turn.interrupted_files:
+            return {"provider": self.worked, "files": self.turn.interrupted_files}
+        return {}
 
     def shared_reports(self):
         if not self.room["enabled"] or not self.preserve:
@@ -661,7 +675,7 @@ class DesktopSession(app.Session):
         if not (self.turn.unfinished and self.pending and self.preserve):
             return True
         return self.record_turns({"open": True, "answers": [], "events": self.lasting_events(), "outputs_version": 1,
-                                  **self.shared_reports()},
+                                  **self.shared_reports(), **self.main_edits()},
                                  self.journal.rounds + 1)
 
     def lasting_events(self):
@@ -692,6 +706,7 @@ class DesktopSession(app.Session):
         self.planned_mode = None
         self._prepared_cli = None
         self.choices, self.access_lost = {}, False
+        self.choices_unread = self.pin_unread = False
         self.room = room_choice(None)
         # What the user changed since the last request, before this one, and while this one waited for the folder.
         self.picks, self.turn_picks, self.queued_picks = [], [], []
@@ -896,6 +911,7 @@ class DesktopSession(app.Session):
     def attach_room(self, crew, turn):
         """Capabilities are per turn. Neither callers nor older workers can choose a different chat."""
         journal, note = self.journal, self.room["note"]
+        previous_edits = self.main_edits()
         # With history off, keep this execution's reports out of the transcript a retry or stop can save later.
         crew.room_reports = turn.reports if self.preserve else []
 
@@ -907,7 +923,8 @@ class DesktopSession(app.Session):
             with turn.lock:
                 reports = list(crew.room_reports)
             return {"request": self.original_request, "added": self.original_added, "sizes": self.original_sizes,
-                    "answers": list(turn.capture), "events": list(turn.events), "live": True, "reports": reports}
+                    "answers": list(turn.capture), "events": list(turn.events), "live": True, "reports": reports,
+                    **previous_edits}
 
         def entries(number):
             if current():
@@ -1208,7 +1225,7 @@ class DesktopSession(app.Session):
         if self.preserve:
             # Nexus itself may be cut off before the turn ends.
             self.record_turns({"open": True, "answers": [], "events": self.lasting_events(), "outputs_version": 1,
-                               **self.shared_reports(),
+                               **self.shared_reports(), **self.main_edits(),
                                "progress": self.left_behind(self.pending[0])}, self.journal.rounds + 1)
         return True
 
@@ -1242,8 +1259,9 @@ class DesktopSession(app.Session):
         kept = self.lasting_events() if self.turn.unfinished else ()
         answers, events = questions.transcript(plan, results, kept)
         reports = list(self.turn.reports) if self.turn.unfinished else []
+        edits = list(self.turn.interrupted_files) if self.turn.unfinished and self.preserve else []
         self.turn = TurnRecord(events=events, attempt=len(events), capture=[display_answer(r) for r in answers], reports=reports,
-                               usage=list(plan.spent))
+                               usage=list(plan.spent), interrupted_files=edits)
 
     def finish_paused(self, *, silent=False):
         """Let interrupted chats take a new message without retrying a step."""
@@ -1330,6 +1348,14 @@ class DesktopSession(app.Session):
         self.settle_messages(data)
         turn.turn_files = list(answer["files"])
         self.written.update({(answer["provider"], name): True for name in answer["files"]})
+        if self.preserve and turn.turn_files:
+            # A retry keeps its main provider. Keep edits across attempts, but never attribute
+            # an earlier attempt's output to a successful one or count the same path twice.
+            if not answer["ok"]:
+                turn.interrupted_files = list(dict.fromkeys([*turn.interrupted_files, *turn.turn_files]))
+            elif turn.interrupted_files:
+                done = set(turn.turn_files)
+                turn.interrupted_files = [name for name in turn.interrupted_files if name not in done]
         tracker, turn.tracker = turn.tracker, None
         if tracker:
             try:
@@ -1501,6 +1527,7 @@ class DesktopSession(app.Session):
             raise ConfigError("이어갈 단계가 없습니다." if retry else
                               "이어갈 단계가 있습니다. 먼저 이어서 실행하거나 새 대화를 열어 주세요.")
         index, results = self.pending[1:] if retry else (0, [])
+        self.worked = stage.provider
         self._restore_transcript(plan, results)
         self.turn.recovering = retry and bool(plan.progress or self.journal.state == "uncertain"
                                               or any(row.get("source") for row in plan.spent)
@@ -1534,11 +1561,16 @@ class DesktopSession(app.Session):
         self.access.recall(self.choices.get("access"), self.cwd)
         # A permission was picked, but it can't be read or no longer fits. It may have been a strict one.
         lost = "model" not in self.choices or self.choices.get("access", self) is not None and self.access.override is None
-        self.access_lost = bool(self.choices) and lost
+        self.access_lost = self.choices_unread or (bool(self.choices) and lost)
+        missing = self.choices_unread or (bool(self.choices) and "model" not in self.choices)
+        self.pin_unread = missing and "room" not in self.choices
         if self.access_lost:
             self.access.select("read", self.cwd)
-        if self.pending and (kept := Archive.attempt(self)).get("events"):
+        if self.pending and (kept := Archive.attempt(self)):
             self.turn.events, self.turn.unfinished = kept["events"], True
+            if isinstance(kept.get("files"), list) and kept.get("provider") == self.pending[0].stages[self.pending[1]].provider:
+                self.turn.interrupted_files = [name for name in kept["files"] if isinstance(name, str) and name]
+                self.written.update({(kept["provider"], name): True for name in self.turn.interrupted_files})
             if isinstance(kept.get("reports"), list):
                 self.turn.reports = kept["reports"]
             if not self.pending[0].stop_reason and isinstance(kept.get("progress"), str):
@@ -1546,6 +1578,8 @@ class DesktopSession(app.Session):
         turns, missing = Archive.read(self)
         for turn in turns:
             made = [a for a in turn["answers"] if isinstance(a, dict)]
+            if turn.get("provider") in PROVIDERS:
+                made.append(turn)
             made += [{**e[2], "files": e[2].get("changed")} for e in turn.get("events") or ()
                      if e[1] == "helper" and isinstance(e[2], dict)]
             self.written.update({(a.get("provider"), name): True for a in made if isinstance(a.get("files"), list)

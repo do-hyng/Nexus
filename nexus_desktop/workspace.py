@@ -8,13 +8,14 @@ import time
 from PySide6.QtCore import QEasingCurve, QPropertyAnimation, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QShortcut, QTextCursor
 from PySide6.QtWidgets import (
-    QFileDialog, QFrame, QGraphicsOpacityEffect, QLabel, QLineEdit, QMainWindow,
+    QFileDialog, QFrame, QGraphicsOpacityEffect, QLabel, QLineEdit, QMainWindow, QMessageBox,
     QMenu, QSizePolicy, QStackedWidget, QWidget,
 )
 
 from nexus_desktop.locales.interface import bind, joined, tagged, ui
+from nexus_terminal import team
 from nexus_terminal.config import ConfigError
-from nexus_terminal.planner import MAX_REQUEST
+from nexus_terminal.planner import MAX_REQUEST, PlanError
 from nexus_terminal.providers import LABELS
 from nexus_terminal.steps import PLAN
 from nexus_terminal.textutil import one_line
@@ -75,13 +76,27 @@ class ChoiceWriter:
     def __init__(self, host):
         self.host, self.lock = host, threading.Lock()  # the lock is only for worker threads
         self.stored = {}  # by chat: what is on disk, as far as this window knows
+        self.deferred = {}  # a sealed row for a first open without any known baseline
         self.wanted = {}  # by chat: where it goes, all choices, and a mark for each one not known to be stored
         # A mark is a list. A worker fills it as soon as that pick is stored or given up, before the window hears of it.
         self.failed = set()
 
+    def baseline(self, sid):
+        known = self.stored.get(sid) or {}
+        if sid in self.deferred:
+            previous = self.deferred[sid]()
+            if isinstance(previous, dict):
+                known = self.stored[sid] = {**previous, **known}
+            del self.deferred[sid]
+        return known
+
     def write(self, archive, sid, choices, picked):
         """``picked`` names what was just changed. Earlier ones that are not stored yet go along."""
-        marks = {name: mark for name, mark in (self.wanted[sid][2] if sid in self.wanted else {}).items() if not mark}
+        prior = self.wanted.get(sid)
+        marks = {name: mark for name, mark in prior[2].items() if not mark} if prior else {}
+        if marks:
+            # Opening with temporary read-only access must not replace a pending permission.
+            choices = {**choices, **{k: prior[1][k] for k in marks if k not in picked}}
         marks.update((name, []) for name in picked)
         if marks:
             self.wanted[sid] = archive, choices, marks
@@ -95,7 +110,7 @@ class ChoiceWriter:
                 left = {name: mark for name, mark in marks.items() if not mark}
                 if not left:
                     return
-                known = self.stored.get(sid) or {}
+                known = self.baseline(sid)
                 unread = "room" in left and known.get("room") is _UNREAD_ROOM
                 defer = unread and "room" not in picked
                 if unread and not defer:
@@ -154,8 +169,15 @@ class ChoiceWriter:
         """The choices of a chat that opens. What was picked here counts, also while it is not stored yet."""
         sid = session.journal.sid
         with self.lock:
-            found, known = Archive.choices(session, fallback=False), self.stored.get(sid) or {}
+            known = self.stored.get(sid) or {}
+            found = Archive.choices(session, fallback=False, deferred=None if "model" in known else self.deferred)
             waiting = self.wanted.get(sid)  # only the window changes this, so a worker looks once
+            if found is not None and waiting:
+                try:
+                    known = self.baseline(sid)
+                except ConfigError:
+                    found = None
+            session.choices_unread = found is None
             if found is None:
                 # A failed read says nothing about concurrent edits. Leave all pending marks and
                 # their baselines intact. Never restore wider permissions from unverified data.
@@ -163,6 +185,7 @@ class ChoiceWriter:
                 if "room" not in pending:
                     self.stored[sid] = {**known, "room": _UNREAD_ROOM}
                 return {**pending, "access": "read"}
+            self.deferred.pop(sid, None)
             self.stored[sid] = found
             if not waiting:
                 return found
@@ -316,6 +339,7 @@ class ConversationView(QWidget):
         self.prompt = None
         self.stage_updates = []
         self.kept = self.sent_choice = self.seen_choice = self.waiting = None
+        self.retry_target = None
         self.handing_over = False
         self.followups = {}
         self.received = set()
@@ -454,7 +478,20 @@ class ConversationView(QWidget):
         return self.waiting is not None or self.other_model() or self.session.next_access is not None
 
     def other_model(self):
-        return self.sent_choice not in (None, self.model_choice())
+        choice = self.model_choice()
+        if self.sent_choice not in (None, choice):
+            return True
+        if self.retry_target is None:
+            return False
+        # Reuse the planner with the displayed catalog. Never query a CLI on the UI thread.
+        (provider, model), effort = choice
+        try:
+            target = team.main_target(self.cfg, self.session.enabled(self.cfg),
+                                      lambda name: self.host.catalogs.get(name, []),
+                                      provider=provider, model=model, effort=effort)
+        except PlanError:
+            return True  # keep it separate until the next plan can verify the selection
+        return target != self.retry_target
 
     def next_client(self):
         return LABELS.get(self.composer.provider.service(), "AI")
@@ -519,13 +556,20 @@ class ConversationView(QWidget):
         if not self.foreground or not self.can_navigate() or self.prompt is not None:
             return
         sid = self.session.journal.sid
-        missing = (self.session.access_lost and "model" not in self.session.choices
-                   and "room" not in self.session.choices and not (self.kept and "room" in self.kept[1]))
+        missing = self.session.pin_unread
         dialog = RoomDialog(self.host, self.session.room, preferences(self.cfg)["history"], missing=missing)
         try:
-            if (dialog.exec() and self.foreground and self.can_navigate() and self.prompt is None
-                    and self.session.journal.sid == sid):
+            if not dialog.exec():
+                return
+            if missing and QMessageBox.question(
+                    self.host, ui("공용 대화"),
+                    ui("이전 설정을 읽지 못했습니다. 지금 저장하면 기존 고정 지침이 지워지거나 바뀔 수 있습니다. 이전 설정을 대체할까요?"),
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+                return
+            if self.foreground and self.can_navigate() and self.prompt is None and self.session.journal.sid == sid:
                 self.session.room = dialog.value()
+                self.session.pin_unread = False
                 self.keep_choices(save_room=True)
                 self.refresh_room()
         finally:
@@ -555,10 +599,10 @@ class ConversationView(QWidget):
     def opened(self):
         """What the chat was opened with is what is stored. Only a later pick is written."""
         self.kept = self.session.journal.sid, self.picked_choices()
-        if self.session.access_lost:
-            self.kept[1].pop("access")  # the strict permission replaces the one that can't be used
+        if self.session.access_lost and not self.session.choices_unread:
+            self.kept[1].pop("access")  # repair an invalid permission, but never persist a temporary fallback
 
-    def keep_choices(self, *, save_room=False):
+    def keep_choices(self, *, save_room=False, save_access=False):
         """Reopening a chat brings back its model, effort and permission, also when no message followed."""
         session = self.session
         sid = session.journal.sid
@@ -567,6 +611,8 @@ class ConversationView(QWidget):
         picked = self.picked_choices()
         known = self.kept[1] if self.kept and self.kept[0] == sid else {}
         changed = [name for name, value in picked.items() if name not in known or known[name] != value]
+        if save_access and "access" not in changed:
+            changed.append("access")
         if save_room:
             # Off with an empty pin can be the fallback after a read error. An explicit Save still counts.
             picked["room"] = dict(session.room)
@@ -999,7 +1045,7 @@ class ConversationView(QWidget):
             tip = (ui("Enter로 {client} 차례에 예약 · Ctrl+Enter로 지금 넘기기", client=self.next_client())
                    if key == "Enter" else
                    ui("Ctrl+Enter로 {client} 차례에 예약 · 한 번 더 누르면 지금 넘기기", client=self.next_client()))
-        elif self.state in ("planning", "queued", "stopping") and self.sent_choice not in (None, self.model_choice()):
+        elif self.state in ("planning", "queued", "stopping") and self.other_model():
             tip = (ui("바꾼 모델, 추론, 권한은 이 작업이 끝난 뒤 보내는 메시지부터 적용돼요.") if upcoming else
                    ui("바꾼 모델과 추론은 이 작업이 끝난 뒤 보내는 메시지부터 적용돼요."))
         elif upcoming:

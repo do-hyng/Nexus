@@ -159,6 +159,9 @@ def change_access_mode(owner, mode, *, save_default=None):
     previous = modes.default_for(owner) if persistent else modes.mode_for(owner)
     chosen = (session.next_access or access).mode(owner.cfg, folder)
     if previous == mode and (persistent or (access.override is not None and session.next_access is None)):
+        if not persistent and mode == "read" and session.choices_unread:
+            # The user explicitly selected the temporary fallback for this chat.
+            owner.chat.keep_choices(save_access=True)
         return True
     confirmed = False
     identity = None

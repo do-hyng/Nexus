@@ -19,22 +19,39 @@ SANDBOX_HINT = ('If the sandbox refuses a command (for example "Access is denied
                 "right away instead of trying other ways first.")
 
 
+def client_folder(cwd, *, write, web, full, shared, chat_id=None):
+    """Calculate the existing 0.4.1 location without creating it or rewriting its settings."""
+    key = [path_key(cwd), write, web, *(["full"] if full else [])]
+    if shared:
+        key.append(team.RECALL)
+        if chat_id:
+            key.append(chat_id)
+    return base_dir() / "agy" / digest(json.dumps(key))[:20]
+
+
+@contextmanager
+def using_home(folder):
+    """An idle ACP worker is still using the directory. Other windows may also hold it."""
+    marker = folder / (".nexus-active-" + os.urandom(12).hex())
+    try:
+        with file_lock(marker, 0):
+            yield
+    finally:
+        with suppress(OSError):
+            marker.unlink()
+
+
 def home(stage, cwd, full=False, tools=(), chat_id=None):
     """A client folder that belongs to Nexus, scoped to the project, rights and shared chat.
 
     `agy acp` ignores --settings, --mode, --model and --effort. It reads the rules from the
     settings file of its own folder only. The user's folder keeps the user's own rules.
     """
-    key = [path_key(cwd), stage.write, stage.web, *(["full"] if full else [])]
+    shared = stage.kind == "chat" and any(t["name"] == team.RECALL for t in tools)
+    folder = client_folder(cwd, write=stage.write, web=stage.web, full=full, shared=shared, chat_id=chat_id)
     names = team.TOOLS if stage.kind == "chat" else ()
-    if stage.kind == "chat" and any(t["name"] == team.RECALL for t in tools):
-        key.append(team.RECALL)  # never change an ordinary client's saved allowlist
-        if chat_id:
-            # Read-only chats can run together with different tools. The same chat
-            # owns its folder across changes to its model and helper choices.
-            key.append(chat_id)
+    if shared:
         names = [t["name"] for t in tools if t["name"] in (*team.TOOLS, team.RECALL)]
-    folder = base_dir() / "agy" / digest(json.dumps(key))[:20]
     serve = [f"{bridge.SERVER}/{name}" for name in names]
     settings = providers.agy_settings(cwd, write=stage.write, web=stage.web, serve=serve)
     if stage.write:

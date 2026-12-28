@@ -112,6 +112,13 @@ def _resolve(cfg, provider, catalogs, tier, effort, model, level):
         raise PlanError(str(exc)) from exc
 
 
+def main_target(cfg, enabled, catalogs, *, provider=None, model=None, effort=None):
+    """Resolve defaults and service-specific aliases for a new message."""
+    who, model, saved = selection(cfg, enabled, provider, model)
+    name, level = _resolve(cfg, who, catalogs, "balanced", "medium", model, effort or saved)
+    return who, name, level
+
+
 def make_plan(request, cfg, enabled, catalogs, *, access="auto", provider=None, model=None, effort=None) -> Plan:
     """A single step. The client's own agent decides what the request needs."""
     request = request.strip()
@@ -119,8 +126,7 @@ def make_plan(request, cfg, enabled, catalogs, *, access="auto", provider=None, 
         raise PlanError("요청 내용이 비어 있습니다.")
     if len(request) > MAX_REQUEST:
         raise PlanError(f"요청이 너무 깁니다 ({len(request)}자, 최대 {MAX_REQUEST}자). 파일로 저장한 뒤 경로를 알려 주세요.")
-    who, model, saved = selection(cfg, enabled, provider, model)
-    name, level = _resolve(cfg, who, catalogs, "balanced", "medium", model, effort or saved)
+    who, name, level = main_target(cfg, enabled, catalogs, provider=provider, model=model, effort=effort)
     stage = Stage(CHAT, "chat", who, name, level, write=access != "read", web=True)
     return Plan(request, "question", "normal", "auto", [stage], sizes=[])
 

@@ -96,6 +96,7 @@ class Recall(TestCase):
                                     journal=journal, lead=lead.Lead("read", tools))
             worker.bind((link or {}).get("id", "remote-" + sid))
             args = pipe.call_args.args[0]
+            worker.close()  # release the profile before the fixture removes its temporary home
             return Path(args[args.index("--gemini-dir") + 1]), worker.link(journal)
 
         def allowed(folder):

@@ -8,7 +8,7 @@ import json
 import time
 import uuid
 
-from . import agy_acp, approvals, codex_rpc, leftovers, outbox, planner, process, providers
+from . import agy_acp, approvals, codex_rpc, compatibility, leftovers, outbox, planner, process, providers
 from .bridge import Bridge
 from .config import ConfigError
 from .sessions import Journal, Superseded, digest, valid_id
@@ -84,6 +84,7 @@ def _results(ev):
 
 
 class Worker:
+    fingerprint: tuple = ()  # files this process was started from, never part of the saved conversation
     launch = claude_mode = calls = None
     open_tools = bound = brief = False
     told_rules = ""
@@ -631,8 +632,17 @@ class Pool:
             if (stage.write or full) and self.validate_access and not self.validate_access():
                 raise Interrupted("permission","작업 권한이 변경됐습니다. 실행 계획을 다시 확인하세요.")
             exe = providers.command(name)
+            # Check only at a run boundary. An update must not interrupt a prompt or its follow-ups.
+            checked = getattr(status, "fingerprint", ())
+            current = providers.fingerprint(exe)
+            if checked and current != checked:
+                raise Interrupted("session", compatibility.CHANGED)
+            reason = providers.compatibility_error(status, stage, full=full, native=native, interactive=interactive,
+                                                   lead=bool(lead), tools=bool(lead and lead.tools))
+            if reason:
+                raise Interrupted("permission", reason)
             if worker and (worker.pipe.proc.poll() is not None or worker.key != key or worker.exe != exe
-                           or worker.cwd != cwd or worker.remote != link.get("id")
+                           or worker.fingerprint != current or worker.cwd != cwd or worker.remote != link.get("id")
                            or worker.interactive != interactive or worker.launch != launch):
                 self.close(name)
                 run.worker = worker = None
@@ -645,9 +655,13 @@ class Pool:
             else:
                 if link:
                     progress("저장된 공식 CLI 대화로 이어갑니다.")
+                # Closing the old client can take time. The replacement still needs its own login check.
+                if checked and providers.fingerprint(exe) != checked:
+                    raise Interrupted("session", compatibility.CHANGED)
                 worker = (main.LeadWorker(stage, cwd, exe, link, lead, journal) if lead else
                           Worker(stage, cwd, exe, link, interactive, full, journal, native=native,
                                  questions=self.on_input is not None, lead=served))
+                worker.fingerprint = current
                 if served:
                     worker.launch = launch
                 # Antigravity is asked for a title only with the first request of a chat.

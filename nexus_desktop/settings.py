@@ -203,6 +203,22 @@ class GuideText(TextView):
     LIMIT = 100_000  # The page scrolls, not the text.
 
 
+def client_details(status: providers.Status) -> str:
+    options = {"checked": "실행 옵션 확인됨", "unknown": "실행 옵션 미확인",
+               "limited": "일부 옵션 없음", "incompatible": "필수 옵션 없음"}
+    if status.compatibility not in options:
+        return ""
+    version = f"CLI {status.version}" if status.version else ui("CLI 버전 미확인")
+    parts = [version]
+    if status.compatibility != "unknown" or status.version or status.unverified:
+        parts.append(ui(options[status.compatibility]))
+    if status.missing:
+        parts.append(", ".join(status.missing))
+    if status.unverified:
+        parts.append(ui("일부 작업을 시작하지 못할 수 있습니다."))
+    return " · ".join(parts)
+
+
 class Settings(QFrame):
     """Takes the place of the chat inside the main window. The chat and its draft stay as they were."""
     COLUMN = 760  # Widest comfortable setting row.
@@ -374,8 +390,10 @@ class Settings(QFrame):
             controls.addWidget(refresh)
             controls.addWidget(login)
             b.addLayout(controls)
+            details = label("", "muted", True)
+            b.addWidget(details)
             layout.addWidget(card)
-            self.services[name] = (card, switch, status, refresh, login)
+            self.services[name] = (card, switch, status, refresh, login, details)
         layout.addWidget(caption(ui("인증은 각 서비스의 공식 로그인 창에서 진행합니다. API 키는 입력받지 않으며, 꺼진 서비스에는 요청을 보내지 않습니다."), "desc"))
 
     def switch(self, name, enabled):
@@ -437,10 +455,13 @@ class Settings(QFrame):
         enabled = self.owner.enabled(name)
         busy = name in self.owner.fetching
         stat = self.owner.states.get(name)
-        _, switch, status, refresh, login = self.services[name]
+        _, switch, status, refresh, login, details = self.services[name]
         switch.setChecked(enabled)
         status.setText(self.owner.status_text(name))
         set_role(status, "ok" if enabled and stat and stat.ready else "desc")
+        details.setText(client_details(stat) if enabled and stat else "")
+        details.setVisible(bool(details.text()))
+        set_role(details, "bad" if stat and stat.compatibility in ("limited", "incompatible") else "muted")
         login.setText(ui(" 계정 변경") if enabled and stat and stat.ready else ui(" 로그인"))
         login.setEnabled(enabled and not busy and name not in self.owner.login_procs)
         refresh.setEnabled(enabled and not busy)

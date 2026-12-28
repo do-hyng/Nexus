@@ -42,6 +42,20 @@ MODE = STATE.get("mode", "ok")
 VERSION_FILE = os.path.join(HERE, NAME + ".version")
 VERSION = open(VERSION_FILE).read() if os.path.exists(VERSION_FILE) else "1.9.0"
 LATEST = STATE.get("latest", "1.10.0")
+if ARGS in (["--help"], ["app-server", "--help"], ["acp", "--help"]):
+    switches = {
+        "codex": "--stdio --forced-login-method",
+        "claude": ("--input-format --output-format --permission-mode --permission-prompts --settings --model --effort "
+                   "--permission-prompt-tool --mcp-config --strict-mcp-config --tools --append-system-prompt "
+                   "--replay-user-messages --include-partial-messages --prompt-suggestions"),
+        "agy": ("--gemini-dir --disable-telemetry --sandbox --dangerously-skip-permissions" if ARGS[0] == "acp"
+                else "--input-format --output-format --settings --mode --model --effort --dangerously-skip-permissions"),
+    }[NAME]
+    print("Usage:", NAME, *ARGS[:-1])
+    for flag in switches.split():
+        if flag not in STATE.get("omit", []):
+            print("  " + flag)
+    sys.exit(0)
 if ARGS == ["--version"]:
     print(f"{VERSION} (Claude Code)" if NAME == "claude" else f"{NAME}-cli {VERSION}")
     sys.exit(0)

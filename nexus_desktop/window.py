@@ -406,6 +406,12 @@ class Conversation(ConversationView):
             return
         if self.bus.closed:
             return
+        if event == "catalog":
+            name, entry = data["name"], data["entry"]
+            status = self.host.states.get(name)
+            if status and status.fingerprint != entry.fingerprint and self.host.enabled(name):
+                self.host.refresh_provider(name, recent=entry)
+            return
         if isinstance(data, dict) and "turn" in data:
             # A queued update can outlive its crew. Keep it until the next task resets this view.
             if self.awaiting_stage or data["turn"] is not self.session.turn:
@@ -727,8 +733,9 @@ class Window(Workspace):
     def create_chat(self, folder):
         chat = Conversation(self, folder)
         for name, models in self.catalogs.items():
-            if models and name in self.catalog_times:
-                chat.session._catalogs[name] = (self.catalog_times[name], models)
+            status = self.states.get(name)
+            if models and status and status.fingerprint and name in self.catalog_times:
+                chat.session._catalogs[name] = app.Catalog(self.catalog_times[name], models, status.fingerprint)
         return chat
 
     def conversations(self):
@@ -971,14 +978,15 @@ class Window(Workspace):
             return
         self.forget_lookup(name)
         self.chat.run_job(lambda session=self.session: session.pool.close(name), self.show_error)
-        self.refresh_provider(name, True)
+        self.refresh_provider(name)
 
     def recheck_services(self):
         """Check the connections for another folder. Models belong to the account: keep them usable meanwhile."""
         for name in PROVIDERS:
             self.lookups[name] = self.lookups.get(name, 0) + 1
             self.fetching.discard(name)
-            self.refresh_provider(name, True)
+            self.catalog_times.pop(name, None)
+            self.refresh_provider(name)
 
     def forget_lookup(self, name):
         self.clear_permissions()
@@ -1007,12 +1015,12 @@ class Window(Workspace):
             if self.enabled(name) and name not in self.fetching:
                 self.refresh_provider(name)
 
-    def refresh_provider(self, name, force=False):
+    def refresh_provider(self, name, force=False, *, recent=None):
         if not self.enabled(name) or name in self.fetching or name in self.login_procs:
             self.refresh_services()
             self.providerChanged.emit(name)
             return
-        if not force and time.monotonic() - self.catalog_times.get(name, float("-inf")) < app.CATALOG_TTL:
+        if not force and not recent and time.monotonic() - self.catalog_times.get(name, float("-inf")) < app.CATALOG_TTL:
             return
         generation = self.lookups.get(name, 0)
         folder = self.session.cwd
@@ -1025,6 +1033,7 @@ class Window(Workspace):
                 return
             self.fetching.discard(name)
             self.catalog_times[name] = time.monotonic()
+            entry = None
             if error:
                 self.states[name] = providers.Status(name, "unknown", error)
                 self.catalogs.pop(name, None)
@@ -1032,14 +1041,16 @@ class Window(Workspace):
                 state, models, when = data
                 self.states[name] = state
                 self.catalogs[name] = models
-                if models:
-                    self.chat.run_job(lambda session=self.session: session._catalogs.update({name: (when, models)}), self.show_error)
-            if not self.catalogs.get(name):
+                if models and state.fingerprint:
+                    entry = app.Catalog(when, models, state.fingerprint)
+            if entry:
+                self.chat.run_job(lambda session=self.session: session._catalogs.update({name: entry}), self.show_error)
+            else:
                 self.chat.run_job(lambda session=self.session: session._catalogs.pop(name, None), self.show_error)
             self.refresh_services()
             self.providerChanged.emit(name)
 
-        self.bus.submit(lambda: available_models(name, folder, self.store.path), finish, info=True)
+        self.bus.submit(lambda: available_models(name, folder, self.store.path, force, recent), finish, info=True)
 
     def login(self, name):
         if not self.enabled(name) or name in self.login_procs or self.updating:
@@ -1062,7 +1073,7 @@ class Window(Workspace):
         for name, proc in list(self.login_procs.items()):
             if proc.poll() is not None:
                 del self.login_procs[name]
-                self.refresh_provider(name, True)
+                self.refresh_provider(name)
         if not self.login_procs:
             self.login_clock.stop()
 
@@ -1093,7 +1104,7 @@ class Window(Workspace):
                 self.boot()
             else:
                 self.forget_lookup(name)
-                self.refresh_provider(name, True)
+                self.refresh_provider(name)
                 if error or not result or result[0] in ("busy", "failed"):
                     QMessageBox.warning(self, ui("업데이트"), error or (notice(result[1]) if result else ui("확인할 수 없습니다.")))
                 else:
@@ -1616,12 +1627,14 @@ class Window(Workspace):
         """List the models of the AI that waits for its turn. That takes seconds and asks no model."""
         name, session, folder, path = page.composer.provider.service(), page.session, page.session.cwd, self.store.path
         known = session._catalogs.get(name)
-        if not name or known and time.monotonic() - known[0] < app.CATALOG_TTL / 2:
+        if not name or not self.enabled(name):
+            return
+        if isinstance(known, app.Catalog) and time.monotonic() - known.when < app.CATALOG_TTL / 2:
             return
 
         def done(found, error):
-            if not error and found and found[1]:
-                session._catalogs[name] = (found[2], found[1])
+            if not error and found and found[1] and found[0].fingerprint and self.enabled(name):
+                session._catalogs[name] = app.Catalog(found[2], found[1], found[0].fingerprint)
 
         self.bus.submit(lambda: available_models(name, folder, path), done, info=True)
 

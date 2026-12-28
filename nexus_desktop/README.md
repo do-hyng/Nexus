@@ -1,4 +1,4 @@
-# Nexus v0.3.3
+# Nexus v0.3.4
 
 Use Codex, Claude Code and Antigravity in one workspace. One of them is your main AI and works the way it does in its own app. It can hand parts of a task to the others.
 
@@ -160,5 +160,7 @@ If the chat comes from an earlier version, its Codex record moves to the archive
 Deleting a chat keeps your files by default. To move outputs to the Recycle Bin, choose the file removal option, then review paths and sizes. **Select all** includes eligible external copies and files that may need confirmation. **Verified only** narrows the selection. You can’t select protected files or crossed-out items. Nexus removes only tracked folders that are empty. Files in the Recycle Bin still take up space.
 
 Nexus keeps temporary worker files in separate `Temp/NexusWork/runs` folders. It retries cleanup on startup. Each service manages its own data.
+
+Open **Settings → Connections** to see the version and launch options Nexus checked for a connected client. Refresh the connection after an update if an option is missing or the check is incomplete. A task that needs an unavailable option stops before Nexus sends the request. Nexus never changes your permission mode to get around this. An update during a task takes effect on the next request. If the client changes while the request is still waiting for its folder, check the model and send the draft again. These local checks use no model tokens and do not test every client behavior.
 
 Settings and local recovery records live in `%LOCALAPPDATA%\nexus-terminal`. Uninstalling Nexus leaves the local profile and project files in place. For client updates, open **Settings → Updates and about**.

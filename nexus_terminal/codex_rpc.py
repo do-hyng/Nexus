@@ -85,10 +85,19 @@ class Child:
         self.counts = {}  # turn -> the total it added to. That starts again when Codex begins to count from zero
         self.current = set()  # child turns that belong to this main prompt
         self.late_files = set()  # an open file change can finish after either thread reports the child done
+        self.notices = set()  # both halves of a parent item can announce the same end
+
+    def parent_finished(self, params, item):
+        if item.get("id"):
+            notice = params.get("threadId"), params.get("turnId"), item["id"]
+            if notice in self.notices:
+                return
+            self.notices.add(notice)
+        self.finish()
 
     def finish(self):
         self.busy = False
-        self.late_files.update(key for key, item in self.pending.items() if item.get("type") == "fileChange")
+        self.late_files.update((self.turn, key) for key, item in self.pending.items() if item.get("type") == "fileChange")
         self.pending.clear()
 
     def usage(self, params, col):
@@ -143,11 +152,11 @@ class Codex:
         if item.get("type") == "subAgentActivity" and isinstance(ident, str) and ident and ident != self.worker.remote:
             child = self.children.setdefault(ident, Child(kind == "started"))
             if kind in ("completed", "interrupted"):
-                child.finish()
+                child.parent_finished(p, item)
         states = item.get("agentsStates")
         for ident, state in states.items() if isinstance(states, dict) else ():
             if ident in self.children and isinstance(state, dict) and state.get("status") in ENDED:
-                self.children[ident].finish()
+                self.children[ident].parent_finished(p, item)
 
     def child_event(self, event, col):
         """Count what a subagent changes and uses. What it says is meant for the main agent, not for the user."""
@@ -157,12 +166,11 @@ class Codex:
             turn = (p.get("turn") or {}).get("id")
             if not isinstance(turn, str) or not turn or turn in child.counts:
                 return
+            child.finish()
             child.counts[turn] = child.total
             child.current.add(turn)
             child.turn, child.busy, child.worked = turn, True, True
-            child.late_files.clear()
             child.told = False  # what it used before says nothing about this turn
-            child.pending.clear()
         elif method in ("turn/completed", "thread/closed"):
             ended = (p.get("turn") or {}).get("id") or p.get("turnId")
             if isinstance(ended, str) and ended and ended not in child.counts:
@@ -180,21 +188,23 @@ class Codex:
         elif method == "thread/tokenUsage/updated":
             child.usage(p, col)
         elif method in ("item/started", "item/completed"):
-            if not child.turn or p.get("turnId") != child.turn:
-                return
             item = p.get("item") or {}
-            if child.busy:
+            turn, key = p.get("turnId"), item.get("id")
+            if child.busy and child.turn and turn == child.turn:
                 self.adopt(event)
-            else:
-                if method != "item/completed" or item.get("type") != "fileChange" or item.get("id") not in child.late_files:
+                if not key or item.get("type") not in ("commandExecution", "fileChange"):
                     return
-                child.late_files.remove(item["id"])
-            if item.get("id") and item.get("type") in ("commandExecution", "fileChange"):
                 if method == "item/started":
-                    child.pending[item["id"]] = item
+                    child.pending[key] = item
                 else:
-                    child.pending.pop(item["id"], None)
-                _messages(event, col)
+                    child.pending.pop(key, None)
+            else:
+                if method != "item/completed" or item.get("type") != "fileChange" or (turn, key) not in child.late_files:
+                    return
+                child.late_files.remove((turn, key))
+            # A reused client ID must not close a different turn's visible step. Keep wire IDs for approvals.
+            display = "child-" + digest(repr((p["threadId"], turn, key)))
+            _messages({**event, "params": {**p, "item": {**item, "id": display}}}, col)
 
     def interrupt(self):
         if not self.active_turn:
@@ -384,6 +394,7 @@ class Codex:
             child.turn = None
             child.current.clear()
             child.late_files.clear()
+            child.notices.clear()
             child.worked = child.told = False
         request = self.send("turn/start", params)
         turn = None

@@ -61,6 +61,8 @@ class Child:
                     return  # both halves of one parent item may announce the same end
                 self.notices.add(fact.item)
             self.busy = False
+        elif fact.kind == "idle" and turn not in (None, self.turn):
+            return  # a tagged status cannot end the wait before we know the child's turn
         else:
             if fact.kind == "turn-end" and fact.turn and fact.turn not in self.counts:
                 self.counts[fact.turn] = self.total
@@ -83,10 +85,8 @@ class Child:
         elif not live:
             return False
         elif fact.kind == "file-start":
-            if key in self.files:
-                # A revised patch can reuse the open item. Show its latest details at approval.
-                if self.files[key]:
-                    self.pending[item["id"]] = item
+            # A revised patch must refresh both the open step and the approval details.
+            if key in self.files and (not self.files[key] or self.pending.get(item["id"]) == item):
                 return False
             self.files[key] = True
         if live:

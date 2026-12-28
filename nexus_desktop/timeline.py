@@ -298,6 +298,8 @@ class StepLine(Line):
         self.refresh_arrow()
         self.show_peek(step)
         if self.body is not None:
+            if step["kind"] == EDIT:
+                self.body.setVisible(self.opened and self.can_open())
             self.fill()
         elif (self.unfold and not self.touched and step["kind"] == EDIT and step["state"] not in (FAILED, DENIED)
               and 0 < len(step["diff"]) <= OPEN_LINES):
@@ -327,10 +329,21 @@ class StepLine(Line):
                 self.parts.addWidget(self.plan)
             self.plan.show_items(step["items"])
             return
-        if self.command is None and step["kind"] != THINK and ("\n" in step["title"] or len(step["title"]) > 90):
+        long_title = step["kind"] != THINK and ("\n" in step["title"] or len(step["title"]) > 90)
+        if long_title and self.command is None:
             self.command = CodeView()
+            self.parts.insertWidget(0, self.command)
             self.command.show_text(step["title"])
-            self.parts.addWidget(self.command)
+        elif self.command is not None and step["kind"] == EDIT:
+            self.command.show_text(step["title"] if long_title else "")
+            self.command.setVisible(long_title)
+        if step["kind"] == EDIT and self.code is not None:
+            # A new proposal can withdraw its preview without closing this row.
+            if not step["diff"] and not step["output"]:
+                self.code.show_text("")
+                self.code.hide()
+            else:
+                self.code.show()
         if step["diff"] or step["output"]:
             if self.code is None:
                 self.code = CodeView()

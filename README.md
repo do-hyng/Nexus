@@ -6,7 +6,7 @@
 
 **English** · [한국어](README.ko.md)
 
-**Give one AI a task. Codex, Claude Code and Antigravity share the work.**
+**Switch between Codex, Claude Code and Antigravity in one chat, or put them to work together.**
 
 <a href="https://github.com/do-hyng/Nexus/releases/download/v0.4.0/Nexus-v0.4.0-Setup.msi"><img src="docs/images/windows.svg" height="50" alt="Windows installer" /></a> &nbsp; <a href="https://github.com/do-hyng/Nexus/releases/download/v0.4.0/Nexus-v0.4.0-portable-x64.zip"><img src="docs/images/portable.svg" height="50" alt="Portable ZIP" /></a>
 
@@ -14,22 +14,31 @@ Windows x64 &nbsp;·&nbsp; English and Korean &nbsp;·&nbsp; Unsigned downloads 
 
 [![Nexus v0.4.0](docs/images/version.svg)](https://github.com/do-hyng/Nexus/releases/latest) [![Windows CI](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml) [![Installation and use only](docs/images/usage.svg)](LICENSE.md)
 
-**[Quick start](#quick-start) · [How it works](#how-it-works) · [Everyday use](#everyday-use) · [User guide](nexus_desktop/README.md) · [Release notes](docs/releases/v0.4.0.md)**
+**[Features](#what-you-can-do-in-nexus) · [Quick start](#quick-start) · [How it works](#how-it-works) · [Shared chat](#shared-chat) · [User guide](nexus_desktop/README.md) · [Release notes](docs/releases/v0.4.0.md)**
 
 </div>
 
-Nexus is a Windows app that brings three AI coding tools into one chat. You pick one of them as your **main AI** and talk to it as usual. When it helps, the main AI hands part of the job to the others, collects their reports and gives you one answer. You can also connect just one service.
+Nexus is a Windows app that runs the official AI coding clients installed on your PC. Connect one service to get started, or let your **main AI** delegate parts of a task to other services and bring their work together in one answer.
 
 ![A Nexus chat where Codex leads: grouped commands, a changed file with its lines, and one block each for the Claude and Antigravity helpers, with the activity panel open](docs/images/workspace.png)
 
 *English interface with sample chats and simulated results. Switch to Korean in **Settings → Display and input → App language**.*
 
+## What you can do in Nexus
+
+| Goal | How it works |
+| --- | --- |
+| [Split a task among AIs](#how-it-works) | The main AI can assign code and documentation to helpers and combine their reports. You can also use different models from the same service. |
+| [Continue with another AI](#shared-chat) | Switch from Codex to Claude Code and back. Nexus fills in the turns each one missed. With **Shared chat** on, the main AI can look up an earlier decision. |
+| [Choose who does what](#roles-and-permissions) | Pick a service, model and reasoning effort for each role, or let the main AI choose. Research and review stay read-only. |
+| [See who did the work](#everyday-use) | Inspect changed lines, commands, time and reported tokens for the main AI and its helpers. Check how much of each subscription remains. |
+
 ## Quick start
 
 1. **Install Nexus.** Run the Windows installer, or extract the entire portable ZIP and open `Nexus.exe`. Python and Qt are included.
-2. **Choose a folder.** This is where the AIs work. Start with a new, empty one.
+2. **Choose a folder.** Start with a new, empty folder. The AIs work directly in it.
 3. **Connect a service.** Install at least one official client from the table below. Turn it on in **Settings → Connections** and sign in through its own login window.
-4. **Send a request.** For example:
+4. **Try a first task.** Send this request and open **Activity** with **Ctrl+J** to follow the work.
 
 > Build a calendar app with a month filter. Add tests, review the changes, and write README.md.
 
@@ -39,78 +48,162 @@ Nexus is a Windows app that brings three AI coding tools into one chat. You pick
 | [Claude Code](https://code.claude.com/docs/en/setup) | `claude` | Claude subscription |
 | [Antigravity](https://antigravity.google/docs/cli/) | `agy` | Google account |
 
-Nexus uses these sign-ins and doesn’t accept API keys. A service that works on your task may receive your request, relevant files and instructions from the main AI.
+Nexus uses these sign-ins and doesn’t accept API keys. A service that works on your task may receive your request, relevant files and instructions from the main AI. If a client asks for approval, check the command or edit before allowing it. Approved changes apply to the files in your folder.
 
-## How it works
+<details>
+<summary>Example calendar task with all three services enabled and the initial settings</summary>
+
+With the main AI set to **Auto** in both the chat and Settings, Nexus picks the first enabled service in this order — Codex, Claude Code, Antigravity. Here’s what happens if the main AI delegates the code and documentation.
 
 ```mermaid
 flowchart TD
-    U["Your message"] --> M["Main AI · Codex by default"]
-    M <-->|Smaller parts| S["Its own subagents"]
-    M -->|A part that fits a role| N["Nexus · role, model and permission"]
-    N --> C["Code · Claude Code"]
-    N --> D["Documents · Antigravity"]
-    N --> R["Research and review · read-only"]
-    C --> B["Reports"]
-    D --> B
-    R --> B
-    B --> M
-    M --> O["One answer and the changed files"]
+    U["Build and test the calendar"] --> M["Main AI · Codex by default"]
+    M --> C["Code · Claude Code"]
+    M --> D["Documents · Antigravity"]
+    C --> F["Main AI checks the results"]
+    D --> F
 ```
 
-1. **You write to the main AI.** It gets your message exactly as you wrote it and works through its official client, with that client’s own tools.
-2. **It decides what to hand over.** Small tasks stay with the main AI, because every extra AI has to read the files again.
-3. **Nexus starts the helpers.** Each helper runs in its own client and gets an assignment from the main AI. Helpers that change different files work at the same time, and the main AI can keep working meanwhile.
-4. **The reports go back to the main AI.** It puts the results together and answers you. The chat shows who did what.
+</details>
 
-### Helpers and subagents
+## How it works
 
-Two kinds of assistants can work on a task:
+**Codex, Claude Code and Antigravity can each lead the work.** Pick a model below the message box for this chat. The main AI can handle your request directly or assign parts of it to Nexus helpers.
 
-| | Nexus helper | An AI’s own subagent |
+**The main AI and a helper can use different models from the same service.** For example, choose Claude Code for both the main AI and research, then pick a different model for each. Even if you pick the same model twice, the helper works in a separate session.
+
+```mermaid
+flowchart TD
+    U["Your request"] --> M["Selected main AI<br/>Codex, Claude Code<br/>or Antigravity"]
+    K["Nexus chat history<br/>Optional pin and search"] -->|Summary of missed turns| M
+    M -->|Work directly| A["Main AI’s own tools<br/>and subagents"]
+    M -->|Delegate| N["Nexus checks access<br/>Code, documents,<br/>research or review"]
+    N --> S["Same service<br/>Same or different model"]
+    N --> D["Another service<br/>One of its models"]
+    S --> H["Nexus helpers<br/>One session per helper"]
+    D --> H
+    K -->|Pin and excerpts if shared| H
+    H -->|As needed| B["Helper’s own subagents"]
+    H --> R["Helper reports"]
+    B --> R
+    A --> F["Main AI gathers results"]
+    R --> F
+    F --> O["Answer and changed files"]
+```
+
+Here are three example configurations. A and B stand for different models within a service. Your options depend on the connected services and your accounts.
+
+| Main AI | Code | Documents | Research | Review |
+| --- | --- | --- | --- | --- |
+| **Codex A** | Claude Code | Antigravity | Codex B | Auto |
+| **Claude Code A** | Codex | Antigravity | Claude Code B | Auto |
+| **Antigravity A** | Claude Code | Codex | Antigravity A | Auto |
+
+- **Work in parallel.** The main AI can keep testing while helpers edit separate files. Nexus queues writers whose assigned files overlap or are unspecified. Review waits for the relevant edits to finish.
+- **Check the result.** Expand a helper in the chat to see its model and the steps it took. A completed report tells you the helper finished. The main AI still needs to check the work.
+- **Use each client’s own subagents.** The main AI and helpers can use them within their permissions. Only the main AI can assign work to Nexus helpers.
+
+<details>
+<summary>How does Nexus connect to the official clients?</summary>
+
+Nexus runs the selected client on your PC. It connects to the main AI through Codex `app-server`, Claude Code `stream-json` or Antigravity `ACP`. Each client manages its sign-in and sessions.
+
+When the main AI calls `delegate` with a role and assignment, Nexus checks the model and permissions and starts a helper in a separate session. The main AI can get the result immediately or keep working and use `collect` later. Turning on Shared chat adds the `recall` tool for the main AI to search this chat.
+
+</details>
+
+## Shared chat
+
+**One Nexus chat can span several independent client sessions.** Each official client manages its own context limit and summarization. Nexus tracks where each session left off. When you switch, it builds a short handover from this chat’s saved exchanges. The clients keep their internal summaries separate.
+
+This time, choose **Antigravity as the main AI** to design the calendar. Switch to Claude Code to build it, then to Codex for a review. When you return to Antigravity, it can resume its own session and use the review to fix the bug.
+
+```mermaid
+flowchart TD
+    C["1 · Antigravity<br/>Design the calendar"] -->|Design summary| L["2 · Claude Code<br/>Add the month filter"]
+    L -->|Implementation summary| G["3 · Codex<br/>Find a date bug"]
+    G --> H["Nexus summarizes<br/>turns 2 and 3"]
+    C -->|Resume session| M["4 · Antigravity<br/>Fix the date bug"]
+    H -->|Changes and review| M
+    M -->|Shared chat lookup| R["This chat’s history"]
+    R -->|Matching passages| M
+```
+
+| What each AI receives | Sharing off (default) | Sharing on |
 | --- | --- | --- |
-| What it is | An AI that Nexus starts for a role: code, documents, research or review | A copy that Codex, Claude Code or Antigravity starts for itself |
-| Used for | Parts that fit a role you set up, often with another service | Everything else the AI wants to split up |
-| Who decides | Your role settings and the main AI | The AI that starts it |
-| Can start more | Its own subagents, but no other helpers | Depends on the client, but never Nexus helpers |
-| Permissions | Never more than the main AI. Research and review are read-only. | The same as the AI that started it |
+| Main AI on a switch | A summary of missed turns | A summary with relevant excerpts and your pinned instruction |
+| Main AI looking up a detail | No chat search tool | Can list recent exchanges, search this chat or read a specific turn |
+| A helper starting work | Its assignment from the main AI | Also gets the pin and excerpts from up to two recent exchanges, the current request and completed reports |
+| Main AI after delegation | The helper’s report | The same report, which can also be saved for later lookup |
 
-For example, Codex can lead while Claude Code writes a module as a helper and splits that work among its own subagents.
+**Try finding an earlier decision**
 
-In **Settings → Main AI and helpers** you choose for each role:
+1. While the chat is idle, turn on **Shared chat** below the message box. Enter “Start each week on Monday” as the **Pinned instruction** and select **Save**.
+2. Send the main AI a message saying “Let’s show weekends in blue.”
+3. After the reply, select a model from another service below the message box. Ask “Find the color we chose for weekends in this chat. Check that the calendar uses that color and starts on the right day.”
 
-- **When needed** (default): the main AI decides whether to hand it over.
-- **Always**: that role goes to its AI, also for small tasks. If that AI isn’t available, the main AI is told to ask you first.
-- **Never**: Nexus starts no helper for it.
+With sharing on, only the current main AI can search, and only within this chat. It decides when to look something up. Sharing leaves permissions unchanged. Turning it off cannot recall text already sent to a service.
 
-A service or model you pick stays as you set it. On **Auto**, the main AI picks the service, model size and effort, and a review goes to an AI that didn’t write those files.
+<details>
+<summary>What gets saved, how much travels and when a client starts a new session</summary>
 
-### Change the main AI in the middle of a chat
+- **History.** Nexus encrypts saved chat content on this PC using your Windows account. With **Settings → Workspace and chats → Save full chat history** off, Shared chat can use only recovery summaries of up to four recent exchanges for past turns. Existing records stay on disk.
+- **Reports.** A helper’s report text is searchable later only if sharing and full history were both on when it arrived. Enabling them later cannot recover omitted reports.
+- **Handover.** With sharing on, Nexus draws from up to 60 missed turns and budgets 16,500 characters for the handover. Recent turns get more space. The pin (up to 2,000 characters) and pending messages travel separately. A lookup adds context and can use more tokens.
+- **Sessions.** The first time you use Codex with sharing on, it opens a separate thread for the search tool. Claude Code can resume its conversation. With sharing on, Antigravity can keep the same session when you change only the model or effort and keep the same permissions.
 
-Pick another AI, model or effort below the message box and send your next message. Nexus gives the new AI a summary of what it missed, including progress on stopped tasks. This also helps when one service reaches its limit.
+See the [Shared chat guide](nexus_desktop/README.md#shared-chat) and [session architecture](docs/ARCHITECTURE.md#shared-chat).
 
-### Share context in one chat
+</details>
 
-**Shared chat** is off by default. While the chat is idle, select **Shared chat** below the message box, turn it on and choose **Save**. You can pin an instruction such as “Start each week on Monday.”
+## Roles and permissions
 
-Only the selected main AI can search this chat’s available history. Helpers receive the pin and short excerpts when the main AI gives them work. With full history off, only recent summaries are available for past turns. See [Shared chat](nexus_desktop/README.md#shared-chat) for what each service receives when you switch.
+In **Settings → Main AI and helpers**, choose who handles **code**, **documents**, **research** and **review**. For each role, select a service, then choose a model and effort where available. Leave the model or effort on **Auto** to let the main AI choose among allowed options.
+
+- **Choose a service.** You can select the main AI’s service for any helper role. Changing the main AI later keeps your saved role assignments.
+- **Leave the service on Auto.** Code, documents and research use other services. Review favors a service that didn’t edit the files and can use the main AI’s service in a separate session when eligible.
+
+| Role setting | What happens |
+| --- | --- |
+| **When needed** (default) | The main AI decides whether to delegate. Small jobs can stay with it. |
+| **Always** | Nexus tells the main AI to delegate even small jobs in this role and ask you first if the assigned AI is unavailable. The main AI must still make the call. |
+| **Never** | Nexus disables helpers for this role. |
+
+Helpers inherit at most the main AI’s access. **Research and review are always read-only.** They’re the only helper roles available in a read-only chat.
+
+<details>
+<summary>How many helpers can run and how permissions work</summary>
+
+Nexus can run up to four helpers at once, one each for Codex and Claude Code and two for Antigravity. A request allows up to six helper jobs, including at most one review. Turn off **Work side by side** to run them one at a time.
+
+| Permission | What it allows |
+| --- | --- |
+| **Auto** (default) | The client decides when to ask. Some actions, including deletions, may proceed without a prompt. |
+| **Ask for approval** | You approve or decline the actions the official client asks about. |
+| **Read-only** | Inspect files, answer questions and plan without editing files. |
+| **Full access** | After separate confirmation, commands and edits can run outside the project without further prompts. |
+
+Each service handles approvals differently. See [Permissions](nexus_desktop/README.md#permissions).
+
+</details>
 
 ## Everyday use
 
 | Task | How |
 | --- | --- |
-| Add something while it works | Type it and press **Enter**. Codex and Claude Code take it in during the task, Antigravity right after it. |
-| Stop | Press **Esc** or the **Stop** square. Changed files stay, and you can go on in the same chat. |
-| Run several chats | Chats in different folders run at the same time. Chats that change files in the same folder take turns. |
-| Set permissions | **Auto** (default), **Ask for approval**, **Read-only** or **Full access**, for one chat or the project. Full access needs a separate confirmation. |
-| Find the results | They are in the folder you chose. |
-| Check your limits | Point at **Usage** at the top right. |
+| Continue after a service hits its limit | Choose a model from another service below the message box and ask it to continue. Nexus passes along the status and progress of the interrupted task. |
+| Change models mid-task | Select the AI, model, effort or permission below the message box. The current task keeps its settings. A message sent with changed settings waits for the next turn. |
+| Add instructions | With the same settings, press **Enter**. Codex and Claude Code can take follow-ups during work. Antigravity gets them after the current turn. |
+| Stop and continue | **Stop** ends the task and its helpers. Edits stay on disk. **Esc** stops work unless a permission prompt is open, in which case it declines that prompt. |
+| [Retry an interrupted step](nexus_desktop/README.md#continue-a-task) | Check the files, then use **Activity → Retry interrupted step**. Retry keeps the original main model and effort with current permissions and helper settings. If saving fails, Nexus retries the save without running the AI again. |
+| Work in several chats | Different folders can run in parallel. Chats that write to the same folder take turns. |
+| Check usage | Open **Activity** with **Ctrl+J** for time, tokens and cache use. Point at **Usage** for available balances and reset times. Clients may omit some usage. |
 
 ![Sample remaining balances and reset times for all three services](docs/images/usage-panel.png)
 
 *Simulated usage data.*
 
-**Your files stay yours.** Deleting a chat keeps its files unless you select them for the Recycle Bin. Updating or removing Nexus keeps your settings and project files. Nexus also hides the records it creates from the chat lists of Codex, the ChatGPT app and Claude Code.
+**Your files stay yours.** Deleting a chat keeps its files unless you select them for the Recycle Bin. Updating or removing Nexus keeps your settings and project files. Nexus hides its chats from the chat lists of Codex, the ChatGPT app and Claude Code. Older versions of Codex may still list them.
 
 The [user guide](nexus_desktop/README.md) covers everything else, including shortcuts, permissions and troubleshooting.
 

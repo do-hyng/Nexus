@@ -2,6 +2,12 @@
 
 [Releases and downloads](https://github.com/do-hyng/Nexus/releases) · [Release procedure](docs/RELEASING.md)
 
+## [v0.3.4](docs/releases/v0.3.4.md) · 2026-12-28
+
+- Settings shows the connected CLI version and which launch options Nexus could verify locally.
+- A request queued for a folder returns to the editor if the client changes. A late usage reading cannot replace newer account information.
+- When a client changes, the next request checks the new executable and refreshes its models. A missing option stops the affected task before dispatch. Nexus keeps the permission you chose.
+
 ## [v0.3.3](docs/releases/v0.3.3.md) · 2026-12-28
 
 - Each attempt keeps its own answers, token counts and file tracking. A delayed update from a helper cannot appear on the next task's activity panel.

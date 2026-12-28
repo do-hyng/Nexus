@@ -27,6 +27,21 @@ CONTINUE = ("Continue the interrupted task. Check the current state first and do
 REQUEST = "[This request]"  # sets the new request apart from what goes out before it
 
 
+def installed_cli(name: str) -> tuple:
+    """Identify the program without launching it. An unknown program cannot reuse a catalog."""
+    try:
+        return providers.fingerprint(providers.command(name))
+    except (providers.CliMissing, OSError):
+        return ()
+
+
+@dataclass(frozen=True)
+class Catalog:
+    when: float
+    models: list
+    fingerprint: tuple
+
+
 @dataclass(frozen=True)
 class FinishedInbox:
     """A finished turn whose last messages still need to be read. Older journals may lack its plan."""
@@ -61,7 +76,7 @@ class Session:
         self._input = SessionInput()
         self.last_request = ""
         self.last_options: dict = {}
-        self._catalogs: dict[str, tuple[float, list]] = {}
+        self._catalogs: dict[str, Catalog] = {}
         self.pool = Pool()
         self._journal = None
         self.cancelled = None
@@ -138,12 +153,19 @@ class Session:
         return [p for p in PROVIDERS if data["providers"][p]["enabled"] is True]
 
     def catalog(self, name: str) -> list:
+        current = installed_cli(name)
         hit = self._catalogs.get(name)
-        if hit and time.monotonic() - hit[0] < CATALOG_TTL:
-            return hit[1]
+        if isinstance(hit, Catalog) and current and current == hit.fingerprint and time.monotonic() - hit.when < CATALOG_TTL:
+            return hit.models
         models = providers.catalog(name, self.cwd)
-        if models:  # a failed lookup is not remembered
-            self._catalogs[name] = (time.monotonic(), models)
+        if current != installed_cli(name):
+            current, models = (), []  # The executable changed during the lookup. Neither list is reliable.
+        entry = Catalog(time.monotonic(), models, current)
+        if models and current:
+            self._catalogs[name] = entry
+        else:
+            self._catalogs.pop(name, None)
+        self.notify("catalog", name=name, entry=entry)
         return models
 
     def _update(self, names: list[str]) -> list[str]:

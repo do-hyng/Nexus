@@ -2,6 +2,7 @@
 import json
 import time
 import unittest
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
@@ -262,6 +263,38 @@ class UsageInterface(td.DesktopFixture):
             job.call_args.args[1](None, "조회 실패")
             self.assertFalse(panel.limits["codex"])
             self.assertIn("이번 실행", panel.cards["codex"].scope.text())
+
+    def test_late_usage_cannot_overwrite_a_newer_catalog_and_rechecks_the_balance(self):
+        w = self.launch("codex")
+        old = w.states["codex"]
+        fresh = replace(old, fingerprint=("different",))
+        panel = w.usage
+        panel.limits["codex"] = [usage.Limit("주간", 70, None)]
+        with patch.object(w.bus, "submit") as job:
+            panel.sync(force=True)
+            w.states["codex"] = fresh
+            job.call_args.args[1]((old, [usage.Limit("주간", 30, None)], None), None)
+            self.assertIs(w.states["codex"], fresh)
+            self.assertEqual(panel.limits["codex"][0].remaining, 70)
+            self.assertEqual(job.call_count, 2)
+            job.call_args.args[1]((fresh, [usage.Limit("주간", 65, None)], None), None)
+            self.assertEqual(panel.limits["codex"][0].remaining, 65)
+            self.assertFalse(panel.pending)
+
+    def test_usage_detects_replaced_cli_before_sharing_models_with_new_chat(self):
+        w = self.launch("codex")
+        w.usage.tokens["codex"] = 87
+        script = self.bin / "codex.py"
+        text = script.read_text(encoding="utf-8")
+        script.write_text(text.replace("gpt-mid", "gpt-replacement"), encoding="utf-8")
+        w.usage.sync(force=True)
+        self.idle()
+        self.assertIn("gpt-replacement", [m.name for m in w.catalogs["codex"]])
+        self.assertEqual(w.usage.tokens["codex"], 87)
+        page = w.create_chat(str(self.project))
+        w.pages.addWidget(page)
+        self.assertEqual(page.session.prepare("Next", {}).stages[0].model, "gpt-replacement")
+        self.assertFalse(self.turns())
 
     def test_external_account_switch_and_sign_out_clear_old_values(self):
         self.state(codex={"user": "profile-one", "limits": {"rateLimits": {"primary": {"usedPercent": 25}}}})

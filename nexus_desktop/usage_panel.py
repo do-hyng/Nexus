@@ -281,22 +281,34 @@ class UsagePanel(HoverPanel):
                 return
             self.pending.pop(name)
             state, result, account = data if data else (current, None, None)
-            if not state:
+            if not state or not self.owner.enabled(name) or name in self.owner.login_procs:
                 self.forget(name)
                 return
-            if not state.ready or state.identity != current.identity:
+            if self.owner.states.get(name) is not current:
+                # A catalog refresh won the race. Keep the last displayed balance
+                # for this account until a fresh reading replaces it.
+                self.due[name] = 0
+                self.sync()
+                return
+            # Codex's login command has no user identifier. Its app-server can
+            # distinguish an external switch of account or workspace.
+            switched = state.identity != current.identity or (
+                name == "codex" and account and self.codex_account and self.codex_account != account)
+            if not state.ready or switched:
                 self.forget(name)
-                self.owner.states[name] = state
                 self.identities[name] = state.identity
-                self.owner.providerChanged.emit(name)
+            refresh = switched or state.fingerprint != current.fingerprint
+            if not state.ready or refresh:
+                # A new chat copies models and the current CLI fingerprint together.
+                # Never label a previous catalog with the new fingerprint.
+                self.owner.catalogs.pop(name, None)
+                self.owner.catalog_times.pop(name, None)
+                self.owner.states[name] = state
                 if not state.ready:
-                    self.sync()
+                    self.owner.refresh_services()
+                    self.owner.providerChanged.emit(name)
                     return
-            # The Codex login command has no user identifier. The app-server can
-            # distinguish a different account or workspace even after an external login.
             if name == "codex" and account:
-                if self.codex_account and self.codex_account != account:
-                    self.forget(name)
                 self.codex_account = account
             failed = error is not None or result is None
             self.checked[name] = time.monotonic()
@@ -318,7 +330,10 @@ class UsagePanel(HoverPanel):
             # interpret an already expired reply as a reason to poll it again.
             now = time.time()
             self.limits[name] = [item for item in result or [] if item.active(now)]
-            self.sync()
+            if refresh:
+                self.owner.refresh_provider(name)
+            else:
+                self.sync()
 
         self.owner.bus.submit(read, finish, info=True)
 

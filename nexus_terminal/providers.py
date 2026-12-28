@@ -19,7 +19,8 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import process
+from . import compatibility, process
+from .compatibility import compatibility_error as compatibility_error, fingerprint as fingerprint
 from .config import EFFORT_NAME, EFFORTS as RANK
 from .steps import Steps
 from .textutil import clean, one_line, redact
@@ -167,16 +168,23 @@ class Status:
     detail: str
     identity: str | None = field(default=None, repr=False, compare=False)
 
+    version: str = ""
+    compatibility: str = ""
+    missing: tuple[str, ...] = ()
+    unverified: tuple[str, ...] = ()
+    fingerprint: tuple = field(default=(), repr=False, compare=False)
+
     @property
     def ready(self) -> bool:
         return self.state == "ready"
 
 
-def probe(provider: str, cwd: str) -> Status:
+def probe(provider: str, cwd: str, *, refresh=False) -> Status:
     """Ask the CLI itself whether a subscription login is active. Never returns account details."""
     name = LABELS[provider]
     try:
         exe = command(provider)
+        stamp = fingerprint(exe)
         args = {"codex": ["login", "status"], "claude": ["auth", "status", "--json"],
                 "agy": ["login", "--status"]}[provider]
         code, text = process.capture(exe + args, cwd, child_env())
@@ -186,6 +194,24 @@ def probe(provider: str, cwd: str) -> Status:
         return Status(provider, "missing", f"{name} CLI를 실행할 수 없습니다: {redact(str(exc))}")
     if code is None:
         return Status(provider, "unknown", "연결 상태 확인 시간이 초과되었습니다")
+    status = _login_status(provider, code, text)
+    if not status.ready:
+        return status
+    if not stamp or stamp != fingerprint(exe):
+        return Status(provider, "unknown", compatibility.CHANGED)
+    checked = compatibility.inspect(provider, exe, stamp, cwd, child_env(), refresh=refresh)
+    if stamp != fingerprint(exe):
+        compatibility.forget(provider)
+        return Status(provider, "unknown", compatibility.CHANGED)
+    status.fingerprint = stamp
+    status.version, status.missing, status.unverified = checked.version, checked.missing, checked.unknown
+    status.compatibility = checked.state(provider)
+    if status.compatibility == "incompatible":
+        status.state, status.detail = "unknown", compatibility.MISSING
+    return status
+
+
+def _login_status(provider, code, text):
     low = text.lower()
     need = Status(provider, "login", "로그인이 필요합니다")
     paid = Status(provider, "paid", "구독이 아닌 API 키/종량제 인증이라 사용하지 않습니다")
@@ -265,7 +291,10 @@ def update(provider: str, cwd: str) -> tuple[str, str]:
         if _busy(exe[-1]):
             return "busy", "다른 곳에서 실행 중이거나 수정 권한이 없어 건너뜁니다"
         # Real console, not an owned tree: an updater may restart its own background service.
-        code = process.foreground(exe + ["update"], cwd, child_env())
+        try:
+            code = process.foreground(exe + ["update"], cwd, child_env())
+        finally:
+            compatibility.forget(provider)
         after = _version(command(provider), cwd)
     except (CliMissing, OSError) as exc:
         return "failed", redact(str(exc))

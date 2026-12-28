@@ -618,6 +618,7 @@ class DesktopSession(app.Session):
         self.by_user = False
         self._earlier_turn = None
         self.planned_mode = None
+        self._prepared_cli = None
         self.choices, self.access_lost = {}, False
         # What the user changed since the last request, before this one, and while this one waited for the folder.
         self.picks, self.turn_picks, self.queued_picks = [], [], []
@@ -1189,10 +1190,24 @@ class DesktopSession(app.Session):
         """Resolve the main agent only. What the request needs is the agent's decision."""
         cfg = self.config()
         self.planned_mode = self.access.mode(cfg, self.cwd)
-        return team.make_plan(text, cfg, self.enabled(cfg), self.catalog, access=self.planned_mode, **options)
+        self._prepared_cli = None
+        fingerprint = ()
+
+        def models(name):
+            nonlocal fingerprint
+            fingerprint = app.installed_cli(name)
+            return self.catalog(name)
+
+        plan = team.make_plan(text, cfg, self.enabled(cfg), models, access=self.planned_mode, **options)
+        # A settings refresh can replace the shared catalog while this plan waits for its folder.
+        self._prepared_cli = (plan, fingerprint)
+        return plan
 
     def execute_gui(self, plan, options, retry=False, confirmed=False, approved_mode="auto"):
         self.capture_request(plan)
+        prepared, self._prepared_cli = self._prepared_cli, None
+        if prepared and prepared[0] is plan and prepared[1] != app.installed_cli(plan.stages[0].provider):
+            raise ConfigError("요청을 준비한 뒤 CLI 실행 파일이 바뀌었습니다. 서비스 연결을 다시 확인하세요.")
         cfg = self.config()
         prefs = preferences(cfg)
         access = self.access
@@ -1373,11 +1388,18 @@ class Dispatch(QObject):
         self.lane.shutdown(wait=False)
 
 
-def available_models(name, folder, store_path):
+def available_models(name, folder, store_path, refresh=False, recent=None):
     if not ConfigStore(store_path).load()["providers"][name]["enabled"]:
         return None
-    stat = providers.probe(name, folder)
-    models = providers.catalog(name, folder) if stat.ready and ConfigStore(store_path).load()["providers"][name]["enabled"] else []
+    stat = providers.probe(name, folder, refresh=True) if refresh else providers.probe(name, folder)
+    models = []
+    if stat.ready and ConfigStore(store_path).load()["providers"][name]["enabled"]:
+        if recent and stat.fingerprint and recent.fingerprint == stat.fingerprint:
+            models = recent.models  # planning already read this version's list
+        else:
+            models = providers.catalog(name, folder)
+        if stat.fingerprint and stat.fingerprint != app.installed_cli(name):
+            models = []  # the status and the model list may no longer describe the same program
     return stat, models, time.monotonic()
 
 

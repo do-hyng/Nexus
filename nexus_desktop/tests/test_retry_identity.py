@@ -112,6 +112,20 @@ class RetryIdentity(DesktopFixture):
         self.retry(w)
         self.check_same()
 
+    def test_acp_quota_notice_is_not_an_answer_and_waits_for_explicit_retry(self):
+        w = self.launch("agy")
+        self.state(agy={"mode": "quota_notice"})
+        self.send("Check the decision")
+        self.idle()
+        self.assertTrue(w.session.retryable)
+        self.assertFalse(w.session.capture)
+        self.assertEqual(len(self.turns()), 1)
+        self.state()
+        self.retry(w)
+        self.check_same()
+        self.assertIn("Check the decision", self.turns()[1]["prompt"])
+        self.assertFalse(w.session.pending)
+
     def missing(self, pinned):
         w = self.failed(pinned=pinned)
         self.replace()

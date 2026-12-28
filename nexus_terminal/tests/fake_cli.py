@@ -870,6 +870,13 @@ def run_acp():
                 update("tool_call", toolCallId="blocked-1", kind="read", title="Read .env", rawInput={"Path": ".env"})
                 update("tool_call_update", toolCallId="blocked-1", status="failed", rawOutput={
                     "text": 'permission check failed for read_file ".env": Permission denied. Matches user-configured deny rule.'})
+            if MODE == "quota_notice":
+                update("usage_update", used=0, size=1048576)
+                update("agent_message_chunk", content={"type": "text", "text": (
+                    "\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. "
+                    "Resets in 28m55s.\n")})
+                emit({**out, "result": {"stopReason": "end_turn"}})
+                continue
             if MODE == "quota":
                 emit({**out, "error": {"code": -32001, "message": QUOTA}})
                 continue

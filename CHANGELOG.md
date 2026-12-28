@@ -8,6 +8,7 @@
 - Switching services carries over selected exchanges and helper results. Without full history, only recent recovery summaries are available for earlier turns.
 - Codex uses a separate session for shared chat. Antigravity can keep the shared session ID across model and effort changes with the same access.
 - If you stop while waiting for a helper, shared chat distinguishes completed answers from progress notes. Pending Antigravity tool requests that Nexus has not taken when the turn ends expire with that turn.
+- When Antigravity returns only its individual quota notice, Nexus keeps pending messages and reports for retry and marks the task as unfinished.
 
 <details>
 <summary>한국어</summary>
@@ -16,6 +17,7 @@
 - 서비스를 바꾸면 관련 문답과 도우미 결과를 이어받습니다. 전체 기록을 끄면 이전 문답은 최근 복구용 요약만 전달합니다.
 - Codex는 공용 대화에 별도 세션을 씁니다. Antigravity는 권한이 같으면 모델이나 추론 강도를 바꿔도 공용 대화의 세션 번호를 유지할 수 있습니다.
 - 도우미를 기다리다 중지한 경우 공용 대화는 완성된 답과 진행 메모를 구분합니다. Antigravity에서 작업이 끝날 때까지 접수되지 않은 도우미 요청은 다음 작업으로 넘어가지 않습니다.
+- Antigravity가 개인 사용 한도 안내만 보내면 작업을 끝내지 못한 것으로 표시합니다. 전달되지 않은 메시지와 보고서는 다시 시도할 때까지 보관합니다.
 
 </details>
 

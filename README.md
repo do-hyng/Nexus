@@ -70,7 +70,7 @@ flowchart TD
 
 **Codex, Claude Code and Antigravity can each lead the work.** Pick a model below the message box for this chat. The main AI can handle your request directly or assign parts of it to Nexus helpers.
 
-**The main AI and a helper can use different models from the same service.** For example, choose Claude Code for both the main AI and research, then pick a different model for each. Even if you pick the same model twice, the helper works in a separate session.
+**The main AI and a helper can use different models from the same service.** For example, choose Claude Code for both the main AI and research, then pick a different model for each. Even if you pick the same model twice, the helper works in a separate session. See [Inside Nexus](#inside-nexus) for the files behind this workflow.
 
 ```mermaid
 flowchart TD
@@ -218,6 +218,52 @@ Get-Content .\SHA256SUMS.txt
 ```
 
 </details>
+
+## Inside Nexus
+
+The Windows app includes the [desktop interface and chat manager](nexus_desktop/) and the [local execution engine](nexus_terminal/). The arrows show how information moves through the main modules during a request. Nexus runs the clients selected for that request and its helper assignments.
+
+```mermaid
+flowchart TD
+    subgraph UI["Windows app"]
+        W["Chat and settings<br/>window.py · settings.py"] --> E["Session and task control<br/>engine.py · app.py"]
+    end
+    subgraph History[" "]
+        J["History and pending items<br/>sessions.py · outbox.py"] --> H["Handover and search<br/>handover.py · room.py"]
+    end
+    subgraph Team[" "]
+        T["Role and model selection<br/>team.py"] --> D["Delegation and reports<br/>lead.py · crew.py"]
+    end
+    E <-->|Save and restore| J
+    E -->|Role settings| T
+    H -->|Relevant exchanges| X
+    D -->|Selected services| X
+    subgraph Clients[" "]
+        X["Clients and approvals<br/>workers.py · approvals.py"]
+        X --> C["Codex · app-server<br/>codex_rpc.py"]
+        X --> L["Claude Code · stream-json<br/>workers.py · lead.py"]
+        X --> A["Antigravity · ACP<br/>agy_acp.py · bridge.py"]
+    end
+    subgraph Output[" "]
+        F["Replies and activity<br/>providers.py · steps.py"]
+        F --> P["Progress and file tracking<br/>timeline.py · outputs.py"]
+        F --> V["Tokens and time<br/>engine.py · details.py"]
+    end
+    C --> F
+    L --> F
+    A --> F
+    style UI fill:#6288c9,fill-opacity:0.08,stroke:#7b95c0
+    style History fill:#529a84,fill-opacity:0.1,stroke:#58917f
+    style Team fill:#bd7c48,fill-opacity:0.09,stroke:#b68b63
+    style Clients fill:#6288c9,fill-opacity:0.08,stroke:#7b95c0
+    style Output fill:#529a84,fill-opacity:0.1,stroke:#58917f
+```
+
+- **History and delivery.** The [chat engine](nexus_desktop/engine.py) keeps track of each chat’s links to the official sessions. The [outbox](nexus_terminal/outbox.py) keeps pending instructions and reports until delivery.
+- **Helpers and access.** [Role settings](nexus_terminal/team.py) determine who can take an assignment. The [scheduler](nexus_terminal/crew.py) decides which jobs can run together. Approval requests appear in the chat.
+- **Files and results.** Each client reads and edits project files directly within its permissions. Nexus displays reported activity and changes, then routes helper reports back to the main AI.
+
+The diagram shows the protocols for the main AI. Some Antigravity helpers use `stream-json`. See the [architecture and permission boundaries](docs/ARCHITECTURE.md#permission-boundaries) for service-specific behavior.
 
 ## Resources
 

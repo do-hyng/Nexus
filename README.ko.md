@@ -70,7 +70,7 @@ flowchart TD
 
 **Codex, Claude Code, Antigravity 모두 메인 AI가 될 수 있습니다.** 입력창 아래에서 이번 대화를 이끌 모델을 고르세요. 메인 AI가 요청을 직접 처리하거나 역할에 맞는 부분을 Nexus 도우미에게 맡깁니다.
 
-**같은 서비스에서 모델만 다르게 지정할 수도 있습니다.** 예를 들어 메인과 조사 담당을 모두 Claude Code로 정하고 서로 다른 모델을 선택할 수 있습니다. 같은 모델을 골라도 도우미는 메인과 별도 세션에서 일합니다.
+**같은 서비스에서 모델만 다르게 지정할 수도 있습니다.** 예를 들어 메인과 조사 담당을 모두 Claude Code로 정하고 서로 다른 모델을 선택할 수 있습니다. 같은 모델을 골라도 도우미는 메인과 별도 세션에서 일합니다. 구현은 아래 [파일별 구조](#내부-구조)에서 확인할 수 있습니다.
 
 ```mermaid
 flowchart TD
@@ -218,6 +218,52 @@ Get-Content .\SHA256SUMS.txt
 ```
 
 </details>
+
+## 내부 구조
+
+Windows 앱에는 [화면과 대화 관리 코드](nexus_desktop/)와 [로컬 실행 엔진](nexus_terminal/)이 함께 들어 있습니다. 아래는 요청 하나가 처리되는 동안 주요 파일이 어떤 정보를 주고받는지 보여 줍니다. 세 클라이언트 중 실제로 실행하는 것은 해당 요청과 역할에 선택된 서비스뿐입니다.
+
+```mermaid
+flowchart TD
+    subgraph UI["Windows 앱"]
+        W["대화창과 설정<br/>window.py · settings.py"] --> E["대화와 작업 관리<br/>engine.py · app.py"]
+    end
+    subgraph History[" "]
+        J["기록 저장과 전송 대기<br/>sessions.py · outbox.py"] --> H["인계 요약과 기록 검색<br/>handover.py · room.py"]
+    end
+    subgraph Team[" "]
+        T["역할과 모델 선택<br/>team.py"] --> D["위임과 보고 수집<br/>lead.py · crew.py"]
+    end
+    E <-->|저장과 복구| J
+    E -->|역할 설정| T
+    H -->|필요한 문답| X
+    D -->|선택한 서비스| X
+    subgraph Clients[" "]
+        X["CLI 실행과 승인 처리<br/>workers.py · approvals.py"]
+        X --> C["Codex · app-server<br/>codex_rpc.py"]
+        X --> L["Claude Code · stream-json<br/>workers.py · lead.py"]
+        X --> A["Antigravity · ACP<br/>agy_acp.py · bridge.py"]
+    end
+    subgraph Output[" "]
+        F["응답과 작업 기록<br/>providers.py · steps.py"]
+        F --> P["진행 표시와 파일 추적<br/>timeline.py · outputs.py"]
+        F --> V["토큰과 시간<br/>engine.py · details.py"]
+    end
+    C --> F
+    L --> F
+    A --> F
+    style UI fill:#6288c9,fill-opacity:0.08,stroke:#7b95c0
+    style History fill:#529a84,fill-opacity:0.1,stroke:#58917f
+    style Team fill:#bd7c48,fill-opacity:0.09,stroke:#b68b63
+    style Clients fill:#6288c9,fill-opacity:0.08,stroke:#7b95c0
+    style Output fill:#529a84,fill-opacity:0.1,stroke:#58917f
+```
+
+- **기록과 실행** — [대화 엔진](nexus_desktop/engine.py)이 대화마다 공식 세션과의 연결을 관리합니다. [전송 대기 목록](nexus_terminal/outbox.py)은 아직 전달되지 않은 지시와 보고를 보관합니다.
+- **도우미와 권한** — [역할 설정](nexus_terminal/team.py)으로 담당을 정하고 [작업 관리 코드](nexus_terminal/crew.py)가 동시에 실행할 수 있는 일을 구분합니다. 권한 확인이 필요하면 대화창에서 처리합니다.
+- **파일과 결과** — 공식 클라이언트가 권한 범위 안에서 프로젝트 파일을 직접 읽고 수정합니다. Nexus는 클라이언트가 알려 준 진행 상황과 변경 내역을 표시하고, 도우미의 보고를 메인 AI에게 돌려줍니다.
+
+그림의 연결 방식은 메인 AI 기준입니다. 일부 Antigravity 도우미는 `stream-json`을 사용합니다. [상세 구조와 권한 처리](docs/ARCHITECTURE.md#한국어)에서 서비스별 차이를 확인하세요.
 
 ## 더 알아보기
 

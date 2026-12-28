@@ -64,6 +64,7 @@ class Conversation(ConversationView):
         self.active_id = None
         self.state = "idle"
         self.accept = self.adding = self.ignore_plan = False
+        self.awaiting_stage = False
         self.set_aside = ""  # the draft that was in the input when the AI asked something
         self.caption = ""
         self.unread = False
@@ -271,6 +272,7 @@ class Conversation(ConversationView):
             self.session.cancel.clear()
             self.received.clear()
             self.followups.clear()
+            self.awaiting_stage = True
             self.activity.reset()
             for note in plan.notes:
                 self.activity.logs.appendPlainText(notice(redact(note)))
@@ -404,8 +406,10 @@ class Conversation(ConversationView):
             return
         if self.bus.closed:
             return
-        if isinstance(data, dict) and data.get("crew") and self.session.crew not in (None, data["crew"]):
-            return  # a helper of an earlier task that took too long to end
+        if isinstance(data, dict) and "turn" in data:
+            # A queued update can outlive its crew. Keep it until the next task resets this view.
+            if self.awaiting_stage or data["turn"] is not self.session.turn:
+                return
         pane = self.activity
         if event == "access":
             self.clear_permissions()
@@ -440,6 +444,7 @@ class Conversation(ConversationView):
             self.accept = bool(data["route"]) and self.state == "running"
             self.refresh_controls()
         elif event == "stage":
+            self.awaiting_stage = False
             self.settle_updates()
             step = data["stage"]
             pane.phase.setText(f"{LABELS[step.provider]}  ·  {ui(step.role)}")

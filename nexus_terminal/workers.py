@@ -1,7 +1,9 @@
 """One owned worker per service. Never guess a remote session or replay a failed turn."""
 from __future__ import annotations
 
+from collections.abc import Callable
 from contextlib import suppress
+from dataclasses import dataclass, field
 import json
 import time
 import uuid
@@ -9,7 +11,7 @@ import uuid
 from . import agy_acp, approvals, codex_rpc, leftovers, outbox, planner, process, providers
 from .bridge import Bridge
 from .config import ConfigError
-from .sessions import Superseded, digest, valid_id
+from .sessions import Journal, Superseded, digest, valid_id
 from .textutil import one_line, redact
 from .transport import Clock, Interrupted, Pipe
 
@@ -350,7 +352,7 @@ class Worker:
             matched = outstanding.intersection(ids if own else echoed)
             if not matched:
                 # Claude can send the text twice, first as an assistant block and then with its request ids.
-                # Neither copy is ours. In particular, broken() must not rescue this as a finished answer.
+                # Neither copy is ours. An interrupted run must not rescue this as a finished answer.
                 col.success = False
                 if col.shown:
                     title, rest = providers.split_title(col.text)
@@ -422,6 +424,136 @@ class Worker:
             raise
 
 
+@dataclass
+class _Answer:
+    """One prompt, even when its text is identical to the previous one."""
+    col: providers.Collector
+    ended: bool = False  # the client returned or was interrupted, not necessarily successfully
+    result: providers.Result | None = None
+    kept: bool = False
+    shown: bool = False
+
+    @property
+    def complete(self) -> bool:
+        return self.col.done and self.col.success
+
+    def assess(self, require_write: bool) -> providers.Result:
+        if self.result is None:
+            out = process.Outcome()
+            out.returncode = 0
+            self.result = providers.assessed(self.col, out, require_write)
+            self.shown = self.col.shown == self.result.text.strip()
+        return self.result
+
+    def keep(self, on_answer: Callable[[str, str], bool | None] | None) -> None:
+        """The answer belongs in the conversation even if waiting for the next one fails."""
+        if self.kept or not on_answer or not self.complete:
+            return
+        result = self.assess(False)
+        if result.ok:
+            self.kept = True  # the callback can itself be interrupted after adding the answer
+            self.shown = bool(on_answer(self.col.provider, result.text))
+
+
+@dataclass
+class _Run:
+    """One use of a worker. Only the worker and its conversation can outlive this run."""
+    stage: planner.Stage
+    journal: Journal
+    key: str
+    clock: Clock
+    checkpoint: Callable[[], None]
+    worker: Worker | None = None
+    answer: _Answer | None = None
+    travelling: list[dict] = field(default_factory=list)
+    joined: bool = False
+    parts: list[str] = field(default_factory=list)
+    earlier: list[str] = field(default_factory=list)
+    denials: list[str] = field(default_factory=list)
+    limits: dict = field(default_factory=dict)
+    files: list[str] = field(default_factory=list)
+    usage: dict[str, int] = field(default_factory=dict)
+    result: providers.Result | None = None
+    finished: bool = False
+
+    def noted(self) -> None:
+        """After a reply or during cleanup, the final save still follows. Never ignore a newer record."""
+        try:
+            self.checkpoint()
+        except Superseded:
+            raise
+        except ConfigError:
+            if not self.finished and not (self.answer and (self.answer.ended or self.answer.col.done)):
+                raise
+
+    def accepted(self) -> None:
+        """The client took this prompt. A retry must not send its entries again."""
+        worker = self.worker
+        if not worker or not worker.bound:
+            return
+        first, self.joined = not self.joined, True
+        if first and self.stage.kind == "chat" and valid_id(worker.remote):
+            self.journal.links[self.key] = worker.link(self.journal)
+        sent, self.travelling = self.travelling, []
+        if sent:
+            self.clock.received(sent)
+        elif first:
+            self.noted()
+
+    def named(self) -> None:
+        """A later message that starts with a title means it."""
+        if self.answer.col.opening is not None:
+            self.worker.untitled = False
+            if self.journal.links.get(self.key, {}).get("id") == self.worker.remote:
+                self.journal.links[self.key].pop("untitled", None)
+
+    def account(self) -> None:
+        """Take each prompt's usage and changed files once, also for a partial answer."""
+        answer, self.answer = self.answer, None
+        if answer:
+            col = answer.col
+            _sum(self.usage, col.usage)
+            self.files.extend(p for p in col.files if p not in self.files)
+            if not answer.result and col.delegated:
+                self.usage["unmeasured"] = 1
+
+    def interrupted(self, kind: str, detail: str = "", error: Exception | None = None) -> providers.Result:
+        return providers.Result(False, kind, detail=detail, started=bool(self.worker and self.worker.started),
+                                error=error, retract=self.answer.col.retract if self.answer else "")
+
+    def finish(self, pool: Pool) -> None:
+        """Finish once. Only a successful last prompt leaves a reusable client."""
+        if self.finished:
+            return
+        self.finished = True
+        result, answer = self.result, self.answer
+        try:
+            if result:
+                self.account()
+                result.files, result.usage = self.files, self.usage
+                if not result.ok and answer and self.stage.kind == "chat":
+                    answer.keep(pool.on_answer)
+        finally:
+            self.release(pool, keep=bool(result and result.ok))
+
+    def release(self, pool: Pool, *, keep: bool) -> None:
+        """A failed helper checkpoint must not strand the client or leave a stale inbox callback."""
+        worker = self.worker
+        try:
+            if self.clock.crew:
+                self.clock.crew.finish(force=not keep)
+            if not keep and self.stage.kind == "chat" and self.joined and valid_id(worker.remote):
+                self.journal.links[self.key] = worker.link(self.journal)
+        finally:
+            self.clock.watch = self.clock.confirmed = None
+            if pool.fetch == self.clock.fetch:
+                pool.fetch = lambda: None
+            if not keep:
+                pool.close(self.stage.provider, force=True)
+            elif worker.pipe.child.alone():
+                worker.pipe.scratch.idle()
+
+
 class Pool:
     def __init__(self):
         self.hot = {}
@@ -463,10 +595,6 @@ class Pool:
             context=lambda rows: rows):
         """``context`` adds what the user said after an entry that goes out late."""
         clock = Clock(timeout, progress, take, cancelled, stage.owed)
-        col, spent, files = None, {}, []
-        over = False  # the client is done with the prompt, whatever came of it
-        earlier = []  # answers that are in the conversation already
-        travelling = []  # entries that go with the next prompt
         clock.on_input, self.fetch = self.on_input, clock.fetch
         full = planner.uses_full(stage, self.full_access)
         native = self.uses_native_review(stage)
@@ -495,62 +623,8 @@ class Pool:
         if worker:
             worker.started = worker.bound = False  # an earlier turn proves nothing about this one
         link = journal.links.get(key, {})
-        keep = joined = False
-
-        def noted():
-            """Store what arrived. Once the answer is there, a failed save must not take it away: how the turn ended is stored next."""
-            try:
-                checkpoint()
-            except Superseded:
-                raise
-            except ConfigError:
-                if not (over or col and col.done):
-                    raise
-
-        clock.confirmed = noted
-
-        def accepted():
-            """The client took the last prompt, so a retry must not send that text again."""
-            nonlocal joined
-            if worker and worker.bound:
-                first, joined = not joined, True
-                if first and stage.kind == "chat" and valid_id(worker.remote):
-                    # If Nexus itself is cut off now, the user continues this conversation instead of asking again.
-                    journal.links[key] = worker.link(journal)
-                sent, travelling[:] = list(travelling), []
-                if sent:
-                    clock.received(sent)
-                elif first:
-                    noted()
-
-        def named():
-            """The first message is there. A later one that starts with a title means it."""
-            if col.opening is not None:
-                worker.untitled = False
-                if journal.links.get(key, {}).get("id") == worker.remote:
-                    journal.links[key].pop("untitled", None)
-
-        clock.watch = accepted
-
-        def reported():
-            """A helper that has given its last word. A stop that comes a moment later does not undo it."""
-            return stage.kind != "chat" and col.done and col.success
-
-        def broken(kind, detail="", error=None):
-            """A turn that ended early still used tokens and may have changed files."""
-            if col:
-                if self.on_answer and stage.kind == "chat" and col.done and col.success:
-                    # The answer itself was complete. Only the turn did not get to its end.
-                    done = process.Outcome()
-                    done.returncode = 0
-                    if (said := providers.assessed(col, done, False)).ok:
-                        self.on_answer(name, said.text)
-                _sum(spent, col.usage)
-                if col.delegated:
-                    spent["unmeasured"] = 1  # its own subagents worked, and nobody said for how much until the end
-            return providers.Result(False, kind, detail=detail, usage=spent,
-                                    files=list(dict.fromkeys((*files, *(col.files if col else ())))),
-                                    started=bool(worker and worker.started), error=error, retract=col.retract if col else "")
+        run = _Run(stage, journal, key, clock, checkpoint, worker)
+        clock.confirmed, clock.watch = run.noted, run.accepted
 
         try:
             clock.check_cancel()
@@ -561,7 +635,7 @@ class Pool:
                            or worker.cwd != cwd or worker.remote != link.get("id")
                            or worker.interactive != interactive or worker.launch != launch):
                 self.close(name)
-                worker = None
+                run.worker = worker = None
             if worker:
                 if lead:
                     worker.adopt(stage, lead)
@@ -579,7 +653,7 @@ class Pool:
                 # Antigravity is asked for a title only with the first request of a chat.
                 worker.untitled = stage.kind == "chat" and (
                     link.get("untitled") is True if link else name != "agy" or not journal.rounds)
-                self.hot[name] = worker
+                run.worker = self.hot[name] = worker
             if name != "codex":
                 worker.check_account(journal, status.identity)
             if worker.rpc:
@@ -591,91 +665,69 @@ class Pool:
                 prompt = prompt()
             for row in stage.owed:
                 row["state"] = outbox.SENT
-            travelling = list(stage.owed)
+            run.travelling = list(stage.owed)
             # Save the identity before work starts. A crash is never an instruction to replay.
             checkpoint()
-            denials, usage, parts, limits = [], spent, [], {}
             while True:
                 clock.check_cancel()
                 col = providers.Collector(name, stage.model, progress, on_message=self.on_message,
                                           on_activity=self.on_activity, on_step=self.on_step, on_draft=self.on_draft,
                                           on_touch=crew.touched if crew else None,
                                           on_title=self.on_title if worker.untitled else None)
-                worker.bound = over = False
+                run.answer = answer = _Answer(col)
+                worker.bound = False
                 try:
                     worker.turn(prompt, clock, col)
                 except KeyboardInterrupt:
-                    if not reported():
+                    if stage.kind == "chat" or not answer.complete:
                         raise
                 finally:
-                    over = True
+                    answer.ended = True
                     col.steps.close(col.success)
-                    named()
-                    accepted()
+                    run.named()
+                    run.accepted()
                 # Whoever answered a prompt had it. A turn that failed, or a result that is not for this prompt, proves nothing.
                 worker.bound = worker.bound or col.success
-                accepted()
-                if not reported():
+                run.accepted()
+                if stage.kind == "chat" or not answer.complete:
                     clock.check_cancel()
-                out = process.Outcome()
-                out.returncode = 0
                 # A blocked action fails a helper that could not ask. In a chat, or where the user
                 # was asked, the client's own answer says what was left out.
                 asked = worker.interactive or stage.kind == "chat" and self.approval is not None
-                result = providers.assessed(col, out, stage.write and not lead and not asked)
+                result = answer.assess(stage.write and not lead and not asked)
                 if result.ok and stage.kind != "chat" and col.declined:
                     # It ended there. What it said before is no report.
                     result.ok, result.kind, result.detail = False, "permission", ", ".join(result.denials[:3])
-                named()  # without an earlier message, the answer itself carried the title
+                run.named()  # without an earlier message, the answer itself carried the title
                 if (lead or stage.kind == "chat") and col.success and result.kind == "unfinished" and not col.fatal:
                     # The client may finish its work without a closing remark.
                     result.ok, result.kind, result.detail = True, "ok", ""
-                limits.update(result.limits)
-                result.limits = limits
+                run.limits.update(result.limits)
+                result.limits = run.limits
                 if not result.ok:
-                    if reported():
+                    if stage.kind != "chat" and answer.complete:
                         clock.check_cancel()  # nothing to keep, so the stop is what ended it
-                    _sum(spent, result.usage)
-                    result.usage, col = spent, None
-                    result.files = list(dict.fromkeys((*files, *result.files)))
-                    return result
+                    run.result = result
+                    break
                 if not valid_id(worker.remote):
                     raise Interrupted("session", "공식 CLI 응답에 대화 번호가 없습니다.")
                 worker.model = result.model or worker.model
                 journal.links[key] = worker.link(journal)
-                files.extend(p for p in result.files if p not in files)
-                denials.extend(p for p in result.denials if p not in denials)
-                _sum(usage, result.usage)
-                shown = col.shown == result.text.strip()
-                col, kept = None, False
-                parts.append(result.text)
-
-                def keep_answer():
-                    """This answer is complete, whatever happens to the turn now. It goes into the conversation as a message."""
-                    nonlocal kept, shown
-                    if not kept and self.on_answer:
-                        shown = self.on_answer(name, result.text)
-                    kept = True
-
+                run.denials.extend(p for p in result.denials if p not in run.denials)
+                run.parts.append(result.text)
                 clock.doubt()
-                try:
-                    if crew and crew.undelivered():
-                        keep_answer()  # the wait for the helpers may take long
-                    if crew and not clock.waiting():
-                        crew.settle(clock)
-                    clock.fetch(True)
-                    travelling = clock.outgoing()
-                    if travelling:
-                        keep_answer()
-                        checkpoint()
-                except Superseded:
-                    raise
-                except (ConfigError, Interrupted, KeyboardInterrupt):
-                    keep_answer()
-                    raise
+                if crew and crew.undelivered():
+                    answer.keep(self.on_answer)  # the wait for the helpers may take long
+                if crew and not clock.waiting():
+                    crew.settle(clock)
+                clock.fetch(True)
+                run.travelling = travelling = clock.outgoing()
                 if travelling:
-                    if shown and (lead or self.on_answer):
-                        earlier.append(parts.pop())  # already in the conversation as its own message
+                    answer.keep(self.on_answer)
+                    checkpoint()
+                    if answer.shown and (lead or self.on_answer):
+                        run.earlier.append(run.parts.pop())  # already in the conversation as its own message
+                    run.account()
                     if not outbox.reports(travelling):
                         progress("이전 응답이 끝나 같은 대화에 남은 추가 요청만 전달합니다.")
                     # Of a message sent during a question, a note says already that the answer is newer.
@@ -686,35 +738,24 @@ class Pool:
                     if self.on_followup:
                         self.on_followup()
                     continue
-                keep = True
-                result.files, result.denials, result.usage = files, denials, usage
-                result.model = worker.model
+                result.denials, result.model = run.denials, worker.model
                 if stage.kind != "review":
-                    result.text = "\n\n".join(parts)
-                result.earlier = earlier
-                return result
+                    result.text = "\n\n".join(run.parts)
+                result.earlier = run.earlier
+                run.result = result
+                break
         except KeyboardInterrupt:
-            return broken("cancel")
+            run.result = run.interrupted("cancel")
         except Superseded:
             raise
         except ConfigError as exc:
-            # The client worked until now. What it used and changed counts, also when Nexus could not go on.
-            return broken("unfinished", one_line(redact(str(exc)), 400), exc)
+            run.result = run.interrupted("unfinished", one_line(redact(str(exc)), 400), exc)
         except Interrupted as exc:
-            return broken(exc.kind, one_line(redact(str(exc)), 400))
+            run.result = run.interrupted(exc.kind, one_line(redact(str(exc)), 400))
         except (providers.CliMissing, OSError) as exc:
-            return broken("missing", one_line(redact(str(exc))))
+            run.result = run.interrupted("missing", one_line(redact(str(exc))))
         except (KeyError, TypeError, ValueError, AttributeError, RecursionError):
-            return broken("unfinished", "CLI의 세션 응답 형식을 확인할 수 없습니다.")
+            run.result = run.interrupted("unfinished", "CLI의 세션 응답 형식을 확인할 수 없습니다.")
         finally:
-            over = True
-            if crew:
-                crew.finish(force=not keep)
-            if not keep:
-                if stage.kind == "chat" and joined and valid_id(worker.remote):
-                    # Like the client itself, a stopped turn stays part of the conversation.
-                    journal.links[key] = worker.link(journal)
-                # What the client never confirmed is still in ``stage.owed`` and goes out first when the user continues.
-                self.close(name, force=True)
-            elif worker.pipe.child.alone():
-                worker.pipe.scratch.idle()
+            run.finish(self)
+        return run.result

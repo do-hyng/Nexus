@@ -2,6 +2,12 @@
 
 [Releases and downloads](https://github.com/do-hyng/Nexus/releases) · [Release procedure](docs/RELEASING.md)
 
+## [v0.3.3](docs/releases/v0.3.3.md) · 2026-12-28
+
+- Each attempt keeps its own answers, token counts and file tracking. A delayed update from a helper cannot appear on the next task's activity panel.
+- Saving the result again does not count the answer twice. A retry includes messages that arrived while the earlier attempt was stopping, even after a save error.
+- If the permission check fails before the AI starts, the unsent request stays available in the editor.
+
 ## [v0.3.2](docs/releases/v0.3.2.md) · 2026-12-28
 
 - If you stop a task while a helper works, the AI that goes on is told so once. Before, Claude and Codex didn't know, and could hand the same work over again.

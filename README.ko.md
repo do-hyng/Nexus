@@ -8,13 +8,13 @@
 
 **AI 하나에게 시키면 Codex, Claude Code, Antigravity가 일을 나눠 합니다.**
 
-<a href="https://github.com/do-hyng/Nexus/releases/download/v0.3.7/Nexus-v0.3.7-Setup.msi"><img src="docs/images/windows.ko.svg" height="50" alt="Windows 설치판" /></a> &nbsp; <a href="https://github.com/do-hyng/Nexus/releases/download/v0.3.7/Nexus-v0.3.7-portable-x64.zip"><img src="docs/images/portable.ko.svg" height="50" alt="무설치 ZIP" /></a>
+<a href="https://github.com/do-hyng/Nexus/releases/download/v0.4.0/Nexus-v0.4.0-Setup.msi"><img src="docs/images/windows.ko.svg" height="50" alt="Windows 설치판" /></a> &nbsp; <a href="https://github.com/do-hyng/Nexus/releases/download/v0.4.0/Nexus-v0.4.0-portable-x64.zip"><img src="docs/images/portable.ko.svg" height="50" alt="무설치 ZIP" /></a>
 
-Windows x64 · 영어·한국어 지원 · 코드 서명 없음 · [SHA-256](https://github.com/do-hyng/Nexus/releases/download/v0.3.7/SHA256SUMS.txt)
+Windows x64 · 영어·한국어 지원 · 코드 서명 없음 · [SHA-256](https://github.com/do-hyng/Nexus/releases/download/v0.4.0/SHA256SUMS.txt)
 
-[![Nexus v0.3.7](docs/images/version.svg)](https://github.com/do-hyng/Nexus/releases/latest) [![Windows CI](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml) [![설치와 사용만 허용](docs/images/usage.svg)](LICENSE.md)
+[![Nexus v0.4.0](docs/images/version.svg)](https://github.com/do-hyng/Nexus/releases/latest) [![Windows CI](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml) [![설치와 사용만 허용](docs/images/usage.svg)](LICENSE.md)
 
-**[처음 시작하기](#처음-시작하기) · [작동 원리](#작동-원리) · [자주 쓰는 기능](#자주-쓰는-기능) · [사용 가이드](nexus_desktop/README.ko.md) · [출시 안내](docs/releases/v0.3.7.md)**
+**[처음 시작하기](#처음-시작하기) · [작동 원리](#작동-원리) · [자주 쓰는 기능](#자주-쓰는-기능) · [사용 가이드](nexus_desktop/README.ko.md) · [출시 안내](docs/releases/v0.4.0.md)**
 
 </div>
 
@@ -60,7 +60,7 @@ flowchart TD
 
 1. **메인 AI에게 말합니다.** 메시지는 쓴 그대로 전달되고, 메인 AI는 공식 클라이언트와 그 도구로 일합니다.
 2. **무엇을 맡길지 메인 AI가 정합니다.** AI가 늘어날 때마다 파일을 다시 읽어야 하므로 작은 일은 메인 AI가 직접 합니다.
-3. **Nexus가 도우미를 실행합니다.** 도우미마다 클라이언트를 따로 실행하고, 전체 대화 대신 메인 AI가 쓴 지시문을 전달합니다. 서로 다른 파일을 바꾸는 도우미는 동시에 일하고, 그동안 메인 AI도 계속 일할 수 있습니다.
+3. **Nexus가 도우미를 실행합니다.** 도우미마다 클라이언트를 따로 실행하고 메인 AI가 맡긴 작업의 지시문을 전달합니다. 서로 다른 파일을 바꾸는 도우미는 동시에 일하고, 그동안 메인 AI도 계속 일할 수 있습니다.
 4. **결과가 메인 AI에게 돌아옵니다.** 메인 AI가 결과를 모아 답합니다. 누가 무엇을 했는지는 대화에 표시됩니다.
 
 ### 도우미와 하위 에이전트
@@ -88,6 +88,12 @@ flowchart TD
 ### 대화 도중에 메인 AI 바꾸기
 
 입력창 아래에서 다른 AI, 모델, 추론 강도를 고르고 다음 메시지를 보내세요. 새 AI가 못 본 요청과 답변, 바뀐 파일, 중단한 작업이 어디까지 됐는지를 Nexus가 알려 줍니다. 한 서비스의 한도가 찼을 때도 이어서 작업할 수 있습니다.
+
+### 이 대화에서만 내용 공유하기
+
+**공용 대화**는 기본으로 꺼져 있습니다. 작업이 끝나면 입력창 아래 **공용 대화**를 눌러 스위치를 켜고 **저장**하세요. “한 주는 월요일부터 시작해 줘.” 같은 지침을 고정할 수도 있습니다.
+
+선택한 메인 AI만 이 대화에 남아 있는 기록을 검색할 수 있습니다. 도우미는 일을 맡을 때 고정 지침과 짧은 발췌문을 받습니다. 전체 기록을 끄면 이전 대화는 최근 요약만 공유합니다. 서비스를 바꿀 때 전달되는 내용은 [공용 대화 안내](nexus_desktop/README.ko.md#공용-대화)를 참고하세요.
 
 ## 자주 쓰는 기능
 

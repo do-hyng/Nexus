@@ -46,7 +46,10 @@ class ModelPolicy(Base):
         catalog = [providers.Model("claude-opus-10", ("medium", "high"), family="opus"),
                    providers.Model("claude-opus-9", ("medium", "high"))]
         allowed = ["claude-opus-9"]
-        choose = lambda rows, key=None: providers.pick_model("claude", rows, "quality", "high", key, allowed=allowed)
+
+        def choose(rows, key=None):
+            return providers.pick_model("claude", rows, "quality", "high", key, allowed=allowed)
+
         self.assertEqual(choose(catalog), ("claude-opus-9", "high"))
         for rows, value in ((catalog, "opus"), (catalog, "claude-opus-10"), (catalog[:1], None), ([], None)):
             with self.assertRaises(ValueError):

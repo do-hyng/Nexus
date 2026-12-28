@@ -8,13 +8,13 @@
 
 **Give one AI a task. Codex, Claude Code and Antigravity share the work.**
 
-<a href="https://github.com/do-hyng/Nexus/releases/download/v0.3.7/Nexus-v0.3.7-Setup.msi"><img src="docs/images/windows.svg" height="50" alt="Windows installer" /></a> &nbsp; <a href="https://github.com/do-hyng/Nexus/releases/download/v0.3.7/Nexus-v0.3.7-portable-x64.zip"><img src="docs/images/portable.svg" height="50" alt="Portable ZIP" /></a>
+<a href="https://github.com/do-hyng/Nexus/releases/download/v0.4.0/Nexus-v0.4.0-Setup.msi"><img src="docs/images/windows.svg" height="50" alt="Windows installer" /></a> &nbsp; <a href="https://github.com/do-hyng/Nexus/releases/download/v0.4.0/Nexus-v0.4.0-portable-x64.zip"><img src="docs/images/portable.svg" height="50" alt="Portable ZIP" /></a>
 
-Windows x64 &nbsp;·&nbsp; English and Korean &nbsp;·&nbsp; Unsigned downloads &nbsp;·&nbsp; [SHA-256](https://github.com/do-hyng/Nexus/releases/download/v0.3.7/SHA256SUMS.txt)
+Windows x64 &nbsp;·&nbsp; English and Korean &nbsp;·&nbsp; Unsigned downloads &nbsp;·&nbsp; [SHA-256](https://github.com/do-hyng/Nexus/releases/download/v0.4.0/SHA256SUMS.txt)
 
-[![Nexus v0.3.7](docs/images/version.svg)](https://github.com/do-hyng/Nexus/releases/latest) [![Windows CI](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml) [![Installation and use only](docs/images/usage.svg)](LICENSE.md)
+[![Nexus v0.4.0](docs/images/version.svg)](https://github.com/do-hyng/Nexus/releases/latest) [![Windows CI](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml) [![Installation and use only](docs/images/usage.svg)](LICENSE.md)
 
-**[Quick start](#quick-start) · [How it works](#how-it-works) · [Everyday use](#everyday-use) · [User guide](nexus_desktop/README.md) · [Release notes](docs/releases/v0.3.7.md)**
+**[Quick start](#quick-start) · [How it works](#how-it-works) · [Everyday use](#everyday-use) · [User guide](nexus_desktop/README.md) · [Release notes](docs/releases/v0.4.0.md)**
 
 </div>
 
@@ -60,7 +60,7 @@ flowchart TD
 
 1. **You write to the main AI.** It gets your message exactly as you wrote it and works through its official client, with that client’s own tools.
 2. **It decides what to hand over.** Small tasks stay with the main AI, because every extra AI has to read the files again.
-3. **Nexus starts the helpers.** Each helper runs in its own client and gets instructions from the main AI instead of the whole chat. Helpers that change different files work at the same time, and the main AI can keep working meanwhile.
+3. **Nexus starts the helpers.** Each helper runs in its own client and gets an assignment from the main AI. Helpers that change different files work at the same time, and the main AI can keep working meanwhile.
 4. **The reports go back to the main AI.** It puts the results together and answers you. The chat shows who did what.
 
 ### Helpers and subagents
@@ -87,7 +87,13 @@ A service or model you pick stays as you set it. On **Auto**, the main AI picks 
 
 ### Change the main AI in the middle of a chat
 
-Pick another AI, model or effort below the message box and send your next message. Nexus tells the new AI what it missed: your requests, the answers, the changed files and how far a stopped task came. This also helps when one service reaches its limit.
+Pick another AI, model or effort below the message box and send your next message. Nexus gives the new AI a summary of what it missed, including progress on stopped tasks. This also helps when one service reaches its limit.
+
+### Share context in one chat
+
+**Shared chat** is off by default. While the chat is idle, select **Shared chat** below the message box, turn it on and choose **Save**. You can pin an instruction such as “Start each week on Monday.”
+
+Only the selected main AI can search this chat’s available history. Helpers receive the pin and short excerpts when the main AI gives them work. With full history off, only recent summaries are available for past turns. See [Shared chat](nexus_desktop/README.md#shared-chat) for what each service receives when you switch.
 
 ## Everyday use
 

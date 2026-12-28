@@ -28,9 +28,20 @@ from .locales import CATALOGS, DEFAULT, Strings
 from .locales.interface import ui
 from .locales.notifications import english, notice
 from .outputs import Capture, Ineligible
-from . import handover, modes, questions
+from . import handover, modes, questions, room
 
 STEPS_KEPT = 200  # per request, so that a stored conversation stays small
+ROOM_NOTE_LIMIT = 2_000
+
+
+def room_choice(value):
+    """An absent or unreadable preference never grants access to a transcript."""
+    if isinstance(value, dict) and type(value.get("enabled")) is bool:
+        note = value.get("note", "")
+        if isinstance(note, str) and len(note) <= ROOM_NOTE_LIMIT:
+            return {"enabled": value["enabled"], "note": note}
+    return {"enabled": False, "note": ""}
+
 
 DEFAULTS = {
     "folder": "", "restore": False, "history": True, "remember_folder": True,
@@ -199,10 +210,10 @@ class Archive:
         return choices
 
     @staticmethod
-    def choices(session):
+    def choices(session, *, sid=None):
         try:
             with session.journal.connect() as db:
-                row = (db.execute("SELECT body FROM desktop_choices WHERE sid=?", (session.journal.sid,)).fetchone()
+                row = (db.execute("SELECT body FROM desktop_choices WHERE sid=?", (sid or session.journal.sid,)).fetchone()
                        if exists_table(db, "desktop_choices") else None)
             choices = unseal(row[0]) if row else {}
         except ConfigError:
@@ -251,24 +262,19 @@ class Archive:
         return state.decorate(sessions), state
 
     @staticmethod
-    def turns(session, since=0, limit=TURNS_KEPT):
+    def turns(session, since=0, limit=TURNS_KEPT, *, saved=True):
         """Finished turns by number, and whether some could not be read."""
         journal = session.journal
         turns = {}
         missing = False
-        try:
-            with journal.connect() as db:
-                if Archive.exists(db):
-                    for row in db.execute("""SELECT round,body FROM desktop_turns WHERE sid=? AND round<=? AND round>?
-                                          ORDER BY round DESC LIMIT ?""", (journal.sid, journal.rounds, since, limit)):
-                        body = unseal(row[1])
-                        if isinstance(body, dict) and isinstance(body.get("answers"), list) and not body.get("open"):
-                            turns[row[0]] = body
-        except ConfigError:
-            missing = True
-        for owner, sid, number, body in getattr(session, "unrecorded", ()):  # in memory only, and more than the short record says
-            if owner is journal and sid == journal.sid and since < number <= journal.rounds and not body.get("open"):
-                turns[number] = body
+        if saved:
+            try:
+                turns.update(Archive.saved(journal, since, limit))
+            except ConfigError:
+                missing = True
+            for owner, sid, number, body in getattr(session, "unrecorded", ()):
+                if owner is journal and sid == journal.sid and since < number <= journal.rounds and not body.get("open"):
+                    turns[number] = body
         start = journal.rounds - len(session.history) + 1
         for index, (q, a) in enumerate(session.history, start):
             if index not in turns and index > since:
@@ -277,6 +283,47 @@ class Archive:
                                 if a.startswith(app.STOPPED_TURNS) else
                                 {"request": q, "short": True, "answers": [{"role": "저장된 요약", "text": a}]})
         return turns, missing
+
+    @staticmethod
+    def saved(journal, since, limit, until=None):
+        """Stream one chat, without decrypting unrelated rows or materializing a search index."""
+        high = journal.rounds if until is None else min(until, journal.rounds)
+        with journal.connect() as db:
+            if Archive.exists(db):
+                for row in db.execute("""SELECT round,body FROM desktop_turns WHERE sid=? AND round<=? AND round>?
+                                      ORDER BY round DESC LIMIT ?""", (journal.sid, high, since, limit)):
+                    body = unseal(row[1])
+                    if isinstance(body, dict) and isinstance(body.get("answers"), list) and not body.get("open"):
+                        yield row[0], body
+
+    @staticmethod
+    def searchable(session, number=None):
+        """Newest first. Prefer an unsaved full record over its on-disk fallback."""
+        journal = session.journal
+        short, _ = Archive.turns(session, saved=False)
+        if not session.preserve:
+            yield from sorted(short.items(), reverse=True)
+            return
+        pending = {n: body for owner, sid, n, body in session.unrecorded
+                   if owner is journal and sid == journal.sid and n <= journal.rounds and not body.get("open")}
+        extra = sorted(set(short) | pending.keys())
+        if number is not None:
+            if not 0 < number <= journal.rounds:
+                return
+            extra = [n for n in extra if n == number]
+        rows = Archive.saved(journal, number - 1 if number else 0, -1, number)
+        with contextlib.closing(rows):
+            for n, body in rows:
+                if session.cancel.is_set():
+                    return
+                while extra and extra[-1] > n:
+                    i = extra.pop()
+                    yield i, pending.get(i) or short[i]
+                if extra and extra[-1] == n:
+                    extra.pop()
+                yield n, pending.get(n, body)
+        for i in reversed(extra):
+            yield i, pending.get(i) or short[i]
 
     @staticmethod
     def attempt(session):
@@ -349,6 +396,7 @@ class TurnRecord:
     events: list = field(default_factory=list)
     capture: list = field(default_factory=list)
     usage: list = field(default_factory=list)
+    reports: list = field(default_factory=list)
     updates: list = field(default_factory=list)
     joined: list = field(default_factory=list)  # follow-ups already in the request
     attempt: int = 0  # first event of this attempt
@@ -575,7 +623,7 @@ class DesktopSession(app.Session):
         return {"request": self.original_request, "added": self.original_added, "sizes": self.original_sizes, "answers": self.capture,
                 "events": self.chat_events, "attempt": self.turn.attempt, "stopped": ended,
                 "picked": self.turn_picks,
-                "helpers": self.helper_usage,
+                "helpers": self.helper_usage, **self.shared_reports(),
                 "stop_reason": self.stopped_reason if ended else "",
                 "by_user": ended and self.by_user,
                 **({"provider": self.worked, "progress": self.progress_note} if ended else {}),
@@ -584,11 +632,18 @@ class DesktopSession(app.Session):
                 "output_root": Path(self.workdir).relative_to(self.cwd).as_posix(),
                 "outputs_version": 1}
 
+    def shared_reports(self):
+        if not self.room["enabled"] or not self.preserve:
+            return {}  # a previously shared turn may be retried or finished with sharing off
+        with self.turn.lock:
+            return {"reports": list(self.turn.reports)} if self.turn.reports else {}
+
     def keep_attempt(self):
         """A failed attempt stays visible after a restart. The finished turn replaces this record. False: it has to wait."""
         if not (self.turn.unfinished and self.pending and self.preserve):
             return True
-        return self.record_turns({"open": True, "answers": [], "events": self.lasting_events(), "outputs_version": 1},
+        return self.record_turns({"open": True, "answers": [], "events": self.lasting_events(), "outputs_version": 1,
+                                  **self.shared_reports()},
                                  self.journal.rounds + 1)
 
     def lasting_events(self):
@@ -619,6 +674,7 @@ class DesktopSession(app.Session):
         self.planned_mode = None
         self._prepared_cli = None
         self.choices, self.access_lost = {}, False
+        self.room = room_choice(None)
         # What the user changed since the last request, before this one, and while this one waited for the folder.
         self.picks, self.turn_picks, self.queued_picks = [], [], []
         self.told_tools = False
@@ -819,6 +875,46 @@ class DesktopSession(app.Session):
         return title
 
     # --- helpers ------------------------------------------------------------
+    def attach_room(self, crew, turn):
+        """Capabilities are per turn. Neither callers nor older workers can choose a different chat."""
+        journal, note = self.journal, self.room["note"]
+        # With history off, keep this execution's reports out of the transcript a retry or stop can save later.
+        crew.room_reports = turn.reports if self.preserve else []
+
+        def current():
+            return (self.journal is journal and self.crew is crew and self.turn is turn and not crew.closed
+                    and self.room["enabled"] and not self.cancel.is_set())
+
+        def live():
+            with turn.lock:
+                reports = list(crew.room_reports)
+            return {"request": self.original_request, "added": self.original_added, "sizes": self.original_sizes,
+                    "answers": list(turn.capture), "events": list(turn.events), "live": True, "reports": reports}
+
+        def entries(number):
+            if current():
+                yield journal.rounds + 1, live()
+                yield from Archive.searchable(self, number)
+
+        def recall(args):
+            if not current():
+                return "This chat is no longer available."
+            with contextlib.closing(entries(args.get("turn"))) as stream:
+                result = room.recall(args, stream)
+            return result if current() else "This chat is no longer available."
+
+        def snapshot():
+            # A queued helper sees earlier results when it actually starts, even in a later batch.
+            if not current():
+                raise KeyboardInterrupt
+            prior, _ = Archive.turns(self, max(0, journal.rounds - 2), 2, saved=self.preserve)
+            text = handover.snapshot(note, prior, live())
+            if not current():
+                raise KeyboardInterrupt
+            return text
+
+        crew.recall, crew.snapshot = recall, snapshot
+
     def begin_helper(self, raw, clock, worker):
         """Check the main agent's tool call. A helper never holds more access than the main agent."""
         cfg = self.config()
@@ -899,8 +995,11 @@ class DesktopSession(app.Session):
         started = time.monotonic()
         job.started = True
         try:
+            prompt = team.helper_prompt(stage, call, folder)
+            if getattr(job.crew, "snapshot", None):
+                prompt = job.crew.snapshot() + prompt
             result = seat.pool.run(
-                stage, folder, seat.journal, status, team.helper_prompt(stage, call, folder),
+                stage, folder, seat.journal, status, prompt,
                 progress=lambda text: self.tell_of(job, "progress", {"text": text, "provider": stage.provider}),
                 timeout=self.timeout, take=lambda close: [], checkpoint=lambda: None, cancelled=stopped)
         finally:
@@ -912,6 +1011,8 @@ class DesktopSession(app.Session):
         # Only what the client reported counts. Nobody reads the answer to guess how it went.
         answer["state"] = ("limited" if result.denials else "done") if result.ok else "stopped" if result.kind == "cancel" else "failed"
         if result.ok:
+            if getattr(job.crew, "snapshot", None) and result.text:
+                call["report"] = clip_middle(redact(result.text), team.REPORT_LIMIT)
             return job.finish(True, team.report(stage, result, elapsed), answer["files"])
         advice = providers.ADVICE.get(result.kind, "")
         # Without a cause of its own the general explanation is all there is to show.
@@ -940,6 +1041,14 @@ class DesktopSession(app.Session):
         data = {"id": job.id, "stage": job.stage, "state": job.state}
         answer = job.call.get("answer")
         if job.state == "done" and answer:
+            if job.call.get("report"):
+                report = {"job": job.id, "provider": job.stage.provider, "text": job.call["report"]}
+                if answer["state"] == "limited":
+                    report["state"] = "limited"
+                if job.crew.concurrent_files(job):
+                    report["concurrent"] = True
+                with notes.lock:
+                    job.crew.room_reports.append(report)
             data.update(answer=answer, limits=job.call["limits"])
             # A failed helper cannot vouch for a file. Its files are listed, but never preselected.
             files = notes.files if answer["ok"] else notes.unsure
@@ -964,6 +1073,8 @@ class DesktopSession(app.Session):
     # --- one turn -----------------------------------------------------------
     def _prompt(self, plan, i, results):
         text = super()._prompt(plan, i, results)
+        if self.room["enabled"]:
+            text = handover.pin(self.room["note"]) + text
         if self.continues(plan, i):
             return text
         if plan.stages[i].provider == "agy" and not self.journal.rounds:
@@ -976,6 +1087,9 @@ class DesktopSession(app.Session):
 
     def recap(self, gap, held=()):
         """The turns this client missed. The full record says more than the short history."""
+        if self.room["enabled"]:
+            turns, _ = Archive.turns(self, self.journal.rounds - gap, 60, saved=self.preserve)
+            return handover.shared(turns, gap, held, self.last_request)
         turns, _ = Archive.turns(self, self.journal.rounds - gap, 60)
         numbers = sorted(turns)
         return handover.recap([turns[n] for n in numbers], gap, [[row for row in held if outbox.place(row)[0] == n] for n in numbers])
@@ -1045,6 +1159,7 @@ class DesktopSession(app.Session):
         if self.preserve:
             # Nexus itself may be cut off before the turn ends.
             self.record_turns({"open": True, "answers": [], "events": self.lasting_events(), "outputs_version": 1,
+                               **self.shared_reports(),
                                "progress": self.left_behind(self.pending[0])}, self.journal.rounds + 1)
         return True
 
@@ -1077,7 +1192,8 @@ class DesktopSession(app.Session):
         # Even the first save can be interrupted, before the stage starts.
         kept = self.lasting_events() if self.turn.unfinished else ()
         answers, events = questions.transcript(plan, results, kept)
-        self.turn = TurnRecord(events=events, attempt=len(events), capture=[display_answer(r) for r in answers],
+        reports = list(self.turn.reports) if self.turn.unfinished else []
+        self.turn = TurnRecord(events=events, attempt=len(events), capture=[display_answer(r) for r in answers], reports=reports,
                                usage=list(plan.spent))
 
     def finish_paused(self, *, silent=False):
@@ -1267,7 +1383,7 @@ class DesktopSession(app.Session):
         rules = team.rules(cfg, enabled, stage.provider, write=write)
         if tools and stage.provider == "codex":
             # Codex cannot add tools to a conversation that has already started.
-            known = self.journal.links.get(main_key("codex"), {}).get("tools", True)
+            known = self.journal.links.get(main_key("codex", self.room["enabled"]), {}).get("tools", True)
             told = ""
             if isinstance(known, list):
                 rules = team.rules(cfg, enabled, stage.provider, known, write)
@@ -1315,6 +1431,9 @@ class DesktopSession(app.Session):
         self.crew = Crew(self.workdir, self.journal, self.begin_helper, self.run_helper, changed,
                          waiting=lambda idle: self.send_event("waiting", {"idle": idle, "turn": turn}), parallel=team.parallel(cfg),
                          main=stage.provider, written=self.written, instead=lambda roles: team.instead_of(self.config(), roles))
+        if self.room["enabled"]:
+            tools = (*tools, team.recall_tool())
+            self.attach_room(self.crew, turn)
         self.pool.lead = Lead(mode, tools, rules, self.crew, team.always(cfg, write))
         try:
             return self.execute(plan, index, results, confirm_unknown=confirmed, client=client)
@@ -1326,6 +1445,7 @@ class DesktopSession(app.Session):
     def open_saved(self, sid):
         self.restore(sid)
         self.choices = self.read_choices(self)
+        self.room = room_choice(self.choices.get("room"))
         self.access.recall(self.choices.get("access"), self.cwd)
         # A permission was picked, but it can't be read or no longer fits. It may have been a strict one.
         lost = "model" not in self.choices or self.choices.get("access", self) is not None and self.access.override is None
@@ -1334,6 +1454,8 @@ class DesktopSession(app.Session):
             self.access.select("read", self.cwd)
         if self.pending and (kept := Archive.attempt(self)).get("events"):
             self.turn.events, self.turn.unfinished = kept["events"], True
+            if isinstance(kept.get("reports"), list):
+                self.turn.reports = kept["reports"]
             if not self.pending[0].stop_reason and isinstance(kept.get("progress"), str):
                 self.pending[0].progress = kept["progress"]  # Nexus was cut off before it could note this with the task
         turns, missing = Archive.read(self)

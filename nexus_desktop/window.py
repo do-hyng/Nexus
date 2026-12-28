@@ -114,7 +114,8 @@ class Conversation(ConversationView):
         return not self.busy and not self.host.updating and not self.closing
 
     def has_draft(self):
-        return bool(self.composer.editor.toPlainText().strip() or self.set_aside.strip())
+        return bool(self.composer.editor.toPlainText().strip() or self.set_aside.strip()
+                    or not self.active_id and self.session.room["note"])
 
     def run_job(self, action, done):
         if self.retired:
@@ -1172,6 +1173,7 @@ class Window(Workspace):
             if (auto and self.can_navigate() and not self.active_id and not self.composer.editor.toPlainText()
                     and self.chat.model_choice() == ((None, None), None)
                     and self.session.access.override is None
+                    and not self.session.room["enabled"] and not self.session.room["note"]
                     and not QApplication.activeModalWidget() and not QApplication.activePopupWidget()):
                 if rows and rows[0]["state"] != "running":
                     self.restore(rows[0]["id"])
@@ -1710,7 +1712,7 @@ class Window(Workspace):
             warnings.append(count_ui(len(left), "대화 1개를 저장하지 못했습니다. 지금 닫으면 저장하지 못한 내용을 잃을 수 있습니다.",
                                      "대화 {num}개를 저장하지 못했습니다. 지금 닫으면 저장하지 못한 내용을 잃을 수 있습니다."))
         if self.choice_writer.pending():
-            warnings.append(ui("대화 설정을 모두 저장하지 못했습니다. 다시 열면 모델, 추론 강도 또는 권한이 이전 값으로 돌아갈 수 있습니다."))
+            warnings.append(ui("대화 설정을 모두 저장하지 못했습니다. 다시 열면 모델, 추론 강도, 권한 또는 공용 대화 설정이 이전 값으로 돌아갈 수 있습니다."))
         if not warnings or QMessageBox.question(
                 self, ui("저장하지 못한 대화"), "\n".join([*warnings, ui("그래도 Nexus를 닫을까요?")]),
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,

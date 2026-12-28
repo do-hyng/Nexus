@@ -1,11 +1,11 @@
-"""Serve Nexus's two tools to a client that only takes tools from an MCP server.
+"""Serve Nexus's tools to a client that only takes tools from an MCP server.
 
 The server listens on this computer only, belongs to one client process and wants the secret
 that this process was given. Its threads only pass calls on: the turn's own loop answers them.
 """
 from __future__ import annotations
 
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hmac
 import json
@@ -13,7 +13,7 @@ import queue
 import secrets
 import threading
 
-from . import __version__
+from . import __version__, team
 
 SERVER = "nexus"
 PATIENCE = 140  # seconds. Antigravity gives a call up after three minutes.
@@ -62,6 +62,8 @@ class Bridge:
         self.lock = threading.Lock()
         self.calls, self.gone, self.open = queue.SimpleQueue(), queue.SimpleQueue(), set()
         self.closed = False
+        self.session = None
+        self.generation = 0  # A standalone queue has no prompt boundaries until attached to a client.
         owner = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -107,11 +109,16 @@ class Bridge:
 
     def entry(self) -> dict:
         """What the client needs to connect. It travels over the client's own pipe."""
+        with self.lock:
+            if not self.generation:
+                self.generation = 1  # Connected but idle until the first prompt.
         return {"type": "http", "name": SERVER, "url": f"http://{self.address}/mcp",
                 "headers": [{"name": "Authorization", "value": f"Bearer {self.secret}"}]}
 
     def receive(self, http):
         """Runs on a thread of the server."""
+        with self.lock:
+            generation = self.generation  # Reading a request body can outlast the prompt that sent it.
         given = http.headers.get("Authorization") or ""
         # A web page can reach this port as well, but it knows neither the secret nor how to hide where it comes from.
         if (http.path != "/mcp" or http.headers.get("Origin") or http.headers.get("Host") != self.address
@@ -143,8 +150,8 @@ class Bridge:
         elif method == "tools/list":
             out["result"] = {"tools": list(self.tools)}
         elif method == "tools/call" and params.get("name") in [tool["name"] for tool in self.tools]:
-            call = Call(params["name"], params.get("arguments"), msg["id"])
-            ok, text = self.ask(call)
+            call = Call(params["name"], params.get("arguments", {}), msg["id"])
+            ok, text = self.ask(call, msg, params, params.get("_meta"), generation=generation)
             out["result"] = {"content": [{"type": "text", "text": text}], "isError": not ok}
             if not http.answer(200, out):
                 self.gone.put(call)  # the client hung up, so it never read this
@@ -153,10 +160,28 @@ class Bridge:
             out["error"] = {"code": -32601, "message": "Unsupported request"}
         http.answer(200, out)
 
-    def ask(self, call):
+    @contextmanager
+    def prompt(self, session):
+        """Only the active prompt can accept a tool call, even when the session is reused."""
         with self.lock:
-            if self.closed:
+            self.generation += 1
+            self.session = session
+        try:
+            yield
+        finally:
+            with self.lock:
+                self.session = None
+                for call in self.open:
+                    if not call.taken or call.name == team.RECALL:
+                        call.reply(False, "This turn is over.")
+
+    def ask(self, call, *headers, generation=None):
+        with self.lock:
+            if (self.closed or self.generation and self.session is None
+                    or generation is not None and generation != self.generation):
                 return False, "This turn is over."
+            if call.name == team.RECALL and not team.recall_sender(self.session, *headers):
+                return False, "Only the active main agent may read this chat's history."
             self.open.add(call)
         self.calls.put(call)
         try:
@@ -171,6 +196,9 @@ class Bridge:
         """Answer without the turn's loop. A report that arrives later is then delivered by the next call."""
         with self.lock:
             taken = call.taken
+            if call.name == team.RECALL:
+                call.reply(False, "The chat search was cancelled.")
+                return
             if not call.reply(taken, STILL if taken else NOT_STARTED):
                 return
         if taken:

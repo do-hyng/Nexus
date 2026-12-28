@@ -517,6 +517,8 @@ def run_live():
                 name, given = ("collect", part["collect"]) if "collect" in part else ("delegate", part if "parts" in part else {
                     "parts": [{k: v for k, v in part.items() if k != "background"}],
                     **({"background": part["background"]} if "background" in part else {})})
+                if "recall" in part:
+                    name, given = "recall", part["recall"]
                 assert name in [tool["name"] for tool in tools]
                 if NAME == "claude" and claude_mode == "plan":  # like the real client, although the tool was allowed at the start
                     emit({"type": "control_request", "request_id": f"may-{rid}", "session_id": sid, "request": {
@@ -561,7 +563,7 @@ def run_live():
                 else:
                     done = packet["response"]["response"]["mcp_response"]["result"]
                     ok, text = not done["isError"], done["content"][0]["text"]
-                log(handoff=ok, report=text, call=part)
+                log(**{"recall" if "recall" in part else "handoff": ok}, report=text, call=part)
                 if NAME == "codex":
                     taken(context, text, "dynamicToolCall", id=rid, success=ok)
                 elif not STATE.get("silent_receipts"):
@@ -831,6 +833,8 @@ def run_acp():
             for part in STATE.get("handoffs", []) if servers and asked == 1 else []:
                 name, given = ("collect", part["collect"]) if "collect" in part else ("delegate", {
                     "parts": [{k: v for k, v in part.items() if k != "background"}], "background": part.get("background", False)})
+                if "recall" in part:
+                    name, given = "recall", part["recall"]
                 while True:
                     ident = str(uuid.uuid4())
                     shown = {"toolCallId": ident, "kind": "execute", "title": f"MCP Tool {name}",
@@ -838,10 +842,10 @@ def run_acp():
                     update("tool_call", status="in_progress", **shown)
                     done = acp_tool(servers[0], "tools/call", {"name": name, "arguments": given})
                     text = done["content"][0]["text"]
-                    log(handoff=not done["isError"], report=text, call=part)
+                    log(**{"recall" if name == "recall" else "handoff": not done["isError"]}, report=text, call=part)
                     if not STATE.get("silent_receipts"):
                         update("tool_call_update", status="failed" if done["isError"] else "completed", rawOutput=text, **shown)
-                    if "Call collect now" not in text:
+                    if name == "recall" or "Call collect now" not in text:
                         break
                     name, given = "collect", {}
             if MODE in ("ask", "foreign", "always"):

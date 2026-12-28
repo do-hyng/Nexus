@@ -2,6 +2,23 @@
 
 [Releases and downloads](https://github.com/do-hyng/Nexus/releases) · [Release procedure](docs/RELEASING.md)
 
+## [v0.4.0](docs/releases/v0.4.0.md) · 2026-12-28
+
+- Shared chat starts disabled. Turn it on for one chat to pin instructions, let the main AI search that chat and give helpers short excerpts with their assignments.
+- Switching services carries over selected exchanges and helper results. Without full history, only recent recovery summaries are available for earlier turns.
+- Codex uses a separate session for shared chat. Antigravity can keep the shared session ID across model and effort changes with the same access.
+- If you stop while waiting for a helper, shared chat distinguishes completed answers from progress notes. Pending Antigravity tool requests that Nexus has not taken when the turn ends expire with that turn.
+
+<details>
+<summary>한국어</summary>
+
+- 공용 대화는 기본으로 꺼져 있습니다. 원하는 대화에서 켜면 지침을 고정할 수 있습니다. 메인 AI는 그 대화의 기록을 검색하고 도우미는 맡은 일과 함께 짧은 발췌문을 받습니다.
+- 서비스를 바꾸면 관련 문답과 도우미 결과를 이어받습니다. 전체 기록을 끄면 이전 문답은 최근 복구용 요약만 전달합니다.
+- Codex는 공용 대화에 별도 세션을 씁니다. Antigravity는 권한이 같으면 모델이나 추론 강도를 바꿔도 공용 대화의 세션 번호를 유지할 수 있습니다.
+- 도우미를 기다리다 중지한 경우 공용 대화는 완성된 답과 진행 메모를 구분합니다. Antigravity에서 작업이 끝날 때까지 접수되지 않은 도우미 요청은 다음 작업으로 넘어가지 않습니다.
+
+</details>
+
 ## [v0.3.7](docs/releases/v0.3.7.md) · 2026-12-28
 
 - An unrelated status arriving while a Codex subagent starts can no longer make Nexus miss its approval request or file report.

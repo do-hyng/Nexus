@@ -30,7 +30,7 @@ from .config import ConfigError
 from .planner import PlanError
 from .providers import LABELS
 from .sessions import Superseded
-from .team import COLLECT, TOOL, TURN_PARTS, halted
+from .team import COLLECT, RECALL, TOOL, TURN_PARTS, halted
 from .workers import Pool
 
 LIMITS = {"codex": 1, "claude": 1, "agy": 2}
@@ -123,6 +123,7 @@ class Crew:
         self.jobs, self.seats, self.waiters = {}, [], []
         self.lock = threading.RLock()
         self.closed = False
+        self.recall = None  # current chat only, installed by the desktop for an opted-in main turn
         self.batches = 0
         self.owed, self._store = [], lambda: None
         self.handed = {}  # open call -> reports in our reply to it, until the client shows that it has them
@@ -166,6 +167,9 @@ class Crew:
     # --- the main agent's tool calls ------------------------------------------
     def call(self, name, raw, clock, worker, reply, ref=None, patience=0):
         """Answer through ``reply(ok, text)``, now or in a later ``tick``. ``patience`` is how long the client waits for one call."""
+        if name == RECALL:
+            # A local read has no job, report, receipt or side effect in the delivery queue.
+            return reply(*self._recall(raw, clock, worker))
         try:
             if name == COLLECT:
                 self._collect(raw, reply, ref, patience)
@@ -175,6 +179,25 @@ class Crew:
                 reply(False, "Unsupported tool")
         except PlanError as exc:
             reply(False, str(exc))
+
+    def _recall(self, args, clock, worker):
+        lead = getattr(worker, "lead", None)
+        if (not callable(self.recall) or self.closed or not lead or lead.crew is not self or clock.crew is not self
+                or not worker.started or not worker.remote or worker.stage.kind != "chat"
+                or worker.stage.provider != self.main or worker.name != self.main
+                or not any(tool["name"] == RECALL for tool in lead.tools)):
+            return False, "Chat history is unavailable for this request."
+        if (not isinstance(args, dict) or set(args) - {"query", "turn", "offset"}
+                or "query" in args and (not isinstance(args["query"], str) or not args["query"].strip() or len(args["query"]) > 200)
+                or any(type(args[k]) is not int or args[k] < minimum for k, minimum in (("turn", 1), ("offset", 0)) if k in args)):
+            return False, "Use only a literal query of 1 to 200 characters, a positive turn number and a nonnegative offset. All are optional."
+        try:
+            text = self.recall(args)
+            if isinstance(text, str):
+                return True, text
+        except Exception:
+            pass  # never disclose local paths or other exception details to the client
+        return False, "Could not read this chat's history."
 
     def _one_review(self, parts):
         """One request gets one review. (parts to start, an open review to wait for, what to say about it)"""
@@ -369,13 +392,16 @@ class Crew:
     def _report(self, job, named=True):
         return (f"## {job.title}\n" if named else "") + job.text + self._changed_meanwhile(job)
 
-    def _changed_meanwhile(self, job):
-        """Name files whose content moved under this helper, so nobody trusts an outdated reading."""
+    def concurrent_files(self, job):
+        """Files this helper may have read or changed while someone else was editing them."""
         own = {self.path(f) for f in job.files}
         said = os.path.normcase(job.text)
         with self.lock:
-            hit = sorted(p for p in job.touched if p in own or job.claims and self.claimed_by(job, p)
-                         or not job.stage.write and os.path.basename(p) in said)
+            return sorted(p for p in job.touched if p in own or job.claims and self.claimed_by(job, p)
+                          or not job.stage.write and os.path.basename(p) in said)
+
+    def _changed_meanwhile(self, job):
+        hit = self.concurrent_files(job)
         if not hit:
             return ""
         names = ", ".join(os.path.relpath(p, self.cwd) if self.inside(p, self.path(".")) else p for p in hit[:20])

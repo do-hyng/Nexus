@@ -1,4 +1,4 @@
-# Nexus v0.3.7
+# Nexus v0.4.0
 
 Use Codex, Claude Code and Antigravity in one workspace. One of them is your main AI and works the way it does in its own app. It can hand parts of a task to the others.
 
@@ -68,6 +68,26 @@ How each part is chosen, in order:
 ### Open links and files from an answer
 
 Links in answers are blue, and a dashed underline appears below the pointer. An address on this PC, such as `http://localhost:3000`, opens right away. For any other website Nexus shows the address and asks first. Click a file to choose **Open**, **Show in folder** or **Copy path**. Programs and scripts have no **Open**, so a click can’t start them.
+
+## Shared chat
+
+**Shared chat** is off by default. You can already switch the main AI and get a brief handover with sharing off. Turn sharing on if you want the main AI to look up an earlier decision or want several AIs to follow the same instruction.
+
+1. While the chat is idle, select **Shared chat** at the left of the model controls below the message box.
+2. Turn on the switch. Optionally enter a **Pinned instruction** of up to 2,000 characters, such as “Start each week on Monday.”
+3. Select **Save**. **Shared chat on** appears below the message box. Send your next request as usual.
+
+The **main AI** receives the pin and relevant context. It can list recent turns, search for words or read a particular turn in this chat. You can ask it to find an earlier decision. The AI decides when to look something up. The search tool cannot open another chat.
+
+**Helpers** receive the pin with their assignment and short excerpts from recent exchanges, the current request and completed helper reports. Only the main AI has the search tool. Sharing leaves file permissions and approvals unchanged.
+
+Nexus adds a helper’s report text to the searchable chat record only if sharing and full history are on when the report arrives. Turning on sharing later cannot fill in missing reports. The main AI still receives the results of work it assigns with sharing off.
+
+The first time you use Codex with sharing on, it starts a separate Codex session so it can use the search tool. In a shared Antigravity chat, changing only the model or effort can reuse the same Antigravity session ID if access stays the same. The Nexus chat stays together even if a client needs a new session.
+
+If you turn off **Settings → Workspace and chats → Save full chat history**, sharing for past turns is limited to recovery summaries of up to four recent exchanges. The pin and relevant parts of the current work can still be shared. Turning off history leaves existing records in place.
+
+Nexus saves the pin with this chat’s encrypted settings starting with the first message. To pause sharing, turn the switch off and save. To remove the pin, choose **Clear instruction** and **Save**. Neither action recalls text already sent to a service.
 
 ## Work in several chats
 
@@ -155,7 +175,7 @@ During a Codex subagent turn, Nexus counts a repeated usage report once. It comp
 
 ## Chats and storage
 
-Use **Ctrl+K** to search and **Ctrl+N** for a new chat. The folder button creates a group. Point at a chat to see **⋯** in place of its colored dot. A long title slides to the left so you can read the rest. The main AI gives each new chat a short title in its first reply. Until then, the list shows your message. Use **⋯** to rename, pin, move or delete a chat. Your own name always wins, and clearing it brings the automatic title back. Choose what reopens at startup under **Settings → Workspace and history**.
+Use **Ctrl+K** to search and **Ctrl+N** for a new chat. The folder button creates a group. Point at a chat to see **⋯** in place of its colored dot. A long title slides to the left so you can read the rest. The main AI gives each new chat a short title in its first reply. Until then, the list shows your message. Use **⋯** to rename, pin, move or delete a chat. Your own name always wins, and clearing it brings the automatic title back. Choose what reopens at startup under **Settings → Workspace and chats**.
 
 ### Records Nexus creates
 

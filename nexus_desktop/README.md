@@ -1,4 +1,4 @@
-# Nexus v0.3.6
+# Nexus v0.3.7
 
 Use Codex, Claude Code and Antigravity in one workspace. One of them is your main AI and works the way it does in its own app. It can hand parts of a task to the others.
 
@@ -136,6 +136,8 @@ When a request appears, check the action and the files it may affect. Open **Det
 - **Always allow in this chat**, when available, covers matching requests from the same service in the same folder. A repeated command can have different effects if files change. Select **Revoke** to stop allowing it. Changing models or ending the session clears the approval.
 - When Claude Code is your main AI and it asks before editing files, Nexus also asks before a helper that can write starts. **Details** shows the helper’s instructions.
 - **Full access** can read, change and delete files outside your folder. Check whether the warning says **this chat** or **the default**, then confirm with the button or Enter. Esc keeps your current permissions. Full access for a chat stays with it, also after a restart, until you pick another mode. If the folder has been replaced since, the chat opens as read-only and says so. To remove a full-access default, change it in Settings. A red warning triangle next to Permissions means full access is on. Windows and service restrictions still apply, and Claude can still ask about a single action.
+
+If Codex revises a file change before requesting approval, the expanded edit row updates to match. Open **Details** in the approval card to review the full request before deciding.
 
 ## Find your files
 

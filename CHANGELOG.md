@@ -2,6 +2,21 @@
 
 [Releases and downloads](https://github.com/do-hyng/Nexus/releases) · [Release procedure](docs/RELEASING.md)
 
+## [v0.3.7](docs/releases/v0.3.7.md) · 2026-12-28
+
+- An unrelated status arriving while a Codex subagent starts can no longer make Nexus miss its approval request or file report.
+- An open edit preview follows the latest proposal. An old path or withdrawn diff disappears from the expanded row.
+- The Claude Code status test now waits for the window to show the action before the mock client continues.
+
+<details>
+<summary>한국어</summary>
+
+- Codex 하위 에이전트가 시작할 때 다른 작업의 종료 신호가 끼어들어도 해당 에이전트의 승인 요청과 파일 보고를 계속 받습니다.
+- 승인 전에 수정안이 바뀌면 작업 내역의 미리보기도 최신 내용으로 바뀝니다. 이전 경로와 철회한 변경 내용은 지웁니다.
+- Claude Code 상태 표시 시험은 창에서 해당 동작을 확인한 뒤에 모의 클라이언트가 다음 단계를 진행하도록 바꿨습니다.
+
+</details>
+
 ## [v0.3.6](docs/releases/v0.3.6.md) · 2026-12-28
 
 - Repeated usage reports from a running Codex subagent no longer inflate the displayed total when the same snapshot returns after a larger one.

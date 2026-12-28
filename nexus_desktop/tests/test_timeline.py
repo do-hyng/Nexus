@@ -190,10 +190,12 @@ class Timeline(DesktopFixture):
             "type": "tool_use", "id": "t", "name": name, "input": {}}}}
         for name, told in (("Bash", "명령 작성 중"), ("Write", "파일 작성 중")):
             with self.subTest(name):
-                self.state(claude={"events": [begin(name), {"pause": .5}], "text": "Done"})
+                # Let the client finish only after the GUI has shown the writing status.
+                self.state(claude={"mode": "await_addition", "events": [begin(name)], "text": "Done"})
                 w = self.launch("claude")
                 self.send("해줘")
-                self.wait(lambda: told in str(w.chat.phase.full))
+                self.wait(lambda: w.accept and told in str(w.chat.phase.full))
+                self.send("계속")
                 self.idle()
                 w.close()
 

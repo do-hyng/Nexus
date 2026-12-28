@@ -271,6 +271,8 @@ class Steps:
                 return
             self.rest()
             self.open[ident] = step
+        elif method == "item/started" and kind == "fileChange" and self.open[ident].kind == EDIT:
+            made(item, self.open[ident])
         step = self.open[ident]
         if method == "item/completed":
             made(item, step)

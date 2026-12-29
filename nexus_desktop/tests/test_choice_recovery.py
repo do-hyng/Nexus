@@ -6,6 +6,7 @@ from nexus_desktop.engine import Archive
 from nexus_desktop.tests.test_chat_choices import ChoiceFixture
 from nexus_desktop.tests.test_model_access import choose
 from nexus_terminal.config import ConfigError
+from nexus_terminal.sessions import Journal
 
 
 class ChoiceRecovery(ChoiceFixture):
@@ -120,6 +121,54 @@ class ChoiceRecovery(ChoiceFixture):
         w.choice_writer.repeat(sid)
         self.idle()
         self.assertEqual(Archive.choices(w.session)["access"], "read")
+
+    def test_the_pick_counts_if_the_store_was_locked_when_the_chat_opened_and_when_it_was_made(self):
+        """Nothing was ever read here, so nothing tells a newer choice from an older one. The pick was taken for the older."""
+        self.enterContext(patch("nexus_desktop.workspace.SAVE_AGAIN", 60_000))
+        real = Archive.choices
+
+        def locked(session, **kwargs):
+            if kwargs.get("fallback", True):
+                return real(session, **kwargs)
+            with patch.object(Journal, "connect", side_effect=ConfigError("database is locked")):
+                return real(session, **kwargs)
+
+        for before, name, value in (("manual", "access", "read"), ("auto", "access", "read"), ("read", "access", "manual"),
+                                    ("manual", "effort", "low"), ("auto", "provider", ("claude", "claude-opus-9-9"))):
+            with self.subTest(before, name=name, value=value):
+                w = self.launch("codex", "claude")
+                w.new()
+                self.idle()
+                self.pick(("codex", "gpt-top"), "high", before)
+                sid = self.chat("First")
+                w = self.restart()
+                with patch.object(Archive, "choices", staticmethod(locked)):
+                    w.restore(sid)
+                    self.idle()
+                self.assertEqual(self.look()[-1], "read")  # until it can be read
+                with patch.object(Archive, "keep_choices", side_effect=ConfigError("database is locked")):
+                    picker = getattr(w.composer, name)
+                    if name == "provider":
+                        picker.select_choice(value)
+                    else:
+                        picker.pick(value)
+                        picker.activated.emit(picker.currentIndex())
+                    self.idle()
+                self.assertEqual(w.choice_writer.pending(), [sid])
+                w.choice_writer.repeat(sid)
+                self.idle()
+                self.assertFalse(w.choice_writer.pending())
+                saved = Archive.choices(w.session)
+                self.assertEqual(saved["access"], value if name == "access" else before)
+                self.assertEqual(saved["model"][0], "claude" if name == "provider" else "codex")
+                if name == "effort":
+                    self.assertEqual(saved["effort"], value)
+                w = self.restart()
+                w.restore(sid)
+                self.idle()
+                self.assertEqual(self.look()[-1], saved["access"])
+                w.close()
+                self.wait(lambda: w.bus.closed)
 
     def test_recovered_first_open_respects_a_newer_permission_from_another_window(self):
         w, sid = self.first_read_and_save_failed()

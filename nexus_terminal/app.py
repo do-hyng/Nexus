@@ -3,12 +3,13 @@ from __future__ import annotations
 
 import os
 import time
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from pathlib import Path
 
 from . import outbox, planner, providers, team, workspace
 from .config import PROVIDERS, ConfigError, ConfigStore, file_lock
+from .lead import join
 from .planner import Plan
 from .sessions import Journal, workspace_lock, writing
 from .workers import Pool
@@ -161,6 +162,7 @@ class Session:
         """Open a saved conversation. Nothing runs until the user asks."""
         candidate = Journal(self.store.path, self.cwd)
         history, pending, options = candidate.load(sid)
+        join(candidate.links, pending[0].spent if pending else ())
         self.reset()
         self._journal, self.history, self.pending, self.last_options = candidate, history, pending, options
         if pending:
@@ -304,6 +306,23 @@ class Session:
     def writer_guard(self):
         return writing(self.cwd)
 
+    @contextmanager
+    def workplace(self, exclusive):
+        """Nobody can exchange the chat's output folder while a client works in it."""
+        output = self.journal.output
+        with ExitStack() as guards:
+            if output:
+                target = workspace.check(Path(self.cwd), output)
+                try:
+                    guards.enter_context(workspace.pin(target.parent, output["chat"]))
+                    guards.enter_context(workspace.pin(target, output["output"]))
+                except OSError:
+                    raise ConfigError("결과물 폴더를 확인할 수 없어 실행을 중단했습니다.") from None
+                if exclusive:
+                    guards.enter_context(file_lock(workspace_lock(target), timeout=0.3))
+                self.progress(f"결과물 폴더 · {target}")
+            yield
+
     def execute(self, plan: Plan, start: int = 0, results: list[dict] | None = None, *, confirm_unknown=False,
                 client: PreparedClient | None = None) -> int:
         self.capture_request(plan)
@@ -312,18 +331,8 @@ class Session:
         attempt = Attempt(plan, start, list(results or []), client=client)
         try:
             exclusive = plan.writes or self.pool.full_access
-            with self.writer_guard() if exclusive else nullcontext(), self.journal.own(), ExitStack() as guards:
+            with self.writer_guard() if exclusive else nullcontext(), self.journal.own(), self.workplace(exclusive):
                 journal = self.journal
-                if journal.output:
-                    target = workspace.check(Path(self.cwd), journal.output)
-                    try:
-                        guards.enter_context(workspace.pin(target.parent, journal.output["chat"]))
-                        guards.enter_context(workspace.pin(target, journal.output["output"]))
-                    except OSError:
-                        raise ConfigError("결과물 폴더를 확인할 수 없어 실행을 중단했습니다.") from None
-                    if exclusive:
-                        guards.enter_context(file_lock(workspace_lock(target), timeout=0.3))
-                    self.progress(f"결과물 폴더 · {target}")
                 retry = self.pending is not None
                 if not retry and journal.rev and not self.unclosed:
                     self._input.previous = FinishedInbox()
@@ -358,6 +367,24 @@ class Session:
                 return code
         except TimeoutError:
             return FAILED
+
+    def compact(self, stage, client: PreparedClient | None = None) -> tuple[providers.Result, str]:
+        """The client shortens its own conversation. That is no turn: an open task, the exchanges so far and what
+        somebody still has to hear stay as they are. Returns the result, and why nothing was shortened."""
+        with self.journal.own(), self.workplace(False):
+            folder, status, reason = self._ready(stage, client)
+            if reason is not None:
+                return providers.Result(False, "missing", detail=reason), reason or providers.ADVICE["missing"]
+            res = self.pool.run(stage, folder, self.journal, status, planner.COMPACT, progress=self.progress, timeout=self.timeout,
+                                cancelled=self.cancelled, take=lambda close: [], checkpoint=lambda: None)
+            self._keep_links()
+        if res.ok:
+            return res, res.text.strip()  # a client that can't do it may just say so
+        return res, res.detail if res.kind in ("session", "unfinished") and res.detail else self._reason(res)
+
+    def _keep_links(self):
+        """Store what the clients know about their conversations. The chat itself has not changed."""
+        self.journal.save(self.journal.state, self.history, self.pending, self.last_options)
 
     def _prompt(self, plan, i, results, *, since=None):
         """The user's own words. A client that already holds the conversation needs nothing else."""
@@ -420,6 +447,25 @@ class Session:
             self.notify("accepted", index=i, messages=batch, numbers=[seq for seq, _ in entries[-len(batch):]])
         return batch
 
+    def _ready(self, stage, client):
+        """Where the client works, its state, and why it may not start now. None if it may."""
+        pref = self.config()["providers"][stage.provider]
+        folder = status = reason = None
+        if not pref["enabled"]:
+            reason = "서비스가 꺼져 있어 요청을 보내지 않았습니다"
+        elif not providers.model_allowed(stage.provider, stage.model, pref.get("allowed_models")):
+            reason = "현재 허용 목록에 없는 모델이라 요청을 보내지 않았습니다."
+        else:
+            folder = str(workspace.check(Path(self.cwd), self.journal.output))
+            status = providers.probe(stage.provider, folder)
+            if not status.ready:
+                reason = status.detail
+            elif client and client.changed(status):
+                reason = PREPARED_CHANGED
+        if reason is not None:
+            self.pool.close(stage.provider)
+        return folder, status, reason
+
     def _execute(self, attempt: Attempt) -> int:
         """Run the turn's only step. Nothing is retried or moved to another service."""
         plan, i = attempt.plan, attempt.index
@@ -429,28 +475,17 @@ class Session:
         try:
             if self.cancelled and self.cancelled():
                 raise KeyboardInterrupt
-            pref = self.config()["providers"][stage.provider]
-            if not pref["enabled"]:
-                self.pool.close(stage.provider)
-                return self._stopped(plan, i, "서비스가 꺼져 있어 요청을 보내지 않았습니다", False)
-            if not providers.model_allowed(stage.provider, stage.model, pref.get("allowed_models")):
-                self.pool.close(stage.provider)
-                return self._stopped(plan, i, "현재 허용 목록에 없는 모델이라 요청을 보내지 않았습니다.", False)
-            actual = str(workspace.check(Path(self.cwd), self.journal.output))
-            status = providers.probe(stage.provider, actual)
-            if not status.ready:
-                self.pool.close(stage.provider)
-                return self._stopped(plan, i, status.detail, False)
-            if attempt.client and attempt.client.changed(status):
-                self.pool.close(stage.provider)
-                return self._stopped(plan, i, PREPARED_CHANGED, False)
+            allowed = self.config()["providers"][stage.provider].get("allowed_models")
+            actual, status, reason = self._ready(stage, attempt.client)
+            if reason is not None:
+                return self._stopped(plan, i, reason, False)
             res = self.pool.run(
                 stage, actual, self.journal, status, lambda: self._prompt(plan, i, attempt.results),
                 progress=self.progress, timeout=self.timeout, cancelled=self.cancelled,
                 take=lambda close: self._take(attempt, close),
                 context=lambda rows: planner.unheard(plan, self.journal.rounds + 1, rows),
                 checkpoint=lambda: self._save_job("running", route=stage.role))
-            if res.ok and not providers.model_allowed(stage.provider, res.model, pref.get("allowed_models")):
+            if res.ok and not providers.model_allowed(stage.provider, res.model, allowed):
                 self.pool.close(stage.provider)
                 res = replace(res, ok=False, kind="switched", text="",
                               detail="허용한 모델로 실행됐는지 확인할 수 없어 중단했습니다.")
@@ -468,10 +503,9 @@ class Session:
         if res.error:
             raise res.error  # its own words say why, and ``hold`` keeps the task
         if not res.ok:
-            reason = providers.ADVICE[res.kind] + (f"\n  내용: {res.detail}" if res.detail else "")
             unknown = res.started and (stage.write or planner.uses_full(stage, self.pool.full_access)
                                        or res.kind in ("timeout", "cancel", "unfinished", "session"))
-            code = self._stopped(plan, i, reason, unknown)
+            code = self._stopped(plan, i, self._reason(res), unknown)
             return CANCELLED if res.kind == "cancel" else code
         self.pending = None
         answer = "\n\n".join(filter(None, (*res.earlier, res.text))) or self.last_words()
@@ -479,6 +513,10 @@ class Session:
             self._input.previous = FinishedInbox(plan, i, answer)
         self.history = planner.remember_turn(self.history, plan, answer)
         return OK
+
+    @staticmethod
+    def _reason(res):
+        return providers.ADVICE[res.kind] + (f"\n  내용: {res.detail}" if res.detail else "")
 
     def _stopped(self, plan: Plan, index: int, reason: str, uncertain: bool) -> int:
         self._pause_job(uncertain)

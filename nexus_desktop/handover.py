@@ -233,6 +233,19 @@ def _sized(turns, held, size, most):
     return parts
 
 
+def within(rows):
+    """Of (number, turn), newest first, as many as a summary could hold or list. The rest of a long chat is not read at all."""
+    kept, left, listed = [], WIDE, 0
+    ask = int(LEAST * OLDER)
+    for number, turn in rows:
+        kept.append((number, turn))
+        if left > 0:
+            left -= len(_turn(turn, (ask, int(ask * REPLY), ask), Held()))
+        elif (listed := listed + 1) == LISTED:
+            break
+    return kept
+
+
 def _whole(turns, held=()):
     """All of these turns, newest first, or None if that is too much."""
     parts = _sized(turns, held, None, WIDE)

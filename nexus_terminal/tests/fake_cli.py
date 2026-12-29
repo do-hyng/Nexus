@@ -167,6 +167,27 @@ def taken(context, text, item="userMessage", **more):
         emit({"method": "item/completed", "params": {**context, "item": {"id": str(uuid.uuid4()), "type": item, **content, **more}}})
 
 
+def codex_ends(context, compact=None):
+    """The end of a Codex turn. ``compact``: the item of a compaction. A limit is reported three times, and with a code."""
+    sid, turn = context["threadId"], context["turnId"]
+    error = None
+    if MODE == "quota":
+        error = {"message": STATE.get("refusal", QUOTA), "codexErrorInfo": STATE.get("code", "usageLimitExceeded")}
+        emit({"method": "thread/status/changed", "params": {"threadId": sid, "status": {"type": "systemError"}}})
+        emit({"method": "error", "params": {**context, "error": error, "willRetry": False}})
+    else:
+        if compact:
+            emit({"method": "item/completed", "params": {**context, "item": compact}})
+        emit({"method": "thread/status/changed", "params": {"threadId": sid, "status": {"type": "idle"}}})
+    emit({"method": "turn/completed", "params": {"threadId": sid, "turn": {
+          "id": turn, "status": "failed" if error else "completed", "error": error}}})
+
+
+def codex_tokens(context, spent):
+    emit({"method": "thread/tokenUsage/updated", "params": {**context, "tokenUsage": {
+          "total": {"inputTokens": 120 * spent, "cachedInputTokens": 90 * spent, "outputTokens": 9 * spent}}}})
+
+
 def number(params):
     """Codex repeats the number a message was sent with. Older versions know nothing of it."""
     return {} if STATE.get("no_numbers") else {"clientId": params["clientUserMessageId"]}
@@ -289,6 +310,41 @@ def compaction(incoming):
         return False
 
 
+def claude_compacts(sid, ids, mode, model, incoming):
+    """Its own command, step by step like 2.1.358. It asks no hook, uses no tokens on record and never ends as an error:
+    if it can't, it says why, and nothing about the conversation has changed. ``too_short`` are such words."""
+    def tell(kind, **fields):
+        emit({"type": kind, "session_id": sid, **fields})
+
+    limit, said = MODE == "quota", STATE.get("too_short", "")
+    if limit:
+        said = "Error during compaction: " + QUOTA
+    if said != "Error: No messages to compact":  # an empty conversation is not even tried
+        tell("system", subtype="status", status="compacting")
+        if compaction(incoming):
+            log(cancelled=NAME)
+            return
+        if limit and not STATE.get("silent_limit"):
+            tell("rate_limit_event", rate_limit_info={"status": "rejected", "rateLimitType": "five_hour", "resetsAt": 1893456000})
+        tell("system", subtype="status", status=None, **(
+            {"compact_result": "failed", "compact_error": said} if said else {"compact_result": "success"}))
+    tell("system", subtype="init", apiKeySource="none", permissionMode=mode, model=claude_id(model), user_message_uuids=ids)
+    if said:
+        tell("assistant", message={"model": "<synthetic>", "role": "assistant", "content": [{"type": "text", "text": said}]})
+    else:
+        if LEAD:
+            snapshot(sid)
+        tell("system", subtype="compact_boundary",
+             compact_metadata={"trigger": "manual", "pre_tokens": 30863, "post_tokens": 7604})
+        for replay, text in ((False, "This session is being continued from a previous conversation that ran out of context."),
+                             (True, "<local-command-stdout>Compacted </local-command-stdout>")):
+            tell("user", isReplay=replay, isSynthetic=not replay, message={"role": "user", "content": text})
+    tell("user", uuid=ids[0], isReplay=True, message={"role": "user", "content": "<command-name>/compact</command-name>"})
+    tell("result", subtype="success", is_error=False, result=said, num_turns=0, local_command="compact", permission_denials=[],
+         user_message_uuid=ids[0], user_message_uuids=ids, usage=dict.fromkeys(
+             ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"), 0))
+
+
 def run_live():
     incoming = queue.Queue()
     claude_writes = ("--permission-mode" in ARGS and
@@ -305,7 +361,7 @@ def run_live():
             sid = ARGS[ARGS.index(switch) + 1]
     if MODE == "badid":
         sid = str(uuid.uuid4())
-    count = 0
+    count = compactions = 0
     while True:
         msg = incoming.get()
         if not msg:
@@ -422,11 +478,10 @@ def run_live():
                 if compaction(incoming):
                     log(cancelled=NAME)
                     continue
-                failed = MODE == "quota"
-                if not failed:
-                    emit({"method": "item/completed", "params": {**context, "item": item}})
-                emit({"method": "turn/completed", "params": {"threadId": sid, "turn": {"id": turn,
-                      "status": "failed" if failed else "completed", "error": {"message": QUOTA} if failed else None}}})
+                if MODE != "quota":
+                    compactions += 1
+                    codex_tokens(context, count + compactions)
+                codex_ends(context, item)
                 continue
             if method != "turn/start":
                 raise ValueError(method)
@@ -446,7 +501,10 @@ def run_live():
             log(prompt=prompt, pid=os.getpid(), sid=sid)
             if NAME == "claude":
                 ids = [msg["uuid"]]
-                if LEAD and prompt != "/compact" and "UserPromptSubmit" in hooks:  # its own command asks no hook
+                if prompt == "/compact":
+                    claude_compacts(sid, ids, claude_mode, model, incoming)
+                    continue
+                if LEAD and "UserPromptSubmit" in hooks:
                     emit({"type": "control_request", "request_id": f"prompt-{ids[0]}", "request": {
                         "subtype": "hook_callback", "callback_id": hooks["UserPromptSubmit"][0]["hookCallbackIds"][0],
                         "input": {"hook_event_name": "UserPromptSubmit", "prompt": prompt, "session_id": sid}}})
@@ -458,22 +516,6 @@ def run_live():
                       "permissionMode": claude_mode,
                       "model": "claude-other-1" if MODE == "switch" else claude_id(model)})
                 emit({"type": "user", "uuid": ids[0], "isReplay": True, "session_id": sid})
-                if prompt == "/compact":
-                    emit({"type": "system", "subtype": "status", "status": "compacting", "session_id": sid})
-                    if compaction(incoming):
-                        log(cancelled=NAME)
-                        continue
-                    said = QUOTA if MODE == "quota" else STATE.get("too_short", "")
-                    emit({"type": "system", "subtype": "status", "status": None, "session_id": sid,
-                          **({"compact_result": "failed", "compact_error": said} if said else {})})
-                    if not said:
-                        if LEAD:
-                            snapshot(sid)
-                        emit({"type": "system", "subtype": "compact_boundary", "session_id": sid,
-                              "compact_metadata": {"trigger": "manual", "pre_tokens": 30863, "post_tokens": 7604}})
-                    emit({"type": "result", "subtype": "success", "is_error": MODE == "quota", "session_id": sid, "result": said,
-                          "permission_denials": [], "user_message_uuids": ids, "usage": {"input_tokens": 10, "output_tokens": 9}})
-                    continue
             else:
                 emit({"event": "init", "conversation_id": sid, "init": {"model": model}})
         count += 1
@@ -554,6 +596,8 @@ def run_live():
                 if event["method"] in ("item/commandExecution/requestApproval", "item/fileChange/requestApproval") and "id" in event:
                     log(approval=incoming.get(timeout=10)["result"]["decision"])
             else:
+                if LEAD and event.get("subtype") == "compact_boundary":  # it was full, in the middle of its work
+                    snapshot(sid)
                 emit({"session_id": sid, **event})
         if note := STATE.get("update"):
             if NAME == "codex":
@@ -780,11 +824,8 @@ def run_live():
             # The real client marks its last words. ``plain_end`` is how a turn could end without such a sign.
             last = {} if STATE.get("plain_end") else {"phase": "commentary" if MODE == "quota" else "final_answer"}
             emit({"method": "item/completed", "params": {**context, "item": {"type": "agentMessage", "text": text, **last}}})
-            emit({"method": "thread/tokenUsage/updated", "params": {**context, "tokenUsage": {
-                  "total": {"inputTokens": 120 * count, "cachedInputTokens": 90 * count, "outputTokens": 9 * count}}}})
-            emit({"method": "turn/completed", "params": {"threadId": sid, "turn": {"id": turn,
-                  "status": "failed" if MODE == "quota" else "completed",
-                  "error": {"message": QUOTA} if MODE == "quota" else None}}})
+            codex_tokens(context, count + compactions)
+            codex_ends(context)
             if STATE.get("subagents"):
                 codex_child(sid, turn, count, incoming, True)
         elif NAME == "claude":
@@ -874,7 +915,15 @@ def run_acp():
         emit({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid,
               "update": {"sessionUpdate": event, **fields}}})
 
-    servers, asked = [], 0
+    def counted(more):
+        """It reports the size of its context after everything the model writes, and first of all when it was just started."""
+        nonlocal used
+        used += more
+        update("usage_update", used=used, size=1048576)
+        with open(os.path.join(HERE, f"used-{sid}.txt"), "w") as fh:
+            fh.write(str(used))
+
+    servers, asked, used, fresh = [], 0, 0, True
     while msg := incoming.get():
         method, params = msg["method"], msg["params"]
         out = {"jsonrpc": "2.0", "id": msg.get("id")}
@@ -887,6 +936,9 @@ def run_acp():
                 sid = params.get("sessionId", sid)
             servers = params["mcpServers"]
             given = params.get("_meta", {}).get("antigravity", {}).get("systemPrompt", {}).get("append") or ""
+            if method != "session/new" and os.path.exists(os.path.join(HERE, f"used-{sid}.txt")):
+                with open(os.path.join(HERE, f"used-{sid}.txt")) as fh:
+                    used = int(fh.read())
             if method == "session/new":
                 save_prompt(sid, given)
             elif "This replaces what they said before" not in given:
@@ -912,8 +964,16 @@ def run_acp():
                 log(cancelled=NAME)
                 emit({"jsonrpc":"2.0","id":msg["id"],"result":{"stopReason":"cancelled"}})
                 continue
-            if prompt == "/compact" and MODE != "quota":
-                time.sleep(STATE.get("compact_delay", 0))
+            if fresh:
+                counted(0)
+                fresh = False
+            if prompt == "/compact" and MODE not in ("quota", "quota_notice"):
+                if compaction(incoming):  # it is asked to stop
+                    log(cancelled=NAME)
+                    emit({"jsonrpc": "2.0", "id": msg["id"], "result": {"stopReason": "cancelled"}})
+                    continue
+                counted(1300)  # with the request to compact. What comes next is less than that
+                used -= 1100
                 emit({**out, "result": {"stopReason": "end_turn", "usage": {"inputTokens": 120, "outputTokens": 9}}})
                 continue
             asked = asked + 1
@@ -931,6 +991,7 @@ def run_acp():
                 emit({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {
                     "sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "…"}}}})
             for part in STATE.get("handoffs", []) if servers and asked == 1 else []:
+                counted(150)
                 name, given = ("collect", part["collect"]) if "collect" in part else ("delegate", {
                     "parts": [{k: v for k, v in part.items() if k != "background"}], "background": part.get("background", False)})
                 if "recall" in part:
@@ -950,6 +1011,7 @@ def run_acp():
                     name, given = "collect", {}
             if MODE in ("ask", "foreign", "always"):
                 ident = str(uuid.uuid4())
+                counted(150)
                 update("tool_call", toolCallId=ident, kind="execute", rawInput={"CommandLine": "Get-Date"})
                 choices = [{"kind": "allow_always", "optionId": "all", "name": "Remember"},
                            {"kind": "reject_once", "optionId": "no", "name": "Reject"}]
@@ -971,15 +1033,12 @@ def run_acp():
                 update("tool_call_update", toolCallId="blocked-1", status="failed", rawOutput={
                     "text": 'permission check failed for read_file ".env": Permission denied. Matches user-configured deny rule.'})
             if MODE == "quota_late":  # some steps of the work are done when the limit is reached
-                update("usage_update", used=9000, size=1048576)
+                counted(150)
                 update("tool_call", toolCallId=str(uuid.uuid4()), kind="edit", status="completed",
                        locations=[{"path": "app.py"}])
             if MODE in ("quota_notice", "quota_late"):
-                if MODE == "quota_notice":
-                    update("usage_update", used=0, size=1048576)
-                update("agent_message_chunk", content={"type": "text", "text": (
-                    "\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. "
-                    "Resets in 28m55s.\n")})
+                update("agent_message_chunk", content={"type": "text", "text": "\n⚠ %s\n" % STATE.get("notice", (
+                    "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 28m55s."))})
                 emit({**out, "result": {"stopReason": "end_turn", **(
                     {"usage": {"inputTokens": 9000, "outputTokens": 30}} if MODE == "quota_late" else {})}})
                 continue
@@ -990,9 +1049,11 @@ def run_acp():
                 return
             time.sleep(60 if MODE == "hang" else STATE.get("delay", 0))
             if writing and not shell_outputs(prompt, writing):
+                counted(150)
                 update("tool_call", toolCallId=str(uuid.uuid4()), kind="edit", status="completed",
                        locations=[{"path": "app.py"}])
             update("agent_message_chunk", content={"type": "text", "text": ("\n\n" if note else "") + response(prompt)})
+            counted(150)
             result = {"stopReason": "end_turn", "usage": {
                       "inputTokens": 120, "cachedReadTokens": 90, "outputTokens": 9}}
         elif method == "session/cancel":

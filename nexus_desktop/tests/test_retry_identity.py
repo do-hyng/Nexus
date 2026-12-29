@@ -160,6 +160,43 @@ class RetryIdentity(DesktopFixture):
                 w.close()
                 self.wait(lambda: w.bus.closed)
 
+    def test_an_error_that_antigravity_reports_as_a_finished_turn_can_be_retried(self):
+        broken = 'agent executor error: generating and executing: request failed: Post "https://example.invalid/v1": Bad Gateway'
+        for mode, update in (("quota_notice", ""), ("quota_notice", "I start with app.py."), ("quota_late", "I start with app.py.")):
+            for follow in ("retry", "codex"):
+                with self.subTest(mode=mode, update=update, follow=follow):
+                    self.state()
+                    w = self.launch("agy", "codex")
+                    self.send("Hello", provider="agy")
+                    self.idle()
+                    before = len(self.turns())
+                    self.state(agy={"mode": mode, "update": update, "notice": broken})
+                    w.session.pool.close()
+                    self.send("Change app.py and test it", provider="agy")
+                    self.idle()
+                    self.assertEqual(w.activity.phase.text().split(" ")[:2], ["작업", "중단"])
+                    self.assertIn("Bad Gateway", w.session.pending[0].stop_reason)
+                    self.assertTrue(w.session.retryable)
+                    self.assertFalse(w.session.capture)
+                    self.assertEqual([e[2] for e in w.session.chat_events if e[1] == "agy"], [update] if update else [])
+                    self.state()
+                    w.session.pool.close()  # the imitated client reads its state when it starts
+                    if follow == "retry":
+                        self.retry(w)
+                    else:
+                        self.send("Finish it", provider="codex")
+                        self.idle()
+                    first, second = self.turns()[before:]
+                    self.assertNotIn("⚠", second["prompt"])
+                    self.assertIn("Change app.py and test it" if follow == "codex" or not update else app.CONTINUE, second["prompt"])
+                    if follow == "retry":
+                        self.assertEqual((second["name"], second["sid"], second["model"]), ("agy", first["sid"], first["model"]))
+                    else:
+                        self.assertIn("Status: Antigravity was cut off before the end", second["prompt"])
+                    self.assertFalse(w.session.pending)
+                    w.close()
+                    self.wait(lambda: w.bus.closed)
+
     def missing(self, pinned):
         w = self.failed(pinned=pinned)
         self.replace()

@@ -789,7 +789,7 @@ def run_live():
         if MODE in ("hang", "tree"):
             time.sleep(60)
         # For live steering, synchronize with input instead of racing a fixed sleep on busy runners.
-        await_addition = MODE == "await_addition" and count == 1
+        await_addition = STATE.get("additions", 1) if MODE == "await_addition" and count == 1 else 0
         until = time.monotonic() + (10 if await_addition else STATE.get("delay", 0))
         if NAME == "agy" or MODE == "queued":
             time.sleep(max(0, until - time.monotonic()))
@@ -816,7 +816,10 @@ def run_live():
                 if STATE.get("hold_after_addition"):
                     until = time.monotonic() + 30
                     continue
-                break
+                await_addition -= 1
+                if not await_addition:
+                    break
+                until = time.monotonic() + 10
         if STATE.get("delay"):
             log(finished=prompt)
         text = response(prompt)

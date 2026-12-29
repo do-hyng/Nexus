@@ -296,6 +296,8 @@ class World:
     def restart(self, killed=False):
         sid = self.session.journal.sid
         if killed:
+            # Simulate OS handle release without an orderly session close, which would save the interrupted turn.
+            self.session.pool.close(force=True)
             sid, count = self.saved
             directory = self.session.journal.directory
             self.saved = None
@@ -415,6 +417,21 @@ class Sequences(Base):
                 turns, _ = Archive.read(chat)
                 self.assertEqual(turns[0]["events"], expected)
         self.assertEqual(len(saved), 2)
+
+    def test_a_simulated_crash_releases_an_idle_antigravity_profile(self):
+        # Keep the old pool reachable so that garbage collection cannot stand in for process exit.
+        pools, restart = [], World.restart
+
+        def observe(world, killed=False):
+            if killed:
+                pools.append(world.session.pool)
+            return restart(world, killed)
+
+        with mock.patch.object(World, "restart", observe):
+            self.run_order([("agy", "new", []), ("codex", "new", [["kill"]]), ("claude", "new", [])])
+        self.assertEqual(len(pools), 1)
+        self.addCleanup(pools[0].close, force=True)
+        self.assertFalse(pools[0].hot)
 
     def test_random_orders(self):
         first, count = map(int, os.environ.get("NEXUS_SEQUENCES", "0,60").split(","))

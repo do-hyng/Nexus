@@ -22,7 +22,7 @@ from nexus_terminal.sessions import Journal
 from nexus_terminal.steps import restored
 from nexus_terminal.textutil import one_line, redact
 from .engine import (
-    UNRECORDED, Archive, DesktopSession, Dispatch, available_models, model_used, preferences, save_folder,
+    UNRECORDED, UNSAVED, Archive, DesktopSession, Dispatch, available_models, model_used, preferences, save_folder,
     starting_folder, strings, ui_error,
 )
 from .commands import PermissionPicker
@@ -40,7 +40,6 @@ from .writers import Writers
 
 SLICE = .012  # seconds of drawing before the window answers again
 LAST_TRY = 12  # seconds for storing what is left when the window closes
-UNSAVED = "작업 내용을 저장하지 못했습니다. Nexus가 열려 있는 동안 보관하고 자동으로 다시 저장합니다."
 SETTLED = 1500  # ms after the start, when the services have been asked first
 
 
@@ -91,7 +90,7 @@ class Conversation(ConversationView):
         self.local_id = "local-" + uuid.uuid4().hex
         self.active_id = None
         self.state = "idle"
-        self.accept = self.adding = self.ignore_plan = False
+        self.accept = self.adding = self.ignore_plan = self.compacting = False
         self.awaiting_stage = False
         self.set_aside = ""  # the draft that was in the input when the AI asked something
         self.caption = ""
@@ -180,20 +179,90 @@ class Conversation(ConversationView):
         if self.can_navigate() and self.session.retryable and not self.host.login_procs:
             self.plan_and_run(self.session.pending[0].request, self.session.last_options.copy(), True)
 
-    def plan_and_run(self, text, options, retry=False, waited=False):
-        """``waited``: the message was held back until now, so the input may hold something newer."""
+    def begin_plan(self, options):
         for name, entry in self.host.shared.items():
             self.session._catalogs.setdefault(name, entry)  # a new or reopened chat need not read the lists again
         self.tell()
-        if not self.active_id:
-            self.caption = one_line(redact(text), 100)
-            self.parked_draft = False
-        self.started_at = time.time()
         self.ignore_plan = False
         # What this task runs with. A later pick is for the next message, and a retry keeps the first choice.
         self.sent_choice = (options.get("provider"), options.get("model")), options.get("effort")
         # Automatic can denote a different main AI by the time the user retries.
         self.retry_target = None
+
+    def compact(self, options):
+        """The chosen AI shortens its own conversation, the way its client does.
+
+        Nothing is said in this chat meanwhile: a task that was cut short keeps its retry, and no other AI hears of it."""
+        session, pane = self.session, self.activity
+        self.begin_plan(options)
+        self.compacting = True
+        picks, session.picks = session.picks, []
+        self.set_state("planning", ui("작업 준비 중"))
+
+        def over(waiting):
+            session.picks = [*waiting, *session.picks]
+            self.compacting = False
+            self.set_state("idle")
+            goes_on = self.start_waiting()
+            self.focus_editor()
+            if session.unsaved and not goes_on:
+                self.tell(ui(UNSAVED))
+            if session.unstored:
+                self.save_later()
+            return goes_on
+
+        def ready(plan, error):
+            if error or self.ignore_plan or self.closing:
+                over(picks)
+                if error and not self.ignore_plan:
+                    self.tell(error)
+                return
+            mode = modes.mode_for(self)
+            if mode != session.planned_mode:
+                self.run_job(lambda: session.reauthorize(plan), ready)
+                return
+            stage = plan.stages[0]
+            session.manual_stop = False
+            session.cancel.clear()
+            self.accept = False
+            pane.reset()
+            pane.step(stage)
+            bind(pane.phase, "text", ui("대화 압축 중"))
+            self.set_state("running", ui("{client} · 대화 압축 중", client=LABELS[stage.provider]))
+            self.run_job(lambda: session.compact(plan, picks, mode), finished)
+
+        def finished(result, error):
+            answer, limits, reason, waiting = (None, {}, error, picks) if error else result
+            if answer:
+                pane.count(answer)
+                self.host.usage.record(answer, limits)
+                self.host.usage.sync()
+            seconds = time.monotonic() - self.launch_time
+            if reason:
+                desc, reason = ui("압축하지 못했습니다"), notice(redact(reason))
+                self.app_line(desc, reason)
+                pane.logs.appendPlainText(reason)
+                pane.finish_step(ui("중단"), "warning")
+            else:
+                desc = ui("대화를 압축했습니다")
+                self.compacted_marker()
+                pane.finish_step(ui("{seconds:.1f}초", seconds=seconds))
+                pane.bar.setValue(pane.bar.maximum())
+            summary = ui("{desc}   ·   {seconds:.1f}초", desc=desc, seconds=seconds)
+            bind(pane.phase, "text", summary)
+            pane.logs.appendPlainText(summary)
+            goes_on = over(waiting)
+            self.host.task_finished(self, not reason and not goes_on)
+
+        self.run_job(lambda: session.prepare(COMPACT, options), ready)
+
+    def plan_and_run(self, text, options, retry=False, waited=False):
+        """``waited``: the message was held back until now, so the input may hold something newer."""
+        self.begin_plan(options)
+        if not self.active_id:
+            self.caption = one_line(redact(text), 100)
+            self.parked_draft = False
+        self.started_at = time.time()
         if retry:
             stage = self.session.pending[0].stages[0]
             self.retry_target = stage.provider, stage.model, stage.effort
@@ -661,9 +730,6 @@ class Conversation(ConversationView):
                 self.stopped_marker(error or ui("실행할 수 없습니다. 같은 폴더에서 다른 작업이 진행 중인지 확인해 주세요."))
         elif any(a.get("denials") for a in pane.answers):
             desc = ui("일부 실행 제한")
-        elif questions.compacted(self.session.turn_body(False)):
-            desc = ui("대화를 압축했습니다")
-            self.compacted_marker()
         elif questions.unanswered(self.session.turn_body(False)):
             desc = ui("답변 없이 끝남")
             self.unanswered_marker()
@@ -1585,6 +1651,8 @@ class Window(Workspace):
                 saved = saved if isinstance(saved, list) else [saved]
                 self.append_message({"text": str(request)}, True)
                 self.append_message({"role": ui("파일 저장"), "text": "\n".join(map(str, saved))})
+            for line in turn.get("after") or ():
+                self.draw_event("picked", line)
             yield
 
     def draw_event(self, provider, text):
@@ -1631,7 +1699,10 @@ class Window(Workspace):
         if not name or main_key(name) not in self.session.journal.links:
             self.tell(ui("{client}에는 압축할 대화가 아직 없습니다.", client=LABELS[name]) if name else ui("압축할 대화가 아직 없습니다."))
             return
-        self.launch(self.chat, COMPACT)
+        options = self.shown_choice(self.chat)
+        if options is not None:
+            self.composer.editor.clear()
+            self.chat.compact(options)
 
     def select_session_access(self, index):
         mode = self.composer.access.itemData(index)
@@ -1703,11 +1774,11 @@ class Window(Workspace):
                 return
         self.submit()
 
-    def launch(self, page, text, waited=False):
-        """Send with the model and effort shown on that page. False leaves the words with the user."""
+    def shown_choice(self, page):
+        """The model and effort shown on that page. None, and the reason on the page, if they can't be used."""
         if self.login_procs:
             page.tell(ui("공식 로그인 창에서 인증을 마친 뒤 다시 시도해 주세요."))
-            return False
+            return None
         picker, effort = page.composer.provider, page.composer.effort
         provider, model = picker.choice()
         name = picker.service()
@@ -1715,12 +1786,19 @@ class Window(Workspace):
         known = not name or not self.enabled(name) or self.listed(name)
         if known and picker.currentData(picker.UNAVAILABLE):
             page.tell(strings(self.cfg)("selectModel"))
-            return False
+            return None
         if known and effort.currentData() and effort.currentData() not in effort.routes:
             page.tell(strings(self.cfg)("selectEffort"))
-            return False
+            return None
         choice = {"provider": provider, "model": model, "effort": effort.currentData()}
-        page.plan_and_run(text, {k: v for k, v in choice.items() if v}, waited=waited)
+        return {k: v for k, v in choice.items() if v}
+
+    def launch(self, page, text, waited=False):
+        """Send with the model and effort shown on that page. False leaves the words with the user."""
+        options = self.shown_choice(page)
+        if options is None:
+            return False
+        page.plan_and_run(text, options, waited=waited)
         return True
 
     def look_ahead(self, page):
@@ -1738,7 +1816,7 @@ class Window(Workspace):
             if (page.retired or session.cwd != folder or self.states.get(name) is not status
                     or self.catalog_times.get(name) != checked):
                 return  # a more recent connection check supersedes this speculative lookup
-            if not error and found and found[1] and found[0].fingerprint and self.enabled(name):
+            if not error and found and providers.reported(found[1]) and found[0].fingerprint and self.enabled(name):
                 session._catalogs[name] = app.Catalog(found[2], found[1], found[0].fingerprint, found[0].version)
 
         self.bus.submit(lambda: available_models(name, folder, path), done, info=True)
@@ -1785,6 +1863,9 @@ class Window(Workspace):
         self.close_timer.stop()
         if self.bus.closed:
             event.accept()
+            return
+        if self.settings and not self.closing and not self.settings.discard():
+            event.ignore()
             return
         if self.has_work():
             event.ignore()

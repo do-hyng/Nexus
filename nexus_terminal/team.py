@@ -5,6 +5,8 @@ hand-off helps; this module only turns saved choices into an exact model.
 """
 from __future__ import annotations
 
+import re
+
 from . import outbox
 from .config import EFFORT_NAME, MODEL_NAME, PROVIDERS
 from .planner import CHAT, MAX_REQUEST, Plan, PlanError, Stage
@@ -386,6 +388,7 @@ ONE_BY_ONE = "Working side by side is switched off now: helpers take their parts
 
 
 _OWN_WORDS = "<user_instructions>"
+_WRITTEN = re.compile(r"<(user|deleted)_instructions>\n(.*?)\n</\1_instructions>", re.S)
 
 
 def standing(text) -> str:
@@ -433,10 +436,26 @@ def _named(roles):
     return "; ".join(f"{role} ({_MEANS[role]})" for role in roles)
 
 
-def changed_rules(text) -> str:
-    """The standing instruction for a conversation that started with another one."""
+def _own_lines(text):
+    return dict.fromkeys(line.strip() for _, words in _WRITTEN.findall(text) for line in words.splitlines() if line.strip())
+
+
+def deleted(text, before) -> list:
+    """The user's instructions in ``before``, which quotes older ones as well, that are not in ``text``."""
+    here = _own_lines(text)
+    return [line for line in _own_lines(before) if line not in here]
+
+
+def changed_rules(text, before=None) -> str:
+    """The standing instruction for a conversation that started with another one. ``before``: all it may still go by, if known.
+
+    What the user deleted is quoted. Small models that only heard that it is gone went on the way their last answers did."""
+    gone = deleted(text, before or "")
+    own = ("The user deleted these instructions:\n<deleted_instructions>\n" + "\n".join(gone) + "\n</deleted_instructions>\nThey no "
+           "longer apply. Do not follow them in your next answer or any later one, although your earlier answers did." if gone else
+           "The user has no instructions for every chat any more." if before is None and _OWN_WORDS not in text else "")
     return ("The user changed the Nexus settings. This replaces what they said before and also covers unfinished work. "
-            + " ".join(filter(None, (text, "" if _OWN_WORDS in text else "The user has no instructions for every chat any more.",
+            + " ".join(filter(None, (own, text,
                                      "" if _ASSIGNED in text else
                                      f"No work is assigned to a helper in advance any more. Decide yourself when to use the {TOOL} tool."))))
 

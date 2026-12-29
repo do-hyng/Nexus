@@ -1,4 +1,4 @@
-# Nexus v0.4.3
+# Nexus v0.4.4
 
 Use Codex, Claude Code and Antigravity in one workspace. One of them is your main AI and works the way it does in its own app. It can hand parts of a task to the others.
 
@@ -89,7 +89,7 @@ Pinned instructions of single chats from v0.4.0 to v0.4.2 are no longer used. Ad
 
 ## Shorten a long chat
 
-Each client shortens its conversation by itself when it gets too long. To do it earlier, type `/` and choose **`/compact`**. The AI selected below the message box summarizes its own conversation, as in its CLI, and goes on in the same one. Messages you send meanwhile wait until it is done.
+Each client shortens its conversation by itself when it gets too long. To do it earlier, type `/` and choose **`/compact`**. The AI selected below the message box summarizes its own conversation, as in its CLI, and goes on in the same one. Messages you send meanwhile wait until it is done. The command is no message: an interrupted task can still be retried, and no other AI hears of it. If the AI can’t do it, for example because of a limit, Nexus shows the reason and nothing changes.
 
 The chat you see stays complete, and other AIs in it are not affected. The summary itself uses tokens, and details may get lost in it. The command is available while no task is running and once the selected AI has taken part in the chat.
 

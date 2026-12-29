@@ -1,4 +1,4 @@
-"""ACP can end a prompt with just a client quota warning, before the model receives anything."""
+"""ACP reports a prompt that failed as finished. Only a last message of the client says that it reached a limit or broke off."""
 from collections import deque
 from types import SimpleNamespace as NS
 import unittest
@@ -7,6 +7,9 @@ from nexus_terminal import agy_acp, outbox, providers, transport, workers
 
 
 WARNING = "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 28m55s."
+ERRORS = ('agent executor error: generating and executing: request failed: Post "https://example.invalid/v1": Bad Gateway',
+          "agent executor error: generating and executing: A response attempt was blocked by content safety filters: Try "
+          "rephrasing the prompt.\nOutput retries exhausted after 4 attempts")
 
 
 class Quota(unittest.TestCase):
@@ -105,6 +108,27 @@ class Quota(unittest.TestCase):
                         self.assertEqual((result.usage["input"], result.usage["output"]), (900, 30))
                         self.assertFalse(owed)  # the model had the request
 
+    def test_the_first_count_covers_what_comes_before_it_also_in_a_resumed_conversation(self):
+        """The client counts a reply before it starts the tool that the reply asks for. After a restart nothing comes before
+        that count, and after a compaction it is lower than the one before."""
+        first, second = ({"toolCallId": f"read-{n}", "kind": "read", "status": "completed"} for n in (1, 2))
+        spent = {"inputTokens": 900, "outputTokens": 30}
+        for start, resumed in (((0, 12_059), False), ((12_450,), True), ((12_059, 12_450), True), ((13_383, 12_803), True)):
+            for work, said in (((first,), []), ((first, 12_950, second), []),
+                               (("Let me look.", *start, first), ["Let me look."]),
+                               ((first, "Found it.", 12_950, second), ["Found it."])):
+                for ending in (("\n" + WARNING,), ("\n" + WARNING[:20], WARNING[20:] + "\n")):
+                    with self.subTest(start=start, work=work, ending=len(ending)):
+                        parts, shown = (work if work[0] == "Let me look." else (*start, *work)), []
+                        result, _, owed = self.play(*parts, *ending, resumed=resumed, usage=spent, messages=shown)
+                        self.assertEqual((result.ok, result.kind, result.text), (False, "quota", ""))
+                        self.assertEqual([text.strip() for text in shown], said)
+                        self.assertFalse(owed)
+            # The model quotes the notice in its answer. The client counts that as well.
+            result, _, owed = self.play(*start, first, "The log says:\n" + WARNING, 12_990, resumed=resumed, usage=spent)
+            self.assertTrue(result.ok, (start, result))
+            self.assertIn(WARNING, result.text)
+
     def test_words_of_the_model_are_never_taken_for_the_notice_of_the_client(self):
         edit = {"toolCallId": "edit-1", "kind": "edit", "status": "completed", "locations": [{"path": "app.py"}]}
         for parts in ((600, "Look.", 700, edit, "It shows:\n" + WARNING, 800),  # counted, so the model wrote it
@@ -119,6 +143,42 @@ class Quota(unittest.TestCase):
                 self.assertTrue(result.ok, result)
                 self.assertIn(WARNING, result.text)
                 self.assertFalse(owed)
+
+    def test_any_other_error_of_the_client_is_no_answer_either(self):
+        read = {"toolCallId": "read-1", "kind": "read", "status": "completed"}
+        spent = {"inputTokens": 900, "outputTokens": 30}
+        for error in ERRORS:
+            for notice in (f"\n⚠ {error}\n", f"\n⚠\ufe0f {error}\n"):
+                for start in (dict(initial=True), dict(resumed=True), dict(resumed=True, previous=500)):
+                    with self.subTest(error=error[:60], start=start):
+                        result, pending, owed = self.play(notice, **start)
+                        self.assertEqual((result.ok, result.kind, result.text), (False, "error", ""))
+                        self.assertEqual(result.detail, error.replace("\n", " "))
+                        self.assertTrue(all(rows == ["m", "r"] for rows in pending))
+                        self.assertEqual([row["id"] for row in owed], ["m", "r"])  # so the request goes along once more
+                        for work, said in ((("one\ntwo", 900), ["one\ntwo"]), ((900, read), []),
+                                           (("Let me look.", 900, read), ["Let me look."]),
+                                           (("one\ntwo",), ["one\ntwo"]),  # it broke off before it counted anything
+                                           ((900, read, "Found it.", 950, read, "Almost done."), ["Found it.", "Almost done."])):
+                            shown = []
+                            result, _, owed = self.play(*work, notice, usage=spent, messages=shown, **start)
+                            self.assertEqual((result.ok, result.detail, result.text), (False, error.replace("\n", " "), ""), work)
+                            self.assertEqual([text.strip() for text in shown], said)
+                            self.assertEqual((result.usage["input"], result.usage["output"]), (900, 30))
+                            self.assertFalse(owed)  # the model had the request
+
+    def test_words_about_an_error_are_an_answer(self):
+        read = {"toolCallId": "read-1", "kind": "read", "status": "completed"}
+        for error in ERRORS:
+            notice = f"\n⚠ {error}\n"
+            for parts in ((600, read, "The log says:" + notice, 900), (600, read, "The log says:" + notice),
+                          (600, read, notice, 900),  # counted, so the model wrote it
+                          (600, read, notice, "That was all.", 900), (600, read, 700, notice[1:]), (600, read, 700, notice[:-1]),
+                          (600, notice, read, "It works again.", 900)):  # the client went on
+                with self.subTest(parts=parts):
+                    result, _, owed = self.play(*parts, usage={"inputTokens": 900, "outputTokens": 30}, messages=[])
+                    self.assertTrue(result.ok, result)
+                    self.assertFalse(owed)
 
     def test_a_resumed_context_is_not_proof_of_new_work(self):
         for duration in ("28m55s.", "1h 28m.", "<1m."):

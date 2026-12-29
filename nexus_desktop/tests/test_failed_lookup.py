@@ -81,6 +81,33 @@ class FailedLookup(Lookups):
                     self.wait(lambda: not w.fetching)
                     self.assertTrue(w.states[name].ready)
 
+    def test_a_look_ahead_without_an_answer_keeps_the_list_of_the_chat(self):
+        """Claude's aliases took its place then, and none of them is the one model the user allows."""
+        w = self.launch(*PROVIDERS)
+        for name in PROVIDERS:
+            for question in ("status", "models"):
+                for allowed in (None, [PICKED[name][0]]):
+                    with self.subTest(name, question=question, allowed=allowed):
+                        w.save(lambda d: d["providers"][name].pop("allowed_models", None) if allowed is None else
+                               d["providers"][name].update(allowed_models=allowed))
+                        w.new()
+                        self.idle()
+                        self.pick(name)
+                        self.send("First")
+                        self.idle()
+                        known = w.session._catalogs[name]
+                        w.session._catalogs[name] = replace(known, when=known.when - app.CATALOG_TTL)
+                        with self.silent(name, question):
+                            w.look_ahead(w.chat)
+                            self.wait(lambda: not w.bus.callbacks)
+                            QTest.qWait(50)
+                        self.assertEqual(w.session._catalogs[name].models, known.models)
+                        count = len(self.turns(name))
+                        self.send("Hello")
+                        self.idle()
+                        self.assertEqual(len(self.turns(name)), count + 1, w.notice_label.text())
+                        self.ran(name)
+
     def test_a_failed_refresh_is_shown_in_the_settings_while_the_models_stay_selectable(self):
         w = self.launch(*PROVIDERS)
         w.open_settings(1)

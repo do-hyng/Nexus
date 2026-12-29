@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import itertools
 import os
 import re
 import threading
@@ -19,7 +20,7 @@ from nexus_terminal.approvals import ToolRequest
 from nexus_terminal.config import ConfigError, ConfigStore, PROVIDERS
 from nexus_terminal.steps import COMMAND, EDIT, READ, compact
 from nexus_terminal.sessions import InvalidRecord, Journal, Superseded, seal, unseal, unpack
-from nexus_terminal.lead import TITLE, Lead, join, key_for as main_key
+from nexus_terminal.lead import TITLE, Lead, key_for as main_key
 from nexus_terminal.textutil import clean, clip_middle, one_line, redact
 from nexus_terminal.transport import Interrupted
 from nexus_terminal.crew import Crew
@@ -133,6 +134,8 @@ def turn_record(stage, result, elapsed):
 
 TURNS_KEPT = 100  # turns of one chat that are shown, or wait in memory to be stored
 UNRECORDED = "전체 기록을 저장하지 못했습니다. 복구용 세션은 저장됐으며, Nexus가 열려 있는 동안 자동으로 다시 저장합니다."
+UNSAVED = "작업 내용을 저장하지 못했습니다. Nexus가 열려 있는 동안 보관하고 자동으로 다시 저장합니다."
+HELPER_ENDED = "메인 AI의 작업이 끝나 중단했습니다"
 
 
 def same_choice(name, one, other):
@@ -341,6 +344,22 @@ class Archive:
             yield i, pending.get(i) or short[i]
 
     @staticmethod
+    def recent(session, since=0):
+        """The turns after that one, newest first, as far as they say anything. If the full records can't be read, the short ones do."""
+        last = session.journal.rounds + 1
+        try:
+            with contextlib.closing(Archive.searchable(session)) as rows:
+                for number, turn in rows:
+                    if number <= since:
+                        return
+                    last = number
+                    if "request" in turn:
+                        yield number, turn
+        except ConfigError:
+            short, _ = Archive.turns(session, since, saved=False)
+            yield from ((number, short[number]) for number in sorted(short, reverse=True) if number < last)
+
+    @staticmethod
     def attempt(session):
         """The record of a failed attempt at the open turn: what it left on screen. The job itself only keeps a summary for the next AI."""
         with contextlib.suppress(ConfigError), session.journal.connect() as db:
@@ -357,9 +376,10 @@ class Archive:
         turns, missing = Archive.turns(session)
         missing |= len(turns) < journal.rounds
         if session.pending:
-            plan, _, results = session.pending
+            (plan, _, results), used = session.pending, session.last_options
             answers, events = questions.transcript(plan, results, Archive.attempt(session).get("events", ()))
-            turns[journal.rounds + 1] = {"request": questions.original_request(plan), "added": plan.added, "sizes": plan.sizes, "events": events, "helpers": plan.spent,
+            turns[journal.rounds + 1] = {"chat_model": [used.get("provider"), used.get("model")], "chat_effort": used.get("effort"),
+                                         "request": questions.original_request(plan), "added": plan.added, "sizes": plan.sizes, "events": events, "helpers": plan.spent,
                                          "answers": [display_answer(r) for r in answers]}
         return [turns[n] for n in sorted(turns)], missing
 
@@ -941,9 +961,8 @@ class DesktopSession(app.Session):
             # A queued helper sees earlier results when it actually starts, even in a later batch.
             if not current():
                 return None
-            prior, _ = Archive.turns(self, max(0, journal.rounds - 2), 2, saved=self.preserve)
-            prior = {n: turn for n, turn in prior.items() if turn.get("request") != planner.COMPACT}
-            text = handover.snapshot(note, prior, live())
+            said = (row for row in Archive.recent(self) if row[1]["request"] != planner.COMPACT)
+            text = handover.snapshot(note, dict(itertools.islice(said, 2)), live())
             return text if current() else None
 
         crew.recall, crew.snapshot = recall, snapshot
@@ -1052,7 +1071,7 @@ class DesktopSession(app.Session):
             if getattr(job.crew, "snapshot", None) and result.text:
                 call["report"] = clip_middle(redact(result.text), team.REPORT_LIMIT)
             return job.finish(True, team.report(stage, result, elapsed), answer["files"])
-        advice = providers.ADVICE.get(result.kind, "")
+        advice = HELPER_ENDED if result.kind == "cancel" and not self.cancel.is_set() else providers.ADVICE.get(result.kind, "")
         # Without a cause of its own the general explanation is all there is to show.
         answer["reason"] = redact(result.detail if result.kind == "unfinished" and result.detail else advice)[:300]
         reason = f"{english(advice)} {english(result.detail)}".strip()
@@ -1134,15 +1153,7 @@ class DesktopSession(app.Session):
         lines.append("Verify what remains. If you cannot tell whether a side effect already happened, ask before repeating it.")
         return "\n".join(lines) + "\n\n", since
 
-    def collect_due(self, stage):
-        if questions.compacting(self.pending[0]):
-            self.settle_inbox()  # what is still due goes out with the next message
-        else:
-            super().collect_due(stage)
-
     def _prompt(self, plan, i, results):
-        if questions.compacting(plan):
-            return planner.COMPACT
         continuing = self.continues(plan, i)
         context, since = self._retry_context(plan, i, continuing)
         text = context + super()._prompt(plan, i, results, since=since)
@@ -1158,12 +1169,12 @@ class DesktopSession(app.Session):
 
     def recap(self, gap, held=()):
         """The turns this client missed. The full record says more than the short history."""
-        turns, _ = Archive.turns(self, self.journal.rounds - gap, 60)
-        numbers = [n for n in sorted(turns) if turns[n].get("request") != planner.COMPACT]
-        gap -= len(turns) - len(numbers)
+        rows = handover.within(Archive.recent(self, self.journal.rounds - gap))
+        turns = {n: turn for n, turn in reversed(rows) if turn["request"] != planner.COMPACT}  # 0.4.3 counted that as a turn
+        gap -= len(rows) - len(turns)
         search = self.preserve and team.RECALL in team.offered(self.pool.lead.tools if self.pool.lead else ())
-        return handover.recap([turns[n] for n in numbers], gap, [[row for row in held if outbox.place(row)[0] == n] for n in numbers],
-                              numbers=numbers, search=search)
+        return handover.recap(list(turns.values()), gap, [[row for row in held if outbox.place(row)[0] == n] for n in turns],
+                              numbers=list(turns), search=search)
 
     def titled(self, text):
         """The main AI named this chat. The first name stays, and one the user typed always wins."""
@@ -1342,8 +1353,7 @@ class DesktopSession(app.Session):
         unsent = [(len(self.capture), "", text) for text in self.take_over(plan, index, waiting)]
         self.chat_events.extend(unsent)
         self.turn.joined.extend(unsent)
-        if not questions.compacting(plan):  # that one told nobody anything, and nobody has to hear of it
-            self._leave_unread(plan, index)
+        self._leave_unread(plan, index)
         self.history = planner.remember_stopped(self.history, plan, app.STOPPED_TURN, plan.progress)
         self.last_request = plan.request
         self.pending = None
@@ -1478,30 +1488,90 @@ class DesktopSession(app.Session):
         plan.stages[0].write = self.planned_mode != "read"
         return plan
 
-    def execute_gui(self, plan, options, retry=False, confirmed=False, approved_mode="auto"):
-        self.capture_request(plan)
+    def _approved(self, plan, approved_mode):
+        """The client this was prepared with, the settings and the permission. Any of them may have changed in between."""
         prepared, self._prepared_cli = self._prepared_cli, None
         client = prepared[1] if prepared and prepared[0] is plan else None
         if client and client.changed(app.PreparedClient.current(plan.stages[0].provider)):
             raise ConfigError(app.PREPARED_CHANGED)
-        cfg = self.config()
-        prefs = preferences(cfg)
-        access = self.access
+        cfg, access = self.config(), self.access
         mode = access.mode(cfg, self.cwd)
         if mode != approved_mode or (mode != "read") != plan.writes:
             raise ConfigError("현재 권한으로 변경 작업을 실행할 수 없습니다. 설정 → 권한을 확인하세요.")
-        stage = plan.stages[0]
-        enabled = self.enabled(cfg)
         self.pool.full_access = mode == "full"
         self.pool.native_review = mode == "auto"
         self.pool.approval = self.confirm if mode in (*modes.PROMPT_MODES, "full") else None
         self.pool.validate_access = lambda: self.access is access and access.mode(self.config(), self.cwd) == mode
-        write, self.preserve = plan.writes, prefs["history"]
-        join(self.journal.links, plan.spent)
+        prefs = preferences(cfg)
+        self.timeout, self.preserve = prefs["timeout"] * 60, prefs["history"]
+        return client, cfg, mode
+
+    def _staff(self, cfg, mode, stage, tools, write):
+        """The rules, the tools and the crew behind them. A running client goes on only if it was started with the same ones."""
+        turn = self.turn
+
+        def changed(job):
+            job.records = turn
+            self.helper_changed(job)
+
+        self.crew = Crew(self.workdir, self.journal, self.begin_helper, self.run_helper, changed,
+                         waiting=lambda idle: self.send_event("waiting", {"idle": idle, "turn": turn}), parallel=team.parallel(cfg),
+                         main=stage.provider, written=self.written, instead=lambda roles: team.instead_of(self.config(), roles))
+        rules = "\n\n".join(filter(None, (team.rules(cfg, self.enabled(cfg), stage.provider, write=write),
+                                          team.standing(preferences(cfg)["instructions"]))))
+        self.pool.lead = Lead(mode, tools, rules, self.crew, team.always(cfg, write))
+
+    def compact(self, plan, picks=(), approved_mode="auto"):
+        """The client of this plan shortens its own conversation, the way its command does.
+
+        ``picks``: lines about changed settings that wait for the next request. Returns the record of this run, the limits
+        of the client, why nothing was shortened, and the lines that still have to wait."""
+        client, cfg, mode = self._approved(plan, approved_mode)
+        if self.unsaved or self.held:
+            self.save_again()
+            if self.unsaved or self.held:
+                raise ConfigError(UNSAVED)
+        stage, write = plan.stages[0], plan.writes
+        tools, _ = self.toolbox(cfg, stage, self.enabled(cfg), write)  # a new conversation for more tools can wait
+        self._staff(cfg, mode, stage, tools, write)
+        started = time.monotonic()
+        try:
+            result, reason = super().compact(stage, client)
+        finally:
+            self.stop_helpers()
+        if not reason:
+            picks = self.leave_lines([*picks, {"kind": "compact", "value": stage.provider}])
+        return turn_record(stage, result, time.monotonic() - started), result.limits, reason, picks
+
+    def _keep_links(self):
+        try:
+            super()._keep_links()
+        except Superseded:
+            raise
+        except ConfigError:
+            self.unsaved = self.journal.state  # stored again with whatever else is left
+
+    def leave_lines(self, lines):
+        """Add them to the last record, where they are still shown after a restart. Returns those that have to wait for the next."""
+        if self.pending:
+            if not self.turn.unfinished:
+                return lines
+            self.chat_events.extend((len(self.capture), "picked", line) for line in lines)
+            self.keep_attempt()
+            return []
+        number = self.journal.rounds
+        turn = Archive.turns(self, number - 1, 1)[0].get(number) if self.preserve else None
+        if not turn or turn.get("short"):
+            return lines
+        self.record_turns({**turn, "after": [*(turn.get("after") or ()), *lines]}, number)
+        return []
+
+    def execute_gui(self, plan, options, retry=False, confirmed=False, approved_mode="auto"):
+        self.capture_request(plan)
+        client, cfg, mode = self._approved(plan, approved_mode)
+        stage, write = plan.stages[0], plan.writes
+        enabled = self.enabled(cfg)
         tools, late = self.toolbox(cfg, stage, enabled, write)
-        if questions.compacting(plan):
-            late = ()  # the next message starts the new conversation
-        rules = "\n\n".join(filter(None, (team.rules(cfg, enabled, stage.provider, write=write), team.standing(prefs["instructions"]))))
         if late:
             self.send_event("warning", {"text": "Codex는 도우미 구성을 대화를 시작할 때만 받습니다. 바뀐 구성을 쓰도록 지금까지의 내용을 "
                                                 "전달하고 새 Codex 세션에서 이어갑니다."})
@@ -1517,7 +1587,6 @@ class DesktopSession(app.Session):
             lines.append(f"{roles} 역할을 맡긴 {providers.LABELS[who]}이(가) 꺼져 있습니다. {then}")
         if lines:
             self.send_event("warning", {"text": "\n".join(lines)})
-        self.timeout = prefs["timeout"] * 60
         self.last_options = dict(options)
         self.last_request = plan.request
         self.note_request(plan)
@@ -1537,17 +1606,8 @@ class DesktopSession(app.Session):
             self.journal.links.pop(main_key(stage.provider), None)  # the next one takes over with a summary
         self.chat_events.extend((len(self.capture), "picked", picked) for picked in self.queued_picks)
         self.queued_picks = []
-        turn = self.turn
-
-        def changed(job):
-            job.records = turn
-            self.helper_changed(job)
-
-        self.crew = Crew(self.workdir, self.journal, self.begin_helper, self.run_helper, changed,
-                         waiting=lambda idle: self.send_event("waiting", {"idle": idle, "turn": turn}), parallel=team.parallel(cfg),
-                         main=stage.provider, written=self.written, instead=lambda roles: team.instead_of(self.config(), roles))
-        self.attach_record(self.crew, turn)
-        self.pool.lead = Lead(mode, tools, rules, self.crew, team.always(cfg, write))
+        self._staff(cfg, mode, stage, tools, write)
+        self.attach_record(self.crew, self.turn)
         try:
             return self.execute(plan, index, results, confirm_unknown=confirmed, client=client)
         finally:
@@ -1557,6 +1617,11 @@ class DesktopSession(app.Session):
 
     def open_saved(self, sid):
         self.restore(sid)
+        if self.pending and self.pending[0].request == planner.COMPACT:
+            # 0.4.3 kept a compaction that did not work out as a task to retry, and noted it as known to its client.
+            self.pending, self.last_options, self.journal.state = None, {}, "done"
+            for link in self.journal.links.values():
+                link["round"] = min(link["round"], self.journal.rounds)
         self.choices = self.read_choices(self)
         self.access.recall(self.choices.get("access"), self.cwd)
         # A permission was picked, but it can't be read or no longer fits. It may have been a strict one.

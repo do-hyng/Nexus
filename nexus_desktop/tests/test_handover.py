@@ -15,7 +15,7 @@ from nexus_desktop.outputs import _legacy_candidates
 from nexus_desktop.tests.test_desktop import DesktopFixture
 from nexus_desktop.tests.test_helpers import CODE
 from nexus_desktop.widgets import TextView
-from nexus_terminal import app, planner, team
+from nexus_terminal import app, lead, planner, team
 from nexus_terminal.config import PROVIDERS, ConfigError, defaults
 from nexus_terminal.sessions import Journal
 
@@ -268,6 +268,79 @@ class Switching(DesktopFixture):
         self.send("이제 네가 해줘", provider="claude")
         self.idle()
         self.assertTrue(all(f"요청 {n}번" in self.last("claude") for n in range(7)))
+
+    def test_a_chat_that_is_no_longer_recorded_only_passes_on_its_short_history(self):
+        """What was recorded before the user turned that off stays in this window. It must not go to another AI."""
+        w = self.launch(*PROVIDERS)
+
+        def record(on):
+            self.win.save(lambda d: edit_preferences(d, history=on))
+
+        def fill(who):
+            for n in range(1, 6):
+                self.send(f"Request {n} BEGIN{n} {'filler words ' * 150}MIDDLE{n} {'filler words ' * 150}", provider=who)
+                self.idle()
+
+        def passed(who):
+            self.send("Your turn", provider=who)
+            self.idle()
+            prompt = self.last(who)
+            return [n for n in range(1, 6) if f"BEGIN{n}" in prompt], [n for n in range(1, 6) if f"MIDDLE{n}" in prompt]
+
+        for first, second, third in (("codex", "claude", "agy"), ("claude", "agy", "codex"), ("agy", "codex", "claude")):
+            with self.subTest(first):
+                w = self.win
+                w.new()
+                self.idle()
+                record(False)
+                fill(first)
+                begun, whole = passed(second)
+                self.assertEqual((begun, whole), ([2, 3, 4, 5], []))
+                w.new()
+                self.idle()
+                record(True)
+                fill(first)
+                sid = w.active_id
+                record(False)
+                self.assertEqual(passed(second), (begun, whole))
+                w.close()
+                self.wait(lambda: w.bus.closed)
+                w = self.launch()
+                w.restore(sid)
+                self.idle()
+                self.assertEqual(passed(third), (begun[1:], whole))  # the short history holds four turns, one of them newer
+                record(True)  # the user wants the records again, and the older ones are still there
+                w.session.journal.links.clear()
+                w.session.pool.close()
+                self.assertEqual(passed(third)[1], [1, 2, 3, 4, 5])
+
+    def test_a_chat_of_many_short_turns_is_passed_on_whole(self):
+        w = self.launch("codex", "claude")
+        self.send("Question 1x", provider="codex")
+        self.idle()
+        journal, first = w.session.journal, Archive.read(w.session)[0][0]
+        for n in range(2, 91):  # as many as nobody wants to wait for here
+            journal.rounds = journal.stored_rounds = n
+            w.session.record_turns({**first, "request": f"Question {n}x"}, n)
+        journal.links[lead.key_for("codex")]["round"] = 90
+        with journal.own():
+            journal.save("done", w.session.history, None, w.session.last_options)
+        sid = w.active_id
+        for restart in (False, True):
+            with self.subTest(restart=restart):
+                if restart:
+                    w.close()
+                    self.wait(lambda: w.bus.closed)
+                    w = self.launch()
+                    w.restore(sid)
+                    self.idle()
+                    del w.session.journal.links[lead.key_for("claude")]
+                self.send("Your turn", provider="claude")
+                self.idle()
+                prompt = self.last("claude")
+                self.assertLess(len(prompt), handover.WIDE)
+                self.assertEqual([n for n in range(1, 91) if f"Question {n}x" not in prompt], [])
+                self.assertNotIn("left out", prompt)
 
     def stopped(self, w):
         self.state(codex={"delay": 30, "handoffs": [CODE], "update": "화면 구조를 잡았습니다."})

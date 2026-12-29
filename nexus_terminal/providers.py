@@ -828,6 +828,7 @@ class Collector:
     success: bool = False
     text: str = ""
     error: str = ""
+    kind: str = ""  # what the client itself says about its error. Otherwise the words have to tell
     fatal: tuple[str, str] | None = None
     denials: list[str] = field(default_factory=list)
     files: list[str] = field(default_factory=list)
@@ -1105,7 +1106,8 @@ class Collector:
             if self.success:
                 self.text = text
             else:
-                self.error = " ".join([str(ev.get("subtype") or ""), text, *map(str, ev.get("errors") or [])])
+                name = "" if ev.get("subtype") == "success" else ev.get("subtype")  # it calls a refused request so as well
+                self.error = " ".join(str(part) for part in (name, text, *(ev.get("errors") or ())) if part)
 
     # agy: init / step_update / result, payload nested under the event name
     def _agy(self, ev: dict) -> None:
@@ -1208,7 +1210,7 @@ def assessed(col: Collector, out: process.Outcome, write: bool) -> Result:
     elif out.stopped in ("cancel", "timeout"):
         res.kind = out.stopped
     elif col.done and not col.success:
-        res.kind, res.detail = classify_error(err), err
+        res.kind, res.detail = col.kind or classify_error(err), err
     elif not col.done:
         res.kind = classify_error(err) if err else "unfinished"
         res.detail = err or f"종료 코드 {out.returncode}"

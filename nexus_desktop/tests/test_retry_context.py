@@ -87,7 +87,6 @@ class RetryContext(DesktopFixture):
 
                     offered = team.offered
                     with patch.object(engine, "main_key", key), patch.object(lead, "key_for", key), \
-                            patch.object(engine, "join"), \
                             patch.object(team, "offered", lambda tools: [t for t in offered(tools) if t != "recall"]):
                         for n, shared in enumerate(order):
                             second_one = shared
@@ -99,6 +98,13 @@ class RetryContext(DesktopFixture):
                     self.assertNotEqual(first["sid"], second["sid"])
                     self.assertEqual(len(w.session.journal.links), 2)
                     self.state()
+                    sid = w.active_id
+                    w.close()
+                    self.wait(lambda: w.bus.closed)
+                    w.bus.lane.shutdown(wait=True)
+                    w = self.launch()
+                    w.restore(sid)
+                    self.idle()
                     if stopped:
                         self.retry(w)
                     self.send("LAST")

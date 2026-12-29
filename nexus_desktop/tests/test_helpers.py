@@ -483,7 +483,9 @@ class SideBySide(DesktopFixture):
         for state, reason in (({"mode": "noend"}, "공식 CLI 프로그램이 종료됐습니다"),
                               ({"mode": "quota"}, "사용 한도에 도달했습니다"),
                               ({"mode": "quota_notice"}, "사용 한도에 도달했습니다"),
-                              ({"mode": "quota_late", "update": "Working"}, "사용 한도에 도달했습니다")):
+                              ({"mode": "quota_late", "update": "Working"}, "사용 한도에 도달했습니다"),
+                              ({"mode": "quota_notice", "notice": "agent executor error: Bad Gateway"}, "공식 CLI가 오류를 보고했습니다"),
+                              ({"mode": "quota_late", "notice": "agent executor error: Bad Gateway"}, "공식 CLI가 오류를 보고했습니다")):
             with self.subTest(reason):
                 self.state(codex={"handoffs": [DOCS]}, agy=state)
                 w = self.launch("codex", "agy")
@@ -495,6 +497,27 @@ class SideBySide(DesktopFixture):
                 kept, = (e[2] for e in Archive.read(w.session)[0][-1]["events"] if e[1] == "helper")
                 self.assertIn(reason, kept["reason"])
                 w.close()
+
+    def test_a_helper_says_who_ended_it(self):
+        """The main AI ran into its limit or crashed, and the card of its helper said that the user had canceled it."""
+        ended, canceled = "메인 AI의 작업이 끝나 중단했습니다", "사용자가 취소했습니다"
+        for main in ("codex", "claude"):
+            for mode, reason in (("quota", ended), ("noend", ended), (None, canceled)):
+                with self.subTest(main, mode=mode):
+                    self.state(**{main: {"mode": mode, "handoffs": [side(LOOK), {"pause": 1.5}], "delay": 0 if mode else 30}},
+                               agy={"delay": 40})
+                    w, before = self.launch(main, "agy"), len(self.turns("agy"))
+                    self.send("Go", provider=main)
+                    if not mode:
+                        self.wait(lambda: w.accept and len(self.turns("agy")) > before)
+                        w.stop()
+                    self.idle()
+                    block, = w.thread_view.findChildren(HelperWork)
+                    self.assertIn(reason, block.head.title.full)
+                    kept = [e[2] for e in w.session.chat_events if e[1] == "helper"][-1]
+                    self.assertEqual((kept["state"], kept["reason"]), ("stopped", reason))
+                    w.close()
+                    self.wait(lambda: w.bus.closed)
 
     def test_a_question_disappears_with_the_helper_that_asked(self):
         self.state(codex={"handoffs": [side(CODE)], "mode": "quota"},

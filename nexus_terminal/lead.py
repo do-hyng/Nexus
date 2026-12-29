@@ -27,6 +27,7 @@ READ_ONLY = ("This chat is read-only. Answer in the chat itself, also when you a
 OURS = {"matcher": f"mcp__{SERVER}__.*", "hookCallbackIds": ["nexus-tools"]}
 WRITABLE = "This chat is not read-only any more. Anything said about answering only in the chat no longer applies."
 RULES = {"hookCallbackIds": ["nexus-rules"]}
+MAYBE = "Any of these may apply:\n\n"  # in front of rules that Claude may have been told or not
 EDITS = {"matcher": "Edit|MultiEdit|Write|NotebookEdit", "hookCallbackIds": ["nexus-files"]}
 ACCESS = ("auto", "manual", "read", "full")
 CODEX_ACCESS = {
@@ -166,7 +167,7 @@ class NativeCodex(codex_rpc.Codex):
             # What a conversation from before 0.2.3 was told is unknown, so it hears the current rules once.
             with suppress(Refused):  # the conversation still goes on, and the next connection tries again
                 self.call(clock, "thread/inject_items", {"threadId": w.remote, "items": [{"type": "message", "role": "developer",
-                          "content": [{"type": "input_text", "text": team.changed_rules(lead.rules)}]}]})
+                          "content": [{"type": "input_text", "text": team.changed_rules(lead.rules, w.told_rules)}]}]})
                 w.told_rules = lead.rules
         w.initialized = True
 
@@ -370,17 +371,28 @@ class LeadWorker(Worker):
         What a conversation from before 0.4.3 was told is unknown, so it hears the current rules once."""
         if self.news is not None or self.standing == self.told_rules:
             return {}
-        self.news = self.standing
-        access = (READ_ONLY if self.lead.access == "read" else
-                  WRITABLE if self.told_rules is None or READ_ONLY in self.told_rules else "")
+        self.news, before = self.standing, self.told_rules
+        access = READ_ONLY if self.lead.access == "read" else WRITABLE if before is None or READ_ONLY in before else ""
+        self._unsure()  # until this turn has ended: one that is cut short may have heard them or not
         return {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext":
-                                       "\n\n".join(filter(None, (team.changed_rules(self.lead.rules), access)))}}
+                                       "\n\n".join(filter(None, (team.changed_rules(self.lead.rules, before), access)))}}
+
+    def _unsure(self):
+        """It may go by the present rules or by those from before, so it is told once more, also if the user takes the change back."""
+        before = self.told_rules
+        if before is not None and not (before.startswith(MAYBE) and self.standing in before):
+            self.told_rules = MAYBE + before.removeprefix(MAYBE) + "\n\n" + self.standing
 
     def turn(self, prompt, clock, col):
         self.news = None
         super().turn(prompt, clock, col)
-        if self.news is not None:  # after a turn that was cut short they are told again
+        if self.news is not None:
             self.told_rules = self.news
+
+    def shortened(self):
+        """From now on it goes by the system prompt of this start. Its summary may still repeat rules from before."""
+        if self.told_rules != self.standing:
+            self._unsure()
 
     @staticmethod
     def _deny(reason):

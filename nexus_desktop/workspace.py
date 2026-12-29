@@ -17,6 +17,7 @@ from nexus_terminal import team
 from nexus_terminal.config import ConfigError
 from nexus_terminal.planner import MAX_REQUEST, PlanError
 from nexus_terminal.providers import LABELS
+from nexus_terminal.sessions import InvalidRecord
 from nexus_terminal.steps import PLAN
 from nexus_terminal.textutil import one_line
 from . import __version__
@@ -82,20 +83,25 @@ class ChoiceWriter:
     def baseline(self, sid):
         known = self.stored.get(sid) or {}
         if sid in self.deferred:
-            previous = self.deferred[sid]()
+            try:
+                previous = self.deferred[sid]()
+            except InvalidRecord:
+                previous = None  # it was damaged as well, so nobody will ever know what it held
             if isinstance(previous, dict):
                 known = self.stored[sid] = {**previous, **known}
             del self.deferred[sid]
         return known
 
-    def write(self, archive, sid, choices, picked):
-        """``picked`` names what was just changed. Earlier ones that are not stored yet go along."""
+    def write(self, archive, sid, choices, picked, repair=()):
+        """``picked`` names what was just changed. Earlier ones that are not stored yet go along.
+
+        ``repair`` names what could not be used as it was stored. Whoever has replaced it since was faster."""
         prior = self.wanted.get(sid)
         marks = {name: mark for name, mark in prior[2].items() if not mark} if prior else {}
         if marks:
             # Opening with temporary read-only access must not replace a pending permission.
             choices = {**choices, **{k: prior[1][k] for k in marks if k not in picked}}
-        marks.update((name, []) for name in picked)
+        marks.update((name, []) for name in (*picked, *repair))
         if marks:
             self.wanted[sid] = archive, choices, marks
             self.submit(sid, picked)
@@ -109,7 +115,8 @@ class ChoiceWriter:
                 if not left:
                     return
                 known = self.baseline(sid)
-                seen = {name: known.get(name) for name in left if name not in picked}
+                # If the store has never been readable, nothing tells a newer choice from an older one. The pick counts.
+                seen = {name: known.get(name) for name in left if name not in picked} if sid in self.stored else {}
                 self.stored[sid] = archive.keep_choices(sid, choices, left, seen)
                 for mark in left.values():
                     mark.append(True)
@@ -164,12 +171,13 @@ class ChoiceWriter:
                 # their baselines intact. Never restore wider permissions from unverified data.
                 pending = {k: waiting[1][k] for k, mark in waiting[2].items() if not mark} if waiting else {}
                 return {**pending, "access": "read"}
+            unseen = sid not in self.stored
             self.deferred.pop(sid, None)
             self.stored[sid] = found
             if not waiting:
                 return found
             left = {name: mark for name, mark in waiting[2].items()
-                    if not mark and same_choice(name, found.get(name), known.get(name))}
+                    if not mark and (unseen or same_choice(name, found.get(name), known.get(name)))}
             for name in waiting[2].keys() - left.keys():
                 waiting[2][name].append(True)  # the window drops it with the next result
             return {**waiting[1], **found, **{name: waiting[1][name] for name in left}} if left else found
@@ -313,6 +321,7 @@ class ConversationView(QWidget):
         self.prompt = None
         self.stage_updates = []
         self.kept = self.sent_choice = self.seen_choice = self.waiting = None
+        self.repair = ()
         self.retry_target = None
         self.handing_over = False
         self.followups = {}
@@ -427,7 +436,7 @@ class ConversationView(QWidget):
             return  # before the first message nothing has changed yet
         picked = {"kind": kind, "value": value}
         self.show_choice(picked)
-        if self.state == "running":
+        if self.state == "running" and not self.compacting:
             self.session.chat_events.append((len(self.session.capture), "picked", picked))
         else:
             self.session.picks.append(picked)
@@ -439,6 +448,9 @@ class ConversationView(QWidget):
         elif kind in ("model", "effort") and (value is None or isinstance(value, str)):
             name = ui("자동") if value is None else value if kind == "model" else effort_label(value)
             text = ui("{value} 모델로 전환됨", value=name) if kind == "model" else ui("{value} 추론으로 전환됨", value=name)
+        elif kind == "compact":
+            self.compacted_marker()
+            return
         else:
             return
         self.app_line(text)
@@ -448,12 +460,8 @@ class ConversationView(QWidget):
         if self.state != "running":
             return False
         # Once a message waits, later ones follow it, also when the user goes back to the first model.
-        return self.waiting is not None or self.compacting() or self.other_model() or self.session.next_access is not None
-
-    def compacting(self):
-        """A client takes no message while it shortens its conversation."""
-        pending = self.session.pending
-        return bool(pending) and questions.compacting(pending[0])
+        # No client takes a message while it shortens its conversation.
+        return self.waiting is not None or self.compacting or self.other_model() or self.session.next_access is not None
 
     def other_model(self):
         choice = self.model_choice()
@@ -498,7 +506,7 @@ class ConversationView(QWidget):
         if self.waiting:
             access = self.session.next_access
             self.waiting.set_delivery(
-                ui("압축이 끝나면 전송 · Ctrl+Enter 지금 시작 · ↑ 되돌리기") if self.compacting() and not self.other_model() else
+                ui("압축이 끝나면 전송 · Ctrl+Enter 지금 시작 · ↑ 되돌리기") if self.compacting and not self.other_model() else
                 ui("{mode} 권한으로 대기 중 · Ctrl+Enter 지금 시작 · ↑ 되돌리기", mode=ui(modes.ACCESS_NAMES[access.override]))
                 if access and access.override and not self.other_model() else
                 ui("{client} 차례 대기 중 · Ctrl+Enter 지금 넘기기 · ↑ 되돌리기", client=self.next_client()))
@@ -539,8 +547,8 @@ class ConversationView(QWidget):
     def opened(self):
         """What the chat was opened with is what is stored. Only a later pick is written."""
         self.kept = self.session.journal.sid, self.picked_choices()
-        if self.session.access_lost and not self.session.choices_unread:
-            self.kept[1].pop("access")  # repair an invalid permission, but never persist a temporary fallback
+        # Replace a damaged or invalid permission, but never store a temporary fallback.
+        self.repair = ("access",) if self.session.access_lost and not self.session.choices_unread else ()
 
     def keep_choices(self, *, save_access=False):
         """Reopening a chat brings back its model, effort and permission, also when no message followed."""
@@ -553,9 +561,10 @@ class ConversationView(QWidget):
         changed = [name for name, value in picked.items() if name not in known or known[name] != value]
         if save_access and "access" not in changed:
             changed.append("access")
+        repair, self.repair = [name for name in self.repair if name not in changed], ()
         self.kept = sid, picked
         self.host.choice_writer.write(Archive(self.host.store.path, session.cwd), sid,
-                                      {**picked, "access": (session.next_access or session.access).stored()}, changed)
+                                      {**picked, "access": (session.next_access or session.access).stored()}, changed, repair)
 
     def refresh_access(self):
         self.composer.access.populate(modes.mode_for(self), modes.default_for(self))
@@ -1122,10 +1131,11 @@ class Workspace(QMainWindow):
         self.arrange()
 
     def from_chat(self, action):
-        """A shortcut for the chat screen returns there first."""
+        """A shortcut for the chat screen returns there first, unless words in the settings would be lost."""
         def run():
-            self.close_settings()
-            action()
+            if not self.settings or self.settings.discard():
+                self.close_settings()
+                action()
         return run
 
     def sidebar(self):

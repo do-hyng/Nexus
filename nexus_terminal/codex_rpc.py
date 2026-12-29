@@ -450,7 +450,10 @@ class Codex:
                 self.active_turn = None
                 col.success = finished["status"] == "completed" and not finished.get("error")
                 if not col.success:
-                    col.error = str((finished.get("error") or {}).get("message") or finished["status"])
+                    error = finished.get("error") or {}
+                    col.error = str(error.get("message") or finished["status"])
+                    if error.get("codexErrorInfo") == "usageLimitExceeded":  # its words may only name credits or a spend cap
+                        col.kind = "quota"
                     break
             else:
                 _messages(ev, col)

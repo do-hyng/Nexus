@@ -9,10 +9,12 @@ from nexus_desktop import settings
 from nexus_desktop.engine import INSTRUCTIONS_LIMIT, edit_preferences, preferences
 from nexus_desktop.tests.test_chat_choices import ChoiceFixture
 from nexus_desktop.tests.test_helpers import CODE
+from nexus_desktop.window import Window
 from nexus_terminal import lead, team
 from nexus_terminal.config import PROVIDERS
 
 NOTE = "  한글로 답해줘\n\n {name} & <literal>\u00a0🌱 "
+DELETED = "<deleted_instructions>\n{}\n</deleted_instructions>\nThey no longer apply."
 
 
 class Instructions(ChoiceFixture):
@@ -78,6 +80,46 @@ class Instructions(ChoiceFixture):
         self.assertIsNone(self.win.settings)
         self.assertEqual(self.stored(), "Earlier words")
 
+    def test_a_shortcut_for_the_chat_and_closing_the_window_ask_about_unsaved_words_too(self):
+        folders = self.enterContext(patch.object(Window, "pick_project"))  # opens a window of its own
+        self.launch("claude")
+        self.write("Earlier words")
+        sid = self.chat("One")
+        answer = {name: getattr(QMessageBox.StandardButton, name) for name in ("Yes", "No")}
+        for leave in ("Ctrl+N", "Ctrl+K", "Ctrl+J", "Ctrl+B", "Ctrl+O", "close"):
+            for said in ("No", "nothing changed", "Yes"):
+                with self.subTest(leave, said=said):
+                    w = self.win
+                    if w.active_id != sid:
+                        w.restore(sid)
+                        self.idle()
+                    w.composer.editor.setPlainText("Keep my draft")
+                    pane, before = self.editor(), (w.want_nav, w.activity.isHidden(), folders.call_count)
+                    if said != "nothing changed":
+                        pane.instructions.setPlainText("Unsaved words")
+                    with patch.object(QMessageBox, "question", return_value=answer.get(said)) as ask:
+                        if leave == "close":
+                            w.close()
+                        else:
+                            next(key for key in w.keys if key.key().toString() == leave).activated.emit()
+                    asked = [call for call in ask.call_args_list if "저장하지 않은 내용" in call.args[2]]  # not about the draft
+                    self.assertEqual(len(asked), int(said != "nothing changed"))
+                    if said == "No":
+                        self.assertTrue(w.isVisible() and not w.bus.closed)
+                        self.assertIs(w.settings, pane)
+                        self.assertEqual((pane.stack.currentIndex(), pane.written()), (settings.EDITOR, "Unsaved words"))
+                        self.assertEqual((w.want_nav, w.activity.isHidden(), folders.call_count), before)
+                        self.assertEqual((w.active_id, w.composer.editor.toPlainText()), (sid, "Keep my draft"))
+                        pane.fill_instructions()
+                        w.close_settings()
+                    elif leave == "close":
+                        self.wait(lambda: w.bus.closed)
+                        self.launch()
+                    else:
+                        self.assertIsNone(w.settings)
+                        self.idle()
+                    self.assertEqual(self.stored(), "Earlier words")
+
     def test_a_failed_save_keeps_the_words_in_the_editor(self):
         self.launch("claude")
         pane = self.editor()
@@ -111,11 +153,91 @@ class Instructions(ChoiceFixture):
                 self.write("")
                 self.chat("Four")
                 self.assertNotIn("palette", self.heard(name))
-                if name != "agy":  # they keep what it was told, so they have to hear that they are gone
-                    self.assertIn("no instructions for every chat any more", self.heard(name))
+                if name != "agy":  # they keep what it was told, so they have to hear that it is gone
+                    self.assertIn(DELETED.format("Use the summer palette."), self.rules_told(name))
                 turns = self.turns(name)
                 self.assertEqual([t["prompt"].partition("\n\n[Nexus]")[0] for t in turns], ["One", "Two", "Three", "Four"])
                 self.assertEqual(len({t["sid"] for t in turns}), 1)
+
+    def test_what_the_user_deleted_is_quoted_and_nothing_else(self):
+        """Small models that only heard that there are no instructions any more went on the way their last answers did."""
+        w = self.launch(*PROVIDERS)
+        for name, model in (("codex", "gpt-top"), ("claude", "claude-opus-9-9"), ("agy", "gemini-9-pro")):
+            for end in ("whole", "cut short", "/compact"):
+                with self.subTest(name, end=end):
+                    w.new()
+                    self.idle()
+                    self.state()
+                    self.write("End with PEAR.\n\nBe brief.")
+                    self.pick((name, model), None, "auto")
+                    self.chat("One")
+                    self.write("Be brief.\nEnd with MANGO.")
+                    if end == "/compact":  # before any message has told it, so the summary may repeat what was in force
+                        self.chat(end)
+                    else:
+                        self.state(**({name: {"mode": "noend"}} if end == "cut short" else {}))
+                        w.session.pool.close()
+                        self.chat("Two")
+                        self.assertIn(DELETED.format("End with PEAR."), self.rules_told(name))
+                        self.assertIn("<user_instructions>\nBe brief.\nEnd with MANGO.\n</user_instructions>", self.heard(name))
+                    self.state()
+                    self.write("Be brief.")
+                    self.chat("Three")
+                    said, gone = self.rules_told(name), ["End with PEAR.", "End with MANGO."]
+                    if name == "codex" or name == "claude" and end == "whole":
+                        gone = gone[1:]  # it has heard about the first one
+                    elif name == "agy" and end == "cut short":
+                        gone = gone[:1]  # nothing was ever answered under the second one
+                    self.assertIn(DELETED.format("\n".join(gone)), said)
+                    self.assertEqual(said.count("Be brief."), 1)
+                    self.write("Be brief.\nUse the metric system.")
+                    self.chat("Four")
+                    self.assertNotIn("MANGO", self.heard(name))
+                    if name != "agy":  # nothing is gone
+                        self.assertNotIn("<deleted_instructions>", self.rules_told(name))
+                    self.write("End with PEAR.\n\nBe brief.")  # back to the first ones
+                    self.chat("Five")
+                    self.assertIn("<user_instructions>\nEnd with PEAR.\n\nBe brief.\n</user_instructions>", self.heard(name))
+                    self.assertIn(DELETED.format("End with MANGO.\nUse the metric system." if name == "agy" and end != "cut short"
+                                                 else "Use the metric system."), self.rules_told(name))
+                    self.assertEqual(len({t["sid"] for t in self.turns(name)[-3:]}), 1)
+
+    def test_instructions_that_came_and_went_are_quoted_after_reopening_too(self):
+        w = self.launch(*PROVIDERS)
+        for name, model in (("codex", "gpt-top"), ("claude", "claude-opus-9-9"), ("agy", "gemini-9-pro")):
+            with self.subTest(name):
+                w.new()
+                self.idle()
+                self.write("")
+                self.pick((name, model), None, "auto")
+                sid = self.chat("One")
+                self.write("End with MANGO.")
+                self.chat("Two")
+                self.assertNotIn("deleted", self.rules_told(name))
+                w = self.restart()
+                w.restore(sid)
+                self.idle()
+                self.write("")
+                self.chat("Three")  # its settings are those of its first message again
+                self.assertIn(DELETED.format("End with MANGO."), self.rules_told(name))
+                self.assertNotIn("MANGO", self.heard(name))
+
+    def test_a_chat_without_instructions_hears_nothing_about_them(self):
+        w = self.launch(*PROVIDERS)
+        for name, model in (("codex", "gpt-top"), ("claude", "claude-opus-9-9"), ("agy", "gemini-9-pro")) * 2:
+            alone = bool(self.turns(name))  # the second time without any helper at first, so there are no rules at all
+            with self.subTest(name, alone=alone):
+                w.new()
+                self.idle()
+                w.save(lambda d, p="off" if alone else "auto": [team.set_helper(d, r, policy=p) for r in ("code", "docs", "research", "review")])
+                self.pick((name, model), None, "auto")
+                self.chat("One")
+                self.assertEqual("Your own subagents stay" in self.heard(name), not alone)
+                w.save(lambda d, n=name: team.set_helper(d, "code", provider=next(p for p in PROVIDERS if p != n), policy="always"))
+                self.chat("Two")
+                self.assertIn("Never do it yourself", self.heard(name))
+                self.assertNotIn("instructions for every chat", self.rules_told(name))
+                self.assertNotIn("deleted", self.rules_told(name))
 
     def test_claude_hears_each_change_once_and_goes_by_the_newest_after_a_compaction(self):
         w = self.launch("claude")
@@ -152,6 +274,78 @@ class Instructions(ChoiceFixture):
         self.assertEqual({t["sid"] for t in self.turns("claude")}, {self.turns("claude")[0]["sid"]})
         self.assertEqual([t["prompt"] for t in self.turns("claude")], ["One", "Two", "Three", "Four", "/compact", "Five", "Six", "Seven"])
 
+    def test_claude_hears_what_applies_now_after_a_change_that_was_cut_short(self):
+        """It may have heard the change or not. Nexus took it as not heard, so taking it back was never told."""
+        w = self.launch("claude")
+
+        def restarted():
+            self.restart().restore(sid)
+            self.idle()
+
+        for end, back, restart in (("stop", True, False), ("crash", True, True), ("stop", False, True), ("quit", True, True)):
+            with self.subTest(end=end, back=back, restart=restart):
+                w = self.win
+                w.new()
+                self.idle()
+                self.state()
+                self.write("Use the winter palette.")
+                self.pick(("claude", "claude-opus-9-9"), None, "auto")
+                sid = self.chat("One")
+                self.write("Use the summer palette.")
+                self.state(claude={"mode": "noend"} if end == "crash" else {"delay": 30})
+                self.send("Two")
+                if end != "crash":
+                    self.wait(lambda: self.turns("claude")[-1]["prompt"] == "Two" and w.session.journal.links)
+                    self.wait(lambda: w.accept)
+                    self.assertIn("summer palette", self.heard("claude"))
+                if end == "quit":  # what is stored in the middle of the turn is all that is left of it
+                    link = dict(w.session.journal.links[lead.key_for("claude")])
+                if end != "crash":
+                    w.stop()
+                self.idle()
+                if end == "quit":
+                    self.assertGreater(link["round"], w.session.journal.rounds - 1)
+                    self.assertTrue(link["rules"].startswith(lead.MAYBE), link["rules"])
+                self.state()
+                self.write("Use the winter palette." if back else "Use the summer palette.")
+                if restart:
+                    restarted()
+                self.chat("Three")
+                now, before = ("winter", "summer") if back else ("summer", "winter")
+                self.assertIn(f"{now} palette", self.heard("claude"))
+                self.assertNotIn(f"{before} palette", self.heard("claude"))
+                told = len([c for c in self.calls("claude") if "injected" in c])
+                self.chat("Four")
+                self.assertEqual(len([c for c in self.calls("claude") if "injected" in c]), told)  # once is enough
+                self.assertEqual(len({t["sid"] for t in self.turns("claude")[-4:]}), 1)
+
+    def test_claude_goes_by_the_present_instructions_after_a_compaction(self):
+        """From then on the system prompt of its present start applies, which no message has told it. What it was told is gone."""
+        w = self.launch("claude")
+        alone = [{"type": "system", "subtype": "compact_boundary", "compact_metadata": {"trigger": "auto"}}]
+        for by_itself in (False, True):
+            for back in (False, True):
+                with self.subTest(by_itself=by_itself, back=back):
+                    w.new()
+                    self.idle()
+                    self.state()
+                    self.write("Use the winter palette.")
+                    self.pick(("claude", "claude-opus-9-9"), None, "read")
+                    self.chat("One")
+                    self.write("Use the summer palette.")
+                    self.pick(("claude", "claude-opus-9-9"), None, "auto")
+                    self.state(claude={"events": alone} if by_itself else {})
+                    self.chat("Long work" if by_itself else "/compact")
+                    self.state()
+                    if back:  # to exactly what it was told at first
+                        self.write("Use the winter palette.")
+                        self.pick(("claude", "claude-opus-9-9"), None, "read")
+                    self.chat("Three")
+                    now, before = ("winter", "summer") if back else ("summer", "winter")
+                    self.assertIn(f"{now} palette", self.heard("claude"))
+                    self.assertNotIn(f"{before} palette", self.heard("claude"))
+                    self.assertEqual(lead.READ_ONLY in self.heard("claude"), back)
+
     def test_antigravity_drops_the_instructions_its_conversation_began_with(self):
         w = self.launch("agy")
         self.write("Use the winter palette.")
@@ -163,10 +357,14 @@ class Instructions(ChoiceFixture):
             self.chat(text)
             self.assertIn("summer palette", self.heard("agy"))
             self.assertNotIn("winter palette", self.heard("agy"))
-        self.write("Use the winter palette.")  # as at the start, so there is nothing to replace
+        self.write("Use the winter palette.")  # as at the start, but its last answers followed the other one
         self.chat("Four")
         self.assertIn("winter palette", self.heard("agy"))
-        self.assertNotIn("changed the Nexus settings", self.heard("agy"))
+        said = self.rules_told("agy")
+        self.assertIn(DELETED.format("Use the summer palette."), said)
+        w.session.pool.close()
+        self.chat("Four again")
+        self.assertEqual(self.rules_told("agy"), said)  # the same words, so the client's prompt cache stays valid
         w = self.restart()
         w.restore(sid)
         self.idle()

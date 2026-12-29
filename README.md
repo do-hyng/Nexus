@@ -8,13 +8,13 @@
 
 **Switch between Codex, Claude Code and Antigravity in one chat, or put them to work together.**
 
-<a href="https://github.com/do-hyng/Nexus/releases/download/v0.4.3/Nexus-v0.4.3-Setup.msi"><img src="docs/images/windows.svg" height="50" alt="Windows installer" /></a> &nbsp; <a href="https://github.com/do-hyng/Nexus/releases/download/v0.4.3/Nexus-v0.4.3-portable-x64.zip"><img src="docs/images/portable.svg" height="50" alt="Portable ZIP" /></a>
+<a href="https://github.com/do-hyng/Nexus/releases/download/v0.4.4/Nexus-v0.4.4-Setup.msi"><img src="docs/images/windows.svg" height="50" alt="Windows installer" /></a> &nbsp; <a href="https://github.com/do-hyng/Nexus/releases/download/v0.4.4/Nexus-v0.4.4-portable-x64.zip"><img src="docs/images/portable.svg" height="50" alt="Portable ZIP" /></a>
 
-Windows x64 &nbsp;·&nbsp; English and Korean &nbsp;·&nbsp; Unsigned downloads &nbsp;·&nbsp; [SHA-256](https://github.com/do-hyng/Nexus/releases/download/v0.4.3/SHA256SUMS.txt)
+Windows x64 &nbsp;·&nbsp; English and Korean &nbsp;·&nbsp; Unsigned downloads &nbsp;·&nbsp; [SHA-256](https://github.com/do-hyng/Nexus/releases/download/v0.4.4/SHA256SUMS.txt)
 
-[![Nexus v0.4.3](docs/images/version.svg)](https://github.com/do-hyng/Nexus/releases/latest) [![Windows CI](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml) [![Installation and use only](docs/images/usage.svg)](LICENSE.md)
+[![Nexus v0.4.4](docs/images/version.svg)](https://github.com/do-hyng/Nexus/releases/latest) [![Windows CI](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml) [![Installation and use only](docs/images/usage.svg)](LICENSE.md)
 
-**[Features](#what-you-can-do-in-nexus) · [Quick start](#quick-start) · [How it works](#how-it-works) · [Switching AIs](#switching-ais) · [User guide](nexus_desktop/README.md) · [Release notes](docs/releases/v0.4.3.md)**
+**[Features](#what-you-can-do-in-nexus) · [Quick start](#quick-start) · [How it works](#how-it-works) · [Switching AIs](#switching-ais) · [User guide](nexus_desktop/README.md) · [Release notes](docs/releases/v0.4.4.md)**
 
 </div>
 
@@ -186,7 +186,7 @@ Each service handles approvals differently. See [Permissions](nexus_desktop/READ
 | Stop and continue | **Stop** ends the task and its helpers. Edits stay on disk. **Esc** stops work unless a permission prompt is open, in which case it declines that prompt. |
 | [Retry an interrupted step](nexus_desktop/README.md#continue-a-task) | Check the files, then use **Activity → Retry interrupted step**. Retry keeps the original main model and effort with current permissions and helper settings. If saving fails, Nexus retries the save without running the AI again. |
 | Set rules for every chat | Write them under **Settings → Main AI and helpers → Custom instructions**. Every main AI and helper follows them, and a change also reaches chats that are already open. |
-| Shorten a long chat | Type `/` and choose **`/compact`**. The selected AI summarizes its own conversation, as in its CLI, and goes on in it. |
+| Shorten a long chat | Type `/` and choose **`/compact`**. The selected AI summarizes its own conversation, as in its CLI, and goes on in it. An interrupted task can still be retried. |
 | Work in several chats | Different folders can run in parallel. Chats that write to the same folder take turns. |
 | Check usage | Open **Activity** with **Ctrl+J** for time, tokens and cache use. Point at **Usage** for available balances and reset times. Clients may omit some usage. |
 

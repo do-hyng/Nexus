@@ -62,12 +62,8 @@ def readable(text, *, request=False, sizes=None, short=False):
     return _LEFT_OUT.sub(lambda m: ui("…[가운데 {count}자 생략]…", count=m[1] or m[2]), text)
 
 
-def compacting(plan):
-    return plan.request == planner.COMPACT
-
-
 def compacted(turn):
-    """The client shortened its conversation. If it could not, it said why instead."""
+    """0.4.3 kept this as a turn. The client shortened its conversation. If it could not, it said why instead."""
     return turn.get("request") == planner.COMPACT and unanswered(turn)
 
 

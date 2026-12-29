@@ -174,7 +174,7 @@ class Chat(td.DesktopFixture):
                 self.idle()
                 self.assertTrue(w.activity.answers[-1]["model"].startswith(model))
                 turn = self.turns("agy")[-1]
-                self.assertEqual("Retain the working title." in self.connections("agy")[-1]["rules"], noted)
+                self.assertEqual("Retain the working title." in self.heard("agy"), noted)
                 self.assertEqual("write_file(*)" in turn["rules"]["deny"], access == "read")
                 if n:
                     self.assertEqual(turn["prompt"], f"Check the title {n}.")

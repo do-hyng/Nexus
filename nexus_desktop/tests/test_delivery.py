@@ -464,6 +464,7 @@ class Conversation(Chat):
         self.assertTrue(any(q.text().startswith("끝내지 못함") for q in w.thread_view.findChildren(QLabel)))
 
     def test_every_outcome_of_a_helper_has_its_own_word(self):
+        activate("ko")
         for state, ok, word in (("done", True, "완료"), ("limited", True, "일부 제한"), ("failed", False, "끝내지 못함"),
                                 ("stopped", False, "중지됨"), (None, True, "완료"), (None, False, "중지됨")):
             with self.subTest(state=state, ok=ok):

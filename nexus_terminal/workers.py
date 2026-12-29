@@ -94,7 +94,7 @@ class Worker:
     bridge = lead = None  # Antigravity as the main agent takes Nexus's tools from a server
     profile = None
     asks_edits = False
-    kept = None  # while the client shortens its conversation: what it still has not heard, see ``link``
+    kept = None  # while the client shortens its conversation: its link from before, see ``link``
     untitled = False  # the main agent has not written its first message, which may name the chat
 
     def __init__(self, stage, cwd, exe, link, interactive=False, full=False, journal=None, *, native=False, questions=False,
@@ -221,11 +221,10 @@ class Worker:
         return {k: v - prev.get(k, 0) for k, v in total.items()}
 
     def link(self, journal):
-        """What the next turn needs to continue this conversation."""
+        """What the next turn needs to continue this conversation. A shorter one knows of the same turns as before."""
         tools = team.offered(self.lead.tools) if self.lead else ()
         kept = self.kept or {}
-        behind = kept.get("round", journal.rounds) < journal.rounds
-        return {"id": self.remote, "round": kept["round"] if behind else journal.rounds + 1, "model": self.model, "total": self.total,
+        return {"id": self.remote, "round": kept.get("round", journal.rounds + 1), "model": self.model, "total": self.total,
                 **({"missed": kept["missed"]} if kept.get("missed") else {}),
                 **({"tools": tools} if tools else {}),
                 **({"rules": self.told_rules} if self.told_rules else {}),
@@ -246,6 +245,9 @@ class Worker:
 
     def withdrawn(self, ev):
         """The client no longer waits for one of its own requests."""
+
+    def shortened(self):
+        """Claude goes on with a summary of its conversation, because it was full or because the user said so."""
 
     def stray(self, col):
         return False
@@ -342,6 +344,8 @@ class Worker:
             for call, error in _results(ev):
                 clock.ended(self.calls.get(call, call), error)
             if kind == "system":
+                if ev.get("subtype") == "compact_boundary":
+                    self.shortened()
                 self._notice_agents(ev)
                 if self.agents:
                     col.delegated = True  # background agents need not emit a parent_tool_use_id
@@ -619,7 +623,11 @@ class Pool:
 
     def run(self, stage, cwd, journal, status, prompt, progress, timeout, take, checkpoint, cancelled=None,
             context=lambda rows: rows):
-        """``context`` adds what the user said after an entry that goes out late."""
+        """``context`` adds what the user said after an entry that goes out late.
+
+        With ``planner.COMPACT`` as the prompt the client only shortens its conversation. That is no turn: the chat hears
+        nothing of it, and the client still counts as knowing exactly what it knew before."""
+        compact = prompt == planner.COMPACT
         clock = Clock(timeout, progress, take, cancelled, stage.owed)
         clock.on_input, self.fetch = self.on_input, clock.fetch
         full = planner.uses_full(stage, self.full_access)
@@ -710,11 +718,9 @@ class Pool:
             # A rejected archived link may have changed the context required.
             if callable(prompt):
                 prompt = prompt()
-            worker.kept = None
-            if prompt == planner.COMPACT:
-                if key not in journal.links:
-                    raise Interrupted("session", "이 AI의 대화를 이어갈 수 없어 압축하지 않았습니다.")
-                worker.kept = dict(link)
+            if compact and key not in journal.links:
+                raise Interrupted("session", "이 AI의 대화를 이어갈 수 없어 압축하지 않았습니다.")
+            worker.kept = dict(link) if compact else None
             for row in stage.owed:
                 row["state"] = outbox.SENT
             run.travelling = list(stage.owed)
@@ -722,11 +728,10 @@ class Pool:
             checkpoint()
             while True:
                 clock.check_cancel()
-                col = providers.Collector(name, stage.model, progress, on_message=self.on_message,
-                                          on_activity=self.on_activity, on_step=self.on_step, on_draft=self.on_draft,
-                                          on_touch=crew.touched if crew else None,
-                                          on_title=self.on_title if worker.untitled else None)
-                run.answer = answer = _Answer(col)
+                col = providers.Collector(name, stage.model, progress, **({} if compact else dict(
+                    on_message=self.on_message, on_activity=self.on_activity, on_step=self.on_step, on_draft=self.on_draft,
+                    on_touch=crew.touched if crew else None, on_title=self.on_title if worker.untitled else None)))
+                run.answer = answer = _Answer(col, kept=compact)  # why a client could not do it is no answer in the chat
                 worker.bound = False
                 try:
                     worker.turn(prompt, clock, col)

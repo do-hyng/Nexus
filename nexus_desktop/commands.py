@@ -28,6 +28,8 @@ COMMANDS = (
 
 def matches(text, *, exact=False):
     """Only recognize a single slash token, never a file path or a line inside a prompt."""
+    if exact:
+        text = text.strip()  # an empty line below it is no prompt
     if "\n" in text or "\r" in text or not text.lstrip().startswith("/"):
         return []
     token = "/" + text.lstrip()[1:].strip().casefold()

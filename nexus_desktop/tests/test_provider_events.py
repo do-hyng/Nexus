@@ -4,7 +4,9 @@ from unittest import TestCase
 
 from nexus_desktop.engine import Archive
 from nexus_desktop.tests.test_desktop import DesktopFixture
-from nexus_terminal import codex_rpc, providers, team
+from nexus_terminal import codex_rpc, process, providers, team
+
+CODE = {"role": "code", "task": "Add a parser.", "files": ["app.py"], "level": "normal"}
 
 
 def read_file(output, code=1):
@@ -32,6 +34,17 @@ class CommandErrors(TestCase):
                     self.assertEqual(col.denials, ["Get-Content sample.txt"] if code != 0 and output in denied else [])
 
 
+class Reasons(TestCase):
+    def test_claude_calls_a_refused_request_a_success(self):
+        for event, reason in (({"subtype": "success", "result": "API Error: Connection error."}, "API Error: Connection error."),
+                              ({"subtype": "error_during_execution", "errors": ["No such tool"]}, "error_during_execution No such tool")):
+            with self.subTest(reason):
+                col = providers.Collector("claude")
+                col._claude({"type": "result", "is_error": True, **event})
+                result = providers.assessed(col, process.Outcome(), False)
+                self.assertEqual((result.ok, result.detail), (False, reason))
+
+
 class ProviderEvents(DesktopFixture):
     def test_blocked_read_limits_a_helper_that_still_sends_a_report(self):
         call = {"role": "research", "task": "Read sample.txt", "files": ["sample.txt"]}
@@ -47,6 +60,39 @@ class ProviderEvents(DesktopFixture):
         self.assertEqual([v["state"] for _, kind, v in events if kind == "helper"], ["limited"])
         report, = [c["report"] for c in self.calls("claude") if "report" in c]
         self.assertIn("Partial report", report)
+
+    def test_every_limit_of_codex_counts_as_one_for_the_main_ai_and_for_a_helper(self):
+        """Credits, a spend cap and a smaller plan are limits as well. Codex marks them all alike, whatever its words are."""
+        limit, other = "사용 한도에 도달했습니다", "공식 CLI가 오류를 보고했습니다"
+        words = {"You’ve hit your usage limit. Upgrade to Pro, visit the usage page to purchase more credits or try again later.": limit,
+                 "Your workspace is out of credits. Add credits to continue.": limit,
+                 "Your workspace is out of credits. Ask your workspace owner to refill in order to continue.": limit,
+                 "You hit your spend cap set in your workspace. Increase your spend cap to continue.": limit,
+                 "You hit your spend cap set by the owner of your workspace. Ask an owner to increase your spend cap to continue.": limit,
+                 "To use Codex with your ChatGPT plan, upgrade to Plus.": limit,
+                 "Quota exceeded. Check your plan and billing details.": limit,
+                 "The stream was closed before the answer was complete.": other}
+        w = self.launch("claude", "codex")
+        w.save(lambda cfg: team.set_helper(cfg, "code", provider="codex"))
+        for n, (text, reason) in enumerate(words.items()):
+            for helper in (False, True):
+                with self.subTest(text, helper=helper):
+                    w.new()
+                    self.idle()
+                    self.state(codex={"mode": "quota", "refusal": text, "code": "usageLimitExceeded" if reason == limit else "other"},
+                               claude={"handoffs": [CODE]})
+                    self.send("Build it", provider="claude" if helper else "codex")
+                    self.idle()
+                    if helper:
+                        event, = (e[2] for e in Archive.read(w.session)[0][-1]["events"] if e[1] == "helper")
+                        self.assertEqual(event["state"], "failed")
+                        self.assertIn(reason, event["reason"])
+                        report = [c["report"] for c in self.calls("claude") if "report" in c][-1]
+                        self.assertIn(text, report)
+                        self.assertEqual("reached your usage limit" in report, reason == limit)
+                    else:
+                        self.assertIn(reason, w.chat.stopped_reason)
+                        self.assertTrue(w.session.retryable)
 
     def test_other_session_cannot_confirm_or_reject_a_subagents_write(self):
         def message(kind, *blocks, **fields):

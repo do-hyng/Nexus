@@ -198,8 +198,9 @@ def _level(value):
     return "xhigh" if value in ("extra", "extrahigh") else value
 
 
-# ACP can send this client notice as its only or its last message, then report end_turn.
-# Match the entire notice, never a reference to quota in an ordinary answer.
+# Whatever ends a turn early, ACP sends as one last message of its own, and then it reports end_turn.
+_NOTICE = re.compile(r"\n⚠\ufe0f? \S.*\n", re.S)
+# A limit is told the same way. Match the entire notice, never a reference to quota in an ordinary answer.
 _QUOTA_PREFIX = "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in "
 _QUOTA_NOTICE = re.compile(r"(?:\A|\n)\s*(?P<notice>⚠\ufe0f?" + re.escape(_QUOTA_PREFIX[1:])
                            + r"(?:<1m|(?=\d)(?:\d+d)?(?: ?\d+h)?(?: ?\d+m)?(?: ?\d+s)?)\.)\s*\Z")
@@ -283,23 +284,26 @@ class Antigravity:
                     update = body.get("update") or {}
                     kind = update.get("sessionUpdate")
                     if kind in ("tool_call", "agent_thought_chunk"):
-                        w.bound = True
+                        w.bound, self.notice = True, None
                     if kind in ("tool_call", "tool_call_update", "agent_thought_chunk"):
                         publish()
                     self.update(update, collector, pending)
                     # Clock.watch can persist delivery before the next read. A split
                     # client warning is not evidence that the model saw the prompt.
-                    if kind == "agent_message_chunk" and not w.bound:
+                    if kind == "agent_message_chunk" and self.notice is None and not w.bound:
                         text = _notice_text(collector.text)
                         if not (_QUOTA_PREFIX.startswith(text) or text.startswith(_QUOTA_PREFIX)):
                             w.bound = True
                     elif kind == "usage_update":
                         used = update.get("used")
                         if type(used) is int and used >= 0:
-                            if collector.text and self.context_used is not None and used > self.context_used:
+                            grown = self.context_used is not None and used > self.context_used
+                            if grown and collector.text:
                                 w.bound = True
-                            if self.context_used is not None and used > self.context_used:
-                                self.counted = len(collector.text)
+                            # The first count of a turn covers all of it so far. After a restart or a compaction
+                            # there is nothing to compare it with.
+                            if grown or self.counted is None:
+                                self.counted, self.notice = len(collector.text), None
                             self.context_used = used
                     self.confirm(pending.get(str(update.get("toolCallId"))), clock)
                 continue
@@ -419,12 +423,13 @@ class Antigravity:
             raise Interrupted("unfinished", "지원하지 않는 Antigravity ACP 버전입니다.")
         caps = result.get("agentCapabilities") or {}
         opts = {"cwd": w.cwd, "mcpServers": [w.bridge.entry()] if w.bridge else []}
-        rules = w.lead.rules if w.lead else ""
+        rules, before = w.lead.rules if w.lead else "", "\n".join(filter(None, (w.began, w.told_rules)))
         if w.lead and not w.remote:
             w.began = rules
-        elif w.lead and rules != w.began and (rules or w.began or w.told_rules):
+        elif w.lead and (rules != w.began and (rules or before) or team.deleted(rules, before)):
             # The rules a conversation began with stay in front of these for good, so these have to say that they replace them.
-            rules = team.changed_rules(rules)
+            # Those of a later connection are not there any more, but the answers that followed them are.
+            rules = team.changed_rules(rules, None if w.began is None and not before else before)
         if rules:
             opts["_meta"] = {"antigravity": {"systemPrompt": {"append": rules}}}
         method = "session/new"
@@ -441,7 +446,7 @@ class Antigravity:
         if result.get("cwd") and Path(result["cwd"]) != Path(w.cwd):
             raise Interrupted("permission", "Antigravity 작업 폴더가 일치하지 않습니다.")
         self.configure(clock, result)
-        w.told_rules = w.lead and w.lead.rules or w.told_rules
+        w.told_rules = rules or w.told_rules
         w.initialized = True
 
     def update(self, update, col, pending):
@@ -449,6 +454,7 @@ class Antigravity:
         if kind == "agent_message_chunk":
             content = update.get("content") or {}
             if content.get("type") == "text" and isinstance(content.get("text"), str):
+                self.notice = len(col.text) if _NOTICE.fullmatch(content["text"]) else None
                 col.text += content["text"]
                 col.steps.rest()
                 col.draft(col.text[col.published:].lstrip(), fresh=True)
@@ -495,6 +501,7 @@ class Antigravity:
         if col.fatal:
             return
         w.started, self.declined, self.counted = True, False, None
+        self.notice = None  # where the text ends and the client says why it stopped
         try:
             with w.bridge.prompt(w.remote) if getattr(w, "bridge", None) else nullcontext():
                 result = self.call(clock, "session/prompt", {"sessionId": w.remote,
@@ -510,14 +517,15 @@ class Antigravity:
         col.done = True
         col.success = result.get("stopReason") == "end_turn"
         usage = _usage(result)
-        notice = _QUOTA_NOTICE.search(col.text) if col.success else None
-        if notice:
-            before = col.text[:notice.start()]
+        quota, failed = _QUOTA_NOTICE.search(col.text), self.notice is not None
+        if col.success and (quota or failed):
+            at = quota.start() if quota else self.notice
+            before, said = col.text[:at], "Individual quota reached" if quota else _notice_text(col.text[at:])[1:].strip()
             unused = not (w.bound or any(usage.values()) or col.denials or col.delegated or before.strip())
             # During its work the client counts tokens after everything the model writes, but not after its own notice.
-            late = self.counted is not None and self.counted <= notice.start("notice")
+            late = failed or self.counted is not None and self.counted <= quota.start("notice")
             if unused or late:
-                col.success, col.error, col.text = False, "Individual quota reached", before
+                col.success, col.error, col.text = False, said, before
                 if late:
                     if before[col.published:].strip():
                         col.message(before[col.published:])

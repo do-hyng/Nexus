@@ -406,7 +406,7 @@ class Sequences(Base):
     def test_reopening_shows_each_reply_once_even_if_the_user_responded_the_same_way_twice(self):
         plan = SimpleNamespace(request="Start", added=[], sizes=[], spent=[], dialog=[
             {"at": 0, "question": {"text": text, "asked": True}, "answer": "Yes"} for text in ("First?", "Second?")])
-        chat = SimpleNamespace(journal=SimpleNamespace(rounds=0), pending=(plan, 0, []))
+        chat = SimpleNamespace(journal=SimpleNamespace(rounds=0), pending=(plan, 0, []), last_options={})
         saved = [[1, "", "Yes"], [1, "codex", "First result"]]
         expected = [*saved, (2, "", "Yes")]
         with (mock.patch.object(Archive, "turns", return_value=({}, False)),

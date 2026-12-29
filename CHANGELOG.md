@@ -2,6 +2,39 @@
 
 [Releases and downloads](https://github.com/do-hyng/Nexus/releases) · [Release procedure](docs/RELEASING.md)
 
+## [v0.4.4](docs/releases/v0.4.4.md) · 2026-12-29
+
+- **`/compact`** is no longer treated as a message. An interrupted task keeps its retry, no other AI hears of the command and helpers still see the last two exchanges. If the client can’t compact, for example because of a limit, Nexus shows the reason and changes nothing.
+- `/compact` also works right after you reopen a shared chat from v0.4.0 to v0.4.2, and with an empty line below it.
+- With **Save full chat history** off, another AI only gets the short record of recent turns. Before, it could still get turns in full that were saved before you turned the setting off.
+- Switching to another AI no longer leaves out the oldest turns of a chat with more than 60 short ones.
+- If Antigravity breaks off, for example because of a lost connection, a content filter or a limit in a reopened or compacted session, Nexus shows the reason and offers a retry. Before, it showed the task as finished.
+- Nexus recognizes Codex limits that only mention credits, a spend cap or a larger plan.
+- Claude Code follows your current instructions and permission also when a change was stopped halfway or compacted, and you then took it back.
+- When you change or delete **Custom instructions** during a chat, every AI now hears which ones no longer apply. Small models could go on with them. Antigravity also follows your first instructions again when you go back to them.
+- Shortcuts such as **Ctrl+N** and closing Nexus ask before they discard unsaved custom instructions.
+- The model, effort and permission you choose are saved even if the chat’s settings were damaged or locked when it opened. A permission chosen in another window stays, and confirming read-only is saved. If the last task was cut short, a chat with damaged settings opens with the model and effort of that task.
+- If a model list can’t be read while a message waits for its turn, the chat keeps the list it had.
+- A helper that stops because the main AI’s task ended no longer says that you canceled it.
+
+<details>
+<summary>한국어</summary>
+
+- `/compact`를 더 이상 메시지로 다루지 않습니다. 중단된 작업의 다시 시도가 그대로 남고, 다른 AI에게 이 명령을 전하지 않으며, 도우미도 마지막 두 문답을 그대로 참고합니다. 한도 등으로 압축하지 못하면 이유를 보여 주고 아무것도 바꾸지 않습니다.
+- v0.4.0~v0.4.2의 공용 대화를 다시 열고 바로 `/compact`를 쓸 수 있습니다. 명령 아래에 빈 줄이 있어도 됩니다.
+- **앱에서 전체 대화 보관**을 끄면 다른 AI에는 최근 문답의 짧은 기록만 전달합니다. 이전에는 끄기 전에 저장한 문답이 통째로 전달될 수 있었습니다.
+- 짧은 문답이 60회를 넘는 대화에서 다른 AI로 바꿔도 오래된 문답이 빠지지 않습니다.
+- Antigravity의 작업이 연결 끊김, 콘텐츠 필터, 다시 열거나 압축한 세션의 한도 등으로 멈추면 이유를 보여 주고 다시 시도할 수 있습니다. 이전에는 완료로 표시했습니다.
+- 크레딧 부족, 지출 한도, 요금제 안내만 표시하는 Codex의 한도도 한도로 인식합니다.
+- 지침이나 권한을 바꾼 뒤 작업을 중단하거나 압축하고 다시 원래대로 돌려도 Claude Code가 현재 설정을 따릅니다.
+- 대화 도중 **사용자 지정 지침**을 바꾸거나 지우면 더는 적용하지 않는 지침을 각 AI에 알려 줍니다. 이전에는 작은 모델이 지운 지침을 계속 따를 수 있었습니다. 처음 지침으로 되돌리면 Antigravity도 처음 지침을 다시 따릅니다.
+- 저장하지 않은 사용자 지정 지침이 있으면 **Ctrl+N** 같은 단축키를 쓰거나 Nexus를 닫기 전에 묻습니다.
+- 대화를 열 때 설정 기록이 손상됐거나 잠겨 있었어도 그 뒤에 고른 모델, 추론 강도, 권한을 저장합니다. 다른 창에서 고른 권한은 유지하고, 읽기 전용을 그대로 고른 것도 저장합니다. 마지막 작업이 중단된 대화는 설정이 손상돼도 그 작업의 모델과 추론 강도로 엽니다.
+- 메시지가 차례를 기다리는 동안 모델 목록을 읽지 못하면 대화가 쓰던 목록을 유지합니다.
+- 메인 AI의 작업이 끝나 멈춘 도우미를 사용자가 취소한 것으로 표시하지 않습니다.
+
+</details>
+
 ## [v0.4.3](docs/releases/v0.4.3.md) · 2026-12-29
 
 - Every chat now keeps one session per AI, whatever model, effort, permission or helper settings you change. Before, Antigravity could start over after such a change. Turns an AI missed reach it in full up to about 49,500 characters. Longer gaps are summarized, and it can look up the rest.

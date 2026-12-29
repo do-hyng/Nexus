@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -105,6 +106,10 @@ class DesktopFixture(Base):
 
     def heard(self, name):
         """The rules this client goes by in its last conversation: those of its start or its last compaction, or told in between."""
+        return re.sub("<deleted_instructions>.*</deleted_instructions>", "<deleted>", self.rules_told(name), flags=re.S)
+
+    def rules_told(self, name):
+        """The same with the instructions that it was asked to forget."""
         sid = self.turns(name)[-1]["sid"]
         for call in reversed(self.calls(name)):
             if call.get("sid") == sid and ("injected" in call or "snapshot" in call):

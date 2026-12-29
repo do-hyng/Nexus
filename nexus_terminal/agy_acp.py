@@ -202,12 +202,35 @@ def _level(value):
 _NOTICE = re.compile(r"\n⚠\ufe0f? \S.*\n", re.S)
 # A limit is told the same way. Match the entire notice, never a reference to quota in an ordinary answer.
 _QUOTA_PREFIX = "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in "
+_CLIENT_NOTICES = ("⚠ agent executor error:", _QUOTA_PREFIX)
 _QUOTA_NOTICE = re.compile(r"(?:\A|\n)\s*(?P<notice>⚠\ufe0f?" + re.escape(_QUOTA_PREFIX[1:])
                            + r"(?:<1m|(?=\d)(?:\d+d)?(?: ?\d+h)?(?: ?\d+m)?(?: ?\d+s)?)\.)\s*\Z")
 
 
 def _notice_text(text):
     return text.strip().replace("⚠\ufe0f", "⚠", 1)
+
+
+def _notice_start(text, chunk, previous):
+    """A client message starts at a chunk boundary. Don't search inside an answer quoting an error."""
+    if not chunk:
+        return previous
+    start = len(text) - len(chunk)
+    if _NOTICE.fullmatch(chunk):
+        return start
+    # Fragments may even separate the initial newline, warning sign and variation selector.
+    if previous is not None and not chunk.startswith("\n⚠"):
+        # If more words follow a complete warning, it was a quote. A content filter notice can
+        # have a second line giving the number of attempts.
+        more = "Output retries exhausted"
+        if (text[start - 1] != "\n" or not _NOTICE.fullmatch(text, previous, start)
+                or more.startswith(chunk) or chunk.startswith(more)):
+            start = previous
+    if text.startswith(("\n", "⚠"), start):
+        words = _notice_text(text[start:start + len(_QUOTA_PREFIX) + 2])
+        if any(prefix.startswith(words) or words.startswith(prefix) for prefix in _CLIENT_NOTICES):
+            return start
+    return None
 
 
 def _usage(result):
@@ -235,6 +258,7 @@ class Antigravity:
         # ACP usage_update is a context size, which can include earlier prompts.
         self.context_used = None if getattr(worker, "resumed", False) else 0
         self.counted = None  # how much text of this turn the client had counted tokens for by its last count
+        self.notice = None  # possible start of a client warning, checked once all chunks have arrived
 
     def modes(self):
         """Session modes this run may use, the wanted one first. Some accounts are not offered auto."""
@@ -298,12 +322,14 @@ class Antigravity:
                         used = update.get("used")
                         if type(used) is int and used >= 0:
                             grown = self.context_used is not None and used > self.context_used
-                            if grown and collector.text:
-                                w.bound = True
-                            # The first count of a turn covers all of it so far. After a restart or a compaction
-                            # there is nothing to compare it with.
-                            if grown or self.counted is None:
+                            if grown:
+                                if collector.text:
+                                    w.bound = True
                                 self.counted, self.notice = len(collector.text), None
+                            elif self.counted is None:
+                                # A baseline after a restart or compaction may arrive after the client's own
+                                # warning. Only an increase shows that the model actually wrote those words.
+                                self.counted = self.notice if self.notice is not None else len(collector.text)
                             self.context_used = used
                     self.confirm(pending.get(str(update.get("toolCallId"))), clock)
                 continue
@@ -454,8 +480,8 @@ class Antigravity:
         if kind == "agent_message_chunk":
             content = update.get("content") or {}
             if content.get("type") == "text" and isinstance(content.get("text"), str):
-                self.notice = len(col.text) if _NOTICE.fullmatch(content["text"]) else None
                 col.text += content["text"]
+                self.notice = _notice_start(col.text, content["text"], self.notice)
                 col.steps.rest()
                 col.draft(col.text[col.published:].lstrip(), fresh=True)
         elif kind == "agent_thought_chunk":
@@ -517,7 +543,11 @@ class Antigravity:
         col.done = True
         col.success = result.get("stopReason") == "end_turn"
         usage = _usage(result)
-        quota, failed = _QUOTA_NOTICE.search(col.text), self.notice is not None
+        quota = _QUOTA_NOTICE.search(col.text)
+        failed = self.notice is not None and _NOTICE.fullmatch(col.text, self.notice) is not None
+        # A warning sign can also be part of the model's advice, including after a tool call.
+        if failed and usage.get("output") and not _notice_text(col.text[self.notice:]).startswith(_CLIENT_NOTICES):
+            failed = False
         if col.success and (quota or failed):
             at = quota.start() if quota else self.notice
             before, said = col.text[:at], "Individual quota reached" if quota else _notice_text(col.text[at:])[1:].strip()

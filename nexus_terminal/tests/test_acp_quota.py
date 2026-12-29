@@ -13,7 +13,8 @@ ERRORS = ('agent executor error: generating and executing: request failed: Post 
 
 
 class Quota(unittest.TestCase):
-    def play(self, *parts, usage=None, update=False, initial=False, resumed=False, previous=None, messages=None):
+    def play(self, *parts, usage=None, update=False, initial=False, resumed=False, previous=None, messages=None,
+             last_turn=None):
         stage = NS(kind="chat", effort="low")
         worker = NS(model="model-low", remote="a" * 28, stage=stage, started=False, bound=False, bridge=None,
                     link=lambda journal: {}, resumed=resumed)
@@ -57,7 +58,10 @@ class Quota(unittest.TestCase):
             return packets.popleft()
 
         worker.pipe = NS(receive=receive, send=lambda packet: None)
-        agy_acp.Antigravity(worker).turn("continue", clock, col)
+        client = agy_acp.Antigravity(worker)
+        if last_turn is not None:  # a running client remembers the size from the end of its last prompt
+            client.context_used = last_turn
+        client.turn("continue", clock, col)
         run.answer.ended = True
         run.accepted()
         worker.bound = worker.bound or col.success
@@ -166,6 +170,70 @@ class Quota(unittest.TestCase):
                             self.assertEqual([text.strip() for text in shown], said)
                             self.assertEqual((result.usage["input"], result.usage["output"]), (900, 30))
                             self.assertFalse(owed)  # the model had the request
+
+    def test_a_split_error_cannot_acknowledge_a_message_or_helper_report_even_briefly(self):
+        for error in ERRORS:
+            notice = f"\n⚠\ufe0f {error}\n"
+            for cut in range(1, len(notice)):
+                with self.subTest(error=error[-12:], cut=cut):
+                    result, pending, owed = self.play(notice[:cut], notice[cut:], "", resumed=True)
+                    self.assertTrue(all(rows == ["m", "r"] for rows in pending))
+                    self.assertEqual([row["id"] for row in owed], ["m", "r"])
+                    self.assertEqual((result.ok, result.kind, result.text), (False, "error", ""))
+                    self.assertEqual(result.detail, error.replace("\n", " "))
+            said = []
+            result, _, owed = self.play("Checking.", 900, *notice, messages=said)
+            self.assertEqual((result.ok, result.kind, said, owed), (False, "error", ["Checking."], []))
+
+    def test_first_count_after_a_notice_may_be_only_the_previous_context_size(self):
+        for options, count in (({}, 0), (dict(resumed=True), 84), (dict(last_turn=84), 84), (dict(last_turn=84), 30)):
+            for notice, kind in (("\n⚠ " + ERRORS[0] + "\n", "error"), ("\n" + WARNING + "\n", "quota")):
+                with self.subTest(options=options, count=count, kind=kind):
+                    result, pending, owed = self.play(notice, count, **options)
+                    self.assertEqual((result.ok, result.kind), (False, kind))
+                    self.assertTrue(all(rows == ["m", "r"] for rows in pending))
+                    self.assertEqual([row["id"] for row in owed], ["m", "r"])
+                    said = []
+                    result, _, owed = self.play("Checking.", notice, count, messages=said, **options)
+                    self.assertEqual((result.ok, result.kind, said, owed), (False, kind, ["Checking."], []))
+                    result, _, _ = self.play("Checking.", notice[:6], count, notice[6:], **options)
+                    self.assertEqual((result.ok, result.kind), (False, kind))
+            result, _, _ = self.play("Checking.\n", WARNING[:6], count, WARNING[6:], **options)
+            self.assertEqual((result.ok, result.kind), (False, "quota"))
+
+    def test_a_model_can_still_quote_a_split_warning(self):
+        for notice in ("\n⚠ " + ERRORS[0] + "\n", "\n" + WARNING + "\n"):
+            for parts in (("Example:" + notice[:6], notice[6:], 84), (notice[:6], notice[6:], 85),
+                          (notice[:6], notice[6:], "That was all."), (notice, "That was all.\n")):
+                with self.subTest(parts=parts):
+                    result, _, owed = self.play(*parts, last_turn=84)
+                    self.assertTrue(result.ok, result)
+                    self.assertIn(notice.strip(), result.text)
+                    self.assertFalse(owed)
+
+    def test_a_warning_can_itself_be_the_answer(self):
+        usage = {"inputTokens": 24, "outputTokens": 8}
+        warning = "\n⚠ Back up the file first.\n"
+        for count in ((), (900,), (500,)):
+            with self.subTest(count=count):
+                result, _, owed = self.play(warning, *count, usage=usage, last_turn=900)
+                self.assertEqual((result.ok, result.text, owed), (True, warning.strip(), []))
+                # A final token total alone cannot clear a known client error.
+                result, _, owed = self.play("\n⚠ " + ERRORS[0] + "\n", *count, usage=usage, last_turn=900)
+                self.assertEqual((result.ok, result.kind, len(owed)), (False, "error", 2))
+
+    def test_a_warning_after_work_can_be_part_of_a_resumed_answer(self):
+        usage = {"inputTokens": 900, "outputTokens": 10}
+        read = {"toolCallId": "read-1", "kind": "read", "status": "completed"}
+        warning = "\n⚠ Back up first.\n"
+        for before in (("Make sure you test it.",), (read,), (read, "Make sure you test it.")):
+            with self.subTest(before=before):
+                result, _, owed = self.play(*before, warning, 84, resumed=True, usage=usage)
+                expected = "".join(part for part in before if isinstance(part, str)) + warning
+                self.assertEqual((result.ok, result.text, owed), (True, expected.strip(), []))
+                for notice, kind in (("\n⚠ " + ERRORS[0] + "\n", "error"), ("\n" + WARNING + "\n", "quota")):
+                    result, _, owed = self.play(*before, notice, 84, resumed=True, usage=usage)
+                    self.assertEqual((result.ok, result.kind, owed), (False, kind, []))
 
     def test_words_about_an_error_are_an_answer(self):
         read = {"toolCallId": "read-1", "kind": "read", "status": "completed"}

@@ -917,7 +917,7 @@ class DesktopSession(app.Session):
         return title
 
     # --- helpers ------------------------------------------------------------
-    def toolbox(self, cfg, stage, enabled, write):
+    def toolbox(self, cfg, stage, enabled, write, *, retry=False):
         """(the tools of the main AI for this turn, what its conversation would need a new start for)"""
         link = self.journal.links.get(main_key(stage.provider), {})
         tools, search = team.tools(cfg, enabled, stage.provider, write), (team.recall_tool(),)
@@ -925,6 +925,9 @@ class DesktopSession(app.Session):
             return (*tools, *search), set()
         # Codex only takes tools when a conversation starts. An older one goes on without the search.
         late, known = team.lacks(cfg, enabled, link, write), link.get("tools")
+        if retry:
+            # A received report may live only in this interrupted thread. Upgrade optional fields on the next new task.
+            late.discard("choices")
         return ((*tools, *search) if late or isinstance(known, list) and team.RECALL in known else tools), late
 
     def attach_record(self, crew, turn):
@@ -1521,7 +1524,7 @@ class DesktopSession(app.Session):
                                           team.standing(preferences(cfg)["instructions"]))))
         self.pool.lead = Lead(mode, tools, rules, self.crew, team.always(cfg, write))
 
-    def compact(self, plan, picks=(), approved_mode="auto"):
+    def compact(self, plan, picks=(), approved_mode="auto", *, focus=""):
         """The client of this plan shortens its own conversation, the way its command does.
 
         ``picks``: lines about changed settings that wait for the next request. Returns the record of this run, the limits
@@ -1536,7 +1539,7 @@ class DesktopSession(app.Session):
         self._staff(cfg, mode, stage, tools, write)
         started = time.monotonic()
         try:
-            result, reason = super().compact(stage, client)
+            result, reason = super().compact(stage, client, focus=focus)
         finally:
             self.stop_helpers()
         if not reason:
@@ -1571,7 +1574,7 @@ class DesktopSession(app.Session):
         client, cfg, mode = self._approved(plan, approved_mode)
         stage, write = plan.stages[0], plan.writes
         enabled = self.enabled(cfg)
-        tools, late = self.toolbox(cfg, stage, enabled, write)
+        tools, late = self.toolbox(cfg, stage, enabled, write, retry=retry)
         if late:
             self.send_event("warning", {"text": "Codex는 도우미 구성을 대화를 시작할 때만 받습니다. 바뀐 구성을 쓰도록 지금까지의 내용을 "
                                                 "전달하고 새 Codex 세션에서 이어갑니다."})
@@ -1633,6 +1636,8 @@ class DesktopSession(app.Session):
         if self.pending and (kept := Archive.attempt(self)):
             self.turn.events, self.turn.unfinished = kept["events"], True
             if isinstance(kept.get("files"), list) and kept.get("provider") == self.pending[0].stages[self.pending[1]].provider:
+                # A compact marker can save this attempt again before its author runs another turn.
+                self.worked = kept["provider"]
                 self.turn.interrupted_files = [name for name in kept["files"] if isinstance(name, str) and name]
                 self.written.update({(kept["provider"], name): True for name in self.turn.interrupted_files})
             if isinstance(kept.get("reports"), list):

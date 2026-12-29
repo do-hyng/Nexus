@@ -622,12 +622,14 @@ class Pool:
         return bool(self.native_review and self.approval and stage.write and not self.full_access)
 
     def run(self, stage, cwd, journal, status, prompt, progress, timeout, take, checkpoint, cancelled=None,
-            context=lambda rows: rows):
+            context=lambda rows: rows, *, compact_focus=""):
         """``context`` adds what the user said after an entry that goes out late.
 
         With ``planner.COMPACT`` as the prompt the client only shortens its conversation. That is no turn: the chat hears
         nothing of it, and the client still counts as knowing exactly what it knew before."""
         compact = prompt == planner.COMPACT
+        if compact and compact_focus and stage.provider == "claude":
+            prompt += " " + compact_focus
         clock = Clock(timeout, progress, take, cancelled, stage.owed)
         clock.on_input, self.fetch = self.on_input, clock.fetch
         full = planner.uses_full(stage, self.full_access)

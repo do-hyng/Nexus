@@ -501,7 +501,7 @@ def run_live():
             log(prompt=prompt, pid=os.getpid(), sid=sid)
             if NAME == "claude":
                 ids = [msg["uuid"]]
-                if prompt == "/compact":
+                if prompt == "/compact" or prompt.startswith("/compact "):
                     claude_compacts(sid, ids, claude_mode, model, incoming)
                     continue
                 if LEAD and "UserPromptSubmit" in hooks:

@@ -26,10 +26,18 @@ COMMANDS = (
 )
 
 
+def compact_args(text):
+    """Only a complete leading token takes arguments. A path or a mention is still prose."""
+    parts = text.split(None, 1)
+    return parts[1].rstrip() if len(parts) == 2 and parts[0].casefold() == COMPACT else ""
+
+
 def matches(text, *, exact=False):
-    """Only recognize a single slash token, never a file path or a line inside a prompt."""
+    """Keep autocomplete out of the arguments. Recognize them on submission only."""
     if exact:
         text = text.strip()  # an empty line below it is no prompt
+        if compact_args(text):
+            text = COMPACT
     if "\n" in text or "\r" in text or not text.lstrip().startswith("/"):
         return []
     token = "/" + text.lstrip()[1:].strip().casefold()

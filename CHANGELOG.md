@@ -2,6 +2,27 @@
 
 [Releases and downloads](https://github.com/do-hyng/Nexus/releases) · [Release procedure](docs/RELEASING.md)
 
+## [v0.4.5](docs/releases/v0.4.5.md) · 2026-12-30
+
+- **`/compact`** keeps the interrupted task available for retry. Claude Code accepts a focus for the summary. Codex takes the command on its own. Antigravity can run a request after compaction. If there is a task to retry, use the command alone first. Mentioning the command in a sentence leaves it in your message.
+- Reopening an interrupted chat, compacting it and opening it again keeps track of who changed each file. Nexus can still assign an independent reviewer.
+- Codex can choose a helper’s service, model and effort when you switch a role to automatic. If an older Codex session lacks those options, Nexus explains the handoff to a new session and defers that upgrade during a retry.
+- Small edits to custom instructions no longer tell the AI to discard the rule you just edited. Claude Code gets changes again after a failed attempt. Nexus limits how much older instruction text it sends to Antigravity.
+- Nexus retries a failed settings read and warns you to check the model and effort if it still fails. It keeps pending choices together and protects read-only access against a delayed save.
+- Antigravity can send a limit or error in several pieces or repeat an old usage count. Nexus now recognizes these interruptions and keeps the retry available.
+
+<details>
+<summary>한국어</summary>
+
+- **`/compact`**로 요약해도 중단된 작업을 다시 시도할 수 있습니다. Claude Code에서는 뒤에 요약할 때 집중할 내용을 적을 수 있습니다. Codex에서는 명령만 쓰세요. Antigravity에서는 뒤에 적은 요청을 요약한 다음 실행합니다. 다시 시도할 작업이 남아 있으면 먼저 명령만 쓰세요. 문장 중간에 쓴 명령은 일반 대화로 보냅니다.
+- 파일을 고치다 중단한 대화를 다시 열고 요약한 뒤 또 열어도 누가 어떤 파일을 고쳤는지 남습니다. 다른 AI에게 검토를 맡길 때 이 기록을 씁니다.
+- 대화 중에 도우미 역할을 자동으로 바꾸면 Codex가 서비스, 모델, 추론 강도를 고를 수 있습니다. 이전 Codex 세션에 선택 항목만 빠져 있으면 다시 시도할 때는 기존 세션을 유지하고 새 요청부터 안내 후 새 세션으로 이어갑니다.
+- 사용자 지정 지침을 조금 고쳤을 때 해당 지침을 버리라는 안내가 함께 가지 않습니다. Claude Code에서 요청이 실패하면 다음 요청 때 변경 사항을 다시 전합니다. Antigravity에 전달하는 과거 지침의 분량도 제한합니다.
+- 설정 읽기에 실패하면 다시 시도하고, 그래도 읽지 못하면 모델과 추론 강도를 확인하라고 안내합니다. 저장을 기다리는 선택을 함께 유지하고, 늦게 끝난 저장이 읽기 전용 권한을 풀지 않도록 했습니다.
+- Antigravity가 한도나 오류 안내를 여러 조각으로 나눠 보내거나 이전 사용량을 다시 보내도 작업이 끊긴 것을 인식하고 다시 시도할 수 있게 합니다.
+
+</details>
+
 ## [v0.4.4](docs/releases/v0.4.4.md) · 2026-12-29
 
 - **`/compact`** is no longer treated as a message. An interrupted task keeps its retry, no other AI hears of the command and helpers still see the last two exchanges. If the client can’t compact, for example because of a limit, Nexus shows the reason and changes nothing.

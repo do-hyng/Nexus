@@ -1,8 +1,10 @@
 """A safe permission for this opening is not a request to change the saved chat."""
+from contextlib import nullcontext
 from unittest.mock import patch
 
 from nexus_desktop import engine
 from nexus_desktop.engine import Archive
+from nexus_desktop.tests import test_retry_identity
 from nexus_desktop.tests.test_chat_choices import ChoiceFixture
 from nexus_desktop.tests.test_model_access import choose
 from nexus_terminal.config import ConfigError
@@ -10,6 +12,99 @@ from nexus_terminal.sessions import Journal
 
 
 class ChoiceRecovery(ChoiceFixture):
+    def test_a_late_permission_never_replaces_a_newer_read_only_choice_after_a_failed_first_open(self):
+        self.enterContext(patch("nexus_desktop.workspace.SAVE_AGAIN", 60_000))
+        w = self.launch("codex")
+        for reopen in (False, True, "key unavailable"):
+            for still_locked in (False, True):
+                with self.subTest(reopen=reopen, still_locked=still_locked):
+                    w.new()
+                    self.idle()
+                    self.pick(("codex", "gpt-top"), "high", "manual")
+                    sid = self.chat("First")
+                    w = self.restart()
+                    with patch.object(Archive, "choices", return_value=None):
+                        w.restore(sid)
+                        self.idle()
+                    archive = Archive(w.store.path, w.session.cwd)
+                    with patch.object(Archive, "keep_choices", side_effect=ConfigError("locked")):
+                        locked = patch.object(Journal, "connect", side_effect=ConfigError("locked"))
+                        with locked if still_locked else nullcontext():
+                            choose(w.composer.access, "auto")
+                            self.idle()
+                    self.assertEqual(w.choice_writer.pending(), [sid])
+                    archive.keep_choices(sid, {"access": "read"}, {"access"})
+                    if reopen:
+                        w.new()
+                        self.idle()
+                        # A row first seen *after* the pick isn't its original baseline.
+                        error = patch.object(engine, "unseal", side_effect=ConfigError("key unavailable"))
+                        with error if reopen == "key unavailable" else nullcontext():
+                            w.restore(sid)
+                            self.idle()
+                        self.assertEqual(self.look()[-1], "read")
+                    w.choice_writer.repeat(sid)
+                    self.idle()
+                    self.assertEqual(Archive.choices(w.session)["access"], "read")
+                    self.assertFalse(w.choice_writer.pending())
+
+    def test_a_failed_first_read_is_retried_before_falling_back_to_the_last_turn(self):
+        w = self.launch("codex", "claude")
+        self.pick(("codex", "gpt-top"), "high", "manual")
+        sid = self.chat("First")
+        self.pick(("claude", "claude-opus-9-9"), "low", "read")
+        stored = Archive.choices(w.session)
+        w = self.restart()
+        with patch.object(Archive, "choices", side_effect=[None, stored]):
+            w.restore(sid)
+            self.idle()
+        self.assertEqual(self.look(), (("claude", "claude-opus-9-9"), "low", "read", "read"))
+        self.assertFalse(w.session.choices_unread)
+
+    def test_a_pending_effort_keeps_its_model_after_a_read_failure(self):
+        self.enterContext(patch("nexus_desktop.workspace.SAVE_AGAIN", 60_000))
+        w = self.launch("codex", "claude")
+        self.pick(("codex", "gpt-top"), "high", "manual")
+        sid = self.chat("First")
+        self.pick(("claude", "claude-opus-9-9"), "high", "manual")
+        with patch.object(Archive, "keep_choices", side_effect=ConfigError("locked")):
+            self.effort()
+        self.assertEqual(list(w.choice_writer.wanted[sid][2]), ["effort"])
+        w.new()
+        self.idle()
+        with patch.object(Archive, "choices", return_value=None):
+            w.restore(sid)
+            self.idle()
+        self.assertEqual(self.look(), (("claude", "claude-opus-9-9"), "low", "read", "read"))
+        w.choice_writer.repeat(sid)
+        self.idle()
+        self.assertEqual(Archive.choices(w.session)["effort"], "low")
+        self.chat("Second")
+        answer = w.activity.answers[-1]
+        self.assertEqual((answer["provider"], answer["effort"]), ("claude", "low"))
+
+    def test_retry_after_restart_preserves_the_model_if_the_choices_cannot_be_read_later(self):
+        w = self.launch("codex", "claude")
+        self.pick(("claude", "claude-opus-9-9"), "high", "manual")
+        self.state(claude={"mode": "quota"})
+        sid = self.chat("First")
+        self.assertTrue(w.session.retryable)
+        self.state()
+        w = self.restart()
+        w.restore(sid)
+        self.idle()
+        test_retry_identity.RetryIdentity.retry(self, w)
+        self.assertFalse(w.session.retryable)
+        w = self.restart()
+        with patch.object(Archive, "choices", return_value=None):
+            w.restore(sid)
+            self.idle()
+        self.assertEqual(self.look(), (("claude", "claude-opus-9-9"), "high", "read", "read"))
+        self.assertIn("모델", w.notice_label.text())
+        self.chat("Second")
+        answer = w.activity.answers[-1]
+        self.assertEqual((answer["provider"], answer["effort"]), ("claude", "high"))
+
     def trouble(self, *, pending=None, blank=False, fresh=False):
         self.enterContext(patch("nexus_desktop.workspace.SAVE_AGAIN", 60_000))
         w = self.launch("codex", "claude")

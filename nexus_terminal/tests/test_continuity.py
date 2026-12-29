@@ -101,7 +101,7 @@ class Continuity(baseline.Base):
 
     def test_two_separate_external_additions_and_no_second_owner(self):
         self.cli("enable", "claude")
-        self.state(claude={"delay": 2.8})
+        self.state(claude={"mode": "await_addition", "additions": 2})  # however long a busy machine takes to start each program
         proc = self.new_process("run", "기본 작업")
         turn = self.wait_turn("claude")
         j = self.journal()
@@ -109,7 +109,7 @@ class Continuity(baseline.Base):
         self.assertEqual(self.cli("add", "추가 메시지 A", "--session", target)[0], app.OK)
         self.assertEqual(self.cli("resume", target)[0], USAGE)
         self.assertEqual(self.cli("add", "추가 메시지 B")[0], app.OK)
-        out, err = proc.communicate(timeout=15)
+        out, err = proc.communicate(timeout=30)
         self.assertEqual(proc.returncode, app.OK, (out + err).decode())
         joins = [r for r in self.calls("claude") if "addition" in r]
         self.assertEqual(len(joins), 2)

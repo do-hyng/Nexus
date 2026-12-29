@@ -140,8 +140,10 @@ class Choices(DesktopFixture):
         self.assertEqual((stage.provider, stage.model, stage.effort), ("claude", "sonnet", "high"))
         for role in team.HELPERS:
             team.set_helper(cfg, role, provider="claude", model="sonnet", effort="high")
-        fields = team.tools(cfg, list(config.PROVIDERS), "codex")[0]["inputSchema"]["properties"]["parts"]["items"]["properties"]
-        self.assertEqual(set(fields), {"role", "task", "files"})  # nothing left to decide costs nothing
+        for main in config.PROVIDERS:
+            fields = team.tools(cfg, list(config.PROVIDERS), main)[0]["inputSchema"]["properties"]["parts"]["items"]["properties"]
+            extra = {"service", "model", "effort"} if main == "codex" else set()
+            self.assertEqual(set(fields), {"role", "task", "files"} | extra)
         self.assertEqual(self.stage(cfg, "review", authors={"claude": 2}).provider, "claude")
 
     def test_an_automatic_review_goes_to_someone_who_did_not_write(self):
@@ -347,6 +349,94 @@ class Delegation(DesktopFixture):
             self.assertIsNone(w.session.crew)
             self.assertEqual(set(w.session.journal.links), {lead.key_for(main)})
             w.close()
+
+    def test_codex_can_choose_helpers_after_a_fixed_choice_in_the_same_thread(self):
+        w = self.launch("codex", "claude", "agy")
+
+        def restrict(cfg):
+            for role in team.HELPERS:
+                team.set_helper(cfg, role, policy="off")
+            team.set_helper(cfg, "code", provider="claude", model="sonnet", effort="high", policy="auto")
+
+        w.save(restrict)
+        self.send("First")
+        self.idle()
+        w.save(lambda d: team.set_helper(d, "code", provider=None, model=None, effort=None))
+        self.state(codex={"handoffs": [{**CODE, "service": "agy", "model": "small", "effort": "low"}]})
+        w.session.pool.close()
+        self.send("Choose someone")
+        self.idle()
+        self.assertEqual(len({t["sid"] for t in self.turns("codex")}), 1)
+        old = self.connections("codex")[-1]["tools"][0]
+        fields = old["inputSchema"]["properties"]["parts"]["items"]["properties"]
+        self.assertTrue({"service", "model", "effort"} <= set(fields))
+        self.assertIn("agy", fields["service"]["enum"])
+        self.assertIn("claude", fields["service"]["enum"])
+        self.assertIn("claude or agy", self.heard("codex"))
+        self.assertEqual(len(self.turns("agy")), 1)
+        self.assertFalse(self.turns("claude"))
+
+    def test_legacy_codex_with_fixed_fields_gets_the_new_tool_once_when_needed(self):
+        w = self.launch("codex", "claude", "agy")
+        def fixed(cfg):
+            for role in team.HELPERS:
+                team.set_helper(cfg, role, policy="off")
+            team.set_helper(cfg, "code", provider="claude", model="sonnet", effort="high", policy="auto")
+
+        w.save(fixed)
+        tools = team.tools
+
+        def old_tools(*args):
+            definitions = tools(*args)
+            fields = definitions[0]["inputSchema"]["properties"]["parts"]["items"]["properties"]
+            for name in ("service", "model", "effort"):
+                fields.pop(name, None)
+            return definitions
+
+        with mock.patch.object(team, "tools", old_tools):
+            self.send("Keep the green button")
+            self.idle()
+        w.session.pool.close()
+        self.send("Keep the layout")
+        self.idle()
+        w.save(lambda d: team.set_helper(d, "code", provider=None, model=None, effort=None))
+        for text in ("Choose a helper", "Once more"):
+            self.send(text)
+            self.idle()
+        first, fixed_again, automatic, later = self.turns("codex")
+        self.assertEqual(first["sid"], fixed_again["sid"])
+        self.assertNotEqual(first["sid"], automatic["sid"])
+        self.assertIn("green button", automatic["prompt"])
+        self.assertEqual(automatic["sid"], later["sid"])
+        self.assertEqual(later["prompt"], "Once more")
+
+    def test_an_upgrade_of_optional_helper_fields_waits_until_after_a_retry(self):
+        w = self.launch("codex", "claude", "agy")
+        tools = team.tools
+
+        def legacy(*args):
+            definitions = tools(*args)
+            fields = definitions[0]["inputSchema"]["properties"]["parts"]["items"]["properties"]
+            fields.pop("effort", None)
+            return definitions
+
+        self.state(codex={"mode": "quota"})
+        with mock.patch.object(team, "tools", legacy):
+            self.send("Keep the report")
+            self.idle()
+        self.assertTrue(w.session.retryable)
+        self.state()
+        w.chat.retry()
+        self.wait(lambda: w.state == "idle" or w.prompt)
+        if w.prompt:
+            w.prompt.accept()
+        self.idle()
+        first, retry = self.turns("codex")
+        self.assertEqual(first["sid"], retry["sid"])
+        self.assertNotIn("Keep the report", retry["prompt"])
+        self.send("Next task")
+        self.idle()
+        self.assertNotEqual(first["sid"], self.turns("codex")[-1]["sid"])
 
     def test_a_changed_assignment_reaches_a_codex_conversation_that_continues(self):
         def told():

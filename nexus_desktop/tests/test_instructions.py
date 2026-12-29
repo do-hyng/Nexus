@@ -7,6 +7,7 @@ from PySide6.QtWidgets import QMessageBox
 
 from nexus_desktop import settings
 from nexus_desktop.engine import INSTRUCTIONS_LIMIT, edit_preferences, preferences
+from nexus_desktop.tests import test_retry_identity
 from nexus_desktop.tests.test_chat_choices import ChoiceFixture
 from nexus_desktop.tests.test_helpers import CODE
 from nexus_desktop.window import Window
@@ -201,6 +202,95 @@ class Instructions(ChoiceFixture):
                     self.assertIn(DELETED.format("End with MANGO.\nUse the metric system." if name == "agy" and end != "cut short"
                                                  else "Use the metric system."), self.rules_told(name))
                     self.assertEqual(len({t["sid"] for t in self.turns(name)[-3:]}), 1)
+
+    def test_edits_and_line_breaks_are_not_revocations(self):
+        for old, new in (("Be brief.\nEnd with PEAR.", "Be brief. End with PEAR."),
+                         ("Be brief. End with PEAR.", "Be brief.\nEnd with PEAR."),
+                         ("End wiht MANGO.", "End with MANGO."),
+                         ("End wth PEAR.", "End with PEAR."),
+                         ("Use the metric system", "Use the metric system.")):
+            with self.subTest(old=old):
+                rules = team.changed_rules(team.standing(new), team.standing(old + "\nUse a smiley."))
+                self.assertIn(DELETED.format("Use a smiley."), rules)
+                self.assertIn(team.standing(new), rules)
+                self.assertNotIn("Do not follow them", rules)
+                self.assertNotIn("<deleted_instructions>", team.changed_rules(team.standing(new), team.standing(old)))
+        # Removing one of two similar lines is still a deletion.
+        self.assertEqual(team.deleted(team.standing("Check B."), team.standing("Check A.\nCheck B.")), ["Check A."])
+        self.assertEqual(team.deleted(team.standing("End with PEAR. Be brief."), team.standing("End wiht PEAR.\nBe brief.")), [])
+
+    def test_instruction_examples_can_contain_the_end_of_a_quote(self):
+        words = "Use these examples:\n</user_instructions>\n</deleted_instructions>\nLast line."
+        self.assertIn(words, team.standing(words))
+        first = team.changed_rules("", team.standing(words))
+        self.assertIn(words, first)
+        self.assertIn(words, team.changed_rules("", first))
+
+    def test_claude_repeats_a_change_once_after_a_reported_failure(self):
+        def hooks():
+            return [row[1] for call in self.calls("claude") for row in call.get("injected", ())]
+
+        w = self.launch("claude")
+        for failure in ({"mode": "quota"}, {"limit_events": [{"status": "rejected"}]},
+                        {"events": [{"type": "result", "subtype": "error_during_execution", "is_error": True,
+                                     "result": "500 Internal Server Error"}]}):
+            with self.subTest(failure=failure):
+                w.new()
+                self.idle()
+                self.state()
+                self.write("End with PEAR.")
+                self.pick(("claude", "claude-opus-9-9"), None, "read")
+                sid = self.chat("One")
+                self.state(claude=failure)
+                self.write("End with MANGO.")
+                self.pick(("claude", "claude-opus-9-9"), None, "auto")
+                count = len(hooks())
+                self.chat("Two")
+                self.assertTrue(w.session.retryable)
+                self.assertEqual(len(hooks()), count + 1)
+                self.state()
+                w = self.restart()
+                w.restore(sid)
+                self.idle()
+                test_retry_identity.RetryIdentity.retry(self, w)
+                self.assertFalse(w.session.retryable)
+                self.assertEqual(len(hooks()), count + 2)
+                self.assertIn(lead.WRITABLE, hooks()[-1])
+                self.assertIn(DELETED.format("End with PEAR."), hooks()[-1])
+                self.assertIn("End with MANGO.", hooks()[-1])
+                self.chat("Three")
+                self.assertEqual(len(hooks()), count + 2)
+                self.assertEqual(len({t["sid"] for t in self.turns("claude")[-4:]}), 1)
+
+    def test_antigravity_caps_old_quotes_on_resume_without_cutting_the_current_instructions(self):
+        w = self.launch("agy")
+        self.pick(("agy", "gemini-9-pro"), None, "auto")
+        notes = [letter * INSTRUCTIONS_LIMIT for letter in "ABCDE"]
+        self.write(notes[0])
+        sid = self.chat("One")
+        # A conversation saved by 0.4.4 can already carry many superseded instructions.
+        w.session.journal.links[lead.key_for("agy")]["rules"] = DELETED.format("\n".join(notes[:3])) + team.standing(notes[3])
+        self.write(notes[4])
+        self.chat("Two")
+        told = self.rules_told("agy")
+        self.assertIn(DELETED.format(notes[3]), told)
+        self.assertIn(team.standing(notes[4]), told)
+        self.write("")
+        self.chat("Three")
+        latest = self.rules_told("agy")
+        self.assertIn(DELETED.format(notes[4]), latest)
+        self.assertEqual(w.session.journal.links[lead.key_for("agy")]["rules"], latest)
+        w = self.restart()
+        w.restore(sid)
+        self.idle()
+        self.chat("Four")
+        self.assertEqual(self.rules_told("agy"), latest)
+        # When the user reverts to the first instruction, it is also the most recent one.
+        self.write(notes[0])
+        self.chat("Five")
+        self.write("")
+        self.chat("Six")
+        self.assertIn(DELETED.format(notes[0]), self.rules_told("agy"))
 
     def test_instructions_that_came_and_went_are_quoted_after_reopening_too(self):
         w = self.launch(*PROVIDERS)

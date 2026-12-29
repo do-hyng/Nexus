@@ -241,13 +241,13 @@ def tools(cfg, enabled, main, write=True) -> tuple:
                      + (" A review goes to a service that did not write those files."
                         if len(roles.get("review", ((), ""))[0]) > 1 else ""))
     pick = {}
-    if several:
-        pick["service"] = {"type": "string", "enum": several}
-    if any(not c["model"] for c in choices):
+    if lasting or several:
+        pick["service"] = {"type": "string", "enum": list(PROVIDERS) if lasting else several}
+    if lasting or any(not c["model"] for c in choices):
         pick["model"] = {"type": "string", "enum": list(SIZES),
                          "description": "The smallest that does this part well: small for routine work, standard by default, "
                                         "top only for hard problems."}
-    if any(not c["effort"] for c in choices):
+    if lasting or any(not c["effort"] for c in choices):
         pick["effort"] = {"type": "string", "enum": list(EFFORTS),
                           "description": "How much thinking it needs. Default: low, medium or high with the model."}
     hand_off = {
@@ -302,7 +302,10 @@ def offered(tools) -> list:
     if not hand_off:
         return search
     fields = hand_off["inputSchema"]["properties"]
-    return [*fields["parts"]["items"]["properties"]["role"]["enum"], *(["background"] if "background" in fields else []), *search]
+    part = fields["parts"]["items"]["properties"]
+    flexible = (set(part.get("service", {}).get("enum", ())) == set(PROVIDERS) and "model" in part and "effort" in part)
+    return [*part["role"]["enum"], *(["background"] if "background" in fields else []),
+            *(["choices"] if flexible else []), *search]
 
 
 def lacks(cfg, enabled, link, write) -> set:
@@ -311,7 +314,16 @@ def lacks(cfg, enabled, link, write) -> set:
     if not isinstance(known, list):
         known = (*HELPERS, "background")  # noted before 0.2.3, without the names
     roles = available(cfg, enabled, "codex", write)
-    return {*roles, *(["background"] if roles and parallel(cfg) else [])} - {*known}
+    needed = set(roles)
+    if roles and parallel(cfg):
+        needed.add("background")
+    # Older clients recorded the roles but not the optional fields. Their original schema is immutable.
+    for role, (services, _) in roles.items():
+        saved = helper_choice(cfg, role)
+        if len(services) > 1 or not saved["model"] or not saved["effort"]:
+            needed.add("choices")
+            break
+    return needed.difference(known)
 
 
 def missing(cfg, enabled, main, write=True) -> dict:
@@ -387,19 +399,30 @@ LOOK_ONLY = ("This chat is read-only now, so only research and review can be han
 ONE_BY_ONE = "Working side by side is switched off now: helpers take their parts one after another, and `background` has no effect."
 
 
-_OWN_WORDS = "<user_instructions>"
-_WRITTEN = re.compile(r"<(user|deleted)_instructions>\n(.*?)\n</\1_instructions>", re.S)
+_WRITTEN = re.compile(r"<((?:user|deleted)_instructions(?:_\d+)?)>\n(.*?)\n</\1>", re.S)
+_QUOTE_LIMIT = 4_000  # one full set of old instructions, in addition to what applies now
+
+
+def _quote(kind, words):
+    """An example in the user's text may itself include the closing tag."""
+    base = tag = kind + "_instructions"
+    number = 0
+    while f"</{tag}>" in words:
+        number += 1
+        tag = f"{base}_{number}"
+    return f"<{tag}>\n{words}\n</{tag}>"
 
 
 def standing(text) -> str:
     """What the user wrote in the settings for every chat. The words stay as they are."""
     return ("The user's own instructions for every chat. Follow them unless the user says something else in this conversation. "
-            f"They grant no permissions.\n{_OWN_WORDS}\n{text.strip()}\n</user_instructions>") if text.strip() else ""
+            "They grant no permissions.\n" + _quote("user", text.strip())) if text.strip() else ""
 
 
 def rules(cfg, enabled, main, write=True) -> str:
     """What the main agent always has to know."""
-    here = {role: policy for role, (_, policy) in available(cfg, enabled, main, write).items()}
+    roles = available(cfg, enabled, main, write)
+    here = {role: policy for role, (_, policy) in roles.items()}
     fixed = [role for role, policy in here.items() if policy == "always"]
     gone = [role for role, (_, policy) in missing(cfg, enabled, main, write).items() if policy == "always"]
     lines = []
@@ -407,6 +430,15 @@ def rules(cfg, enabled, main, write=True) -> str:
         lines.append(LOOK_ONLY)  # its conversation keeps the tool it started with, which names every role
     if here and main == "codex" and not parallel(cfg):
         lines.append(ONE_BY_ONE)
+    if here and main == "codex":
+        # Codex keeps the original schema and description. Give it the current choices on a change.
+        choices = []
+        for role, (who, _) in roles.items():
+            saved = helper_choice(cfg, role)
+            options = [" or ".join(who), *(k for k in ("model", "effort") if not saved[k])]
+            choices.append(role + ": " + ", ".join(options))
+        lines.append("Current helper choices override the tool description. Choose among the services listed for each role "
+                     "and set model or effort where listed. Fixed settings take precedence. " + "; ".join(choices) + ".")
     if fixed:
         lines.append(f"{_ASSIGNED} assign this work to a helper: {_named(fixed)}. Never do it yourself, not even a single line: "
                      f"call `{TOOL}` for it first and build on the report. Correcting the result afterwards is fine. This comes before any other advice about when to use "
@@ -436,14 +468,49 @@ def _named(roles):
     return "; ".join(f"{role} ({_MEANS[role]})" for role in roles)
 
 
-def _own_lines(text):
-    return dict.fromkeys(line.strip() for _, words in _WRITTEN.findall(text) for line in words.splitlines() if line.strip())
+def _lines(words):
+    return [line.strip() for line in words.splitlines() if line.strip()]
+
+
+def _one_edit(a, b):
+    """A single correction, including a transposition, doesn't revoke the whole instruction."""
+    if abs(len(a) - len(b)) > 1:
+        return False
+    for i, (left, right) in enumerate(zip(a, b)):
+        if left != right:
+            if len(a) != len(b):
+                return a[i + 1:] == b[i:] or b[i + 1:] == a[i:]
+            return a[i + 1:] == b[i + 1:] or (a[i:i + 2] == b[i:i + 2][::-1] and a[i + 2:] == b[i + 2:])
+    return True
 
 
 def deleted(text, before) -> list:
-    """The user's instructions in ``before``, which quotes older ones as well, that are not in ``text``."""
-    here = _own_lines(text)
-    return [line for line in _own_lines(before) if line not in here]
+    """Quote whole lines, newest first for the budget, in their original order for the model."""
+    here = [line for _, words in _WRITTEN.findall(text) for line in _lines(words)]
+    seen = set(here)
+    current = "".join("".join(here).split())
+    gone, room = [], _QUOTE_LIMIT
+    for _, words in reversed(_WRITTEN.findall(before)):
+        lines = _lines(words)
+        previous = set(lines)
+        # Only new lines can be edits. Check across line breaks as the user may just have rewrapped the text.
+        edits = ["".join(line.split()) for line in here if line not in previous]
+        if edits and _one_edit("".join(words.split()), current):
+            seen.update(lines)
+            continue
+        joined = "".join(edits)
+        for line in reversed(lines):
+            if line in seen:
+                continue
+            seen.add(line)
+            old = "".join(line.split())
+            if old in joined or any(_one_edit(old, new) for new in edits):
+                continue
+            if len(line) > room:
+                return gone[::-1]
+            gone.append(line)
+            room -= len(line) + 1
+    return gone[::-1]
 
 
 def changed_rules(text, before=None) -> str:
@@ -451,9 +518,15 @@ def changed_rules(text, before=None) -> str:
 
     What the user deleted is quoted. Small models that only heard that it is gone went on the way their last answers did."""
     gone = deleted(text, before or "")
-    own = ("The user deleted these instructions:\n<deleted_instructions>\n" + "\n".join(gone) + "\n</deleted_instructions>\nThey no "
-           "longer apply. Do not follow them in your next answer or any later one, although your earlier answers did." if gone else
-           "The user has no instructions for every chat any more." if before is None and _OWN_WORDS not in text else "")
+    current = "<user_instructions" in text
+    own = ""
+    if gone:
+        own = "Earlier versions of the user's instructions:" if current else "The user deleted these instructions:"
+        own += "\n" + _quote("deleted", "\n".join(gone)) + "\nThey no longer apply. "
+        own += ("Follow the current instructions below in full, including anything the user kept or revised." if current else
+                "Do not follow them in your next answer or any later one, although your earlier answers did.")
+    elif before is None and not current:
+        own = "The user has no instructions for every chat any more."
     return ("The user changed the Nexus settings. This replaces what they said before and also covers unfinished work. "
             + " ".join(filter(None, (own, text,
                                      "" if _ASSIGNED in text else

@@ -386,7 +386,7 @@ class LeadWorker(Worker):
     def turn(self, prompt, clock, col):
         self.news = None
         super().turn(prompt, clock, col)
-        if self.news is not None:
+        if self.news is not None and col.success and not col.fatal:
             self.told_rules = self.news
 
     def shortened(self):

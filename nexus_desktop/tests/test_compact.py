@@ -374,6 +374,59 @@ class Compact(ChoiceFixture):
         self.assertEqual(self.ask("codex", "Two"), "Two")
         self.assertEqual(len({t["sid"] for t in self.turns("codex")}), 1)
 
+    def test_compaction_preserves_the_author_across_two_restarts(self):
+        from nexus_desktop.tests.test_interrupted_files import edits
+        w = self.launch(*PROVIDERS)
+        for name, by in (("codex", "codex"), ("claude", "agy"), ("agy", "claude")):
+            with self.subTest(name=name, by=by):
+                self.fresh()
+                self.ask(by, "Start here")
+                case = {"mode": "quota_late" if name == "agy" else "quota", "update": "Editing the app."}
+                if name == "codex":
+                    case["events"] = edits("partial.py")
+                self.next_start(**{name: case})
+                self.ask(name, "Update the app and run tests")
+                sid = w.active_id
+                self.next_start()
+                w = self.restart()
+                w.restore(sid)
+                self.idle()
+                files = list(w.session.turn.interrupted_files)
+                self.assertTrue(files)
+                self.send_choice(by)
+                self.compact()
+                self.assertTrue(w.activity.phase.text().startswith(DONE))
+                w = self.restart()
+                w.restore(sid)
+                self.idle()
+                self.assertTrue(w.session.retryable)
+                self.assertEqual(w.session.turn.interrupted_files, files)
+                self.assertIn((name, files[0]), w.session.written)
+
+    def test_focus_after_the_command_never_replaces_a_retry(self):
+        w = self.launch(*PROVIDERS)
+        for name in PROVIDERS:
+            with self.subTest(name):
+                self.fresh()
+                self.ask(name, "First")
+                self.cut_short(name, "Finish this task")
+                self.send_choice(name)
+                before = self.stored()
+                text = "/compact Keep the file names and tests"
+                self.chat(text)
+                self.assertEqual(self.stored(), before)
+                self.assertTrue(w.session.retryable)
+                if name == "claude":
+                    self.assertEqual(self.turns(name)[-1]["prompt"], text)
+                    self.assertTrue(w.activity.phase.text().startswith(DONE))
+                else:
+                    self.assertEqual(len(self.turns(name)), 2)
+                    self.assertIn("/compact", w.notice_label.text())
+                    self.assertEqual(w.composer.editor.toPlainText(), text)
+                    w.composer.editor.clear()
+                self.retry(w)
+                self.assertEqual(self.requests(), ["First", "Finish this task"])
+
     def test_the_command_within_a_message_is_only_text(self):
         w = self.launch(*PROVIDERS)
         for name in PROVIDERS:
@@ -401,8 +454,65 @@ class Compact(ChoiceFixture):
             self.idle()
         self.assertEqual(self.lines().count(DONE), 2)
         self.assertEqual(self.requests(), ["One"])
-        for text in ("/compact\nand go on", "/compact now", "src/compact\n"):
+        for text in ("/compact\nand go on", "/compact now"):
+            self.assertEqual([c.name for c in matches(text, exact=True)], [COMPACT])
+        for text in ("/compact.md", "/compact/folder", "/compactor now", "src/compact\n"):
             self.assertFalse(matches(text, exact=True))
+
+    def test_antigravity_compacts_then_works_on_just_the_follow_up(self):
+        w = self.launch("agy", "codex")
+        self.send_choice("agy")
+        self.chat("/compact First")
+        self.assertTrue(self.turns("agy")[-1]["prompt"].startswith("First"))
+        self.ask("codex", "Earlier work")
+        self.send_choice("agy")
+        self.chat("/compact Check the results")
+        prompt = self.turns("agy")[-1]["prompt"]
+        self.assertEqual(self.turns("agy")[-2]["prompt"], COMPACT)
+        self.assertNotIn(COMPACT, prompt)
+        self.assertIn(DONE, self.lines())
+        self.assertIn("Earlier work", prompt)
+        self.assertTrue(prompt.endswith("Check the results"))
+        self.assertEqual(self.requests(), ["First", "Earlier work", "Check the results"])
+
+    def test_start_now_during_compaction_uses_the_new_message_once(self):
+        w = self.launch("agy")
+        self.ask("agy", "First")
+        self.next_start(agy={"compact_delay": 30})
+        self.send("/compact Check the results")
+        self.at_work("agy", 1)
+        w.composer.editor.setPlainText("New message")
+        self.state()
+        w.submit_now()
+        self.idle()
+        self.assertFalse(w.chat.handing_over)
+        self.assertEqual(w.composer.editor.toPlainText(), "Check the results")
+        self.assertEqual(self.requests(), ["First", "New message"])
+
+    def test_an_aborted_follow_up_returns_queued_text_in_order(self):
+        w = self.launch("agy")
+        self.ask("agy", "First")
+        self.next_start(agy={"compact_delay": 1.2})
+        self.send("/compact Check the results")
+        self.at_work("agy", 1)
+        with patch.object(w.session, "prepare", side_effect=ConfigError("Temporary model failure")):
+            w.composer.editor.setPlainText("Also check the files")
+            w.submit()
+            self.assertIsNotNone(w.chat.waiting)
+            self.idle()
+        self.assertIsNone(w.chat.waiting)
+        self.assertEqual(w.composer.editor.toPlainText(), "Check the results\n\nAlso check the files")
+        self.assertEqual(self.requests(), ["First"])
+
+    def test_antigravity_does_not_start_the_follow_up_after_a_failed_compaction(self):
+        w = self.launch("agy")
+        self.ask("agy", "First")
+        self.next_start(agy={"mode": "quota_notice"})
+        self.chat("/compact Run the tests")
+        self.assertEqual([t["prompt"] for t in self.turns("agy")][1:], [COMPACT])
+        self.assertTrue(w.activity.phase.text().startswith(REFUSED))
+        self.assertEqual(w.composer.editor.toPlainText(), "Run the tests")
+        self.assertEqual(self.requests(), ["First"])
 
     def test_changed_settings_keep_their_place_beside_it(self):
         w = self.launch("claude", "codex")

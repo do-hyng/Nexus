@@ -74,23 +74,31 @@ class ChoiceWriter:
     """
     def __init__(self, host):
         self.host, self.lock = host, threading.Lock()  # the lock is only for worker threads
-        self.stored = {}  # by chat: what is on disk, as far as this window knows
+        self.stored = {}  # by chat: what this window saw on disk, or None when it could not read it
         self.deferred = {}  # a sealed row for a first open without any known baseline
         self.wanted = {}  # by chat: where it goes, all choices, and a mark for each one not known to be stored
         # A mark is a list. A worker fills it as soon as that pick is stored or given up, before the window hears of it.
         self.failed = set()
 
     def baseline(self, sid):
-        known = self.stored.get(sid) or {}
         if sid in self.deferred:
             try:
                 previous = self.deferred[sid]()
             except InvalidRecord:
                 previous = None  # it was damaged as well, so nobody will ever know what it held
             if isinstance(previous, dict):
-                known = self.stored[sid] = {**previous, **known}
+                self.stored[sid] = {**previous, **(self.stored.get(sid) or {})}
             del self.deferred[sid]
-        return known
+
+    def expected(self, sid, choices, names):
+        """The disk values an older pick may still replace, on retry or on reopening.
+
+        Without any baseline, a delayed permission must not supersede a more restrictive
+        choice. Only an explicit read-only pick can safely replace any permission."""
+        known = self.stored.get(sid)
+        if known is not None:
+            return {name: known.get(name) for name in names}
+        return {"access": None} if "access" in names and choices["access"] != "read" else {}
 
     def write(self, archive, sid, choices, picked, repair=()):
         """``picked`` names what was just changed. Earlier ones that are not stored yet go along.
@@ -114,9 +122,13 @@ class ChoiceWriter:
                 left = {name: mark for name, mark in marks.items() if not mark}
                 if not left:
                     return
-                known = self.baseline(sid)
-                # If the store has never been readable, nothing tells a newer choice from an older one. The pick counts.
-                seen = {name: known.get(name) for name in left if name not in picked} if sid in self.stored else {}
+                self.baseline(sid)
+                if self.stored.get(sid, {}) is None and "access" in picked and choices["access"] not in (None, "read"):
+                    # The first read failed. Capture a baseline now, before this write might fail too.
+                    previous = Archive.choices(archive, sid=sid, fallback=False)
+                    if previous is not None:
+                        self.stored[sid] = previous
+                seen = self.expected(sid, choices, left.keys() - picked)
                 self.stored[sid] = archive.keep_choices(sid, choices, left, seen)
                 for mark in left.values():
                     mark.append(True)
@@ -158,26 +170,32 @@ class ChoiceWriter:
         sid = session.journal.sid
         with self.lock:
             known = self.stored.get(sid) or {}
-            found = Archive.choices(session, fallback=False, deferred=None if "model" in known else self.deferred)
             waiting = self.wanted.get(sid)  # only the window changes this, so a worker looks once
+            # A row seen only after an unsaved change cannot be its original baseline.
+            defer = None if waiting or "model" in known else self.deferred
+            found = Archive.choices(session, fallback=False, deferred=defer)
+            if found is None and not waiting:
+                found = Archive.choices(session, fallback=False, deferred=defer)
             if found is not None and waiting:
                 try:
-                    known = self.baseline(sid)
+                    self.baseline(sid)
                 except ConfigError:
                     found = None
             session.choices_unread = found is None
             if found is None:
                 # A failed read says nothing about concurrent edits. Leave all pending marks and
                 # their baselines intact. Never restore wider permissions from unverified data.
-                pending = {k: waiting[1][k] for k, mark in waiting[2].items() if not mark} if waiting else {}
-                return {**pending, "access": "read"}
-            unseen = sid not in self.stored
+                # An effort belongs to the selected model, which may differ from the last turn's.
+                self.stored.setdefault(sid, None)
+                source = waiting[1] if waiting and any(not m for m in waiting[2].values()) else known
+                return {**source, "access": "read"}
+            seen = self.expected(sid, waiting[1], waiting[2]) if waiting else {}
             self.deferred.pop(sid, None)
             self.stored[sid] = found
             if not waiting:
                 return found
             left = {name: mark for name, mark in waiting[2].items()
-                    if not mark and (unseen or same_choice(name, found.get(name), known.get(name)))}
+                    if not mark and (name not in seen or same_choice(name, found.get(name), seen[name]))}
             for name in waiting[2].keys() - left.keys():
                 waiting[2][name].append(True)  # the window drops it with the next result
             return {**waiting[1], **found, **{name: waiting[1][name] for name in left}} if left else found

@@ -1,4 +1,4 @@
-# Nexus v0.4.4
+# Nexus v0.4.5
 
 Use Codex, Claude Code and Antigravity in one workspace. One of them is your main AI and works the way it does in its own app. It can hand parts of a task to the others.
 
@@ -53,7 +53,7 @@ How each part is chosen, in order:
 1. **Main AI:** your choice below the message box, then **Settings → Main AI and helpers**. If both are on Auto, Nexus picks a standard model at medium effort.
 2. **Helpers:** the model and effort saved for the role. On Auto, the main AI decides for each part. It asks for a small, standard or top model and an effort, and Nexus uses the matching model of that service. If it doesn’t say, Nexus uses a standard model at medium effort. A Codex chat started before v0.2.2 keeps the earlier choice of light, normal or hard until you start a new chat.
 
-- If you change who handles a role during a chat, it applies from your next message, also in a Codex chat that is already open. Codex takes its helper roles only when a session starts. If you turn on a role it doesn’t know yet, Nexus hands the chat over to a new Codex session and says so.
+- Changes to a role apply from your next message. If you switch a helper to **Auto**, Codex can choose the service, model size and effort you leave open. If an older Codex session lacks a role or option you now need, Nexus tells you and carries the conversation over to a new Codex session in the same chat. If only the optional helper choices are missing, a retry keeps its original session until the next new request.
 - **Effort** only offers levels available for your selection. If a saved choice becomes unavailable, pick another level or switch to Auto.
 - **Settings → Main AI and helpers → Available models** limits which models Nexus may use for each service. Auto and helpers follow this list too. If no allowed model is available, Nexus stops before sending a request. **Allow all models, including new ones** also covers future releases.
 - A Claude model listed under **Antigravity** runs through your Google account. A Claude model under **Claude Code** uses your Claude account. Google manages how Antigravity assigns work inside its own agent.
@@ -83,15 +83,21 @@ If you turn off **Settings → Workspace and chats → Save full chat history**,
 
 Open **Settings → Main AI and helpers** and choose **Edit** next to **Custom instructions**. Write what should apply to every chat, such as “Keep answers short” or “Use tabs in every project”, up to 4,000 characters, and select **Save**.
 
-Every main AI and helper follows them, together with the instruction files of its own client, such as `AGENTS.md` or `CLAUDE.md`. A change also reaches chats that are already open, from your next message. The text never appears in your messages. Clear the field and save to stop using it.
+Nexus sends these instructions to each main AI and helper. Clients also read their own files, such as `AGENTS.md` or `CLAUDE.md`. Edits reach open chats with your next message. If that request fails in Claude Code, Nexus sends the current instructions again. Clear the field and save to stop using them.
 
 Pinned instructions of single chats from v0.4.0 to v0.4.2 are no longer used. Add what you still need here.
 
 ## Shorten a long chat
 
-Each client shortens its conversation by itself when it gets too long. To do it earlier, type `/` and choose **`/compact`**. The AI selected below the message box summarizes its own conversation, as in its CLI, and goes on in the same one. Messages you send meanwhile wait until it is done. The command is no message: an interrupted task can still be retried, and no other AI hears of it. If the AI can’t do it, for example because of a limit, Nexus shows the reason and nothing changes.
+Each client summarizes its conversation when it gets too long. To do this sooner, send `/compact` on its own while the chat is idle. Only the selected AI shortens its conversation. Messages you send meanwhile wait. Your visible history and any retry stay in place. Mentioning `/compact` in the middle of a sentence just sends the sentence.
 
-The chat you see stays complete, and other AIs in it are not affected. The summary itself uses tokens, and details may get lost in it. The command is available while no task is running and once the selected AI has taken part in the chat.
+If you add text after the command, the selected AI matters.
+
+- **Codex** accepts only `/compact`. Nexus leaves any longer command in the input so you can edit it.
+- **Claude Code** uses the text to guide the summary. Try `/compact Keep the test results`.
+- **Antigravity** treats the text as a new request. For example, `/compact Run the tests` can run commands. Nexus sends the request after a successful summary, so the text does not guide the summary. If Antigravity has no conversation yet, it receives the request directly. If a retry is pending, use `/compact` alone.
+
+Summaries use tokens and may omit details. If the client cannot summarize, Nexus shows the reason. Any Antigravity follow-up stays in the input.
 
 ## Work in several chats
 
@@ -126,7 +132,7 @@ If the default changes, a new message sent during the retry goes to the AI shown
 
 If Retry opens a different client session, Nexus supplies available progress, changed files and the number of successful main commands it recorded. Check external effects before retrying. The record may be incomplete. If a model list can’t be read, Nexus keeps the last one from the same client and asks again within a minute.
 
-If the saved model and permission of a chat are damaged, it opens read-only and says so. Check both. Your next choice or message replaces the damaged entry. If storage is only unavailable for a moment, nothing is replaced and Nexus reads the entry again later. If you cancel closing after a save warning, the chat finishes loading its saved choices.
+If Nexus can’t read the saved settings, it opens the chat read-only and warns you. Check the model, effort and permission before sending. Nexus keeps pending model and effort changes together. If the saved entry is damaged, your next choice or message replaces it. A temporary read failure leaves the entry intact. If you cancel closing after a save warning, the chat finishes loading its saved choices.
 
 ### Answer a question
 

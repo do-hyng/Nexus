@@ -25,7 +25,7 @@ from .engine import (
     UNRECORDED, UNSAVED, Archive, DesktopSession, Dispatch, available_models, model_used, preferences, save_folder,
     starting_folder, strings, ui_error,
 )
-from .commands import PermissionPicker
+from .commands import PermissionPicker, compact_args
 from .settings import ACCESS, GUIDE, Settings, change_access_mode
 from . import modes, questions
 from .permission_ui import ToolPrompt, RetryPrompt
@@ -189,7 +189,7 @@ class Conversation(ConversationView):
         # Automatic can denote a different main AI by the time the user retries.
         self.retry_target = None
 
-    def compact(self, options):
+    def compact(self, options, focus=""):
         """The chosen AI shortens its own conversation, the way its client does.
 
         Nothing is said in this chat meanwhile: a task that was cut short keeps its retry, and no other AI hears of it."""
@@ -199,11 +199,30 @@ class Conversation(ConversationView):
         picks, session.picks = session.picks, []
         self.set_state("planning", ui("작업 준비 중"))
 
-        def over(waiting):
+        follow = focus if self.composer.provider.service() == "agy" else ""
+        access = modes.mode_for(self)
+
+        def over(waiting, *, compacted=False):
             session.picks = [*waiting, *session.picks]
             self.compacting = False
             self.set_state("idle")
-            goes_on = self.start_waiting()
+            if follow and self.handing_over:
+                # Ctrl+Enter starts the newly queued request. Keep the interrupted follow-up as a draft.
+                self.give_back(follow)
+                goes_on = self.start_waiting()
+            elif follow:
+                # ACP reliably accepts the bare command. Only start the requested work after it succeeds,
+                # in the same chat and under the original selection. A retry retries the work alone.
+                if (compacted and not session.cancel.is_set() and self.can_navigate() and not session.unsaved
+                        and modes.mode_for(self) == access and self.composer.provider.service() == "agy"
+                        and self.host.shown_choice(self) == options):
+                    self.plan_and_run(follow, options, waited=True)
+                    return True
+                self.take_back()
+                self.give_back(follow)
+                goes_on = False
+            else:
+                goes_on = self.start_waiting()
             self.focus_editor()
             if session.unsaved and not goes_on:
                 self.tell(ui(UNSAVED))
@@ -229,7 +248,7 @@ class Conversation(ConversationView):
             pane.step(stage)
             bind(pane.phase, "text", ui("대화 압축 중"))
             self.set_state("running", ui("{client} · 대화 압축 중", client=LABELS[stage.provider]))
-            self.run_job(lambda: session.compact(plan, picks, mode), finished)
+            self.run_job(lambda: session.compact(plan, picks, mode, focus="" if follow else focus), finished)
 
         def finished(result, error):
             answer, limits, reason, waiting = (None, {}, error, picks) if error else result
@@ -251,7 +270,7 @@ class Conversation(ConversationView):
             summary = ui("{desc}   ·   {seconds:.1f}초", desc=desc, seconds=seconds)
             bind(pane.phase, "text", summary)
             pane.logs.appendPlainText(summary)
-            goes_on = over(waiting)
+            goes_on = over(waiting, compacted=not reason)
             self.host.task_finished(self, not reason and not goes_on)
 
         self.run_job(lambda: session.prepare(COMPACT, options), ready)
@@ -281,6 +300,7 @@ class Conversation(ConversationView):
             self.session.picks = picks + self.session.picks
             if waited:
                 self.remove_panel(sent)
+                self.take_back()
                 self.give_back(text)
             elif not retry:
                 self.undo_submission(sent, draft)
@@ -379,8 +399,9 @@ class Conversation(ConversationView):
                 self.activity.logs.appendPlainText(notice(redact(note)))
             if not waited:
                 self.bottom()
+            # A retry opened after a restart still needs the original selection in its transcript.
+            self.session.chat_model, self.session.chat_effort = list(self.sent_choice[0]), self.sent_choice[1]
             if not retry:
-                self.session.chat_model, self.session.chat_effort = list(self.sent_choice[0]), self.sent_choice[1]
                 self.arrange()  # the input was cleared before, and may hold the next message by now
             else:
                 self.append_message({"role": ui("이어서 실행"), "text": ui("중단된 작업을 같은 대화에서 이어갑니다.")})
@@ -1600,6 +1621,8 @@ class Window(Workspace):
                 self.tell(ui("이 작업은 최종 검토를 통과하지 못했습니다. 남은 문제를 확인하세요."))
             if self.session.choices_lost:
                 self.tell(ui("이 대화의 저장된 설정이 손상되어 읽기 전용으로 열었습니다. 모델과 권한을 확인하세요."))
+            elif self.session.choices_unread:
+                self.tell(ui("저장된 설정을 읽지 못해 읽기 전용으로 열었습니다. 모델과 추론 강도를 확인하세요."))
             elif self.session.access_lost:
                 self.tell(ui("저장된 권한을 사용할 수 없어 읽기 전용으로 열었습니다."))
             self.reload_list()
@@ -1696,13 +1719,28 @@ class Window(Workspace):
         if self.prompt is not None or not self.can_navigate():
             return
         name = self.composer.provider.service()
+        focus = compact_args(self.composer.editor.toPlainText())
+        if len(focus) + len(COMPACT) + 1 > planner.MAX_REQUEST:
+            self.tell(ui("요청은 최대 {limit:,}자까지 입력할 수 있습니다.", limit=planner.MAX_REQUEST))
+            return
+        if focus and name == "codex":
+            self.tell(ui("Codex에서는 /compact만 입력하세요. 추가 지시는 압축이 끝난 뒤 보내세요."))
+            return
+        if focus and name == "agy":
+            # Antigravity answers the text following the command. It can edit files, so use the normal task path.
+            if self.session.pending:
+                self.tell(ui("Antigravity는 /compact 뒤의 지시도 실행합니다. 다시 시도를 유지하려면 /compact만 입력하세요."))
+                return
+            if main_key(name) not in self.session.journal.links:
+                self.launch(self.chat, focus)
+                return
         if not name or main_key(name) not in self.session.journal.links:
             self.tell(ui("{client}에는 압축할 대화가 아직 없습니다.", client=LABELS[name]) if name else ui("압축할 대화가 아직 없습니다."))
             return
         options = self.shown_choice(self.chat)
         if options is not None:
             self.composer.editor.clear()
-            self.chat.compact(options)
+            self.chat.compact(options, focus)
 
     def select_session_access(self, index):
         mode = self.composer.access.itemData(index)

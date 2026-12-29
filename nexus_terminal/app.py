@@ -368,7 +368,7 @@ class Session:
         except TimeoutError:
             return FAILED
 
-    def compact(self, stage, client: PreparedClient | None = None) -> tuple[providers.Result, str]:
+    def compact(self, stage, client: PreparedClient | None = None, *, focus="") -> tuple[providers.Result, str]:
         """The client shortens its own conversation. That is no turn: an open task, the exchanges so far and what
         somebody still has to hear stay as they are. Returns the result, and why nothing was shortened."""
         with self.journal.own(), self.workplace(False):
@@ -376,7 +376,7 @@ class Session:
             if reason is not None:
                 return providers.Result(False, "missing", detail=reason), reason or providers.ADVICE["missing"]
             res = self.pool.run(stage, folder, self.journal, status, planner.COMPACT, progress=self.progress, timeout=self.timeout,
-                                cancelled=self.cancelled, take=lambda close: [], checkpoint=lambda: None)
+                                cancelled=self.cancelled, take=lambda close: [], checkpoint=lambda: None, compact_focus=focus)
             self._keep_links()
         if res.ok:
             return res, res.text.strip()  # a client that can't do it may just say so

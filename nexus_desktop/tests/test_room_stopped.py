@@ -2,8 +2,10 @@
 from unittest import TestCase
 
 from nexus_desktop import handover, room
+from nexus_desktop.permission_ui import ToolPrompt
+from nexus_desktop.tests.test_delivery import CODE
 from nexus_desktop.tests.test_finished_answers import ANSWER, MAINS, Answers
-from nexus_terminal import planner
+from nexus_terminal import planner, team
 
 
 class StoppedRoom(TestCase):
@@ -49,6 +51,59 @@ class StoppedRoom(TestCase):
 
 
 class StoppedChat(Answers):
+    def test_a_declined_hand_off_counts_but_a_withdrawn_card_does_not(self):
+        for history, stop, decline in ((True, False, True), (False, False, True), (True, True, True),
+                                       (False, True, True), (True, True, False)):
+            with self.subTest(history=history, stop=stop, decline=decline):
+                self.state(claude={"handoffs": [CODE], "delay": 12 if stop else 0})
+                w = self.begin(history=history)
+                w.save(lambda d: team.set_helper(d, "code", provider="codex", policy="always"))
+                self.access("manual")
+                before = len(self.handoffs())
+                self.send("Write a parser", provider="claude")
+                card = self.inline(ToolPrompt)
+                if decline:
+                    card.no.click()
+                    self.wait(lambda: len(self.handoffs()) > before)
+                    self.assertIn("The user declined", self.handoffs()[-1]["report"])
+                if stop:
+                    w.stop()
+                self.idle()
+                self.assertFalse(self.turns("codex"))
+                w = self.reopen()
+                self.state(agy={"handoffs": [{"recall": {"turn": 1}}]})
+                prompt = self.ask("agy")
+                report = [c["report"] for c in self.calls("agy") if "recall" in c][-1]
+                for text in (prompt, report):
+                    self.assertEqual(text.count(room.BLOCKED), int(decline), text)
+                w.close()
+
+    def test_declining_before_stop_survives_reopen_recall_and_takeover(self):
+        for main in MAINS:
+            for history, confirmed in ((True, True), (False, True), (False, False)):
+                with self.subTest(main=main, history=history, confirmed=confirmed):
+                    self.state(**{main: {"mode": "ask", "tells_refusal": confirmed, "silent": False, "delay": 15}})
+                    w = self.begin(history=history)
+                    self.access("manual")
+                    self.send("Check the date", provider=main)
+                    self.inline(ToolPrompt).no.click()
+                    marked = sum(kind == "blocked" for _, kind, _ in w.session.chat_events)
+                    if confirmed:
+                        self.wait(lambda: any(kind == "step" and data["step"]["state"] == "denied"
+                                             for _, kind, data in w.session.chat_events))
+                    w.stop()
+                    self.idle()
+                    self.assertEqual(marked, 1)
+                    w = self.reopen()
+                    other = self.other(main)
+                    self.state(**{other: {"handoffs": [{"recall": {"turn": 1}}]}})
+                    prompt = self.ask(other)
+                    report = [c["report"] for c in self.calls(other) if "recall" in c][-1]
+                    for text in (prompt, report):
+                        self.assertEqual(text.count(room.BLOCKED), 1, text)
+                        self.assertNotIn("Get-Date", text)
+                    w.close()
+
     def test_reopen_and_switch_after_answer_while_helper_was_running_without_full_history(self):
         for main in MAINS:
             with self.subTest(main=main):

@@ -220,6 +220,10 @@ class Superseded(ConfigError):
     """Someone else has stored a newer state of this chat."""
 
 
+class InboxClosed(ConfigError):
+    """The chat closed its inbox before this message could be inserted."""
+
+
 class Journal:
     brief = False
 
@@ -236,6 +240,7 @@ class Journal:
         self.links: dict = {}
         self.accounts: dict = {}
         self.unread: list = []  # what an earlier task left behind for the user's next message
+        self.blocked = []  # turn numbers only, alongside the four recovery summaries
         self.rounds = self.stored_rounds = 0  # finished turns, also as last stored from here
         self.recovered_seq = 0
 
@@ -277,11 +282,11 @@ class Journal:
         for row in records:
             sid = row["id"]
             status = row["state"]
-            if status not in NAMES:
-                raise ConfigError("저장된 세션 상태를 읽을 수 없습니다.")
+            # Listing a row doesn't authorize opening it. load() checks its state.
             if status == "running" and not _alive(self._lock(sid)):
                 status = "uncertain"
-            out.append({"id": sid, "state": status, "updated": row["updated"],
+            updated = row["updated"]
+            out.append({"id": sid, "state": status, "updated": updated if isinstance(updated, (int, float)) else 0,
                         "role": row["route"] if status == "running" else None})
         return out
 
@@ -318,6 +323,8 @@ class Journal:
         self.output = data.get("output")
         self.links, self.accounts, self.rounds = data["links"], data["accounts"], data.get("rounds", 0)
         self.unread = data.get("unread", [])
+        blocked = data.get("blocked")
+        self.blocked = [n for n in blocked if type(n) is int and self.rounds - 4 < n <= self.rounds] if isinstance(blocked, list) else []
         late, self.recovered_seq = (stored, stored[-1][0]) if stored and not pending else ([], last)
         taken = pending[0].stages[pending[1]].owed if pending else []
         outbox.dated([*self.unread, *outbox.split(taken)[0]], self.links, self.rounds)
@@ -363,7 +370,8 @@ class Journal:
         body = seal({"v": 2 if self.output else 1, "output": self.output,
                      "scope": self.scope, "id": self.sid, "history": history, "job": job,
                      "links": self.links, "accounts": self.accounts, "rounds": self.rounds,
-                     "options": options if pending else {}, **({"unread": self.unread} if self.unread else {})})
+                     "options": options if pending else {}, **({"unread": self.unread} if self.unread else {}),
+                     **({"blocked": self.blocked} if self.blocked else {})})
         with self.connect(True) as c:
             if not self.rev:
                 c.execute("INSERT INTO sessions VALUES (?,1,?,?,?,?)",
@@ -392,7 +400,10 @@ class Journal:
             if len(rows) > 1:
                 raise ConfigError("여러 대화가 진행 중입니다. 이어갈 대화를 선택하세요.")
             if not rows:
-                raise ConfigError("진행 중인 단계가 없어 전송하지 않았습니다.")
+                reason = "진행 중인 단계가 없어 전송하지 않았습니다."
+                if sid and c.execute("SELECT 1 FROM sessions WHERE id=? AND route IS NULL", (sid,)).fetchone():
+                    raise InboxClosed(reason)
+                raise ConfigError(reason)
             row = rows[0]
             record = c.execute("SELECT data FROM sessions WHERE id=?", (row["id"],)).fetchone()
             job = unseal(record["data"])["job"]

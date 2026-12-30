@@ -768,7 +768,7 @@ class Removal:
                         prefix = workspace.validated_layout(layout)["name"] + "/output/"
                     files, old = self._files(db, sid, row)
                 except (ConfigError, Ineligible, ValueError, AttributeError, TypeError, KeyError, OSError):
-                    files = (Candidate("파일 목록 확인 불가", reason="생성 기록을 확인할 수 없어 보호합니다."),)
+                    files = (Candidate("", reason="생성 기록을 확인할 수 없어 보호합니다."),)
                     old = False
                 return Preview(j.scope, sid, row["rev"], state.version, files, row["state"], pending, old, prefix,
                                _links(row))

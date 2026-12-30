@@ -25,7 +25,7 @@ class SettingChanges(DesktopFixture):
         name = turn["name"]
         if name == "claude":
             access = {"plan": "read", "auto": "auto"}.get(option(turn, "--permission-mode"), "manual")
-            return option(turn, "--model"), option(turn, "--effort"), access
+            return turn["model"], turn["effort"], access
         if name == "codex":
             made = self.connections(name)[-1]
             access = "read" if made["scope"] == "read-only" else "auto" if made["reviewer"] == "auto_review" else "manual"

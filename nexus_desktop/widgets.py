@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+import re
 
 from PySide6.QtCore import QEvent, QPoint, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (QColor, QCursor, QDesktopServices, QFont, QFontMetricsF, QTextBlockFormat, QTextCharFormat, QTextCursor,
@@ -16,6 +17,7 @@ from .commands import CommandMenu, permission_description
 from .details import Details
 from nexus_terminal.providers import LABELS
 from nexus_terminal.config import PROVIDERS
+from nexus_terminal.textutil import trim_message
 from .visuals import (C, Combo, Elided, Page, SubMenu, box, button, frame, icon, label, line, popup, restyle,
                       row, scroll, service_label, set_role, symbol_icon, wipe)
 
@@ -43,6 +45,10 @@ class Editor(QPlainTextEdit):
         self.setViewportMargins(3, 0, 3, 0)
         self.composing = False
         self.adapt()
+
+    def toPlainText(self):
+        # Qt's plain text conversion changes nonbreaking spaces in file names into ordinary spaces.
+        return self.document().toRawText().replace("\u2028", "\n").replace("\u2029", "\n")
 
     def adapt(self):
         # Use Qt's shaped lines. Hangul, Latin and emoji can have different heights.
@@ -401,7 +407,7 @@ class Composer(QFrame):
         self.reflow.timeout.connect(self.fit_editor)
         self.editor.textChanged.connect(self.schedule_reflow)
         self.editor.textChanged.connect(self.update_action)
-        self.state, self.reply_to = "idle", None
+        self.state, self.reply_to, self.selected = "idle", None, False
         self.editor.layout_changed.connect(self.schedule_reflow)
         self.editor.document().documentLayout().documentSizeChanged.connect(self.schedule_reflow)
 
@@ -449,17 +455,17 @@ class Composer(QFrame):
         else:
             self.submitted.emit()
 
-    def enable_run(self, state, *, reply_to=None):
-        self.state, self.reply_to = state, reply_to
+    def enable_run(self, state, *, reply_to=None, selected=False):
+        self.state, self.reply_to, self.selected = state, reply_to, selected
         self.update_action()
         self.schedule_reflow()
         self.editor.setPlaceholderText(ui("작업 중 반영할 내용을 입력하세요") if state == "running" else ui("원하는 작업을 입력하세요"))
 
     def update_action(self):
         state, reply_to = self.state, self.reply_to
-        # A typed answer is sent. Without one the button still stops the task that asks.
+        # A typed or selected answer is sent. Without one the button still stops the task that asks.
         stop = (state in ("planning", "queued", "running", "stopping")
-                and not (reply_to and self.editor.toPlainText().strip()))
+                and not (reply_to and (self.selected or self.editor.toPlainText().strip())))
         symbol = "stop" if stop else "arrow"
         if self.send.property("symbol") != symbol:
             # A state transition between mouse-down and mouse-up cancels the click.
@@ -477,6 +483,35 @@ class Composer(QFrame):
 
 
 CODE_FONTS = ["Cascadia Mono", "Consolas", "Noto Sans KR", "Malgun Gothic"]
+
+
+def markdown(document, text):
+    """Show images as links. Qt drops the outer link and images with empty alt text."""
+    empty = "\u2060"
+    while empty in text:
+        empty *= 2
+    flags = QTextDocument.MarkdownFeature.MarkdownDialectGitHub | QTextDocument.MarkdownFeature.MarkdownNoHTML
+    if "![" not in text:
+        document.setMarkdown(text, flags)
+        return
+    # A temporary character just before each image keeps its enclosing link, if any.
+    marked = re.sub(r"(\\.)|!\[", lambda m: m[1] or empty + "![", text.replace("![]", f"![{empty}]"))
+    document.setMarkdown(marked, flags)
+    cursor = document.find(empty)
+    while not cursor.isNull():
+        href = cursor.charFormat().anchorHref()
+        cursor.removeSelectedText()  # also restore literal examples
+        if cursor.movePosition(QTextCursor.MoveOperation.NextCharacter, QTextCursor.MoveMode.KeepAnchor):
+            image = cursor.charFormat().toImageFormat()
+            if image.isValid():
+                label = image.stringProperty(QTextFormat.Property.ImageAltText)
+                if label == empty or not label.strip():
+                    label = QUrl(image.name().replace("\\", "/")).fileName() or image.name()
+                ink = QTextCharFormat()
+                ink.setAnchor(True)
+                ink.setAnchorHref(href or image.name())
+                cursor.insertText(label, ink)
+        cursor = document.find(empty, cursor)
 
 
 def typeset(document, spacing, web=True):
@@ -678,9 +713,7 @@ class TextView(QTextBrowser):
         if self.user:
             self.setPlainText(self.raw)
         else:
-            flags = (QTextDocument.MarkdownFeature.MarkdownDialectGitHub |
-                     QTextDocument.MarkdownFeature.MarkdownNoHTML)
-            self.document().setMarkdown(self.raw, flags)
+            markdown(self.document(), self.raw)
         typeset(self.document(), 135 if self.user else 150, not self.user)
         self.height_for_text()
         self.resized.emit()
@@ -826,7 +859,7 @@ def update_message(provider, text, size):
     heading.addWidget(label(ui("진행 상황"), "desc"))
     heading.addStretch()
     layout.addLayout(heading)
-    view = TextView(text.strip(), size)
+    view = TextView(trim_message(text), size)
     bind(view, "accessibleName", ui("진행 상황"))
     layout.addWidget(view)
     return panel

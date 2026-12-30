@@ -146,6 +146,7 @@ def explain(request, t):
             purpose = "scriptFiles"
     elif request.title == "delegate" and categories == ("tool",):
         question, purpose = "delegateQuestion", "delegateNote"
+        pairs.extend(("files", path) for path in request.files)
     elif "tool" in categories:
         question, purpose = "toolQuestion", "toolNote"
         pairs.append(("toolName", request.title))
@@ -180,10 +181,14 @@ def explain(request, t):
         host = _network(args)
         if host:
             pairs.insert(0, ("website", host))
-        if not request.for_turn:
-            question, purpose = "netQuestion", "netNote"
-        if not host:
-            caution = "wideNetwork" if request.for_turn or args.get("additionalPermissions") else "fileAndNetwork"
+        if "command" in categories:
+            if not host:
+                pairs.append(("network", t("wideNetwork")))
+        else:
+            if not request.for_turn:
+                question, purpose = "netQuestion", "netNote"
+            if not host:
+                caution = "wideNetwork" if request.for_turn or args.get("additionalPermissions") else "fileAndNetwork"
     for key in ("permissions", "additionalPermissions"):
         pairs.extend(_entries(args.get(key)))
     pairs.append(("target", args.get("file_path")))

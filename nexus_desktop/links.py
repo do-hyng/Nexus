@@ -8,7 +8,8 @@ import subprocess
 from urllib.parse import unquote
 
 # Markdown leaves out addresses without a dot, such as http://localhost:3000, and those set as code.
-ADDRESS = re.compile(r"https?://[^\s<>()\[\]\"'`|가-힣]+", re.I)
+# Hangul can start a path or query part. After a host or page name it often belongs to the sentence.
+ADDRESS = re.compile(r"https?://(?:(?<=[가-힣])\d+[가-힣]|[^\s<>()\[\]\"'`|가-힣]|(?<=[/=?&#_+~가-힣-])[가-힣])+", re.I)
 _PLACE = re.compile(r"(#[^\\/]*|:\d+(:\d+)?(-\d+)?)$")  # app.py#L12, app.py:12
 
 

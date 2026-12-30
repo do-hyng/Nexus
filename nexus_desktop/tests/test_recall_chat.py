@@ -191,16 +191,21 @@ class RecallChat(DesktopFixture):
         w.session.access.select("auto", w.session.cwd)
         w.refresh_access()
         self.ask("agy", "The sample needs a border.")
-        w.save(lambda d: edit_preferences(d, instructions="Keep existing spacing."))
-        task = {"role": "code", "task": "Update the sample", "files": ["sample.py"]}
-        self.state(claude={"handoffs": [task], "text": "Updated."}, codex={"text": "Applied dotted edging."})
+        w.save(lambda d: edit_preferences(d, instructions="    Keep existing spacing."))
+        task = {"role": "code", "task": "    Update the sample", "files": ["sample.py"]}
+        self.state(claude={"handoffs": [task], "text": "Updated."}, codex={"text": "Applied dotted edging. vite@5.4.0 support@example.com password=sensitive42"})
         self.ask("claude", "Make the change.")
         prompt = self.turns("codex")[-1]["prompt"]
-        for detail in ("Keep existing spacing.", "needs a border", "Make the change.", "Update the sample"):
+        for detail in ("    Keep existing spacing.", "needs a border", "Make the change.", task["task"]):
             self.assertIn(detail, prompt)
         self.assertNotIn("recall", self.tools("codex"))
+        direct, = [c["report"] for c in self.calls("claude") if "handoff" in c]
+        self.assertIn("vite@5.4.0 support@example.com password=<secret>", direct)
+        self.assertNotIn("sensitive", direct)
+        w.session.pool.close("agy")  # The stand-in reads its script on startup.
         self.state(agy={"handoffs": [{"recall": {"query": "dotted edging"}}]})
         self.ask("agy", "What did the helper do?")
         report, = self.searches("agy")
         self.assertIn("Codex helper report", report)
-        self.assertIn("Applied dotted edging.", report)
+        self.assertIn("Applied dotted edging. vite@5.4.0 support@example.com password=<secret>", report)
+        self.assertNotIn("sensitive", report)

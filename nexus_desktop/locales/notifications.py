@@ -76,6 +76,17 @@ def _line(value):
     for prefix, translated in _PREFIXES.items():
         if value.startswith(prefix):
             return translated + value[len(prefix):]
+    if value.startswith("작업 폴더를 확인하세요. "):
+        return "Check the workspace folder. " + _line(value.removeprefix("작업 폴더를 확인하세요. "))
+    if value.startswith("대화는 삭제하지 않았습니다. "):
+        reason = value.removeprefix("대화는 삭제하지 않았습니다. ")
+        moved = re.search(r" 휴지통으로 이동한 파일 (\d+)개는 휴지통에서 복원할 수 있습니다\.$", reason)
+        extra = ""
+        if moved:
+            reason = reason[:moved.start()]
+            files = "1 file" if moved[1] == "1" else f"{moved[1]} files"
+            extra = f" You can restore {files} from the Recycle Bin."
+        return "The chat wasn’t deleted. " + _line(reason) + extra
     if value.startswith("  내용: "):
         return "  Details · " + _line(value.removeprefix("  내용: "))
     client, sep, detail = value.lstrip().partition(" 제외: ")

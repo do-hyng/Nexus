@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 import time
+from dataclasses import replace
 from datetime import datetime
 
 from PySide6.QtCore import Qt, QTimer
@@ -247,8 +248,33 @@ class UsagePanel(HoverPanel):
         self.cards[name].selected = None
         self.cards[name].hide()
 
-    def record(self, answer, events):
+    def account(self, name):
+        return self.codex_account if name == "codex" else self.identities.get(name)
+
+    def observe(self, name, identity):
+        """A chat or helper can discover a new login between balance checks."""
+        owner = self.owner
+        current = owner.states.get(name)
+        if not current or not current.ready or not owner.enabled(name):
+            return
+        previous = self.account(name)
+        if previous == identity:
+            return
+        if not previous and name == "codex":
+            self.codex_account = identity
+            return
+        self.forget(name)
+        if name == "codex":
+            self.codex_account = identity
+        else:
+            owner.states[name] = replace(current, identity=identity)
+        owner.forget_catalog(name)
+        owner.refresh_provider(name, force=True)
+
+    def record(self, answer, events, identity=None):
         name = answer["provider"]
+        if identity and self.account(name) not in (None, identity):
+            return  # work under the previous account finished late
         total = usage.reported_tokens(name, answer["usage"])
         if total is not None:
             self.tokens[name] = self.tokens.get(name, 0) + total
@@ -297,16 +323,16 @@ class UsagePanel(HoverPanel):
             # distinguish an external switch of account or workspace.
             switched = state.identity != current.identity or (
                 name == "codex" and account and self.codex_account and self.codex_account != account)
-            if not state.ready or switched:
+            if not state.unanswered and (not state.ready or switched):
                 self.forget(name)
                 self.identities[name] = state.identity
             refresh = switched or state.fingerprint != current.fingerprint or state.version != current.version
             if not state.ready or refresh:
                 # Another account or client can have other models. A check that failed says nothing about them.
                 if not state.unanswered:
-                    self.owner.catalogs.pop(name, None)
-                    self.owner.share_catalog(name, None)
-                self.owner.catalog_times.pop(name, None)
+                    self.owner.forget_catalog(name)
+                else:
+                    self.owner.catalog_times.pop(name, None)
                 self.owner.states[name] = state
                 if not state.ready:
                     self.owner.refresh_services()
@@ -349,7 +375,13 @@ class UsagePanel(HoverPanel):
         ready = []
         for name, card in self.cards.items():
             state = owner.states.get(name)
-            if not owner.enabled(name) or not state or not state.ready or name in owner.login_procs:
+            if not owner.enabled(name) or not state or name in owner.login_procs:
+                self.forget(name)
+                continue
+            if state.unanswered:
+                card.hide()  # Keep this account's figures until the login can be checked.
+                continue
+            if not state.ready:
                 self.forget(name)
                 continue
             if self.identities.get(name) != state.identity:

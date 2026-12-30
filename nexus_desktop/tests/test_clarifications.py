@@ -119,6 +119,35 @@ class Clarifications(DesktopFixture):
         self.assertEqual(replies[0][2], "Bold")
         self.assertEqual(len(turn["answers"]), 3)
 
+    def test_question_accepts_slash_and_complete_command_as_literal_answers(self):
+        for name, answer in (("codex", "/"), ("claude", "/compact"), ("codex", "    pass"), ("claude", "    run()")):
+            with self.subTest(name):
+                before = len(self.calls(name))
+                self.state(**{name: {"mode": "native_question"}})
+                w = self.launch(name)
+                w.new()
+                self.idle()
+                self.send("Choose routes", provider=name)
+                self.wait(lambda: w.chat.inquiry)
+                w.chat.choices.rows[1][0].click()
+                self.wait(lambda: w.chat.inquiry and w.chat.inquiry.current == 2)
+                editor = w.composer.editor
+                if answer.startswith(" "):
+                    QTest.keyClick(editor, Qt.Key.Key_Tab)  # custom answer, so Space doesn't select an option
+                QTest.keyClicks(editor, answer)
+                self.assertTrue(w.composer.commands.isHidden())
+                self.assertIsNone(w.composer.commands.current())
+                if name == "codex":
+                    w.composer.send.click()
+                else:
+                    QTest.keyClick(editor, Qt.Key.Key_Return)
+                self.idle()
+                reply, = [c["input_replies"] for c in self.calls(name)[before:] if "input_replies" in c]
+                self.assertEqual(reply["q1"]["answers"] if name == "codex" else [reply["Which pages?"]], [answer])
+                editor.setPlainText("/")
+                self.assertTrue(w.composer.commands.isVisible())
+                w.close()
+
     def test_app_server_question(self):
         self.native("codex")
 

@@ -76,7 +76,7 @@ class CommandMenu(QFrame):
         editor.installEventFilter(self)
 
     def refresh(self):
-        self.choices = matches(self.editor.toPlainText())
+        self.choices = matches(self.editor.toPlainText()) if self.isEnabled() else []
         for cmd in COMMANDS:
             item = self.rows[cmd.name]
             item.setVisible(cmd in self.choices)
@@ -90,6 +90,8 @@ class CommandMenu(QFrame):
             self.rows[cmd.name].setChecked(i == index)
 
     def current(self):
+        if not self.isEnabled():
+            return None
         if not self.isHidden() and self.choices:
             return self.choices[self.index].name
         # Dismissing autocomplete doesn't turn a complete command into a model request.

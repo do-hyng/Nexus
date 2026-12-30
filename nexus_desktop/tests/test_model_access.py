@@ -39,6 +39,27 @@ class ModelAccessTests(DesktopFixture):
             settings.model_access[name][0].click()
         self.idle()
 
+    def test_changing_allowed_models_closes_the_live_client_on_its_chat_thread(self):
+        from threading import get_ident
+
+        w = self.launch("codex")
+        self.send("Open a client")
+        self.idle()
+        settings = Settings(w, AGENTS)
+        thread = w.chat.lane.submit(get_ident).result()
+        closed = []
+        close = w.session.pool.close
+
+        def record(name):
+            closed.append((name, get_ident()))
+            close(name)
+
+        with patch.object(w.session.pool, "close", record):
+            self.restrict(settings, "codex", "gpt-top")
+        settings.close()
+        self.assertEqual(closed, [("codex", thread)])
+        self.assertFalse(w.session.pool.hot)
+
     def test_separate_provider_choices_are_persistent_and_used_by_the_workers(self):
         w = self.launch("codex", "claude", "agy")
         settings = Settings(w, AGENTS)

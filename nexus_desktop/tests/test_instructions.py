@@ -40,7 +40,12 @@ class Instructions(ChoiceFixture):
         self.assertFalse(pane.apply.isEnabled())
         pane.instructions.setPlainText("x" * (INSTRUCTIONS_LIMIT + 1))
         self.assertFalse(pane.apply.isEnabled())
-        pane.instructions.setPlainText(NOTE)
+        head, tail = NOTE.split("\n\n")
+        pane.instructions.setPlainText(head)
+        QTest.keyClick(pane.instructions, Qt.Key.Key_End)
+        QTest.keyClick(pane.instructions, Qt.Key.Key_Return, Qt.KeyboardModifier.ShiftModifier)
+        QTest.keyClick(pane.instructions, Qt.Key.Key_Return)
+        pane.instructions.insertPlainText(tail)
         self.assertTrue(pane.apply.isEnabled())
         pane.apply.click()
         self.assertEqual(self.stored(), NOTE)
@@ -187,8 +192,8 @@ class Instructions(ChoiceFixture):
                     said, gone = self.rules_told(name), ["End with PEAR.", "End with MANGO."]
                     if name == "codex" or name == "claude" and end == "whole":
                         gone = gone[1:]  # it has heard about the first one
-                    elif name == "agy" and end == "cut short":
-                        gone = gone[:1]  # nothing was ever answered under the second one
+                    elif name == "agy" and end == "/compact":
+                        gone = gone[:1]  # a bare command never carried the second instruction
                     self.assertIn(DELETED.format("\n".join(gone)), said)
                     self.assertEqual(said.count("Be brief."), 1)
                     self.write("Be brief.\nUse the metric system.")
@@ -199,7 +204,7 @@ class Instructions(ChoiceFixture):
                     self.write("End with PEAR.\n\nBe brief.")  # back to the first ones
                     self.chat("Five")
                     self.assertIn("<user_instructions>\nEnd with PEAR.\n\nBe brief.\n</user_instructions>", self.heard(name))
-                    self.assertIn(DELETED.format("End with MANGO.\nUse the metric system." if name == "agy" and end != "cut short"
+                    self.assertIn(DELETED.format("End with MANGO.\nUse the metric system." if name == "agy" and end != "/compact"
                                                  else "Use the metric system."), self.rules_told(name))
                     self.assertEqual(len({t["sid"] for t in self.turns(name)[-3:]}), 1)
 
@@ -269,7 +274,10 @@ class Instructions(ChoiceFixture):
         self.write(notes[0])
         sid = self.chat("One")
         # A conversation saved by 0.4.4 can already carry many superseded instructions.
-        w.session.journal.links[lead.key_for("agy")]["rules"] = DELETED.format("\n".join(notes[:3])) + team.standing(notes[3])
+        w.session.pool.close()
+        link = w.session.journal.links[lead.key_for("agy")]
+        link.pop("noted", None)
+        link["rules"] = DELETED.format("\n".join(notes[:3])) + team.standing(notes[3])
         self.write(notes[4])
         self.chat("Two")
         told = self.rules_told("agy")
@@ -436,6 +444,175 @@ class Instructions(ChoiceFixture):
                     self.assertNotIn(f"{before} palette", self.heard("claude"))
                     self.assertEqual(lead.READ_ONLY in self.heard("claude"), back)
 
+    def test_antigravity_keeps_its_first_prompt_and_renews_a_note_after_shortening(self):
+        self.launch("agy")
+        self.state(agy={"shorten_at": 3})
+        self.pick(("agy", "gemini-9-pro"), None, "auto")
+        self.write("Use the winter palette.")
+        sid = self.chat("One")
+        self.write("Use the summer palette.")
+        for text in ("Two", "Three", "Four", "Five"):
+            self.chat(text)
+        turns = self.turns("agy")
+        self.assertEqual(len({t["pid"] for t in turns}), 1)
+        self.assertEqual([len(t["blocks"]) for t in turns], [1, 2, 1, 2, 1])
+        self.assertEqual(turns[1]["blocks"][1], "Two")
+        self.assertIn("summer palette", turns[1]["blocks"][0])
+        self.assertEqual(turns[1]["blocks"][0], turns[3]["blocks"][0])
+        self.state()
+        w = self.restart()
+        w.restore(sid)
+        self.idle()
+        for text in ("Six", "/compact", "Seven"):
+            self.chat(text)
+        self.write("Use the winter palette.")
+        for text in ("/compact", "Eight", "/compact", "Nine"):
+            self.chat(text)
+        turns = self.turns("agy")
+        self.assertEqual(len({t["sid"] for t in turns}), 1)
+        self.assertEqual([len(t["blocks"]) for t in turns[5:]], [1, 1, 2, 1, 2, 1, 1])
+        self.assertIn(DELETED.format("Use the summer palette."), turns[9]["blocks"][0])
+        self.assertEqual([t["blocks"] for t in turns if t["prompt"] == "/compact"], [["/compact"]] * 3)
+        original, = {c["append"] for c in self.connections("agy")}
+        self.assertIn("winter palette", original)
+        self.assertIn("Later Nexus settings", original)
+
+    def test_antigravity_renews_after_a_tool_even_when_that_prompt_carried_the_note(self):
+        w = self.launch("agy")
+        self.state(agy={"shorten_at": 2, "shorten_during": [3, 4], "delay": .8})
+        self.pick(("agy", "gemini-9-pro"), None, "auto")
+        self.write("Use the winter palette.")
+        sid = self.chat("One")
+        self.write("Use the summer palette.")
+        self.chat("Two")
+        self.send("Three")
+        self.wait(lambda: w.accept and len(self.turns("agy")) == 3)
+        self.send("Four")  # the next ACP prompt, still part of this task
+        self.wait(lambda: not w.adding and w.received)
+        self.idle()
+        self.state()
+        w = self.restart()
+        w.restore(sid)
+        self.idle()
+        self.chat("Five")
+        self.chat("Six")
+        turns = self.turns("agy")
+        self.assertEqual(len({t["sid"] for t in turns}), 1)
+        self.assertEqual([len(t["blocks"]) for t in turns], [1, 2, 1, 2, 2, 1])
+        self.assertEqual(turns[3]["prompt"].count("Four"), 1)
+        for i in (1, 3, 4):
+            self.assertIn("summer palette", turns[i]["blocks"][0])
+
+    def test_a_limit_on_the_followup_after_shortening_leaves_the_note_for_retry(self):
+        w = self.launch("agy")
+        self.state(agy={"delay": .8, "shorten_during": [2], "quota_at": 3})
+        self.pick(("agy", "gemini-9-pro"), None, "auto")
+        self.write("End with PEAR.")
+        self.chat("One")
+        self.write("End with MANGO.")
+        self.send("Two")
+        self.wait(lambda: w.accept and len(self.turns("agy")) == 2)
+        self.send("Three")
+        self.wait(lambda: not w.adding and w.received)
+        self.idle()
+        self.assertTrue(w.session.retryable)
+        self.state()
+        test_retry_identity.RetryIdentity.retry(self, w)
+        self.chat("Four")
+        turns = self.turns("agy")
+        self.assertEqual([len(t["blocks"]) for t in turns], [1, 2, 2, 2, 1])
+        self.assertIn("MANGO", turns[2]["blocks"][0])
+        self.assertEqual(turns[2]["blocks"][0], turns[3]["blocks"][0])
+
+    def test_antigravity_after_a_limit_and_restart_only_repeats_an_unconfirmed_change(self):
+        w = self.launch("agy")
+        for mode in ("quota_notice", "quota_late"):
+            with self.subTest(mode):
+                w.new()
+                self.idle()
+                self.pick(("agy", "gemini-9-pro"), None, "auto")
+                self.write("End with PEAR.")
+                sid = self.chat("One")
+                self.write("End with MANGO.")
+                w.session.pool.close()
+                self.state(agy={"mode": mode})
+                self.chat("Two")
+                self.assertTrue(w.session.retryable)
+                self.state()
+                w = self.restart()
+                w.restore(sid)
+                self.idle()
+                test_retry_identity.RetryIdentity.retry(self, w)
+                self.chat("Three")
+                first, stopped, retry, last = self.turns("agy")[-4:]
+                self.assertEqual({first["sid"], stopped["sid"], retry["sid"]}, {last["sid"]})
+                self.assertIn("MANGO", stopped["blocks"][0])
+                self.assertEqual(retry["blocks"][:-1], stopped["blocks"][:-1] if mode == "quota_notice" else [])
+                self.assertEqual(last["blocks"], ["Three"])
+
+    def test_antigravity_retries_a_refused_change_in_the_same_process(self):
+        self.state(agy={"quota_at": 2})
+        w = self.launch("agy")
+        self.pick(("agy", "gemini-9-pro"), None, "auto")
+        self.write("End with PEAR.")
+        self.chat("One")
+        self.write("End with MANGO.")
+        # Normally the pool closes after a failure. Keep this ACP process to exercise its own receipt.
+        with patch.object(w.session.pool, "close"):
+            self.chat("Two")
+        self.assertTrue(w.session.retryable)
+        test_retry_identity.RetryIdentity.retry(self, w)
+        self.chat("Three")
+        turns = self.turns("agy")
+        self.assertEqual(len({(t["sid"], t["pid"]) for t in turns}), 1)
+        self.assertEqual([len(t["blocks"]) for t in turns], [1, 2, 2, 1])
+        self.assertIn("MANGO", turns[1]["blocks"][0])
+        self.assertEqual(turns[1]["blocks"][0], turns[2]["blocks"][0])
+
+    def test_antigravity_keeps_unchanged_rules_from_an_old_system_prompt(self):
+        w = self.launch("agy")
+        self.pick(("agy", "gemini-9-pro"), None, "auto")
+        self.write("End with PEAR.")
+        self.chat("One")
+        w.session.pool.close()
+        # A 0.4.3–0.4.5 session that always used the same instructions.
+        link = w.session.journal.links[lead.key_for("agy")]
+        link.pop("noted", None)
+        link["began"] = link["rules"]
+        for text in ("Two", "/compact", "Three"):
+            self.chat(text)
+            self.assertEqual(self.turns("agy")[-1]["blocks"], [text])
+        self.write("End with MANGO.")
+        self.chat("Four")
+        self.assertIn(DELETED.format("End with PEAR."), self.turns("agy")[-1]["blocks"][0])
+        self.assertEqual(len({t["sid"] for t in self.turns("agy")}), 1)
+
+    def test_antigravity_repeats_a_change_from_an_old_system_prompt_once(self):
+        w = self.launch("agy")
+        self.pick(("agy", "gemini-9-pro"), None, "auto")
+        self.write("End with PEAR.")
+        self.chat("One")
+        original = w.session.pool.hot["agy"].lead.rules
+        w.session.pool.close()
+        # In 0.4.5 the last connection appended a change. The conversation kept only its first prompt.
+        link = w.session.journal.links[lead.key_for("agy")]
+        link.pop("noted", None)
+        link["began"] = original
+        link["rules"] = team.changed_rules(team.standing("End with MANGO."), original)
+        self.write("End with MANGO.")
+        self.chat("Two")
+        self.assertEqual(self.connections("agy")[-1]["append"], original)
+        note, prompt = self.turns("agy")[-1]["blocks"]
+        self.assertIn(team.standing("End with MANGO."), note)
+        self.assertIn(DELETED.format("End with PEAR."), note)
+        self.assertEqual(prompt, "Two")
+        w.session.pool.close()
+        self.chat("Three")
+        self.assertEqual(self.turns("agy")[-1]["blocks"], ["Three"])
+        self.write("End with PEAR.")
+        self.chat("Four")
+        self.assertIn(DELETED.format("End with MANGO."), self.rules_told("agy"))
+
     def test_antigravity_drops_the_instructions_its_conversation_began_with(self):
         w = self.launch("agy")
         self.write("Use the winter palette.")
@@ -466,9 +643,14 @@ class Instructions(ChoiceFixture):
         self.chat("Six")
         link = w.session.journal.links[lead.key_for("agy")]
         del link["began"]
+        link.pop("noted", None)
         link["rules"] = w.session.pool.hot["agy"].lead.rules
         w.session.pool.close()
         self.chat("Seven")
+        self.assertEqual(self.connections("agy")[-1]["append"], "")
+        self.assertEqual(len(self.turns("agy")[-1]["blocks"]), 2)
+        self.chat("Eight")
+        self.assertEqual(self.turns("agy")[-1]["blocks"], ["Eight"])
         self.assertIn("summer palette", self.heard("agy"))
         self.assertNotIn("winter palette", self.heard("agy"))
         self.assertEqual({t["sid"] for t in self.turns("agy")}, {self.turns("agy")[0]["sid"]})

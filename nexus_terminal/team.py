@@ -9,9 +9,9 @@ import re
 
 from . import outbox
 from .config import EFFORT_NAME, MODEL_NAME, PROVIDERS
-from .planner import CHAT, MAX_REQUEST, Plan, PlanError, Stage
+from .planner import CHAT, COMPACT, MAX_REQUEST, Plan, PlanError, Stage
 from .providers import LABELS, pick_model, project_files
-from .textutil import clip_middle
+from .textutil import clip_middle, trim_message
 
 HELPERS = {"code": "코드 작성", "docs": "문서 작성", "research": "조사", "review": "검토"}
 READ_ONLY = ("research", "review")
@@ -121,15 +121,19 @@ def main_target(cfg, enabled, catalogs, *, provider=None, model=None, effort=Non
     return who, name, level
 
 
+def main_stage(cfg, enabled, catalogs, access, provider, model, effort):
+    who, name, level = main_target(cfg, enabled, catalogs, provider=provider, model=model, effort=effort)
+    return Stage(CHAT, "chat", who, name, level, write=access != "read", web=True)
+
+
 def make_plan(request, cfg, enabled, catalogs, *, access="auto", provider=None, model=None, effort=None) -> Plan:
     """A single step. The client's own agent decides what the request needs."""
-    request = request.strip()
+    request = COMPACT if request.strip() == COMPACT else trim_message(request)
     if not request:
         raise PlanError("요청 내용이 비어 있습니다.")
     if len(request) > MAX_REQUEST:
         raise PlanError(f"요청이 너무 깁니다 ({len(request)}자, 최대 {MAX_REQUEST}자). 파일로 저장한 뒤 경로를 알려 주세요.")
-    who, name, level = main_target(cfg, enabled, catalogs, provider=provider, model=model, effort=effort)
-    stage = Stage(CHAT, "chat", who, name, level, write=access != "read", web=True)
+    stage = main_stage(cfg, enabled, catalogs, access, provider, model, effort)
     return Plan(request, "question", "normal", "auto", [stage], sizes=[])
 
 
@@ -290,6 +294,16 @@ def tools(cfg, enabled, main, write=True) -> tuple:
     return hand_off, collect
 
 
+def summary(tools) -> str:
+    """All that Codex knows of these tools until it opens them."""
+    names = {tool["name"] for tool in tools}
+    return " ".join(filter(None, (
+        f"Other AIs on this computer can take over self-contained parts of the request ({TOOL}, {COLLECT}). That pays for a lookup "
+        "that would pull many files or pages into your context, or for an independent part that needs many steps."
+        if TOOL in names else "",
+        f"Earlier messages of this chat that you do not see in this conversation ({RECALL})." if RECALL in names else "")))
+
+
 _SIDE = (f" Use background only if you have other work meanwhile, then call {COLLECT}. A background part that changes files "
          "needs `files`; leave those alone until its report. Parts that change files run together only if their `files` don't "
          "overlap. Name what a part changes and what it builds on, and it waits for the earlier part.")
@@ -416,7 +430,7 @@ def _quote(kind, words):
 def standing(text) -> str:
     """What the user wrote in the settings for every chat. The words stay as they are."""
     return ("The user's own instructions for every chat. Follow them unless the user says something else in this conversation. "
-            "They grant no permissions.\n" + _quote("user", text.strip())) if text.strip() else ""
+            "They grant no permissions.\n" + _quote("user", trim_message(text))) if text.strip() else ""
 
 
 def rules(cfg, enabled, main, write=True) -> str:
@@ -513,7 +527,7 @@ def deleted(text, before) -> list:
     return gone[::-1]
 
 
-def changed_rules(text, before=None) -> str:
+def changed_rules(text, before=None, *, delegate=True) -> str:
     """The standing instruction for a conversation that started with another one. ``before``: all it may still go by, if known.
 
     What the user deleted is quoted. Small models that only heard that it is gone went on the way their last answers did."""
@@ -527,10 +541,12 @@ def changed_rules(text, before=None) -> str:
                 "Do not follow them in your next answer or any later one, although your earlier answers did.")
     elif before is None and not current:
         own = "The user has no instructions for every chat any more."
+    helpers = ""
+    if _ASSIGNED not in text:
+        helpers = (f"No work is assigned to a helper in advance any more. Decide yourself when to use the {TOOL} tool."
+                   if delegate else "No Nexus helpers are available for this request.")
     return ("The user changed the Nexus settings. This replaces what they said before and also covers unfinished work. "
-            + " ".join(filter(None, (own, text,
-                                     "" if _ASSIGNED in text else
-                                     f"No work is assigned to a helper in advance any more. Decide yourself when to use the {TOOL} tool."))))
+            + " ".join(filter(None, (own, text, helpers))))
 
 
 def arguments(raw) -> tuple[list, bool]:
@@ -571,7 +587,7 @@ def _part(raw) -> dict:
     files = raw.get("files") or []
     if not isinstance(files, list) or len(files) > 200 or not all(isinstance(f, str) and len(f) < 1000 for f in files):
         raise PlanError("files must be a list of paths.")
-    out = {"role": raw["role"], "task": task.strip(), "files": files}
+    out = {"role": raw["role"], "task": trim_message(task), "files": files}
     for key, known in (("service", PROVIDERS), ("model", SIZES), ("effort", EFFORTS), ("level", LEVELS)):
         value = raw.get(key)
         if value and (not isinstance(value, str) or value not in known):

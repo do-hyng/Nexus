@@ -3,11 +3,14 @@ import json
 from unittest.mock import Mock, patch
 
 from PySide6.QtCore import QTimer
+from PySide6.QtWidgets import QAbstractButton
 
 from nexus_desktop import __main__ as launcher
 from nexus_desktop.__main__ import choose_project
 from nexus_desktop.engine import edit_preferences, preferences
+from nexus_desktop.locales.interface import ui
 from nexus_desktop.tests.test_desktop import DesktopFixture
+from nexus_desktop.visuals import Switch
 from nexus_desktop.welcome import Welcome
 from nexus_terminal.config import ConfigError, ConfigStore
 
@@ -24,6 +27,25 @@ class FirstLaunch(DesktopFixture):
         ask.assert_called_once()
         with self.assertRaises(ConfigError):
             choose_project(store, ask, str(self.tmp / "missing"))
+
+    def test_an_explicit_startup_folder_survives_disabling_automatic_changes(self):
+        w = self.launch("codex")
+        w.open_settings(4)
+        switch = next(b for b in w.settings.findChildren(Switch) if b.accessibleName() == ui("마지막 작업 폴더 기억"))
+        switch.click()
+        button = next(b for b in w.settings.findChildren(QAbstractButton) if b.text().strip() == ui("폴더 선택"))
+        chosen = str(self.bin)
+        with patch("nexus_desktop.settings.QFileDialog.getExistingDirectory", return_value=chosen):
+            button.click()
+        w.close_settings()
+        w.new(folder=str(self.tmp))
+        self.idle()
+        w.close()
+        self.wait(lambda: w.bus.closed)
+        self.assertFalse(preferences(w.store.load())["remember_folder"])
+        ask = Mock(return_value=None)
+        self.assertEqual(choose_project(w.store, ask), chosen)
+        ask.assert_not_called()
 
     def test_closing_and_a_missing_folder(self):
         store, ask, gone = ConfigStore(self.config), Mock(return_value=None), str(self.tmp / "missing")

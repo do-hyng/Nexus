@@ -165,8 +165,11 @@ class RecentList(KeyboardFocus, QListWidget):
 
     def chat(self, record, active, nested=False):
         sid, title = record["id"], record["title"]
-        saved = dt.datetime.fromtimestamp(record["updated"]).strftime("%Y-%m-%d  %H:%M")
-        status = record.get("status") or ui(NAMES[record["state"]])
+        try:
+            saved = dt.datetime.fromtimestamp(record["updated"]).strftime("%Y-%m-%d  %H:%M") if record["updated"] else ""
+        except (ValueError, OverflowError, OSError):
+            saved = ""
+        status = record.get("status") or ui(NAMES.get(record["state"], "저장된 세션 상태를 읽을 수 없습니다."))
         entry = Entry((30 if nested else 9, 2, 3, 2), 6)
         entry.line.addWidget(Elided(title, "navText", entry), 1)
         dot = None

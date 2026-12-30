@@ -5,7 +5,7 @@ import re
 from dataclasses import asdict, dataclass, field
 
 from . import outbox
-from .textutil import clip_middle, cut, fair_limit, one_line
+from .textutil import clip_middle, cut, fair_limit, one_line, trim_message
 
 CHAT = "대화"
 # Names a saved record may contain. Earlier versions split a request into typed steps.
@@ -206,7 +206,7 @@ def split_answer(text: str) -> tuple[list[tuple[bool, str, str]], str]:
         later = mark in (ADDED, OLD_MARKS[ADDED])
         title, arrow, reply = words.partition("\n→ ")
         said.append((later, title, reply) if arrow and not later and "\n" not in title else (later, "", words))
-    return said, (found[2] or "").strip()
+    return said, trim_message(found[2] or "")
 
 
 def _plain(text):

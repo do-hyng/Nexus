@@ -21,7 +21,7 @@ from unittest import mock
 import uuid
 
 from nexus_desktop.engine import Archive, DesktopSession, edit_preferences
-from nexus_terminal import agy_acp, codex_rpc, inquiries, lead, outbox, providers, workers
+from nexus_terminal import agy_acp, codex_rpc, inquiries, lead, outbox, planner, providers, workers
 from nexus_terminal.config import PROVIDERS, ConfigError, ConfigStore
 from nexus_terminal.crew import Job
 from nexus_terminal.sessions import Journal
@@ -358,7 +358,7 @@ class Sequences(Base):
         self.save = Journal.save
         with (mock.patch.object(workers, "Pipe", Pipe), mock.patch.object(lead, "Pipe", Pipe), mock.patch.object(Journal, "save", save),
               mock.patch.object(codex_rpc.Codex, "connect", connect), mock.patch.object(lead.NativeCodex, "connect", connect),
-              mock.patch.object(agy_acp.Antigravity, "connect", connect), mock.patch.object(lead.LeadWorker, "open", lambda *args: None),
+              mock.patch.object(agy_acp.Antigravity, "connect", connect), mock.patch.object(lead.LeadWorker, "_initialize", lambda *args: None),
               mock.patch.object(workers.Worker, "turn", turn), mock.patch.object(lead.LeadWorker, "turn", turn),
               mock.patch.object(providers, "command", lambda name: [name]),
               mock.patch.object(providers, "probe", lambda name, cwd: SimpleNamespace(ready=True, detail="", identity="account"))):
@@ -406,7 +406,8 @@ class Sequences(Base):
                         ["claude", "new", []]])
 
     def test_reopening_shows_each_reply_once_even_if_the_user_responded_the_same_way_twice(self):
-        plan = SimpleNamespace(request="Start", added=[], sizes=[], spent=[], dialog=[
+        stage = planner.Stage(planner.CHAT, "chat", "codex", None, None, write=True, web=True)
+        plan = planner.Plan("Start", "question", "normal", "auto", [stage], sizes=[], dialog=[
             {"at": 0, "question": {"text": text, "asked": True}, "answer": "Yes"} for text in ("First?", "Second?")])
         chat = SimpleNamespace(journal=SimpleNamespace(rounds=0), pending=(plan, 0, []), last_options={})
         saved = [[1, "", "Yes"], [1, "codex", "First result"]]

@@ -42,6 +42,31 @@ PLAN = [{"method": "turn/plan/updated", "params": {"plan": [
 
 
 class Timeline(DesktopFixture):
+    def test_a_failed_read_of_several_files_keeps_no_mixed_output(self):
+        events = []
+        for ident, paths, output in (("both", ["a.txt", "b.txt"], "Private file text\nMissing file"),
+                                     ("single", ["a, b.txt"], "Missing file")):
+            if events:
+                events += said("note", "Trying one file")
+            events += item("commandExecution", ident, command="cat " + " ".join(paths), status="failed",
+                           commandActions=[{"type": "read", "path": p, "command": "cat " + p} for p in paths],
+                           exitCode=1, aggregatedOutput=output)
+        self.state(codex={"events": events})
+        w = self.launch("codex")
+        self.send("Read both files")
+        self.idle()
+        for reopen in (False, True):
+            if reopen:
+                sid = w.active_id
+                w.close()
+                w = self.launch()
+                w.restore(sid)
+                self.idle()
+            reads = [row.step for row in w.findChildren(StepLine) if row.step["kind"] == "read"]
+            self.assertEqual({s["id"]: (s["state"], s["code"], s["output"]) for s in reads},
+                             {"both": ("failed", 1, ""), "single": ("failed", 1, "Missing file")})
+            self.assertNotIn("Private file text", repr(Archive.read(w.session)))
+
     def test_a_long_chat_arrives_in_parts_and_folds_its_updates(self):
         w = self.launch("codex")
         self.send("처음")
@@ -82,6 +107,16 @@ class Timeline(DesktopFixture):
 
     def shown(self, work):
         return [t.text() if not hasattr(t, "full") else str(t.full) for t in work.findChildren(QLabel) if t.isVisible() and t.text()]
+
+    def test_count_distinct_paths_across_grouped_and_repeated_reads(self):
+        events = item("commandExecution", "pair", command="cat a.py b.py", status="completed", exitCode=0,
+                      commandActions=[{"type": "read", "path": path} for path in ("a.py", "b.py")])
+        self.state(codex={"events": [*events, *looked("more", "read", path="c.py"),
+                                     *looked("again", "read", path="c.py")]})
+        w = self.launch("codex", language="en")
+        self.send("Read the sources")
+        self.idle()
+        self.assertEqual(self.shown(w.thread_view.findChild(Work)), ["Read 3 files"])
 
     def test_steps_sit_between_the_messages_and_fold_at_the_end(self):
         self.state(codex={"events": [*PLAN, *said("m1", "First note"), *looked("r", "read", path="app.py"), *looked("q", "search", query="main"),
@@ -137,7 +172,7 @@ class Timeline(DesktopFixture):
             with self.subTest(provider):
                 w = self.launch(provider)
                 kinds = ("think", "command", "read", "command", "search", "web", "tool", "command")
-                work = self.feed(provider, *(steps.Step(str(n), kind, f"s{n}", "failed" if n == 3 else "ok")
+                work = self.feed(provider, *(steps.Step(str(n), kind, f"s{n}", "failed" if n == 3 else "ok", code=1 if n == 3 else None)
                                              for n, kind in enumerate(kinds)))
                 self.assertEqual(work.inner.count(), 1)
                 self.assertEqual(self.shown(work), ["명령 3개 실행 · 파일 1개 읽음 · 검색 1회 · 웹 확인 1회 · 도구 1회 사용"])
@@ -161,6 +196,17 @@ class Timeline(DesktopFixture):
         self.feed("codex", steps.Step("b", "command", "build all", "ok", output="1\n2\n3\n4\n5"))
         self.assertEqual(self.shown(group), ["명령 2개 실행"])
         self.close_feed()
+
+    def test_failed_reads_and_unconfirmed_actions_are_not_counted_in_either_language(self):
+        from nexus_desktop.timeline import summary
+        self.addCleanup(activate, "ko")
+        failed = [steps.Step(str(n), kind, f"x{n}", state).snapshot() for n, (kind, state) in enumerate((
+            ("read", "failed"), ("read", "denied"), ("edit", "unknown"), ("command", "stopped")))]
+        ok = steps.Step("ok", "read", "real.txt", "ok").snapshot()
+        for lang in ("ko", "en"):
+            activate(lang)
+            self.assertEqual(str(summary(failed + [ok])), str(summary([ok])))
+            self.assertNotEqual(str(summary(failed[:1])), str(summary([ok])))
 
     def test_an_unconfirmed_change_is_not_counted(self):
         w = self.launch("claude")

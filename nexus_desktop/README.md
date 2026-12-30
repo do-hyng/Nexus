@@ -1,4 +1,4 @@
-# Nexus v0.4.5
+# Nexus v0.5.0
 
 Use Codex, Claude Code and Antigravity in one workspace. One of them is your main AI and works the way it does in its own app. It can hand parts of a task to the others.
 
@@ -59,7 +59,7 @@ How each part is chosen, in order:
 - A Claude model listed under **Antigravity** runs through your Google account. A Claude model under **Claude Code** uses your Claude account. Google manages how Antigravity assigns work inside its own agent.
 - You can switch the main AI in the middle of a chat as often as you like. Each one remembers its own part. Nexus tells it what it missed: your requests, the answers, the files that changed and what helpers did. See [Switching AIs in a chat](#switching-ais-in-a-chat).
 - This also works after **Stop** or when a service reaches its limit. The next AI gets the last progress updates, the to-do list and the unfinished parts, so your next message can be anything you would say to the same AI: carry on, change something or do something else. It doesn’t get the other AI’s thoughts or the contents of files it read, and reads what it needs again.
-- You can pick a new model, effort, main AI or permission at any time, also while a task runs. The running task keeps what it started with. If you send a message after picking another one, it waits in the chat and starts by itself when the task ends, also if the task fails. The next AI knows what was done until then. Messages you send without changing anything still go to the AI that is working.
+- You can change the model, effort, main AI or permission during a task. The running task keeps its settings. A message sent with new settings starts automatically when the task ends, even if it fails. If you change both the AI and the permission, the waiting line shows both. With unchanged settings you can add a follow-up to the running task.
 - To skip the wait, press **Ctrl+Enter**. Nexus stops the running task and hands your message over right away. For a message that already waits, press it with an empty input box. If you send with Ctrl+Enter, the first press queues the message and a second one hands it over.
 - **↑** in an empty input box brings a waiting message back so you can edit or drop it. **Esc** stops the task and brings the message back too, so nothing starts. A waiting message is lost if you close Nexus.
 - While the AI asks a question or needs an approval, the input box is for that answer: **Ctrl+Enter** doesn’t hand anything over then. Once a message waits, the next one joins it, even if you go back to the first model.
@@ -73,7 +73,13 @@ Links in answers are blue, and a dashed underline appears below the pointer. An 
 
 Pick another main AI at any time. It gets the turns it missed and goes on as if it had been there. When you go back, the earlier AI resumes its own session and hears what happened meanwhile. Changing the model, effort, permission or helpers keeps the session of that AI.
 
+When you start typing or choose another AI with a draft open, Nexus can open the selected client and its connectors. The client may connect to its services even if you discard the draft. Nexus waits for Send before passing on your message.
+
+If you sign in with another account for a service, the chat continues with that account. Earlier messages may be shared with it. Nexus clears that service’s old balances and checks the new account. If the client confirms that its copy of the conversation is gone, Nexus starts a new session with the history it still has. A line in the chat tells you when the main AI changes accounts. If the session is missing, send a message or use **Retry**. The `/compact` command alone won’t start a new session.
+
 Missed turns travel in full up to about 49,500 characters. A longer gap is summarized, with more room for recent turns and a list of your older requests. For anything else the **main AI** can list turns, search for words or read a particular turn in this chat. Ask it to find an earlier decision, or let it decide when to look. It cannot open another chat.
+
+A handover can include passwords or tokens from recorded messages, even when Nexus masked them in the progress view. Nexus masks recognized credentials in progress updates, chat searches, helper excerpts and helper reports.
 
 **Helpers** receive their assignment, your custom instructions and short excerpts from recent exchanges, the current request and completed helper reports. Only the main AI has the search tool. None of this changes file permissions or approvals.
 
@@ -93,7 +99,7 @@ Each client summarizes its conversation when it gets too long. To do this sooner
 
 If you add text after the command, the selected AI matters.
 
-- **Codex** accepts only `/compact`. Nexus leaves any longer command in the input so you can edit it.
+- **Codex** accepts only `/compact`. It uses the model and effort you selected. Older clients that cannot switch for this command use the previous settings. Nexus leaves any longer command in the input so you can edit it.
 - **Claude Code** uses the text to guide the summary. Try `/compact Keep the test results`.
 - **Antigravity** treats the text as a new request. For example, `/compact Run the tests` can run commands. Nexus sends the request after a successful summary, so the text does not guide the summary. If Antigravity has no conversation yet, it receives the request directly. If a retry is pending, use `/compact` alone.
 
@@ -118,11 +124,11 @@ The chat shows what the AI does in order, between its own messages, and the answ
 - **Writing a command** or **Writing a file** appears while Claude Code is still writing a long one. The other services don’t report this.
 - **To-do lists** and **thought summaries** appear when a service shares them. Nexus can’t show reasoning that a service keeps to itself.
 
-Select a line to see its steps, and a step to see the full command and output. A command that worked has a green symbol. One that failed is red and shows its exit code, and one that was refused reads **Not run**. AIs often hit an error and try another way, so a folded line doesn’t count failures. A helper’s line ends with a green check when it finished and reported back, and with a red cross when it stopped early. The check doesn’t mean that Nexus checked the result. Very long work folds into one line when the answer is ready. You can open all of it again after reopening the chat. Stored steps keep a shorter part of long output and long changes. Nexus shows how many lines the AI read but not the text, and hides anything that looks like a key or an account. Open **Activity** with **Ctrl+J** to see the run log. None of this calls a model or uses extra tokens.
+Select a line to see its steps, and a step to see the full command and output. A command that worked has a green symbol. One that failed is red and shows its exit code, and one that was refused reads **Not run**. AIs often hit an error and try another way, so a folded line doesn’t count failures. A helper’s line ends with a green check when it finished and reported back, and with a red cross when it stopped early. The check doesn’t mean that Nexus checked the result. Very long work folds into one line when the answer is ready. You can open all of it again after reopening the chat. Stored steps keep a shorter part of long output and long changes. The summary counts each file read once. Nexus shows how many lines the AI read, keeps the contents out of the step view, and masks recognizable keys and passwords in steps. Email addresses, IDs and package versions remain visible in chat. Diagnostic messages also mask email addresses and IDs. Open **Activity** with **Ctrl+J** to see the run log. None of this calls a model or uses extra tokens.
 
 Press **Enter** to send a follow-up while work continues. **Shift+Enter** starts a new line. If you changed the send shortcut, use that shortcut instead. It appears in the chat as soon as Nexus queues it. The receipt means Nexus has the message. The service may still be working on your previous request. Codex and Claude Code can accept changes during a turn. Antigravity handles follow-ups in the next turn of the same chat.
 
-The **Send** arrow changes to a **Stop** square while the task runs, even when you type. Click the square or press **Esc** to end the task. You can send another message in the same chat. Changes already made to your files stay in place. Follow-ups the AI hasn’t received yet are marked **Goes along with your next message**. Nothing is sent before that. If a permission request is open, **Esc** declines it. Use **Stop** to end the whole task.
+The **Send** arrow changes to a **Stop** square while the task runs, even when you type. Click the square or press **Esc** to end the task. You can send another message in the same chat. Changes already made to your files stay in place. If **Stop**, a usage limit, or an error cuts off the main AI’s answer, the unfinished text stays in the chat as a progress update. Follow-ups the AI hasn’t confirmed stay marked **Goes along with your next message** until delivery, even if you reopen the chat. If a permission request is open, **Esc** declines it. Use **Stop** to end the whole task.
 
 A stop leaves a note in the chat. Each retry gets a separate activity record. If saving the result fails, Nexus retries the save without running the AI again. If an AI ends its work without a word, the chat says **Finished without an answer**. Files may have changed, so nothing is repeated on its own. If a helper was still working, the AI you go on with is told that it was stopped. If a service disconnects, you can send a new message straight away. To repeat the interrupted step, check your files and choose **Activity → Retry interrupted step**. If Codex reports that a session is archived before it starts the turn, Nexus leaves it archived and opens a new session with the relevant context. With full history enabled, Nexus keeps the files the main AI reported before an interruption and remembers which service edited them. A later review can take that into account.
 
@@ -136,7 +142,7 @@ If Nexus can’t read the saved settings, it opens the chat read-only and warns 
 
 ### Answer a question
 
-Work pauses when the main AI asks you something. Use **↑** and **↓** or a number to highlight an option. Press **Enter** to send it. For multiple choices, toggle each with **Space**, then press **Enter**. You can also click an option. For a custom reply, type in the message box. Choose **Write your own answer** first if the reply starts with a number. Press **Esc** with an empty message box to stop.
+Work pauses when the main AI asks you something. Use **↑** and **↓** or a number to highlight an option. Press **Enter** to send it. For multiple choices, toggle each with **Space**, then press **Enter**. You can also click an option. For a custom reply, type in the message box. A leading `/` is part of the reply and won’t open the command menu. Choose **Write your own answer** first if the reply starts with a number. Press **Esc** with an empty message box to stop.
 
 The AI that asked gets your answer and carries on. Keep the app open until you reply. If a reply simply ends with a question, answer it with your next message. Answering never changes your permission settings.
 
@@ -160,14 +166,14 @@ The three services have different rules, so the same mode isn’t identical ever
 | **Read-only** | Read-only sandbox. | Plan mode, but answers directly instead of asking you to approve a plan. | Reads files and searches the web. |
 | **Full access** | No sandbox, no questions. | Skips permission checks. Claude can still ask about a few actions. | Approves everything except direct access to files such as `.git` and `.env`. |
 
-In every mode, Nexus tells Antigravity not to open `.git`, `.env` files or `.pem` and `.key` files in your folder. The list is made when a task starts and may miss files in a very large folder. A command can still reach them.
+In every mode, Nexus asks Antigravity to block direct reads of `.git`, `.env`, `.pem` and `.key` files it finds in your folder. Before reusing a running client, Nexus briefly checks for new paths such as `.env.local`. The scan skips some folders and sample files and can miss files in large projects. Commands can still reach these files.
 
 If you change the mode during a task, it applies from your next message. That message waits until the task ends, because the running task keeps its permissions. To apply it right away, press **Ctrl+Enter**: Nexus stops the task and starts your message. The conversation continues with what the AI already knows. A new choice never approves a request that is already open. The mode you pick here applies even if your own CLI is set up differently.
 
 When a request appears, check the action and the files it may affect. Open **Details** to see the original request. You can draft your next message while deciding.
 
 - Choose **Allow once** or **Allow this turn** for the scope shown. Choose **Deny** or press **Esc** to decline.
-- **Always allow in this chat**, when available, covers matching requests from the same service in the same folder. A repeated command can have different effects if files change. Select **Revoke** to stop allowing it. Changing models or ending the session clears the approval.
+- **Always allow in this chat**, when available, covers matching requests from the same service in the same folder. A repeated command can have different effects if files change. Select **Revoke** to stop allowing it. The approval can stay active while the chat works in the background. Changing models, closing the chat or quitting Nexus clears it.
 - When Claude Code is your main AI and it asks before editing files, Nexus also asks before a helper that can write starts. **Details** shows the helper’s instructions.
 - **Full access** can read, change and delete files outside your folder. Check whether the warning says **this chat** or **the default**, then confirm with the button or Enter. Esc keeps your current permissions. Full access for a chat stays with it, also after a restart, until you pick another mode. If the folder has been replaced since, the chat opens as read-only and says so. To remove a full-access default, change it in Settings. A red warning triangle next to Permissions means full access is on. Windows and service restrictions still apply, and Claude can still ask about a single action.
 
@@ -189,7 +195,9 @@ During a Codex subagent turn, Nexus counts a repeated usage report once. It comp
 
 ## Chats and storage
 
-Use **Ctrl+K** to search and **Ctrl+N** for a new chat. The folder button creates a group. Point at a chat to see **⋯** in place of its colored dot. A long title slides to the left so you can read the rest. The main AI gives each new chat a short title in its first reply. Until then, the list shows your message. Use **⋯** to rename, pin, move or delete a chat. Your own name always wins, and clearing it brings the automatic title back. Choose what reopens at startup under **Settings → Workspace and chats**.
+Use **Ctrl+K** to search and **Ctrl+N** for a new chat. The folder button creates a group. Point at a chat to see **⋯** in place of its colored dot. A long title slides to the left so you can read the rest. The main AI gives each new chat a short title in its first reply. Until then, the list shows your message. Use **⋯** to rename, pin, move or delete a chat. Your own name always wins, and clearing it brings the automatic title back. Deleting the open chat resets the model and effort to Auto.
+
+Choose a **Startup folder** under **Settings → Workspace and chats**. Turn off **Remember the last workspace** to keep that choice when you switch folders.
 
 ### Records Nexus creates
 

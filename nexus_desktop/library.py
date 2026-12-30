@@ -28,6 +28,7 @@ class SidebarState:
     version: int = 0
     groups: dict = field(default_factory=dict)
     threads: dict = field(default_factory=dict)
+    unreadable: bool = False
 
     @classmethod
     def load(cls, db, scope):
@@ -38,7 +39,12 @@ class SidebarState:
             return cls()
         body = unseal(row[1])
         if (not isinstance(body, dict) or body.get("scope") != scope or body.get("v") != 1
-                or not isinstance(body.get("groups"), dict) or not isinstance(body.get("threads"), dict)):
+                or not isinstance(body.get("groups"), dict) or not isinstance(body.get("threads"), dict)
+                or any(not isinstance(g, dict) or not isinstance(g.get("title"), str) for g in body["groups"].values())
+                or any(not isinstance(t, dict) or any(t.get(k) is not None and not isinstance(t[k], str) for k in ("auto", "title", "group"))
+                       for t in body["threads"].values())
+                or any(not isinstance(item.get("pinned", 0), (int, float))
+                       for rows in (body["groups"], body["threads"]) for item in rows.values())):
             raise ConfigError("대화 분류 정보를 열 수 없습니다. 기존 기록은 유지됩니다.")
         return cls(row[0], body["groups"], body["threads"])
 

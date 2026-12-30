@@ -13,7 +13,9 @@ from PySide6.QtWidgets import QDialog, QLabel
 from nexus_desktop import modes
 from nexus_desktop.engine import Archive
 from nexus_desktop.organize import DeleteDialog
+from nexus_desktop.settings import FullWarning
 from nexus_desktop.tests.test_desktop import DesktopFixture
+from nexus_desktop.tests.test_failed_lookup import PICKED
 from nexus_desktop.tests.test_model_access import choose
 from nexus_desktop.tests.test_recent import intercept
 from nexus_terminal.config import ConfigError
@@ -46,6 +48,29 @@ class ChoiceFixture(DesktopFixture):
         self.send(text)
         self.idle()
         return self.win.active_id
+
+
+class ReportedModels(ChoiceFixture):
+    def test_only_the_permitted_claude_model_can_answer_under_its_reported_id(self):
+        base = "claude-sonnet-9-9"
+        for chosen, seen, ok in ((base + "[1m]", base, True), (base, base + "-20261111", True),
+                                 (base, base + "-other", False)):
+            with self.subTest(chosen=chosen, seen=seen):
+                self.state(claude={"catalog": [{"value": "sonnet", "resolvedModel": chosen,
+                                                "supportedEffortLevels": ["low", "high"]}],
+                                   "events": [{"type": "assistant", "message": {"model": seen,
+                                               "content": [{"type": "text", "text": "Ready"}]}}],
+                                   "plain_end": True, "text": "Ready"})
+                w = self.launch("claude")
+                w.new()
+                self.idle()
+                w.save(lambda cfg: cfg["providers"]["claude"].update(allowed_models=[chosen]))
+                self.pick(("claude", chosen), "low", "read")
+                self.chat("Check the file")
+                self.assertEqual(self.turns("claude")[-1]["model"], chosen)
+                self.assertEqual(w.session.retryable, not ok)
+                self.assertEqual([r["text"] for r in w.session.capture], ["Ready"] if ok else [])
+                w.close()
 
 
 class ChatChoices(ChoiceFixture):
@@ -437,6 +462,20 @@ class ChatChoices(ChoiceFixture):
         self.idle()
         self.assertEqual(modes.mode_for(w), "manual")
 
+    def test_deleting_the_open_chat_resets_the_choices_and_keeps_the_draft(self):
+        w = self.launch(*PICKED)
+        defaults = self.look()
+        for name, (model, effort) in PICKED.items():
+            with self.subTest(name=name):
+                self.pick((name, model), effort, "manual")
+                sid = self.chat("First")
+                w.composer.editor.setPlainText("Draft")
+                with intercept(DeleteDialog, lambda _: QDialog.DialogCode.Accepted):
+                    w.confirm_removal(next(e for e in w.entries if e["id"] == sid))
+                    self.idle()
+                self.assertEqual(w.composer.editor.toPlainText(), "Draft")
+                self.assertEqual(self.look(), defaults)
+
     def test_deleting_a_chat_removes_its_choices(self):
         w = self.launch("codex")
         self.pick(("codex", "gpt-top"), "high", "read")
@@ -465,6 +504,35 @@ class FullAccess(ChoiceFixture):
         self.project = Path(self.enterContext(TemporaryDirectory(dir=Path(__file__).resolve().parents[2],
                                                                  prefix=".nexus-permission-test-"))) / "내 프로젝트"
         self.project.mkdir()
+
+    def test_picking_the_current_default_during_work_survives_a_new_default(self):
+        def confirm(box):
+            box.allow.click()
+            return box.result()
+
+        w = self.launch("codex", "claude", "agy")
+        for main, mode in (("codex", "read"), ("claude", "manual"), ("agy", "auto"), ("codex", "full")):
+            with self.subTest(main=main, mode=mode):
+                w.new()
+                self.idle()
+                scope = w.session.journal.scope
+                w.save(lambda d: modes.set_access(d, self.project, scope, mode, confirmed=True))
+                self.state(**{main: {"delay": 1}})
+                before = len(self.turns(main))
+                self.send("Inspect", provider=main)
+                self.wait(lambda: w.accept and len(self.turns(main)) > before)
+                with intercept(FullWarning, confirm, "settings"):
+                    w.composer.access.pick(mode)
+                    w.composer.access.activated.emit(w.composer.access.currentIndex())
+                self.idle()
+                sid = w.active_id
+                w.new()
+                self.idle()
+                w.save(lambda d: modes.set_access(d, self.project, scope, "auto" if mode == "read" else "read"))
+                w = self.restart()
+                w.restore(sid)
+                self.idle()
+                self.assertEqual(self.look()[2:], (mode, mode))
 
     def test_full_access_returns_only_for_the_approved_folder(self):
         w = self.launch("codex")

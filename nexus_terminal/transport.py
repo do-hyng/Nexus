@@ -23,9 +23,21 @@ class Refused(Interrupted):
     """The client answered a request with an error and keeps running."""
 
 
+class CannotResume(Interrupted):
+    """A definitive refusal of the linked conversation, before the client can do work."""
+    def __init__(self):
+        super().__init__("session", "이 AI의 대화를 이어갈 수 없어 압축하지 않았습니다.")
+
+
 class Pipe:
-    def __init__(self, argv, cwd, provider, *, journal=None, write=False):
+    def __init__(self, argv, cwd, provider, *, journal=None, write=False, main=False):
         env = providers.run_env(provider)
+        if main and provider == "claude":
+            # Otherwise the user's connectors may arrive behind the second prompt.
+            env.setdefault("MCP_CONNECTION_NONBLOCKING", "0")
+            env.setdefault("MCP_CONNECT_TIMEOUT_MS", "3000")
+            if "--resume" in argv:
+                env["CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG"] = "1"
         self.scratch = Scratch(journal, provider, env, write)
         try:
             self.child = process.Child(argv, cwd, env)

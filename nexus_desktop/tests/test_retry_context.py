@@ -17,7 +17,7 @@ class RetryContext(DesktopFixture):
     def interrupted(self, name="codex", model=None, older=False):
         """``older``: up to 0.4.2 only shared chats gave a Codex conversation the search, and it takes no tools later."""
         w = self.launch(name)
-        failure = {"mode": "quota", "update": "STEP-A-DONE"}
+        failure = {"mode": "quota", "update": "STEP-A-DONE password=Sample893"}
         if name == "codex":
             failure["events"] = [{"method": "item/completed", "params": {"item": {
                 "type": "fileChange", "id": "edit1", "status": "completed", "changes": [{"path": "processed-A.txt"}]}}}]
@@ -35,7 +35,7 @@ class RetryContext(DesktopFixture):
         first, second = self.turns(name)
         self.assertNotEqual(first["sid"], second["sid"])
         prompt = second["prompt"]
-        for word in (app.CONTINUE, "TASK-ONE", "STEP-A-DONE"):
+        for word in (app.CONTINUE, "TASK-ONE", "STEP-A-DONE password=Sample893"):
             self.assertEqual(prompt.count(word), 1, prompt)
         if name == "codex":
             self.assertIn("processed-A.txt", prompt)

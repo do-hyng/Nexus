@@ -31,13 +31,28 @@ class Links(DesktopFixture):
         return found
 
     def test_links_stand_out_and_plain_addresses_count(self):
-        site = "http://localhost:5173/"
+        site = "http://localhost:5173"
         self.assertEqual(self.anchors(f"[사이트 바로가기]({site})"), [("사이트 바로가기", site)])
         self.assertEqual(self.anchors(f"주소는 {site}입니다. `http://127.0.0.1:80/a`."),
                          [(site, site), ("http://127.0.0.1:80/a", "http://127.0.0.1:80/a")])
         self.assertEqual(self.anchors("https://example.com/x."), [("https://example.com/x", "https://example.com/x")])
         self.assertEqual(self.anchors(f"```\n{site}\n```\n\nhttp:// `app.py`"), [])
         self.assertEqual(self.anchors(site, user=True), [])
+
+    def test_plain_addresses_keep_path_and_query_parts_but_stop_before_particles(self):
+        site = "https://example.org"
+        for path, after in (("", "을 보세요"), ("/page", "를 참고"), ("/", " 입니다"),
+                            ("/보고서.pdf", "를 참고"), ("/자료/올해-매출_서울?지역=강남", "."),
+                            ("/中文/日本語", ".")):
+            address = site + path
+            self.assertEqual(self.anchors("🎉 " + address + after), [(address, address)])
+
+    def test_numbers_in_korean_names_and_before_particles(self):
+        report = "https://example.org/제2차보고서.pdf"
+        query = "https://example.org/자료?q=제12차"
+        pull, local = "https://example.org/pull/29", "http://localhost:3000"
+        text = f"🎉 {report}를 참고하고 {query}, {pull}를 봐줘. {local}에서 확인해."
+        self.assertEqual(self.anchors(text), [(url, url) for url in (report, query, pull, local)])
 
     def test_an_emoji_before_an_address_does_not_move_the_link(self):
         site = "http://localhost:5173/a"

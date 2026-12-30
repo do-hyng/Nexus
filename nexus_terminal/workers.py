@@ -5,6 +5,8 @@ from collections.abc import Callable
 from contextlib import ExitStack, suppress
 from dataclasses import dataclass, field
 import json
+import os
+from pathlib import Path
 import time
 import uuid
 
@@ -13,11 +15,21 @@ from .bridge import Bridge
 from .config import ConfigError
 from .sessions import Journal, Superseded, digest, valid_id
 from .textutil import one_line, redact
-from .transport import Clock, Interrupted, Pipe
+from .transport import CannotResume, Clock, Interrupted, Pipe
 
 
 # Seconds Claude may take to go on after a subagent in the background is done, and after it answered for each of them.
 WAKING, SETTLED = 5, 1
+
+
+def _codex_login():
+    """A running app-server keeps its original login. Check only whether the file changed."""
+    try:
+        home = os.environ.get("CODEX_HOME") or Path.home() / ".codex"
+        info = (Path(home) / "auth.json").stat()
+        return info.st_mtime_ns, info.st_size, info.st_ino
+    except (OSError, RuntimeError):
+        return None
 
 
 def _can_ask(stage):
@@ -27,9 +39,8 @@ def _can_ask(stage):
 
 def key_for(stage, full=False, native=False):
     if stage.provider == "agy" and stage.kind == "chat":
-        # One conversation, as ``lead.key_for`` has it for the other AIs. The client takes the model, the rules and the
-        # rights anew each time it starts. Before 0.4.3 there was one for each of them, in a folder shared with other
-        # chats. Such a chat goes on once in a new conversation, with a summary.
+        # One conversation, as ``lead.key_for`` has it for the other AIs. Before 0.4.3 each model and permission
+        # had its own, in a folder shared with other chats. Such a chat goes on once in a new conversation, with a summary.
         return digest(json.dumps(["main", "agy"]))
     # Isolate both role and execution rights, including on a single service.
     spec = [stage.provider, stage.kind, stage.model, stage.effort, stage.write, stage.web]
@@ -86,6 +97,9 @@ def _results(ev):
 
 class Worker:
     fingerprint: tuple = ()  # files this process was started from, never part of the saved conversation
+    early = False  # connected while typing, before the first real request
+    identity = None  # verified account, also for helpers that have no journal of their own
+    login = None  # identity at launch, or Codex's login file stamp
     client_version = ""  # the payload can change without the launcher changing
     launch = claude_mode = calls = None
     open_tools = bound = brief = False
@@ -115,6 +129,7 @@ class Worker:
         self.total, self.loose = link.get("total", {}), link.get("loose", {})
         self.model = link.get("model")
         self.told_rules, self.began = link.get("rules", ""), link.get("began")  # Antigravity keeps them with the conversation
+        self.noted, self.last_used = link.get("noted"), link.get("used", 0)
         self.rpc = None
         try:
             self._start(exe, journal, questions, lead)
@@ -131,13 +146,13 @@ class Worker:
             argv = codex_rpc.arguments(exe, stage, self.interactive, self.full)
             self.rpc = codex_rpc.Codex(self)
         elif self.name == "agy" and self.interactive:
-            folder = None
+            self.denied = set()
+            tools = lead.tools if lead and stage.kind == "chat" else ()
+            folder = agy_acp.home(stage, cwd, self.full, tools, getattr(journal, "sid", None), denied=self.denied)
             if stage.kind == "chat":
-                tools = lead.tools if lead else ()
                 self.lead = lead
                 if tools:
                     self.bridge = Bridge(tools)
-                folder = agy_acp.home(stage, cwd, self.full, tools, getattr(journal, "sid", None))
                 self.profile = ExitStack()
                 self.profile.enter_context(agy_acp.using_home(folder))
             argv = agy_acp.arguments(exe, stage, cwd, native=self.native_review, full=self.full, folder=folder)
@@ -168,9 +183,9 @@ class Worker:
                         leftovers.note("claude", self.remote)
                     argv += ["--session-id", self.remote]
             else:
+                idx = argv.index("--settings") + 1
+                data = json.loads(argv[idx])
                 if self.full:
-                    idx=argv.index("--settings")+1
-                    data=json.loads(argv[idx])
                     data["allowNonWorkspaceAccess"]=True
                     data["permissions"]["deny"]=[r for r in data["permissions"]["deny"] if r!="command(*)"]
                     argv[idx]=json.dumps(data,ensure_ascii=False)
@@ -178,6 +193,7 @@ class Worker:
                         idx=argv.index("--mode")
                         del argv[idx:idx+2]
                     argv.append("--dangerously-skip-permissions")
+                self.denied = set(data["permissions"]["deny"])
                 if self.remote:
                     argv += ["--conversation", self.remote]
         self.pipe = Pipe(argv, cwd, self.name, journal=journal, write=stage.write or self.full)
@@ -206,9 +222,18 @@ class Worker:
         self.remote = remote
 
     def check_account(self, journal, identity):
-        if not identity or journal.accounts.get(self.name, identity) != identity:
-            raise Interrupted("session", "로그인 계정이 바뀌었거나 확인할 수 없습니다.")
-        journal.accounts[self.name] = identity
+        if not identity:
+            raise Interrupted("session", "로그인 계정을 확인할 수 없습니다.")
+        self.identity = identity
+        if not getattr(journal, "brief", False):  # helpers share storage but never own the main login
+            journal.accounts[self.name] = identity
+
+    def replace_link(self, journal):
+        """Forget the old receipts only once a distinct conversation has actually opened."""
+        if not valid_id(self.remote) or any(v["id"] == self.remote for v in journal.links.values()):
+            raise Interrupted("session", "공식 CLI가 다른 대화 번호를 보냈습니다.")
+        journal.links.pop(self.key)
+        self.total, self.loose, self.resumed = {}, {}, False
 
     def delta(self, total):
         if not total:
@@ -229,6 +254,8 @@ class Worker:
                 **({"tools": tools} if tools else {}),
                 **({"rules": self.told_rules} if self.told_rules else {}),
                 **({"began": self.began} if self.began is not None else {}),
+                **({"noted": self.noted} if self.name == "agy" and self.noted else {}),
+                **({"used": self.last_used} if self.name == "agy" and self.last_used else {}),
                 **({"loose": self.loose} if self.loose else {}), **({"untitled": True} if self.untitled else {})}
 
     def follow(self, rows):
@@ -303,6 +330,17 @@ class Worker:
             self.bound = self.bound or uid == first
             clock.arrived(uid)
 
+        def rest():
+            nonlocal resting
+            # The answer is complete, even if Stop arrives before the next notification.
+            if col.text and col.on_answer:
+                answer = _Answer(col)
+                answer.keep(col.on_answer)
+                if answer.shown:
+                    col.earlier.append(answer.result.text)
+            resting = col.text or resting and resting[0] or "", time.monotonic()
+            col.text, col.done, col.success = "", False, False
+
         first = send(prompt)
         while True:
             if ack_deadline and time.monotonic() > ack_deadline:
@@ -310,6 +348,9 @@ class Worker:
             if resting and not outstanding and not self.agents and not self.awake and (
                     time.monotonic() - resting[1] > (WAKING if self.owed else SETTLED)):
                 col.text, col.done, col.success = resting[0], True, True
+                if col.earlier:
+                    col.earlier.pop()  # this one is the final answer, also when a subagent stayed silent
+                    col.kept = True
                 return
             additions = clock.additions()
             if additions:
@@ -362,7 +403,9 @@ class Worker:
             own = bool(ev.get("user_message_uuids") or ev.get("user_message_uuid"))
             # The report of a subagent comes as a notice or as a message from it. Neither is an answer to our message.
             woken = not own and bool(self.seen) and (bool(ev.get("origin")) or not echoed)
-            if not own and not echoed and not woken and self.stray(col):
+            # A model refused on this account can fail before Claude echoes the user or names the message.
+            refused = col.kind == "model" and not col.success
+            if not own and not echoed and not woken and not refused and self.stray(col):
                 continue
             _sum(usage, self._whole(ev, col))
             col.usage = usage
@@ -372,8 +415,7 @@ class Worker:
                 col.text = "\n\n".join(filter(None, (resting[0], col.text)))
             if woken:
                 self.owed = max(0, self.owed - 1)
-                resting = col.text or resting and resting[0] or "", time.monotonic()
-                col.text, col.done, col.success = "", False, False
+                rest()
                 continue
             ids = ev.get("user_message_uuids") or []
             ids = [item for item in ids if isinstance(item, str)] if isinstance(ids, list) else []
@@ -396,14 +438,20 @@ class Worker:
                 if previous and self.stage.kind != "review":
                     col.text = "\n\n".join([*previous, col.text])
                 if self.agents or self.owed:
-                    resting = col.text, time.monotonic()
+                    rest()
                     previous.clear()
-                    col.text, col.done, col.success = "", False, False
                     clock.progress("자체 하위 에이전트가 끝나기를 기다립니다.")
                     continue
                 return
-            previous.append(col.text)
-            col.text, col.done, col.success = "", False, False
+            if col.on_answer:
+                rest()
+                resting = None  # the next request has its own answer, even if the words are identical
+                col.shown = ""
+                if col.on_followup:
+                    col.on_followup()
+            else:
+                previous.append(col.text)
+                col.text, col.done, col.success = "", False, False
             if not echoed:
                 ack_deadline = time.monotonic() + 20
             clock.progress("Claude가 먼저 보낸 요청을 끝냈습니다. 남은 입력의 결과를 기다립니다.")
@@ -472,12 +520,12 @@ class _Answer:
             out = process.Outcome()
             out.returncode = 0
             self.result = providers.assessed(self.col, out, require_write)
-            self.shown = self.col.shown == self.result.text.strip()
+            self.shown = self.col.kept or self.col.shown == self.result.text.strip()
         return self.result
 
     def keep(self, on_answer: Callable[[str, str], bool | None] | None) -> None:
         """The answer belongs in the conversation even if waiting for the next one fails."""
-        if self.kept or not on_answer or not self.complete:
+        if self.kept or self.col.kept or not on_answer or not self.complete:
             return
         result = self.assess(False)
         if result.ok:
@@ -530,9 +578,9 @@ class _Run:
         elif first:
             self.noted()
 
-    def named(self) -> None:
+    def named(self, col) -> None:
         """A later message that starts with a title means it."""
-        if self.answer.col.opening is not None:
+        if col.opening is not None:
             self.worker.untitled = False
             if self.journal.links.get(self.key, {}).get("id") == self.worker.remote:
                 self.journal.links[self.key].pop("untitled", None)
@@ -563,6 +611,9 @@ class _Run:
                 result.files, result.usage = self.files, self.usage
                 if not result.ok and answer and self.stage.kind == "chat":
                     answer.keep(pool.on_answer)
+                    if not answer.complete and result.kind not in ("session", "switched", "paid"):
+                        answer.col.keep_draft()
+                        self.named(answer.col)
         finally:
             self.release(pool, keep=bool(result and result.ok))
 
@@ -599,13 +650,15 @@ class Pool:
         self.on_activity = None
         self.on_input = None
         self.on_title = None
+        self.on_account = None
         self.lead = None
         self.fetch = lambda: None  # takes the messages the user has sent by now
 
     def close(self, provider=None, force=False):
         for name in list(self.hot):
             if provider is None or provider == name:
-                self.hot.pop(name).close(force)
+                worker = self.hot.pop(name)
+                worker.close(force or worker.early)
 
     def lead_for(self, stage):
         return self.lead if self.lead and stage.kind == "chat" and stage.provider in ("codex", "claude") else None
@@ -622,16 +675,17 @@ class Pool:
         return bool(self.native_review and self.approval and stage.write and not self.full_access)
 
     def run(self, stage, cwd, journal, status, prompt, progress, timeout, take, checkpoint, cancelled=None,
-            context=lambda rows: rows, *, compact_focus=""):
+            context=lambda rows: rows, *, compact_focus="", early=False):
         """``context`` adds what the user said after an entry that goes out late.
 
         With ``planner.COMPACT`` as the prompt the client only shortens its conversation. That is no turn: the chat hears
-        nothing of it, and the client still counts as knowing exactly what it knew before."""
+        nothing of it, and the client still counts as knowing exactly what it knew before.
+        With early=True only prepare the connection. No turn, callbacks or receipts belong to a draft."""
         compact = prompt == planner.COMPACT
         if compact and compact_focus and stage.provider == "claude":
             prompt += " " + compact_focus
         clock = Clock(timeout, progress, take, cancelled, stage.owed)
-        clock.on_input, self.fetch = self.on_input, clock.fetch
+        self.fetch = clock.fetch
         full = planner.uses_full(stage, self.full_access)
         native = self.uses_native_review(stage)
         name, key = stage.provider, self.link_key(stage)
@@ -642,18 +696,18 @@ class Pool:
         launch = served = None
         if lead:
             from . import lead as main
-            launch = main.launch_key(stage, lead)
+            launch = main.launch_key(lead)
             interactive = True
         elif name == "agy" and stage.kind == "chat":
             served = self.lead if interactive else None
-            # The conversation stays the same. A running process only knows the choices it was started with.
-            launch = digest(json.dumps([stage.model, stage.effort, stage.write, full, native,
-                                        *([served.tools, served.rules] if served else [])], sort_keys=True))
+            # The main AI takes model and effort through ACP. Permissions and tools belong to the process.
+            settings = (served.access, served.tools) if served else (stage.model, stage.effort)
+            launch = digest(json.dumps([settings, stage.write, stage.web, full, native], sort_keys=True))
         main_agent = lead or served
         clock.crew = crew = main_agent.crew if main_agent else None
         if crew:
             crew.record(stage.owed, clock.store)
-        if interactive:
+        if interactive and not early:
             clock.approval = self.approval
         worker = self.hot.get(name)
         if worker:
@@ -661,6 +715,13 @@ class Pool:
         link = journal.links.get(key, {})
         run = _Run(stage, journal, key, clock, checkpoint, worker)
         clock.confirmed, clock.watch = run.noted, run.accepted
+
+        def ask(*args):
+            if run.answer:
+                run.answer.col.discard_draft()
+            return self.on_input(*args)
+
+        clock.on_input = ask if self.on_input and not early else None
 
         try:
             clock.check_cancel()
@@ -683,60 +744,112 @@ class Pool:
                                                    lead=bool(lead), tools=bool(lead and lead.tools))
             if reason:
                 raise Interrupted("permission", reason)
-            if worker and (worker.pipe.proc.poll() is not None or worker.key != key or worker.exe != exe
+            login = _codex_login() if name == "codex" else status.identity
+            if worker and (worker.login != login or worker.pipe.proc.poll() is not None or worker.key != key or worker.exe != exe
                            or worker.client_version != version
                            or worker.fingerprint != current or worker.cwd != cwd or worker.remote != link.get("id")
-                           or worker.interactive != interactive or worker.launch != launch):
+                           or worker.interactive != interactive or worker.launch != launch
+                           or name == "agy" and not early and any(
+                               f"read_file({path})" not in worker.denied for path in providers.secret_paths(cwd, seconds=.2))
+                           or lead and name == "claude" and not worker.switch(stage, clock)
+                           or served and not worker.rpc.switch(stage, clock)):
                 self.close(name)
                 run.worker = worker = None
-            if worker:
-                if lead:
-                    worker.adopt(stage, lead)
-                elif served:
-                    worker.lead = served
-                progress("실행 중인 CLI와 대화를 재사용합니다.")
-            else:
-                if link:
-                    progress("저장된 공식 CLI 대화로 이어갑니다.")
-                # Closing the old client can take time. The replacement still needs its own login check.
-                if checked and changed(providers.fingerprint(exe)):
-                    raise Interrupted("session", compatibility.CHANGED)
-                worker = (main.LeadWorker(stage, cwd, exe, link, lead, journal) if lead else
-                          Worker(stage, cwd, exe, link, interactive, full, journal, native=native,
-                                 questions=self.on_input is not None, lead=served))
-                worker.fingerprint = current
-                worker.client_version = version
-                worker.launch = launch
-                # Antigravity is asked for a title only with the first request of a chat.
-                worker.untitled = stage.kind == "chat" and (
-                    link.get("untitled") is True if link else name != "agy" or not journal.rounds)
-                run.worker = self.hot[name] = worker
-            if name != "codex":
-                worker.check_account(journal, status.identity)
-            if worker.rpc:
-                worker.rpc.connect(clock, journal)
-            if lead:
-                worker.open(clock)
-            # A rejected archived link may have changed the context required.
-            if callable(prompt):
-                prompt = prompt()
-            if compact and key not in journal.links:
-                raise Interrupted("session", "이 AI의 대화를 이어갈 수 없어 압축하지 않았습니다.")
-            worker.kept = dict(link) if compact else None
-            for row in stage.owed:
-                row["state"] = outbox.SENT
-            run.travelling = list(stage.owed)
-            # Save the identity before work starts. A crash is never an instruction to replay.
-            checkpoint()
+
+            def connect(worker, saved):
+                if worker:
+                    if lead:
+                        worker.adopt(stage, lead)
+                    elif served:
+                        worker.lead = served
+                    progress("실행 중인 CLI와 대화를 재사용합니다.")
+                else:
+                    if saved:
+                        progress("저장된 공식 CLI 대화로 이어갑니다.")
+                    if checked and changed(providers.fingerprint(exe)):
+                        raise Interrupted("session", compatibility.CHANGED)
+                    worker = (main.LeadWorker(stage, cwd, exe, saved, lead, journal) if lead else
+                              Worker(stage, cwd, exe, saved, interactive, full, journal, native=native,
+                                     questions=self.on_input is not None, lead=served))
+                    worker.login, worker.fingerprint = login, current
+                    worker.client_version, worker.launch = version, launch
+                    worker.untitled = stage.kind == "chat" and (
+                        saved.get("untitled") is True if saved else name != "agy" or not journal.rounds)
+                    run.worker = self.hot[name] = worker
+                worker.early = early
+                # Both a compact and an early connection must leave a missing session for the next message.
+                worker.kept = dict(saved) if compact or early else None
+                before = journal.accounts.get(name)
+                if name != "codex":
+                    worker.check_account(journal, status.identity)
+                try:
+                    if worker.rpc:
+                        worker.rpc.connect(clock, journal)
+                    if lead:
+                        worker.open(clock)
+                finally:
+                    if self.on_account and not early and worker.identity:
+                        self.on_account(name, worker.identity, bool(before and before != journal.accounts.get(name)))
+                return worker
+
+            def replace():
+                clock.check_cancel()
+                self.close(name, force=True)
+                fresh = connect(None, {})
+                fresh.replace_link(journal)
+                return fresh
+
+            if compact and not link:
+                raise CannotResume()
+            try:
+                worker = connect(worker, link)
+            except CannotResume:
+                if early or compact or not lead or not link or name != "claude" or run.worker.remote != link["id"]:
+                    raise
+                worker = replace()
+            if early:
+                clock.check_cancel()
+                run.result = providers.Result(True, "ok")
+                return
+            if served:
+                worker.rpc.prepare_rules(journal.links.get(key, {}), compact)
+
+            def prepare():
+                # Rebuild after a replacement: this conversation has never heard the request or its history.
+                words = prompt() if callable(prompt) else prompt
+                for row in stage.owed:
+                    row["state"] = outbox.SENT
+                run.travelling = list(stage.owed)
+                checkpoint()
+                return words
+
+            # A client can echo a prompt before refusing its encrypted history. Preserve its pending deliveries.
+            recover = bool(lead and name == "codex" and callable(prompt) and worker.remote == link.get("id"))
+            saved = list(stage.owed) if recover else []
+            words = prepare()
             while True:
                 clock.check_cancel()
                 col = providers.Collector(name, stage.model, progress, **({} if compact else dict(
                     on_message=self.on_message, on_activity=self.on_activity, on_step=self.on_step, on_draft=self.on_draft,
+                    on_answer=self.on_answer if stage.kind == "chat" else None, on_followup=self.on_followup,
                     on_touch=crew.touched if crew else None, on_title=self.on_title if worker.untitled else None)))
                 run.answer = answer = _Answer(col, kept=compact)  # why a client could not do it is no answer in the chat
                 worker.bound = False
+                if name == "codex":
+                    worker.rpc.recoverable = recover
                 try:
-                    worker.turn(prompt, clock, col)
+                    worker.turn(words, clock, col)
+                except CannotResume:
+                    if not recover:
+                        raise
+                    recover = run.joined = worker.bound = worker.started = False
+                    journal.links[key] = link
+                    outbox.drop(stage.owed, saved)
+                    stage.owed[:0] = saved
+                    clock.replied.clear()
+                    worker = replace()
+                    words = prepare()
+                    continue
                 except KeyboardInterrupt:
                     if stage.kind == "chat" or not answer.complete:
                         raise
@@ -749,7 +862,7 @@ class Pool:
                 finally:
                     answer.ended = True
                     col.steps.close(col.success)
-                    run.named()
+                    run.named(col)
                     run.accepted()
                 # Whoever answered a prompt had it. A turn that failed, or a result that is not for this prompt, proves nothing.
                 worker.bound = worker.bound or col.success
@@ -763,7 +876,7 @@ class Pool:
                 if result.ok and stage.kind != "chat" and col.declined:
                     # It ended there. What it said before is no report.
                     result.ok, result.kind, result.detail = False, "permission", ", ".join(result.denials[:3])
-                run.named()  # without an earlier message, the answer itself carried the title
+                run.named(col)  # without an earlier message, the answer itself carried the title
                 if (lead or stage.kind == "chat") and col.success and result.kind == "unfinished" and not col.fatal:
                     # The client may finish its work without a closing remark.
                     result.ok, result.kind, result.detail = True, "ok", ""
@@ -779,6 +892,7 @@ class Pool:
                 worker.model = result.model or worker.model
                 journal.links[key] = worker.link(journal)
                 run.denials.extend(p for p in result.denials if p not in run.denials)
+                run.earlier.extend(col.earlier)
                 run.parts.append(result.text)
                 clock.doubt()
                 if crew and crew.undelivered():
@@ -789,6 +903,9 @@ class Pool:
                 run.travelling = travelling = clock.outgoing()
                 if travelling:
                     answer.keep(self.on_answer)
+                    if served and not worker.noted:  # ACP shortened the conversation during the preceding prompt
+                        worker.rpc.prepare_rules(journal.links[key], compact)
+                        run.joined = False  # the previous receipt cannot confirm this note
                     checkpoint()
                     if answer.shown and (lead or self.on_answer):
                         run.earlier.append(run.parts.pop())  # already in the conversation as its own message
@@ -797,9 +914,10 @@ class Pool:
                         progress("이전 응답이 끝나 같은 대화에 남은 추가 요청만 전달합니다.")
                     # Of a message sent during a question, a note says already that the answer is newer.
                     rows = travelling if any(row["kind"] == outbox.NOTE for row in travelling) else context(travelling)
-                    prompt = worker.follow(rows)
+                    words = worker.follow(rows)
+                    recover = False
                     if len(rows) > len(travelling) or any(row["id"] in clock.unsure for row in travelling):
-                        prompt = f"{outbox.UNSURE}\n\n{prompt}"
+                        words = f"{outbox.UNSURE}\n\n{words}"
                     if self.on_followup:
                         self.on_followup()
                     continue

@@ -343,6 +343,7 @@ class ConversationView(QWidget):
         self.retry_target = None
         self.handing_over = False
         self.followups = {}
+        self.undelivered = {}
         self.received = set()
         self.permission_grants = {}
         self.composer = Composer()
@@ -466,6 +467,8 @@ class ConversationView(QWidget):
         elif kind in ("model", "effort") and (value is None or isinstance(value, str)):
             name = ui("자동") if value is None else value if kind == "model" else effort_label(value)
             text = ui("{value} 모델로 전환됨", value=name) if kind == "model" else ui("{value} 추론으로 전환됨", value=name)
+        elif kind == "account":
+            text = ui("로그인한 계정이 바뀌어 지금 계정으로 이어 갑니다.")
         elif kind == "compact":
             self.compacted_marker()
             return
@@ -474,12 +477,13 @@ class ConversationView(QWidget):
         self.app_line(text)
 
     def reserves(self):
-        """Another model or permission was picked during the task, so the next message must not join that task."""
-        if self.state != "running":
+        """Should this message wait for its own turn?"""
+        if self.state != "running" or self.adding:
             return False
         # Once a message waits, later ones follow it, also when the user goes back to the first model.
-        # No client takes a message while it shortens its conversation.
-        return self.waiting is not None or self.compacting or self.other_model() or self.session.next_access is not None
+        # The inbox can close before the last helpers finish and the window becomes idle.
+        return (self.waiting is not None or self.compacting or not self.accept
+                or self.other_model() or self.session.access_change is not None)
 
     def other_model(self):
         choice = self.model_choice()
@@ -499,7 +503,9 @@ class ConversationView(QWidget):
         return target != self.retry_target
 
     def next_client(self):
-        return LABELS.get(self.composer.provider.service(), "AI")
+        name = LABELS.get(self.composer.provider.service(), "AI")
+        access = self.session.access_change
+        return joined([name, ui(modes.ACCESS_NAMES[access.override])]) if access and access.override else name
 
     def hold(self, text):
         """Keep a message until the running task ends. A second one joins it."""
@@ -522,9 +528,9 @@ class ConversationView(QWidget):
 
     def show_waiting(self):
         if self.waiting:
-            access = self.session.next_access
+            access = self.session.access_change
             self.waiting.set_delivery(
-                ui("압축이 끝나면 전송 · Ctrl+Enter 지금 시작 · ↑ 되돌리기") if self.compacting and not self.other_model() else
+                ui("압축이 끝나면 전송 · Ctrl+Enter 지금 시작 · ↑ 되돌리기") if self.compacting and not access and not self.other_model() else
                 ui("{mode} 권한으로 대기 중 · Ctrl+Enter 지금 시작 · ↑ 되돌리기", mode=ui(modes.ACCESS_NAMES[access.override]))
                 if access and access.override and not self.other_model() else
                 ui("{client} 차례 대기 중 · Ctrl+Enter 지금 넘기기 · ↑ 되돌리기", client=self.next_client()))
@@ -549,6 +555,7 @@ class ConversationView(QWidget):
     def give_back(self, text):
         """Unsent words return to the input, in front of what was typed since."""
         if text:
+            self.typing = True  # Returning a draft after Stop must not start the client again.
             editor = self.composer.editor
             editor.setPlainText("\n\n".join(filter(None, (text, editor.toPlainText()))))
             editor.moveCursor(QTextCursor.MoveOperation.End)
@@ -643,12 +650,16 @@ class ConversationView(QWidget):
             self.jump.hide()
             self.follow = True
             self.works.clear()
+            self.undelivered.clear()
             self.work_panel = self.draft_panel = None
             wipe(self.thread_body)
             self.end_thread()
 
-    def append_message(self, content, user=False, *, waiting=None):
+    def append_message(self, content, user=False, *, waiting=None, delivery=None):
         panel = message(content, preferences(self.cfg)["font_size"], user, self.session.workdir)
+        if delivery:
+            self.undelivered[delivery] = panel
+            panel.set_delivery(ui("다음 메시지에 함께 전달"))
         options = None
         if self.inquiry and waiting:
             q = self.inquiry.request
@@ -660,6 +671,7 @@ class ConversationView(QWidget):
                                        custom=self.inquiry.request.custom)
             self.choices.submitted.connect(self.submit_choice)
             self.choices.dismissed.connect(self.dismiss_question)
+            self.choices.selection_changed.connect(self.refresh_controls)
             self.question_body = panel.body
             self.question_body.hide()
             panel.layout().insertWidget(1, self.choices)
@@ -717,7 +729,10 @@ class ConversationView(QWidget):
         self.work_panel = work
 
     def show_draft(self, provider, text):
-        """The answer as the client writes it. It is not stored and never replaces a finished message."""
+        """The answer as the client writes it. A replacement can withdraw the draft."""
+        if not text:
+            self.clear_draft()
+            return
         if self.state != "running" or self.inquiry:
             return
         self.last_event_at = time.monotonic()
@@ -747,10 +762,19 @@ class ConversationView(QWidget):
         self.work_panel = None
 
     def show_update(self, provider, text):
-        self.clear_draft()
         if self.live_step and self.state == "running" and not self.prompt and not self.inquiry:
             self.running_step(self.live_step)
-        return self.append_panel(update_message(provider, text, preferences(self.cfg)["font_size"]))
+        panel = update_message(provider, text, preferences(self.cfg)["font_size"])
+        if self.draft_panel:
+            (band, draft), self.draft_panel = self.draft_panel, None
+            panel.setMaximumWidth(draft.maximumWidth())
+            band.removeWidget(draft)
+            band.insertWidget(1, panel, 10000)
+            draft.hide()
+            draft.deleteLater()
+            self.work_panel = None
+            return band
+        return self.append_panel(panel)
 
     def show_updates(self, provider, texts):
         """A few stay readable where they were. Many in a row open on request, like in the clients themselves."""
@@ -849,6 +873,8 @@ class ConversationView(QWidget):
         if received:
             self.received.add(number)
         if self.state == "idle":
+            if place := self.session.turn.positions.get(number):
+                self.undelivered[place] = item
             item.set_delivery(ui("다음 메시지에 함께 전달"))
         else:
             item.set_delivery(ui("추가 요청 접수") if received else ui("전달 대기 중"))
@@ -965,7 +991,7 @@ class ConversationView(QWidget):
             self.host.refresh_navigation()
         question = {"question": self.inquiry.question} if self.inquiry and self.state == "running" else None
         client = LABELS[question["question"]["provider"]] if question and self.prompt is None else None
-        self.composer.enable_run(self.state, reply_to=client)
+        self.composer.enable_run(self.state, reply_to=client, selected=bool(self.choices and self.choices.selected))
         for ctrl in (self.composer.provider, self.composer.effort, self.composer.access):
             ctrl.setEnabled(self.can_choose_access())  # during a task they are for the message after it
         if self.choices:
@@ -1000,7 +1026,7 @@ class ConversationView(QWidget):
 
     def adjust_hint(self):
         key = "Enter" if preferences(self.cfg)["send_key"] == "enter" else "Ctrl + Enter"
-        upcoming = self.session.next_access
+        upcoming = self.session.access_change
         if self.reserves() and upcoming and upcoming.override and not self.other_model() and not self.inquiry and self.prompt is None:
             mode = ui(modes.ACCESS_NAMES[upcoming.override])
             tip = (ui("다음 메시지는 {mode} 권한으로 이어서 시작해요 · Ctrl+Enter로 지금 시작", mode=mode) if key == "Enter" else

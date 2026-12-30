@@ -53,7 +53,12 @@ class InlinePrompt(QFrame):
         self.no = button(self.t("deny"), "outline", name=self.t("deny") + " (Esc)")
         self.no.clicked.connect(self.reject)
         self.yes = button(self.t("once"), "primary")
+        for decision in (self.no, self.yes):
+            decision.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         self.yes.clicked.connect(self.accept)
+
+    def mousePressEvent(self, event):
+        event.accept()  # A press on the card is not a press on the conversation behind it.
 
     def keyPressEvent(self, event):
         if event.key() == Qt.Key.Key_Escape:
@@ -94,6 +99,7 @@ class ToolPrompt(InlinePrompt):
         head.addWidget(label(info.scope, "tag"))
         head.addStretch()
         self.more = button(t("details"), "link", "info", size=14)
+        self.more.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         self.more.setCheckable(True)
         head.addWidget(self.more)
         self.body.addLayout(head)
@@ -123,6 +129,7 @@ class ToolPrompt(InlinePrompt):
         actions.addWidget(self.no)
         actions.addStretch()
         self.repeat = button(t("repeat"), "outline")
+        self.repeat.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         self.reach = label(t("repeatCommandTip" if "command" in req.categories else "repeatTip"), "small", True)
         self.repeat.clicked.connect(self.allow_matching)
         actions.addWidget(self.repeat)

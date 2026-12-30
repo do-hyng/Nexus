@@ -12,7 +12,7 @@ from . import __version__, approvals, bridge, providers, steps, team
 from .config import base_dir, file_lock
 from .sessions import digest, path_key
 from .textutil import trim_message
-from .transport import CannotResume, Interrupted
+from .transport import CannotResume, Interrupted, prompt_queued
 
 
 # On Windows the sandbox cannot start programs from the user's own folders, such as Python. Left alone,
@@ -282,7 +282,9 @@ class Antigravity:
     def call(self, clock, method, params, *, collector=None):
         self.counter += 1
         w = self.worker
-        w.pipe.send({"jsonrpc": "2.0", "id": self.counter, "method": method, "params": params})
+        sent = w.pipe.send({"jsonrpc": "2.0", "id": self.counter, "method": method, "params": params})
+        if method == "session/prompt":
+            prompt_queued(w, sent)
         pending, answered = {}, set()
         def publish():
             # A tool or permission request is an actual boundary in the ACP
@@ -605,7 +607,7 @@ class Antigravity:
         col.check_model(w.model)
         if col.fatal:
             return
-        w.started, self.declined, self.counted = True, False, None
+        self.declined, self.counted = False, None
         self.notice = None  # where the text ends and the client says why it stopped
         blocks = [{"type": "text", "text": prompt}]
         if self.note:

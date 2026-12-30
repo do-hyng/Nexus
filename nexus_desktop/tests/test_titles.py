@@ -25,6 +25,20 @@ class Reading(unittest.TestCase):
         col.message(text)
         self.assertEqual((self.titles, self.shown), (["달력 앱 만들기"], ["먼저 구조를 살펴보겠습니다. 그리고"]))
 
+    def test_a_repeated_title_during_a_draft_or_stop_cannot_rename_the_chat(self):
+        col = self.collect()
+        col.message("<nexus-title>달력</nexus-title>\n시작합니다.")
+        line = "<nexus-title>다른 제목</nexus-title>\n이어서 작성하고 있습니다."
+        for part in line:
+            col._drafted = 0
+            col.draft(part)
+        col.keep_draft()
+        self.assertEqual(self.titles, ["달력"])
+        self.assertTrue(self.drafts)
+        self.assertFalse(any("<" in t or "제목" in t for t in self.drafts))
+        self.assertEqual(self.shown, ["시작합니다.", "이어서 작성하고 있습니다."])
+        self.assertEqual(self.collect(on_title=False).named(line), line)
+
     def test_other_text_is_left_alone(self):
         col = self.collect()
         for text in ("HTML의 <title>제목</title> 태그를 고쳤습니다.", "<title>\n", "```html\n<title>x</title>\n```"):

@@ -39,8 +39,8 @@ class InboxOrder(DesktopFixture):
             finally:
                 release.set()
             self.wait(lambda: w.chat.inquiry is not None)
-            QTest.keyClick(w.composer.editor, Qt.Key.Key_Down)
-            QTest.keyClick(w.composer.editor, Qt.Key.Key_Return)
+            QTest.keyClick(w.chat.choices.target(), Qt.Key.Key_Down)
+            QTest.keyClick(w.chat.choices.target(), Qt.Key.Key_Return)
             if stop:
                 QTest.keyClick(w.composer.editor, Qt.Key.Key_Escape)
             self.idle()

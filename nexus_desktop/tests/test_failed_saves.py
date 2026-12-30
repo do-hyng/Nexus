@@ -254,25 +254,29 @@ class DuringTheTask(Saving):
         self.assertTrue(w.session.pending[0].stop_reason.startswith("서비스가 꺼져"))
         w.close()
 
-    def test_closing_the_app_is_not_a_stop_by_the_user(self):
+    def test_close_stops_main_and_helper_even_if_the_first_save_fails(self):
         for fault in ("", "disk"):
             with self.subTest(fault=fault):
                 self.state(claude={"handoffs": [{**CODE, "background": True}], "update": "Go", "delay": 9}, codex={"delay": 12})
                 w = self.launch(*MAINS)
                 w.save(lambda d: team.set_helper(d, "code", provider="codex"))
-                self.begin(fault, lambda state, pending: state == "running" and pending
-                           and any(CUT in row["text"] for row in pending[0].stages[0].owed))
+                # Closing now saves a stopped snapshot before waiting for the helper.
+                # No later running checkpoint may overwrite it.
+                self.begin(fault, lambda state, pending: state == "paused")
                 self.send("Build it", provider="claude")
                 self.wait(lambda: w.accept and self.turns("codex"))
                 sid = w.active_id
+                self.dialog.reset_mock()
                 w.close()
-                self.wait(lambda: w.bus.closed or not w.isVisible() and w.state == "idle")
+                self.wait(lambda: w.bus.closed)
+                self.dialog.assert_not_called()
                 w.bus.lane.shutdown(wait=True)
                 self.assertEqual(bool(self.hits), bool(fault))
                 w = self.launch()
                 w.restore(sid)
                 self.idle()
-                self.assertTrue(w.session.retryable)
+                self.assertFalse(w.session.retryable)
+                self.assertEqual(w.session.journal.state, "paused")
                 self.state()
                 self.send("What happened?", provider="agy")
                 self.idle()

@@ -49,6 +49,8 @@ class DesktopFixture(Base):
                     win.prompt.reject()
                 self.wait(lambda: win.state == "idle" and not win.adding, 12)
                 win.close()
+                # A background chat can still need Qt callbacks before the close completes.
+                self.wait(lambda: win.bus.closed or not win.closing, 12)
             win.bus.lane.shutdown(wait=True)
             win.bus.info.shutdown(wait=True)
             # Each chat closes its client on a separate executor. Drain it before destroying its window.
@@ -77,6 +79,26 @@ class DesktopFixture(Base):
         QTest.qWait(30)
         return w
 
+    def activate_window(self):
+        """Exercise real Qt focus changes and shortcuts without ever showing a desktop window."""
+        w = self.win
+        if QT.platformName() == "offscreen":
+            w.hide()
+            w.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, False)
+            w.show()
+            w.windowHandle().requestActivate()
+            w.activateWindow()
+            self.wait(w.isActiveWindow)
+        return w
+
+    def assert_focus(self, field):
+        self.assertIs(self.win.focusWidget(), field)
+        if QT.platformName() == "offscreen":
+            self.assertIs(QT.focusWidget(), field)
+            if field is not None:
+                self.assertTrue(field.hasFocus())
+                self.assertIs(QT.focusObject(), field)
+
     def wait(self, condition, timeout=16):
         end = time.monotonic()+timeout
         while not condition():
@@ -87,6 +109,15 @@ class DesktopFixture(Base):
             if time.monotonic() > end:
                 w = self.win
                 self.fail(f"timeout {w.state}, {w.notice_label.text()}, {w.activity.logs.toPlainText()}")
+
+    def mouse(self, widget, pos=None):
+        w = self.win
+        QT.processEvents()
+        point = widget.mapTo(w, pos or widget.rect().center())
+        hit = w.childAt(point)
+        self.assertTrue(hit is widget or widget.isAncestorOf(hit))
+        QTest.mouseClick(w.windowHandle(), Qt.MouseButton.LeftButton, pos=point)
+        QT.processEvents()
 
     def send(self, text, *, provider=None, model=None, effort=None):
         w = self.win
@@ -310,11 +341,11 @@ class Desktop(DesktopFixture):
         self.assertTrue(w.start.isVisible())
         self.assertEqual(len(w.entries), 1)
 
-    def test_close_mid_task_uncertain_no_replay_without_approval(self):
-        self.state(claude={"mode": "hang"})
+    def test_lost_connection_mid_task_uncertain_no_replay_without_approval(self):
+        self.state(claude={"mode": "noend", "text": ""})
         w = self.launch("claude")
         self.send("중단할 작업")
-        self.wait(lambda: w.accept and self.turns())
+        self.idle()
         sid = w.active_id
         w.close()
         self.wait(lambda: w.bus.closed)

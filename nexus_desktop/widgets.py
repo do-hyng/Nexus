@@ -4,11 +4,11 @@ from __future__ import annotations
 import math
 import re
 
-from PySide6.QtCore import QEvent, QPoint, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QEvent, QPoint, QRect, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (QColor, QCursor, QDesktopServices, QFont, QFontMetricsF, QTextBlockFormat, QTextCharFormat, QTextCursor,
                            QTextDocument, QTextFormat, QTextFrameFormat, QTextOption)
-from PySide6.QtWidgets import (QApplication, QFrame, QGraphicsDropShadowEffect, QGridLayout, QMenu, QPlainTextEdit,
-                               QSizePolicy, QTextBrowser, QTextEdit, QMessageBox, QProgressBar)
+from PySide6.QtWidgets import (QApplication, QFrame, QGraphicsDropShadowEffect, QGridLayout, QLineEdit, QMenu,
+                               QPlainTextEdit, QSizePolicy, QTextBrowser, QTextEdit, QMessageBox, QProgressBar)
 from nexus_desktop.locales.interface import bind, joined, ui
 from nexus_terminal import providers
 from .engine import effort_label, effort_routes, main_choice, model_options, model_title, model_used, strings
@@ -22,7 +22,15 @@ from .visuals import (C, Combo, Elided, Page, SubMenu, box, button, frame, icon,
                       row, scroll, service_label, set_role, symbol_icon, wipe)
 
 
+def typing_in(field):
+    return (isinstance(field, (QLineEdit, QPlainTextEdit, QTextEdit))
+            and field.isVisible() and field.isEnabled() and not field.isReadOnly())
+
+
 class Editor(QPlainTextEdit):
+    height_limit = 180
+    reading = None
+    content_changed = Signal()  # Includes uncommitted input, unlike textChanged.
     submitted = Signal()
     hurried = Signal()
     recalled = Signal()
@@ -42,13 +50,77 @@ class Editor(QPlainTextEdit):
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setWordWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
         self.document().setDocumentMargin(3)
+        self.document().documentLayout().documentSizeChanged.connect(self.layout_changed)
         self.setViewportMargins(3, 0, 3, 0)
         self.composing = False
+        self.textChanged.connect(self.content_changed)
         self.adapt()
 
-    def toPlainText(self):
+    @staticmethod
+    def words(doc):
         # Qt's plain text conversion changes nonbreaking spaces in file names into ordinary spaces.
-        return self.document().toRawText().replace("\u2028", "\n").replace("\u2029", "\n")
+        return doc.toRawText().replace("\u2028", "\n").replace("\u2029", "\n")
+
+    def toPlainText(self):
+        return self.words(self.document())
+
+    @property
+    def has_text(self):
+        return self.composing or bool(self.toPlainText().strip())
+
+    @property
+    def empty(self):
+        return not self.composing and self.document().isEmpty()
+
+    def committed(self):
+        if self.composing:
+            QApplication.inputMethod().reset()  # Windows commits the pending syllable here.
+        return self.toPlainText()
+
+    def take(self):
+        text = self.committed()
+        self.clear()
+        return text
+
+    def append_reply(self, text, follow):
+        if not text:
+            return
+        anchor, position = self.textCursor().anchor(), self.textCursor().position()
+        cursor = QTextCursor(self.document())
+        cursor.movePosition(QTextCursor.MoveOperation.End)
+        cursor.insertText(("" if self.empty else "\n\n") + text)
+        if not follow:
+            cursor.setPosition(anchor)
+            cursor.setPosition(position, QTextCursor.MoveMode.KeepAnchor)
+        self.setTextCursor(cursor)
+
+    def give_back(self, text):
+        if not text:
+            return
+        doc = self.document()
+        if self.empty:
+            doc.setPlainText(text)  # Undo should only remove what the user types next.
+            self.moveCursor(QTextCursor.MoveOperation.End)
+            return
+        QTextCursor(doc).insertText(text + "\n\n")
+        # Qt moves the caret but leaves the uncommitted syllable on the first line.
+        first = doc.firstBlock().layout()
+        if preedit := first.preeditAreaText():
+            current = self.textCursor().block().layout()
+            current.setPreeditArea(first.preeditAreaPosition(), preedit)
+            current.setFormats(first.formats())
+            first.setPreeditArea(-1, "")
+            first.clearFormats()
+        self.ensureCursorVisible()
+
+    def complete_command(self, name):
+        self.selectAll()
+        self.insertPlainText(name)
+
+    def attach(self, text):
+        self.appendPlainText(text)
+        self.moveCursor(QTextCursor.MoveOperation.End)
+        self.setFocus()
 
     def adapt(self):
         # Use Qt's shaped lines. Hangul, Latin and emoji can have different heights.
@@ -56,24 +128,51 @@ class Editor(QPlainTextEdit):
         doc = self.document()
         height = doc.documentMargin() + 1
         block = doc.firstBlock()
-        while block.isValid() and height < 180:
+        while block.isValid() and height < self.height_limit:
             height += self.blockBoundingRect(block).height()
             block = block.next()
-        policy = Qt.ScrollBarPolicy.ScrollBarAsNeeded if height >= 180 else Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        policy = (Qt.ScrollBarPolicy.ScrollBarAsNeeded if height >= self.height_limit
+                  else Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         if self.verticalScrollBarPolicy() != policy:
             self.setVerticalScrollBarPolicy(policy)
-        wanted = min(180, math.ceil(height))
+        wanted = min(self.height_limit, math.ceil(height))
         if wanted != self.height() or self.minimumHeight() != wanted:
             self.setFixedHeight(wanted)
 
     def resizeEvent(self, event):
+        old, new = event.oldSize(), event.size()
+        # A narrower viewport can also push the caret down by wrapping a line.
+        keep_caret = ((new.width() < old.width() or new.height() < old.height())
+                      and QRect(QPoint(), old).contains(self.cursorRect()))
         super().resizeEvent(event)
-        if event.size().width() != event.oldSize().width():
+        if keep_caret and self.cursorRect().bottom() >= new.height():
+            self.ensureCursorVisible()
+        if new.width() != old.width():
             self.layout_changed.emit()
 
+    def changeEvent(self, event):
+        # Applying a theme can change fonts several times. Wait for the final
+        # wrap before restoring the line within the top paragraph.
+        if event.type() == QEvent.Type.FontChange and self.reading is None and self.verticalScrollBar().value():
+            top = self.firstVisibleBlock()
+            self.reading = (top, self.verticalScrollBar().value() - top.firstLineNumber())
+            QTimer.singleShot(0, self, self.restore_line)
+        super().changeEvent(event)
+
+    def restore_line(self):
+        block, line = self.reading
+        self.reading = None
+        if not block.isValid():
+            return
+        self.blockBoundingRect(block)
+        self.verticalScrollBar().setValue(block.firstLineNumber() + min(line, block.lineCount() - 1))
+
     def inputMethodEvent(self, event):
+        before = self.composing
         self.composing = bool(event.preeditString())
         super().inputMethodEvent(event)
+        if before != self.composing:
+            self.content_changed.emit()
         self.layout_changed.emit()
 
     def keyPressEvent(self, e):
@@ -82,11 +181,11 @@ class Editor(QPlainTextEdit):
             if not e.modifiers() & (Qt.KeyboardModifier.ShiftModifier | Qt.KeyboardModifier.AltModifier):
                 if self.key == "enter" or ctrl:
                     if not e.isAutoRepeat():
-                        now = ctrl and (self.key == "enter" or not self.toPlainText().strip())
+                        now = ctrl and (self.key == "enter" or not self.has_text)
                         (self.hurried if now else self.submitted).emit()
                     e.accept()
                     return
-        if self.holding and e.key() == Qt.Key.Key_Up and not self.composing and not self.toPlainText():
+        if self.holding and e.key() == Qt.Key.Key_Up and self.empty:
             self.recalled.emit()
             e.accept()
             return
@@ -380,8 +479,8 @@ class Composer(QFrame):
         self.grid.addWidget(self.editor, 1, 1)
         self.send = button("", "send", "arrow", ui("요청 보내기"), 19)
         self.send.setFixedSize(36, 36)
+        self.send.setFocusPolicy(Qt.FocusPolicy.TabFocus)  # Mouse clicks leave the caret in the editor.
         self.send.clicked.connect(self.activate_action)
-        self.send.installEventFilter(self)
         self.grid.addWidget(self.send, 1, 2)
         shadow = QGraphicsDropShadowEffect(self.surface)
         shadow.setBlurRadius(18)
@@ -406,10 +505,7 @@ class Composer(QFrame):
         self.reflow.setSingleShot(True)
         self.reflow.timeout.connect(self.fit_editor)
         self.editor.textChanged.connect(self.schedule_reflow)
-        self.editor.textChanged.connect(self.update_action)
-        self.state, self.reply_to, self.selected = "idle", None, False
         self.editor.layout_changed.connect(self.schedule_reflow)
-        self.editor.document().documentLayout().documentSizeChanged.connect(self.schedule_reflow)
 
     def schedule_reflow(self):
         self.reflow.start()
@@ -442,41 +538,28 @@ class Composer(QFrame):
         self.surface.setProperty("active", focused)
         restyle(self.surface)
 
-    def eventFilter(self, watched, event):
-        # A second click on Send must not interrupt the task it just started.
-        if watched is self.send and event.type() == QEvent.Type.MouseButtonDblClick:
-            return True
-        return super().eventFilter(watched, event)
-
     def activate_action(self):
+        self.editor.setFocus()
         # Enter in the editor always submits. Only an explicit Stop click cancels.
         if self.send.property("symbol") == "stop":
             self.stopped.emit()
         else:
             self.submitted.emit()
 
-    def enable_run(self, state, *, reply_to=None, selected=False):
-        self.state, self.reply_to, self.selected = state, reply_to, selected
-        self.update_action()
+    def enable_run(self, routing):
         self.schedule_reflow()
+        state = routing.phase
         self.editor.setPlaceholderText(ui("작업 중 반영할 내용을 입력하세요") if state == "running" else ui("원하는 작업을 입력하세요"))
-
-    def update_action(self):
-        state, reply_to = self.state, self.reply_to
-        # A typed or selected answer is sent. Without one the button still stops the task that asks.
-        stop = (state in ("planning", "queued", "running", "stopping")
-                and not (reply_to and (self.selected or self.editor.toPlainText().strip())))
+        stop = routing.button() == "stop"
         symbol = "stop" if stop else "arrow"
         if self.send.property("symbol") != symbol:
             # A state transition between mouse-down and mouse-up cancels the click.
             self.send.setDown(False)
             self.send.setProperty("symbol", symbol)
             self.send.setIcon(symbol_icon(self.send))
-        self.send.setEnabled(state in ("idle", "running", "planning", "queued"))
+        self.send.setEnabled(routing.button_enabled)
         if stop:
             tip = ui("작업 중단 및 기록 저장 중") if state == "stopping" else ui("현재 작업 중단")
-        elif reply_to:
-            tip = ui("{client}에게 답변하기", client=reply_to)
         else:
             tip = ui("요청 보내기 · 현재 권한으로 바로 실행")
         bind(self.send, "accessibleName", tip)
@@ -856,16 +939,17 @@ def update_message(provider, text, size):
     layout = box(panel, 0, 4)
     heading = row(spacing=8)
     heading.addWidget(service_label(provider))
-    heading.addWidget(label(ui("진행 상황"), "desc"))
+    panel.status = label(ui("진행 상황"), "desc")
+    heading.addWidget(panel.status)
     heading.addStretch()
     layout.addLayout(heading)
-    view = TextView(trim_message(text), size)
-    bind(view, "accessibleName", ui("진행 상황"))
-    layout.addWidget(view)
+    panel.body = TextView(trim_message(text), size)
+    bind(panel.body, "accessibleName", ui("진행 상황"))
+    layout.addWidget(panel.body)
     return panel
 
 
-def message(answer, size, user=False, folder=None):
+def message(answer, size, user=False, folder=None, *, display=None):
     if user:
         return Request(answer, size)
     panel = frame("message")
@@ -876,7 +960,7 @@ def message(answer, size, user=False, folder=None):
     head.addWidget(label(ui(answer.get("role", "답변")), "desc"))
     head.addStretch()
     lay.addLayout(head)
-    panel.body = TextView(answer.get("text", ""), size)
+    panel.body = TextView(answer.get("text", "") if display is None else display, size)
     lay.addWidget(panel.body)
     if answer.get("denials"):
         lay.addWidget(label(ui("도구 실행이 거부된 기록이 있어요. 해당 요청은 상세에서 확인하세요."), "warning", True))

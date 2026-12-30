@@ -57,6 +57,7 @@ class Plan:
     progress: str = ""  # how far an attempt came that did not finish, for another main AI
     added: list[int] = field(default_factory=list)  # for each added message, how many questions came before it
     sizes: list[int] | None = None  # and how long it is, so that a mark the user typed stays part of their text
+    completed: str = ""  # public answers from an interrupted attempt, also when full history is off
 
     @property
     def waiting(self):
@@ -74,7 +75,7 @@ class Plan:
             stage["owed"] = outbox.lasting(stage["owed"])
             if not stage["owed"]:
                 stage.pop("owed")
-        for optional in ("dialog", "stop_reason", "spent", "progress", "added"):
+        for optional in ("dialog", "stop_reason", "spent", "progress", "added", "completed"):
             if not data[optional]:
                 data.pop(optional)
         if self.sizes is None:
@@ -84,12 +85,14 @@ class Plan:
 
 # Marks inside a saved request or summary. The window shows them in the user's language.
 ADDED, REPLIED, RESULT = "[Added during the task]", "[The user's answers]", "[Result]"
+ASKED = "[Unanswered question]"
 # Versions before 0.2.5 saved the Korean ones.
-OLD_MARKS = {ADDED: "[작업 중 추가 요청]", REPLIED: "[사용자 답변]", RESULT: "[결과]"}
+OLD_MARKS = {ADDED: "[작업 중 추가 요청]", REPLIED: "[사용자 답변]", RESULT: "[결과]", ASKED: "[답하지 않은 질문]"}
 _MARKS = {new: f"(?:{re.escape(new)}|{re.escape(old)})" for new, old in OLD_MARKS.items()}
 _ADDED = re.compile(rf"\n\n{_MARKS[ADDED]}\n")
-_DURING = re.compile(rf"((?:{_MARKS[REPLIED]}|{_MARKS[ADDED]})\n.*?)\n{_MARKS[RESULT]}(?:\n(.*))?", re.S)
-_SAID = re.compile(rf"\n({_MARKS[REPLIED]}|{_MARKS[ADDED]})\n")
+_EXCHANGE = "|".join(_MARKS[k] for k in (REPLIED, ADDED, ASKED))
+_DURING = re.compile(rf"((?:{_EXCHANGE})\n.*?)\n{_MARKS[RESULT]}(?:\n(.*))?", re.S)
+_SAID = re.compile(rf"\n({_EXCHANGE})\n")
 _LOOKALIKE = re.compile(rf"(?m)^(?= *(?:{'|'.join(_MARKS.values())})$)")
 _SET_APART = re.compile(rf"(?m)^ (?= *(?:{'|'.join(_MARKS.values())})$)")
 
@@ -150,15 +153,17 @@ def short_request(request: str) -> str:
     return _short_request(first, added)
 
 
-def in_order(plan: Plan) -> tuple[str, list[str], list[tuple[dict | None, str]]]:
-    """What the user said: the request, messages added before any question, then every reply (with its question) and later message."""
+def in_order(plan: Plan, *, include_unanswered=False) -> tuple[str, list[str], list[tuple[dict | None, str]]]:
+    """The request, early additions, then questions, replies and further additions.
+    Only the transcript includes unanswered questions. They have no user message number.
+    """
     first, *added = split_request(plan.request, plan.sizes)
     places = placed(len(added), plan.added, len(plan.dialog))
     later = []
     for n, item in enumerate([*plan.dialog, None]):
         if n:
             later += [(None, text) for text, place in zip(added, places) if place == n]
-        if item and item["answer"]:
+        if item and (item["answer"] or include_unanswered and item["answer"] == ""):
             later.append((item, item["answer"]))
     return first, [text for text, place in zip(added, places) if not place], later
 
@@ -187,7 +192,7 @@ def unheard(plan: Plan, turn: int, rows: list[dict], *, since=None) -> list[dict
 
 def told(plan: Plan) -> tuple[str, list[tuple[dict | None, str]]]:
     """The same, shortened: the request, then every reply and later message."""
-    first, early, later = in_order(plan)
+    first, early, later = in_order(plan, include_unanswered=True)
     texts = cut([text for _, text in later], 1500)
     return _short_request(first, early), [(item, text) for (item, _), text in zip(later, texts)]
 
@@ -203,6 +208,9 @@ def split_answer(text: str) -> tuple[list[tuple[bool, str, str]], str]:
     parts = _SAID.split("\n" + found[1])[1:]
     said = []
     for mark, words in zip(parts[::2], parts[1::2]):
+        if mark in (ASKED, OLD_MARKS[ASKED]):
+            said.append((False, words, ""))
+            continue
         later = mark in (ADDED, OLD_MARKS[ADDED])
         title, arrow, reply = words.partition("\n→ ")
         said.append((later, title, reply) if arrow and not later and "\n" not in title else (later, "", words))
@@ -221,10 +229,17 @@ def as_typed(text):
 
 def _during(later, result):
     """What the user said stays apart from the AI's text. Each is cut on its own, so neither pushes the other out."""
-    titles = [one_line(item.get("question", {}).get("text", "").strip().partition("\n")[0], 200) if item else "" for item, _ in later]
+    titles = []
+    for item, text in later:
+        question = item.get("question", {}).get("text", "") if item else ""
+        # A reference like "the second option" still needs the choices.
+        titles.append(one_line(question.strip().partition("\n")[0], 200) if text else question)
     each = max(40, fair_limit(titles, 800))
     lines = []
     for (item, text), title in zip(later, titles):
+        if item and not text:
+            lines += [ASKED, _plain(clip_middle(title, each))]
+            continue
         lines += [REPLIED if item else ADDED, (f"{_plain(one_line(title, each))}\n→ " if title else "") + _plain(text)]
     return "\n".join((*lines, RESULT, result))
 

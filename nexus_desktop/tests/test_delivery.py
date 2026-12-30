@@ -14,7 +14,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QLabel
 
-from nexus_desktop import engine, handover
+from nexus_desktop import engine, handover, room
 from nexus_desktop.details import Details
 from nexus_desktop.engine import Archive, edit_preferences
 from nexus_desktop.locales.interface import activate
@@ -48,11 +48,11 @@ class Chat(DesktopFixture):
 
     def reply_to_both(self, first, second):
         """Pick the second option, then type or pick the other answer."""
-        editor = self.win.composer.editor
         self.wait(lambda: self.win.chat.inquiry is not None)
-        QTest.keyClick(editor, Qt.Key.Key_Down)
-        QTest.keyClick(editor, Qt.Key.Key_Return)
+        panel = self.win.chat.choices
+        self.mouse(panel.rows[1][0])
         self.wait(lambda: self.win.chat.inquiry and self.win.chat.inquiry.current == 2)
+        editor = panel.editor
         if second:
             QTest.keyClicks(editor, second)
         else:
@@ -115,6 +115,46 @@ class Conversation(Chat):
                 self.assertEqual(self.additions()[before:], ["Make it plain\n\n" + ASYNC])
                 self.check_order(w, "codex")
 
+    def test_a_follow_up_during_a_set_stays_after_both_answers_everywhere(self):
+        from nexus_desktop.tests.test_waiting import Waiting
+
+        def check(text):
+            words = ["Choose the pages", "Gallery", "Keep the logo", "Finished pages"]
+            self.assertEqual([text.count(word) for word in words], [1] * len(words), text)
+            self.assertEqual(sorted(words, key=text.index), words, text)
+
+        for main, other in (("codex", "claude"), ("claude", "codex")):
+            with self.subTest(main=main):
+                self.state(**{main: {"mode": "native_question", "text": "Finished pages", "delay": .6}})
+                w = self.launch(main, other)
+                before = len(self.additions(main))
+                self.send("Choose the pages", provider=main)
+                self.wait(lambda: w.chat.inquiry)
+                self.send("Keep the logo")
+                self.assertTrue(w.chat.waiting.early)
+                w.chat.choices.rows[1][0].click()
+                self.wait(lambda: w.chat.inquiry and w.chat.inquiry.current == 2)
+                self.assertEqual(w.chat.waiting.text, "Keep the logo")
+                QTest.keyClicks(w.chat.choices.editor, "Gallery")
+                QTest.keyClick(w.chat.choices.editor, Qt.Key.Key_Return)
+                self.idle()
+                self.assertEqual(self.additions(main)[before:], ["Keep the logo"])
+                check(Waiting.shown(self))
+                turn, = Archive.read(w.session)[0]
+                check("\n".join(text for _, text in room.messages(turn)))
+                sid = w.active_id
+                w.close()
+                self.wait(lambda: w.bus.closed)
+                self.state()
+                w = self.launch()
+                w.restore(sid)
+                self.idle()
+                check(Waiting.shown(self))
+                self.send("Continue", provider=other)
+                self.idle()
+                check(self.turns(other)[-1]["prompt"])
+                w.close()
+
     def test_a_client_that_waits_for_the_answer_hears_which_one_is_newer(self):
         for provider in ("codex", "claude"):
             with self.subTest(provider):
@@ -170,31 +210,34 @@ class Conversation(Chat):
         self.send("Help with choices", provider="codex")
         self.wait(lambda: w.chat.inquiry is not None)
         with mock.patch.object(Journal, "enqueue", lambda j, *args: gate.wait(10) and real(j, *args)):
-            w.chat.add("Make it plain")  # what the window does when the message leaves just before the question shows
-            QTest.keyClick(w.composer.editor, Qt.Key.Key_Down)
-            QTest.keyClick(w.composer.editor, Qt.Key.Key_Return)
+            w.chat.messages.storing = "Make it plain"  # Enter preceded the question
+            w.chat.add("Make it plain")
+            QTest.keyClick(w.chat.choices.target(), Qt.Key.Key_Down)
+            QTest.keyClick(w.chat.choices.target(), Qt.Key.Key_Return)
             QTest.qWait(200)
             gate.set()
             self.wait(lambda: w.chat.inquiry and w.chat.inquiry.current == 2)
-            QTest.keyClicks(w.composer.editor, "Gallery")
-            QTest.keyClick(w.composer.editor, Qt.Key.Key_Return)
+            QTest.keyClicks(w.chat.choices.target(), "Gallery")
+            QTest.keyClick(w.chat.choices.target(), Qt.Key.Key_Return)
             self.idle()
+        from nexus_desktop.tests.test_waiting import Waiting
+        live = Waiting.shown(self)
+        self.assertLess(live.index("Make it plain"), live.index("Bold"), live)
         self.check_order(w, "codex")
 
-    def test_a_draft_is_no_answer_and_comes_back(self):
+    def test_a_draft_is_no_answer_and_stays_visible(self):
         self.state(codex={"mode": "native_question", "delay": .5})
         w = self.launch("codex")
         self.send("Help with choices")
         w.composer.editor.setPlainText("half a thou")
         self.wait(lambda: w.chat.inquiry is not None)
-        self.assertEqual(w.composer.editor.toPlainText(), "")
+        self.assertEqual(w.composer.editor.toPlainText(), "half a thou")
         self.assertTrue(w.chat.has_draft())
-        QTest.keyClick(w.composer.editor, Qt.Key.Key_Down)
-        QTest.keyClick(w.composer.editor, Qt.Key.Key_Return)
+        self.mouse(w.chat.choices.rows[1][0])
         self.wait(lambda: w.chat.inquiry and w.chat.inquiry.current == 2)
-        self.assertEqual(w.composer.editor.toPlainText(), "")
-        QTest.keyClicks(w.composer.editor, "Gallery")
-        QTest.keyClick(w.composer.editor, Qt.Key.Key_Return)
+        self.assertEqual(w.composer.editor.toPlainText(), "half a thou")
+        QTest.keyClicks(w.chat.choices.target(), "Gallery")
+        QTest.keyClick(w.chat.choices.target(), Qt.Key.Key_Return)
         self.assertEqual(w.composer.editor.toPlainText(), "half a thou")
         self.idle()
 
@@ -204,9 +247,11 @@ class Conversation(Chat):
         self.send("Help with choices")
         self.wait(lambda: w.chat.inquiry is not None)
         with mock.patch.object(Journal, "enqueue", side_effect=ConfigError("busy")):
+            w.chat.messages.storing = "Make it plain"  # Enter preceded the question
             w.chat.add("Make it plain")
             self.wait(lambda: not w.chat.adding)
-        self.assertEqual(w.composer.editor.toPlainText(), "")  # it must not turn into the answer
+        self.assertEqual(w.composer.editor.toPlainText(), "Make it plain")
+        self.assertFalse(w.chat.choices.editor.toPlainText())
         self.reply_to_both("Bold", "Gallery")
         self.assertEqual(w.composer.editor.toPlainText(), "Make it plain")
         self.idle()
@@ -220,7 +265,7 @@ class Conversation(Chat):
                 self.send("Help with choices", provider=provider)
                 self.wait(lambda: w.chat.inquiry is not None)
                 for key in (Qt.Key.Key_Down, Qt.Key.Key_Return, Qt.Key.Key_Escape):  # nothing runs in between
-                    QTest.keyClick(w.composer.editor, key)
+                    QTest.keyClick(w.chat.choices.target(), key)
                 self.idle()
                 self.state()
                 self.send("Continue", provider=provider)
@@ -257,7 +302,7 @@ class Conversation(Chat):
                     sent.set()
                     self.wait(lambda: w.chat.inquiry is not None)
                     for key in (Qt.Key.Key_Down, Qt.Key.Key_Return, Qt.Key.Key_Escape):
-                        QTest.keyClick(w.composer.editor, key)
+                        QTest.keyClick(w.chat.choices.target(), key)
                     QTest.qWait(70)
                     stored.set()
                     self.idle()
@@ -274,8 +319,8 @@ class Conversation(Chat):
         w = self.launch("codex")
         self.send("Help with choices")
         self.wait(lambda: w.chat.inquiry is not None)
-        QTest.keyClick(w.composer.editor, Qt.Key.Key_Down)
-        QTest.keyClick(w.composer.editor, Qt.Key.Key_Return)
+        QTest.keyClick(w.chat.choices.target(), Qt.Key.Key_Down)
+        QTest.keyClick(w.chat.choices.target(), Qt.Key.Key_Return)
         self.wait(lambda: w.chat.inquiry and w.chat.inquiry.current == 2)
         journal = w.session.journal
         with journal.connect() as db:  # what a computer that loses power now would find
@@ -292,7 +337,6 @@ class Conversation(Chat):
             done = real(item, clock)
             if done:
                 box.append(done)
-                self.win.session.manual_stop = True
                 self.win.session.cancel.set()
             return done
 
@@ -864,6 +908,31 @@ class Leftovers(Chat):
                     self.wait(lambda w=w, sid=sid: w.state == "idle" and w.active_id == sid)
                 self.assertEqual([self.goes_on(w, who, "Next").count("Make it plain") for who in ("codex", "codex", "claude")], [1, 0, 0])
                 w.close()
+
+    def test_a_replacement_gets_only_unread_corrections_outside_its_summary(self):
+        for history in (True, False):
+            for told in (False, True):
+                with self.subTest(history=history, told=told):
+                    first = "Use RED" if told else self.LONG
+                    w = self.stopped(history, added=first, provider="codex", mode="slow_steer", taken=False)
+                    original = self.turns("codex")[-1]["sid"]
+                    if told:
+                        self.assertEqual(self.goes_on(w, "claude", "Use BLUE instead").count(first), 1)
+                    sid = w.active_id
+                    w.close()
+                    self.wait(lambda: w.bus.closed)
+                    self.state(codex={"gone": True})
+                    w = self.launch("codex", "claude", "agy")
+                    w.restore(sid)
+                    self.wait(lambda: w.state == "idle" and w.active_id == sid)
+                    prompt = self.goes_on(w, "codex", "Continue")
+                    self.assertNotEqual(self.turns("codex")[-1]["sid"], original)
+                    self.assertEqual(prompt.count(first), 1)
+                    if told:
+                        self.assertEqual(prompt.count("Use BLUE instead"), 1)
+                        self.assertLess(prompt.index(first), prompt.index("Use BLUE instead"))
+                    self.assertEqual(outbox.EARLIER in prompt, not told)
+                    w.close()
 
     def test_a_correction_stays_behind_the_long_message_it_corrects(self):
         first = "A" * 3_000 + " Use the DARK style. " + "B" * 2_000

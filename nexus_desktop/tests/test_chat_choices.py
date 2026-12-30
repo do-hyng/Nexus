@@ -141,7 +141,7 @@ class ChatChoices(ChoiceFixture):
         c.provider.select_choice(("claude", model))
         choose(c.effort, "low")
         c.effort.activated.emit(c.effort.currentIndex())
-        self.assertIn("Claude 차례에 예약", w.hint.text())
+        self.assertIn("Claude · 자동 차례에 예약", w.hint.text())
         self.assertEqual(w.state, "running")
         self.idle()
         # The task that was running finished with what it began with, and its record says so.

@@ -163,6 +163,13 @@ def next_turn(count):
 
 
 def response(prompt):
+    if NAME == "claude" and (name := STATE.get("command_file")):
+        command, _, args = prompt.partition(" ")
+        if command == "/" + name:
+            with open(os.path.join(".claude", "commands", name + ".md"), encoding="utf-8") as file:
+                text = file.read().replace("$ARGUMENTS", args)
+            log(expanded=text)
+            return text
     if STATE.get("question") and "[The user's answers]" not in prompt:
         return STATE["question"]
     if STATE.get("second") and "[The user's answers]\nstep one" in prompt:
@@ -639,6 +646,27 @@ def run_live():
                 if prompt == "/compact" or prompt.startswith("/compact "):
                     claude_compacts(sid, ids, claude_mode, model, incoming)
                     continue
+                if prompt in ("/clear", "/model sonnet", "/effort high"):
+                    # A local command uses no model. A settings change shows up on the next prompt.
+                    previous, said = model, ""
+                    if prompt == "/clear":
+                        emit({"type": "conversation_reset", "session_id": sid})
+                        sid = str(uuid.uuid4())
+                    elif prompt == "/model sonnet":
+                        model, said = "sonnet", "Set model to `Sonnet 5.6` for this session only"
+                    else:
+                        effort, said = "high", "Set effort to high"
+                    emit({"type": "system", "subtype": "init", "session_id": sid, "apiKeySource": "none",
+                          "permissionMode": claude_mode, "model": claude_id(previous), "user_message_uuids": ids})
+                    if said:
+                        emit({"type": "assistant", "session_id": sid, "message": {"model": "<synthetic>",
+                              "content": [{"type": "text", "text": said}]}})
+                    command = prompt.split()[0]
+                    emit({"type": "user", "isReplay": True, "uuid": ids[0], "session_id": sid,
+                          "message": {"role": "user", "content": f"<command-name>{command}</command-name>"}})
+                    emit({"type": "result", "subtype": "success", "is_error": False, "result": said, "session_id": sid,
+                          "user_message_uuids": ids, "local_command": command[1:], "num_turns": 0})
+                    continue
                 if LEAD and "UserPromptSubmit" in hooks:
                     emit({"type": "control_request", "request_id": f"prompt-{ids[0]}", "request": {
                         "subtype": "hook_callback", "callback_id": hooks["UserPromptSubmit"][0]["hookCallbackIds"][0],
@@ -895,6 +923,10 @@ def run_live():
                       "request":{"subtype":"can_use_tool","tool_name":"PowerShell",
                                  "tool_use_id":"call-1","input":{"command":"Get-Date"}}})
                 packet=incoming.get(timeout=10)
+                if packet.get("type") == "control_request" and packet["request"] == {"subtype": "interrupt"}:
+                    log(cancelled=NAME)
+                    emit({"type": "control_response", "response": {"subtype": "success", "request_id": packet["request_id"]}})
+                    continue
                 assert packet["type"]=="control_response" and packet["response"]["request_id"]=="approval-a"
                 answer=packet["response"]["response"]
                 assert "updatedPermissions" not in answer
@@ -909,6 +941,10 @@ def run_live():
                 emit({"method":"item/commandExecution/requestApproval","id":"approval-b",
                       "params":{**context,"command":"Get-Date","cwd":os.getcwd(),"itemId":"item-1"}})
                 packet=incoming.get(timeout=10)
+                if packet.get("method") == "turn/interrupt" and packet["params"] == context:
+                    log(cancelled=NAME)
+                    emit({"id": packet["id"], "result": {}})
+                    continue
                 assert packet["id"]=="approval-b"
                 log(permission=packet["result"]["decision"])
                 if packet["result"]["decision"] == "decline" and STATE.get("tells_refusal"):
@@ -1233,6 +1269,10 @@ def run_acp():
                       "params": {"sessionId": "other" if MODE == "foreign" else sid,
                                  "toolCall": {"toolCallId": ident}, "options": choices}})
                 answer = incoming.get(timeout=10)
+                if answer.get("method") == "session/cancel" and answer["params"]["sessionId"] == sid:
+                    log(cancelled=NAME)
+                    emit({**out, "result": {"stopReason": "cancelled"}})
+                    continue
                 assert answer["id"] == ident
                 choice = answer["result"]["outcome"]
                 log(permission=choice.get("optionId", choice["outcome"]))

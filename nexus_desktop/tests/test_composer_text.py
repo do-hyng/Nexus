@@ -33,6 +33,55 @@ class ComposerText(DesktopFixture):
                     self.assertEqual(prompt.count(part), 1, prompt)
                 w.close()
 
+    def test_a_question_during_file_selection_does_not_take_the_attachment(self):
+        source = self.project / "Sample.txt"
+        source.write_text("chosen", encoding="utf-8")
+        for name in ("codex", "claude"):
+            with self.subTest(name=name):
+                self.state(**{name: {"mode": "native_question"}})
+                w = self.launch(name, language="en")
+                self.send("Help with choices", provider=name)
+                editor = w.composer.editor
+                editor.insertPlainText("See also")
+
+                def choose(*_):
+                    self.wait(lambda: w.chat.inquiry is not None)
+                    return [str(source)], ""
+
+                with patch("nexus_desktop.workspace.QFileDialog.getOpenFileNames", choose):
+                    w.composer.add.click()
+                self.assertFalse(editor.isReadOnly())
+                during = editor.toPlainText()
+                w.chat.choices.rows[1][0].click()
+                self.wait(lambda: w.chat.inquiry and w.chat.inquiry.current == 2)
+                QTest.keyClicks(w.chat.choices.editor, "Gallery")
+                w.chat.choices.send.click()
+                self.idle()
+                w.close()
+                self.assertEqual(during, editor.toPlainText())
+                replies, = [c["input_replies"] for c in self.calls(name) if "input_replies" in c]
+                self.assertNotIn(source.name, str(replies))
+                self.assertEqual(editor.toPlainText(), "See also\nAttached file paths\nSample.txt\n\n")
+
+    def test_an_attachment_survives_a_question_ending_during_file_selection(self):
+        self.state(claude={"mode": "native_question"})
+        w = self.launch("claude", language="en")
+        source = self.project / "Sample.txt"
+        source.write_text("chosen", encoding="utf-8")
+        self.send("Help with choices")
+        self.wait(lambda: w.chat.inquiry is not None)
+        QTest.keyClicks(w.composer.editor, "See also")
+
+        def choose(*_):
+            w.stop()
+            self.idle()
+            return [str(source)], ""
+
+        with patch("nexus_desktop.workspace.QFileDialog.getOpenFileNames", choose):
+            w.composer.add.click()
+        self.assertEqual(w.composer.editor.toPlainText(), "See also\nAttached file paths\nSample.txt\n\n")
+        self.assertFalse(any("input_replies" in c for c in self.calls()))
+
     def test_attachment_survives_shift_enter_takeover_and_compact(self):
         w = self.launch("codex", "claude", language="en")
         source = self.project / "Sample\u00a01.png"

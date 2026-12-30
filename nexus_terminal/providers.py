@@ -825,17 +825,12 @@ def cache_stats(provider, usage):
             "percent": round(cached / total * 100, 2)}
 
 
+_NEXUS_TITLE = re.compile(r"\A\s*< ?nexus-title>([^\n]*?)</ ?nexus-title>[ \t]*(?:\r?\n)?")
 _TITLE = re.compile(r"\A\s*< ?title>([^\n]{1,200}?)</ ?title>[ \t]*(?:\r?\n)?")  # small models may add a space
 _ACCESS_DENIED = re.compile(
     r"\baccess (?:is )?denied\b|\bpermission denied\b|액세스가? 거부|\bos error 5\b"
     r"|\baccess to the path '[^\r\n]+' is denied\b"
     r"|\b(?:PermissionDenied|UnauthorizedAccessException)(?=[ \t]*(?:[:,]|\r?$))", re.I | re.M)
-
-
-def split_title(text):
-    """A main agent names a new chat on its first line. That line is for the chat list, not for the reader."""
-    match = _TITLE.match(text)
-    return (match[1].strip(), text[match.end():]) if match else ("", text)
 
 
 @dataclass
@@ -857,10 +852,12 @@ class Collector:
     limits: dict = field(default_factory=dict, repr=False)
     on_message: Callable[[str, str], bool | None] | None = field(default=None, repr=False)
     on_answer: Callable[[str, str], bool | None] | None = field(default=None, repr=False)
+    on_complete: Callable[[], None] | None = field(default=None, repr=False)
     on_followup: Callable[[], None] | None = field(default=None, repr=False)
     earlier: list[str] = field(default_factory=list, init=False, repr=False)
     kept: bool = field(default=False, init=False, repr=False)  # the last answer was already marked complete
     writing: str = field(default="", init=False, repr=False)  # the message Codex is writing
+    final: bool = field(default=False, init=False, repr=False)  # Codex may continue after a final answer
     denied_at: int = field(default=0, init=False, repr=False)  # how much text there was when a request was declined last
     declined: bool = field(default=False, init=False, repr=False)  # the client ended its turn on that
     delegated: bool = field(default=False, init=False, repr=False)  # the client started subagents of its own
@@ -872,7 +869,7 @@ class Collector:
     on_draft: Callable[[str, str], None] | None = field(default=None, repr=False)
     on_touch: Callable[[str], None] | None = field(default=None, repr=False)
     on_title: Callable[[str], None] | None = field(default=None, repr=False)  # only for the main agent
-    opening: str | None = field(default=None, init=False, repr=False)  # the title in the first message, "" for none
+    opening: str | None = field(default=None, repr=False)  # None before the first message, then its legacy title or ""
     _responses: dict[int, str] = field(default_factory=dict, init=False, repr=False)
     _activity: str = field(default="", init=False, repr=False)
     _drafts: str = field(default="", init=False, repr=False)
@@ -887,10 +884,15 @@ class Collector:
             self.on_step(provider, step)
 
     def writing_title(self, text):
-        if not self.on_title or self.opening is not None or len(text) >= 250 or _TITLE.match(text):
+        if not self.on_title:
             return False
         start = text.lstrip()
-        return any(start.startswith(tag) or tag.startswith(start) for tag in ("<title>", "< title>"))
+        if not start.startswith("<"):
+            return False
+        if any(start.startswith(tag) or tag.startswith(start) for tag in ("<nexus-title>", "< nexus-title>")):
+            return "\n" not in start and not _NEXUS_TITLE.match(start)
+        return (self.opening is None and len(text) < 250 and not _TITLE.match(text)
+                and any(start.startswith(tag) or tag.startswith(start) for tag in ("<title>", "< title>")))
 
     def draft(self, more, *, fresh=False):
         """Text the client is still writing. The window replaces it with the finished message."""
@@ -899,12 +901,9 @@ class Collector:
         if not self.on_draft or self.fatal or now - self._drafted < .12:
             return
         ready = streaming(self._drafts)
-        if self.on_title:
-            if self.writing_title(ready):
-                return
-            title, rest = split_title(ready)
-            if self.opening in (None, title):
-                ready = rest
+        if self.writing_title(ready):
+            return
+        ready = self.named(ready, draft=True)
         if ready.strip():
             self._drafted = now
             self.on_draft(self.provider, public_text(ready))
@@ -931,20 +930,18 @@ class Collector:
                 return True
         return False
 
-    def named(self, text: str) -> str:
-        """Report a title at the start of the first message and return the rest.
-
-        Later messages keep such a line, because there it is part of the answer. The final
-        text may repeat the first message, so the same title goes from there as well.
-        """
+    def named(self, text: str, *, draft=False) -> str:
+        """Always remove our own marker. The old HTML tag is a title only in the opening message and its echo."""
         if not self.on_title or not text.strip():
             return text
-        title, rest = split_title(text)
-        if self.opening is None:
-            self.opening = title
+        own = _NEXUS_TITLE.match(text)
+        match = own or _TITLE.match(text)
+        title = match[1].strip() if match else ""
+        if self.opening is None and not draft:
+            self.opening = "" if own else title
             if title and not self.fatal:
                 self.on_title(title)
-        return rest if title == self.opening else text
+        return text[match.end():] if match and (own or title and self.opening in (None, title)) else text
 
     def activity(self, tool: object) -> None:
         """An action category, never its arguments, output, or free-form name."""
@@ -1025,15 +1022,29 @@ class Collector:
             item = ev["item"]
             what = item.get("type") or item.get("item_type")
             finished = kind == "item.completed"
+            # A steer or hook continued the turn. The last answer already belongs to the chat.
+            if self.final and not self.done:
+                self.earlier.append(trim_message(self.named(clean(self.text))))
+                self.final, self.text, self.shown = False, "", ""
+                if self.on_followup:
+                    self.on_followup()
             if not finished and what not in ("agent_message", "assistant_message", "reasoning", "plan"):
                 self.activity(what)
             if what in ("agent_message", "assistant_message") and finished:
-                self._drafts = ""
                 phase = item.get("phase")
+                text = item.get("text")
+                self._drafts = ""
                 if phase in (None, "final_answer"):
-                    self.text = item.get("text") or self.text
-                if phase in (None, "commentary"):
-                    self.message(item.get("text"))
+                    self.text = text or self.text
+                if phase in (None, "commentary", "final_answer"):
+                    shown = self.message(text)
+                    if phase == "final_answer" and self.on_complete and text and not self.fatal:
+                        # A final answer counts even after the window stops accepting progress.
+                        if shown:
+                            self.final = True
+                            self.on_complete()  # the connection may end before turn/completed
+                        elif self.on_answer:
+                            self.final = bool(self.on_answer(self.provider, self.named(clean(text))))
             elif what == "command_execution":
                 self.activity(what)
                 if not finished:

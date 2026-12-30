@@ -43,7 +43,7 @@ class StoppedRoom(TestCase):
         self.assertEqual(full.count("Codex progress"), 2)
         self.assertLess(full.index("First part"), full.index("Second part"))
         summary = handover.recap([row], 1)
-        self.assertIn("Complete answers it had given before that:\nFirst part\n\nSecond part", summary)
+        self.assertIn("Codex answered: First part\n\nSecond part\nAdded during the task: Change it", summary)
         self.assertIn("Last progress:\nDraft A\nDraft B", summary)
         for text in (room.recall({}, [(1, row)]), handover.snapshot("", {1: row}, {})):
             self.assertIn("Second part", text)

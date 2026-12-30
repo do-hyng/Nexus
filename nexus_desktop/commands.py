@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import re
+import string
+from unicodedata import category
 
 from PySide6.QtCore import QEvent, Qt, Signal
 from PySide6.QtWidgets import QFrame, QSizePolicy
@@ -24,23 +27,53 @@ COMMANDS = (
     Command("/permissions", "현재 세션 권한 변경", ("/permissioins",)),
     Command(COMPACT, "지금까지의 대화를 요약해 압축"),
 )
+_LEADING = re.compile(r"^[\s\ufeff]+")  # A pasted BOM counts as whitespace at the start.
+
+
+def command_word(text):
+    """Include a bare slash while typing. A path or punctuation inside the word rules it out."""
+    match = re.match(r"/\S*", _LEADING.sub("", text))
+    if not match:
+        return ""
+    word = match[0]
+    if any(c not in "-_:" and (c in string.punctuation or category(c).startswith("P")) for c in word[1:]):
+        return ""
+    # Allow prose about a Nexus command, as in /compact은 뭐야?
+    for cmd in COMMANDS:
+        end = len(cmd.name)
+        if len(word) > end and word[:end].lower() == cmd.name:
+            if word[end].isalpha() and not word[end].isascii():
+                return ""
+    return word
+
+
+def unsupported(text):
+    """No command belongs at the start of a message to a client."""
+    return len(command_word(text)) > 1
+
+
+def command_notice():
+    return ui("Nexus 명령어는 {commands}뿐이에요. /permissions는 단독으로 입력하세요. 글로 보내려면 앞에 다른 말을 넣어 주세요.",
+              commands=", ".join(cmd.name for cmd in COMMANDS))
 
 
 def compact_args(text):
     """Only a complete leading token takes arguments. A path or a mention is still prose."""
-    parts = text.split(None, 1)
+    parts = _LEADING.sub("", text).split(None, 1)
     return parts[1].rstrip() if len(parts) == 2 and parts[0].casefold() == COMPACT else ""
 
 
 def matches(text, *, exact=False):
     """Keep autocomplete out of the arguments. Recognize them on submission only."""
-    if exact:
-        text = text.strip()  # an empty line below it is no prompt
-        if compact_args(text):
-            text = COMPACT
-    if "\n" in text or "\r" in text or not text.lstrip().startswith("/"):
+    if not exact and ("\n" in text or "\r" in text):
         return []
-    token = "/" + text.lstrip()[1:].strip().casefold()
+    text = _LEADING.sub("", text)
+    if not text.startswith("/") or text[1:2].isspace():
+        return []
+    text = COMPACT if exact and compact_args(text) else text.rstrip()
+    if not text.isascii():
+        return []
+    token = text.lower()
     return [cmd for cmd in COMMANDS if any(
         word == token if exact else word.startswith(token) for word in (cmd.name, *cmd.aliases)
     )]
@@ -76,7 +109,7 @@ class CommandMenu(QFrame):
         editor.installEventFilter(self)
 
     def refresh(self):
-        self.choices = matches(self.editor.toPlainText()) if self.isEnabled() else []
+        self.choices = matches(self.editor.toPlainText())
         for cmd in COMMANDS:
             item = self.rows[cmd.name]
             item.setVisible(cmd in self.choices)
@@ -90,8 +123,6 @@ class CommandMenu(QFrame):
             self.rows[cmd.name].setChecked(i == index)
 
     def current(self):
-        if not self.isEnabled():
-            return None
         if not self.isHidden() and self.choices:
             return self.choices[self.index].name
         # Dismissing autocomplete doesn't turn a complete command into a model request.
@@ -100,7 +131,7 @@ class CommandMenu(QFrame):
 
     def eventFilter(self, watched, event):
         if (event.type() != QEvent.Type.KeyPress or self.isHidden() or not self.choices
-                or self.editor.composing or not plain_key(event) or self.editor.isReadOnly()):
+                or self.editor.composing or not plain_key(event)):
             return False
         key = event.key()
         if key == Qt.Key.Key_Escape:
@@ -108,12 +139,11 @@ class CommandMenu(QFrame):
         elif key in (Qt.Key.Key_Up, Qt.Key.Key_Down):
             self.select((self.index + (1 if key == Qt.Key.Key_Down else -1)) % len(self.choices))
         elif key == Qt.Key.Key_Tab:
-            self.editor.selectAll()
-            self.editor.insertPlainText(self.current())
+            self.editor.complete_command(self.current())
         elif key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
             # A command runs with Enter, whichever key sends a message.
             if not event.isAutoRepeat():
-                self.requested.emit(self.current())
+                self.editor.submitted.emit()
         else:
             return False
         return True

@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QLabel, QMessageBox
+from PySide6.QtWidgets import QLabel
 
 from nexus_desktop import handover, questions
 from nexus_desktop.engine import Archive, DesktopSession, edit_preferences
@@ -622,8 +622,8 @@ class Switching(DesktopFixture):
         w = self.launch("codex")
         self.send("디자인 해줘", provider="codex")
         self.wait(lambda: w.chat.inquiry is not None)
-        QTest.keyClick(w.composer.editor, Qt.Key.Key_Down)
-        QTest.keyClick(w.composer.editor, Qt.Key.Key_Return)
+        QTest.keyClick(w.chat.choices.target(), Qt.Key.Key_Down)
+        QTest.keyClick(w.chat.choices.target(), Qt.Key.Key_Return)
         self.wait(lambda: w.chat.inquiry and w.chat.inquiry.current == 2)
         w.stop()
         self.idle()
@@ -638,8 +638,8 @@ class Switching(DesktopFixture):
         self.send("디자인 해줘", provider="codex")
         self.wait(lambda: w.chat.inquiry is not None)
         with self.failing_save("running", 1):
-            QTest.keyClick(w.composer.editor, Qt.Key.Key_Down)
-            QTest.keyClick(w.composer.editor, Qt.Key.Key_Return)
+            QTest.keyClick(w.chat.choices.target(), Qt.Key.Key_Down)
+            QTest.keyClick(w.chat.choices.target(), Qt.Key.Key_Return)
             self.idle()
         self.assertIn("Bold", str(w.session.pending[0].stages[0].owed))
         self.state()
@@ -696,41 +696,32 @@ class Switching(DesktopFixture):
                     w.close()
 
     def test_closing_right_after_leaving_stores_a_stopped_task(self):
-        for answer in ("stored", "yes", "no"):
-            with self.subTest(answer=answer), patch("nexus_desktop.window.SAVE_AGAIN", 60_000):
-                before = len(self.turns("codex"))
-                self.state(codex={"update": "구조를 잡았습니다.", "delay": 20})
-                w = self.launch("codex", "claude")
-                self.send("페이지 만들어줘", provider="codex")
-                self.wait(lambda: w.accept and len(self.turns("codex")) > before and self.shown(w, "구조를 잡았습니다."))
-                sid, page = w.active_id, w.chat
-                self.dialog.reset_mock()
-                with self.failing_save("paused", 3 if answer == "stored" else 99):
-                    w.stop()
-                    self.idle()
-                    self.assertTrue(w.resume.isHidden())  # the user ended it: there is nothing to try again
-                    page.retry()
-                    self.assertEqual(w.state, "idle")
-                    w.new()
-                    self.idle()
-                    self.wait(lambda: page.lane is None)
-                    if answer != "stored":
-                        self.dialog.return_value = getattr(QMessageBox.StandardButton, answer.title())
-                        w.close()
-                        self.assertIn("대화 1개를 저장하지 못했습니다", self.dialog.call_args.args[2])
-                        self.assertEqual((w.bus.closed, w.closing), (answer == "yes", False if answer == "no" else True))
-                        self.dialog.return_value = QMessageBox.StandardButton.Yes
-                if answer != "yes":
-                    self.dialog.reset_mock()
-                    w.close()
-                    self.dialog.assert_not_called()
-                    w = self.launch()
-                    w.restore(sid)
-                    self.idle()
-                    self.assertEqual((w.session.journal.state, w.session.pending), ("paused", None))
-                    self.assertEqual(self.shown(w, "구조를 잡았습니다."), 1)
-                    w.close()
-                self.assertEqual(len(self.turns("codex")), before + 1)  # storing never asks an AI again
+        with patch("nexus_desktop.window.SAVE_AGAIN", 60_000):
+            before = len(self.turns("codex"))
+            self.state(codex={"update": "구조를 잡았습니다.", "delay": 20})
+            w = self.launch("codex", "claude")
+            self.send("페이지 만들어줘", provider="codex")
+            self.wait(lambda: w.accept and len(self.turns("codex")) > before and self.shown(w, "구조를 잡았습니다."))
+            sid, page = w.active_id, w.chat
+            self.dialog.reset_mock()
+            with self.failing_save("paused", 4):
+                w.stop()
+                self.idle()
+                self.assertTrue(w.resume.isHidden())  # the user ended it: there is nothing to try again
+                page.retry()
+                self.assertEqual(w.state, "idle")
+                w.new()
+                self.idle()
+                self.wait(lambda: page.lane is None)
+                w.close()
+                self.wait(lambda: w.bus.closed)
+            self.dialog.assert_not_called()
+            w = self.launch()
+            w.restore(sid)
+            self.idle()
+            self.assertEqual((w.session.journal.state, w.session.pending), ("paused", None))
+            self.assertEqual(self.shown(w, "구조를 잡았습니다."), 1)
+            self.assertEqual(len(self.turns("codex")), before + 1)  # storing never asks an AI again
 
     def test_a_retry_that_meets_the_stored_end_says_so(self):
         self.state(codex={"mode": "quota"})
@@ -1006,8 +997,8 @@ class Switching(DesktopFixture):
                 self.idle()
                 self.send("디자인 해줘", provider="codex")
                 self.wait(lambda: w.chat.inquiry is not None)
-                QTest.keyClick(w.composer.editor, Qt.Key.Key_Down)
-                QTest.keyClick(w.composer.editor, Qt.Key.Key_Return)
+                QTest.keyClick(w.chat.choices.target(), Qt.Key.Key_Down)
+                QTest.keyClick(w.chat.choices.target(), Qt.Key.Key_Return)
                 self.wait(lambda: w.chat.inquiry and w.chat.inquiry.current == 2)
                 w.stop()
                 self.idle()

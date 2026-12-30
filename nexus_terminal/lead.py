@@ -18,9 +18,11 @@ from .workers import Worker, check_claude
 
 SERVER = codex_rpc.SERVER
 # The same words in every turn, so the client's prompt cache stays valid.
-TITLE = ("Nexus shows this conversation in a list. Begin your very first message of the conversation with one line "
-         "<title>…</title>: what it is about, in the user's language, at most 6 words. Nexus takes that line out. "
-         "Do this once, never again and never in a file.")
+_TITLE = ("Nexus shows this conversation in a list. Begin your very first message of the conversation with one line "
+          "<{0}>…</{0}>: what it is about, {1}at most 6 words. Nexus takes that line out. "
+          "Do this once, never again and never in a file.")
+TITLE = _TITLE.format("nexus-title", "")
+AGY_TITLE = _TITLE.format("title", "in the user's language, ")
 # Claude's read-only mode is made for planning. Without this it may write a plan file and ask for approval instead of answering.
 READ_ONLY = ("This chat is read-only. Answer in the chat itself, also when you are asked for a plan. "
              "Do not write a plan file or ask for a plan to be approved.")

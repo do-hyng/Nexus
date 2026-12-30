@@ -157,7 +157,7 @@ class Waiting(DesktopFixture):
         self.type("제목을 바꿔줘")
         self.assertEqual((w.state, w.composer.editor.toPlainText(), self.turns("claude")), ("running", "", []))
         self.wait(lambda: w.chat.waiting.isVisible())
-        self.assertEqual(w.chat.waiting.delivery.text(), "Claude 차례 대기 중 · Ctrl+Enter 지금 넘기기 · ↑ 되돌리기")
+        self.assertEqual(w.chat.waiting.delivery.text(), "Claude · 자동 차례 대기 중 · Ctrl+Enter 지금 넘기기 · ↑ 되돌리기")
         note, bubble = w.chat.waiting.delivery, w.chat.waiting.bubble
         self.assertGreaterEqual(note.geometry().top(), bubble.geometry().bottom())
         self.type("색도")
@@ -265,7 +265,7 @@ class Waiting(DesktopFixture):
                 w.composer.editor.clear()
                 w.close()
 
-    def test_a_question_or_approval_keeps_the_input(self):
+    def test_waiting_during_a_question_can_be_recalled_and_handed_over_unless_approval_is_open(self):
         for mode, key in (("native_question", "enter"), ("native_question", "ctrl"), ("ask", "enter"), ("ask", "ctrl")):
             with self.subTest(mode=mode, key=key):
                 self.state(codex={"mode": mode}, claude={"text": "b"})
@@ -276,20 +276,26 @@ class Waiting(DesktopFixture):
                 self.send("첫 작업", provider="codex")
                 self.wait(lambda: w.chat.inquiry or w.prompt)
                 self.pick("claude")
-                w.chat.hold("예약")
+                w.chat.messages.waiting = "예약"
+                w.chat.show_waiting()
                 if mode == "ask":
                     self.type("", modifier=CTRL)
                     self.assertIsNotNone(w.prompt)
-                w.chat.take_back()
-                self.assertEqual((w.state, w.chat.waiting.text, w.composer.editor.toPlainText()), ("running", "예약", ""))
-                if mode != "ask":
-                    self.type("", modifier=CTRL)  # answers, as it does without a waiting message
-                    self.assertEqual((w.state, w.chat.waiting.text), ("running", "예약"))
-                self.assertEqual(len(self.turns("claude")), before)
-                w.stop()
-                self.idle()
-                self.assertEqual(w.composer.editor.toPlainText(), "예약")
-                w.composer.editor.clear()
+                    w.chat.take_back()
+                    self.assertEqual((w.state, w.chat.waiting.text, w.composer.editor.toPlainText()), ("running", "예약", ""))
+                    w.stop()
+                    self.idle()
+                    self.assertEqual(w.composer.editor.toPlainText(), "예약")
+                    self.assertEqual(len(self.turns("claude")), before)
+                else:
+                    w.chat.take_back()
+                    self.assertEqual(w.composer.editor.toPlainText(), "예약")
+                    self.assertIsNone(w.chat.waiting)
+                    self.assertIsNotNone(w.chat.inquiry)
+                    self.type("", modifier=CTRL)
+                    self.idle()
+                    self.assertEqual(len(self.turns("claude")), before + 1)
+                    self.assertTrue(self.turns("claude")[-1]["prompt"].endswith("예약"))
                 w.close()
 
     def test_stopping_while_the_folder_is_busy_returns_the_words(self):
@@ -322,8 +328,8 @@ class Waiting(DesktopFixture):
         w = self.start(1.5)
         self.type("먼저")
         w.composer.provider.select_choice((None, None))
-        self.assertIn("Codex 차례 대기 중", w.chat.waiting.delivery.text())
-        self.assertIn("Codex 차례에 예약", w.hint.text())
+        self.assertIn("Codex · 자동 차례 대기 중", w.chat.waiting.delivery.text())
+        self.assertIn("Codex · 자동 차례에 예약", w.hint.text())
         self.type("나중")
         self.assertEqual(w.chat.waiting.text, "먼저\n\n나중")
         self.wait(lambda: len(self.turns("codex")) == 2)
@@ -398,7 +404,7 @@ class Waiting(DesktopFixture):
                 self.access("read")
                 self.assertIn("다음 메시지는 읽기 전용 권한으로", w.hint.text())
                 self.type("읽고 알려줘")
-                self.assertEqual(w.chat.waiting.delivery.text(), "읽기 전용 권한으로 대기 중 · Ctrl+Enter 지금 시작 · ↑ 되돌리기")
+                self.assertEqual(w.chat.waiting.delivery.text(), "Codex · 읽기 전용 차례 대기 중 · Ctrl+Enter 지금 넘기기 · ↑ 되돌리기")
                 self.assertFalse(w.followups)
                 if now:
                     self.state(codex={"text": "결과"})
@@ -467,8 +473,8 @@ class Waiting(DesktopFixture):
                     self.wait(lambda: w.accept and len(self.turns("codex")) > before)
                     with patch.object(DesktopSession, "_take", lambda *_, **__: []):
                         self.type("색은 파란색으로")
-                        self.wait(lambda: w.followups)
-                        item = next(iter(w.followups.values()))
+                        self.wait(lambda: w.chat.pending_rows and not w.adding)
+                        item = next(iter(w.chat.pending_rows.values()))
                         w.stop()
                         self.idle()
                     self.assertEqual(item.delivery.text(), "다음 메시지에 함께 전달")

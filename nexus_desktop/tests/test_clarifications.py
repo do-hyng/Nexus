@@ -87,26 +87,28 @@ class Clarifications(DesktopFixture):
         row = w.recents.itemWidget(w.recents.show_rows[w.active_id])
         self.assertEqual(len(row.findChildren(QFrame, "waitingDot")), 1)
         self.assertIsNone(w.prompt)
-        self.assertIn("1/2", w.composer.editor.placeholderText())
+        panel = w.chat.choices
+        self.assertIn("1/2", panel.hint.text())
         self.assertFalse(w.progress.isVisible())
         self.assertTrue(w.composer.send.isEnabled())
-        # Codex says for its first question that only the listed answers count.
-        self.assertEqual(w.composer.editor.isReadOnly(), name == "codex")
-        if name == "codex":
-            QTest.keyClicks(w.composer.editor, "Maximal")
-            self.assertEqual(w.composer.editor.toPlainText(), "")
-        QTest.keyClick(w.composer.editor, Qt.Key.Key_Down)
-        QTest.keyClick(w.composer.editor, Qt.Key.Key_Return)
-        self.wait(lambda: w.chat.inquiry and w.chat.inquiry.current == 2)
+        # Only the second Codex question allows custom answers.
+        self.assertEqual(panel.editor.isVisible(), name != "codex")
         self.assertFalse(w.composer.editor.isReadOnly())
+        QTest.keyClicks(w.composer.editor, "Draft")
+        self.assertEqual(w.composer.editor.toPlainText(), "Draft")
+        self.mouse(panel.rows[1][0])
+        self.wait(lambda: w.chat.inquiry and w.chat.inquiry.current == 2)
+        self.assertIs(w.chat.choices, panel)
+        self.assertTrue(panel.editor.isVisible())
+        self.assertEqual(w.composer.editor.toPlainText(), "Draft")
         self.assertEqual(len(self.turns()), 1)
         if name == "codex":
-            QTest.keyClicks(w.composer.editor, "Gallery")
-            QTest.keyClick(w.composer.editor, Qt.Key.Key_Return)
+            QTest.keyClicks(panel.editor, "Gallery")
+            QTest.keyClick(panel.editor, Qt.Key.Key_Return)
             expected = {"q0":{"answers":["Bold"]},"q1":{"answers":["Gallery"]}}
         else:
             for k in (Qt.Key.Key_Space, Qt.Key.Key_2, Qt.Key.Key_Space, Qt.Key.Key_Return):
-                QTest.keyClick(w.composer.editor, k)
+                QTest.keyClick(panel.editor, k)
             expected = {"Which style?":"Bold","Which pages?":"About, Home"}
         self.idle()
         self.assertEqual([c["input_replies"] for c in self.calls(name) if "input_replies" in c], [expected])
@@ -131,20 +133,21 @@ class Clarifications(DesktopFixture):
                 self.wait(lambda: w.chat.inquiry)
                 w.chat.choices.rows[1][0].click()
                 self.wait(lambda: w.chat.inquiry and w.chat.inquiry.current == 2)
-                editor = w.composer.editor
-                if answer.startswith(" "):
-                    QTest.keyClick(editor, Qt.Key.Key_Tab)  # custom answer, so Space doesn't select an option
-                QTest.keyClicks(editor, answer)
+                editor = w.chat.choices.editor
+                if name == "claude" and answer.startswith(" "):
+                    editor.insertPlainText(answer)  # a paste, since Space on an empty field toggles a choice
+                else:
+                    QTest.keyClicks(editor, answer)
                 self.assertTrue(w.composer.commands.isHidden())
                 self.assertIsNone(w.composer.commands.current())
                 if name == "codex":
-                    w.composer.send.click()
+                    w.chat.choices.send.click()
                 else:
                     QTest.keyClick(editor, Qt.Key.Key_Return)
                 self.idle()
                 reply, = [c["input_replies"] for c in self.calls(name)[before:] if "input_replies" in c]
                 self.assertEqual(reply["q1"]["answers"] if name == "codex" else [reply["Which pages?"]], [answer])
-                editor.setPlainText("/")
+                w.composer.editor.setPlainText("/")
                 self.assertTrue(w.composer.commands.isVisible())
                 w.close()
 
@@ -160,11 +163,11 @@ class Clarifications(DesktopFixture):
                 before = len(self.turns())
                 self.send("Help with choices")
                 self.wait(lambda: w.chat.inquiry is not None)
-                QTest.keyClick(w.composer.editor, Qt.Key.Key_Down)
-                QTest.keyClick(w.composer.editor, Qt.Key.Key_Return)
+                QTest.keyClick(w.chat.choices.target(), Qt.Key.Key_Down)
+                QTest.keyClick(w.chat.choices.target(), Qt.Key.Key_Return)
                 self.wait(lambda: w.chat.inquiry and w.chat.inquiry.current == 2)
-                QTest.keyClicks(w.composer.editor, "Gallery")
-                QTest.keyClick(w.composer.editor, Qt.Key.Key_Return)
+                QTest.keyClicks(w.chat.choices.target(), "Gallery")
+                QTest.keyClick(w.chat.choices.target(), Qt.Key.Key_Return)
                 self.idle()
                 turns = self.turns()[before:]
                 if mode == "async_question":  # answered inside the turn that asked

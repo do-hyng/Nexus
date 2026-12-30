@@ -9,7 +9,7 @@ from . import __version__, approvals, inquiries, leftovers, outbox, planner, pro
 from .codex_children import Child, ChildFact, tag
 from .process import WINDOWS
 from .sessions import digest, path_key
-from .transport import CannotResume, Clock, Interrupted, Refused
+from .transport import CannotResume, Clock, Interrupted, Refused, prompt_queued
 
 BASE = "https://chatgpt.com/backend-api"
 SERVER = "nexus"  # what the AIs know our tools by
@@ -197,7 +197,9 @@ class Codex:
 
     def send(self, method, params):
         self.counter += 1
-        self.worker.pipe.send({"method": method, "id": self.counter, "params": params})
+        sent = self.worker.pipe.send({"method": method, "id": self.counter, "params": params})
+        if method in ("turn/start", "thread/compact/start"):
+            prompt_queued(self.worker, sent)
         return self.counter
 
     def _received(self, clock, turn=None, pending=None):
@@ -378,7 +380,6 @@ class Codex:
         params = {"threadId": w.remote, "input": _inputs(prompt), "model": w.model, "clientUserMessageId": first}
         if w.stage.effort:
             params["effort"] = w.stage.effort
-        w.started = True
         self.active_turn = None
         self.child_main += 1  # stays the same while subagents finish after the main answer
         self.child_facts.clear()

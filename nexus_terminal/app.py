@@ -287,9 +287,6 @@ class Session:
     def came_late(self, texts):
         """Hook: these messages belong to the record of the task that has just ended."""
 
-    def note_request(self, plan):
-        """Hook: the original request for this attempt, including input from a previous attempt."""
-
     def collect_due(self, stage):
         """What earlier tasks left behind goes out before the request, oldest first."""
         self.settle_inbox()
@@ -344,7 +341,6 @@ class Session:
                     # The user may retry before a failed pause has been saved at all.
                     if retry and self.take_over(plan, start, journal.incoming(close=True)):
                         self.last_request = plan.request
-                        self.note_request(plan)  # these messages were already shown during the earlier attempt
                     self._save_job("ready")
                 except ConfigError as error:
                     code = self.ready_failed(error)
@@ -369,7 +365,7 @@ class Session:
         except TimeoutError:
             return FAILED
 
-    def compact(self, stage, client: PreparedClient | None = None, *, focus="") -> tuple[providers.Result, str]:
+    def compact(self, stage, client: PreparedClient | None = None, *, focus="", on_sent=None) -> tuple[providers.Result, str]:
         """The client shortens its own conversation. That is no turn: an open task, the exchanges so far and what
         somebody still has to hear stay as they are. Returns the result, and why nothing was shortened."""
         with self.journal.own(), self.workplace(False):
@@ -378,6 +374,8 @@ class Session:
                 return providers.Result(False, "missing", detail=reason), reason or providers.ADVICE["missing"]
             res = self.pool.run(stage, folder, self.journal, status, planner.COMPACT, progress=self.progress, timeout=self.timeout,
                                 cancelled=self.cancelled, take=lambda close: [], checkpoint=lambda: None, compact_focus=focus)
+            if res.started and on_sent:
+                on_sent()  # A later failure to save cannot undo delivery.
             self._keep_links()
         if res.ok:
             return res, res.text.strip()  # a client that can't do it may just say so

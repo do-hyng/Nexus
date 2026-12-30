@@ -525,22 +525,26 @@ class Keys(DesktopFixture):
         self.wait(lambda: w.chat.inquiry and w.chat.choices)
         return w
 
-    def test_a_typed_answer_turns_stop_into_send(self):
+    def test_only_the_question_sends_the_answer_and_stop_stays_stop(self):
         w = self.ask()
+        w.composer.editor.setPlainText("Draft")
         self.assertEqual(w.composer.send.property("symbol"), "stop")
-        w.composer.editor.setPlainText("내 답")
-        self.assertEqual(w.composer.send.property("symbol"), "arrow")
-        w.composer.send.click()
-        self.wait(lambda: w.state == "idle" or w.chat.inquiry and w.chat.inquiry.current == 2)
-        self.assertFalse([c for c in self.calls() if "cancelled" in c])
-        w.stop()
+        w.chat.choices.rows[1][0].click()
+        self.wait(lambda: w.chat.inquiry and w.chat.inquiry.current == 2)
+        w.chat.choices.editor.setPlainText("내 답")
+        self.assertEqual(w.composer.send.property("symbol"), "stop")
+        w.chat.choices.send.click()
         self.idle()
+        self.assertEqual(w.composer.editor.toPlainText(), "Draft")
+        replies, = [c["input_replies"] for c in self.calls() if "input_replies" in c]
+        self.assertEqual(replies["q1"]["answers"], ["내 답"])
+        self.assertFalse([c for c in self.calls() if "cancelled" in c])
 
     def test_the_number_pad_works_like_the_other_keys(self):
         w = self.ask()
-        QTest.keyClick(w.composer.editor, Qt.Key.Key_2, Qt.KeyboardModifier.KeypadModifier)
+        QTest.keyClick(w.chat.choices.target(), Qt.Key.Key_2, Qt.KeyboardModifier.KeypadModifier)
         self.assertEqual(w.chat.choices.index, 1)
-        QTest.keyClick(w.composer.editor, Qt.Key.Key_Enter, Qt.KeyboardModifier.KeypadModifier)
+        QTest.keyClick(w.chat.choices.target(), Qt.Key.Key_Enter, Qt.KeyboardModifier.KeypadModifier)
         self.wait(lambda: w.chat.inquiry and w.chat.inquiry.current == 2)
         w.stop()
         self.idle()

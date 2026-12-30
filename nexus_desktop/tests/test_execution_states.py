@@ -1,6 +1,7 @@
 """A retry after a failed save must start with the same input as a retry after reopening."""
 from unittest import mock
 
+from nexus_desktop import room
 from nexus_desktop.engine import Archive
 from nexus_desktop.tests.test_desktop import DesktopFixture
 from nexus_terminal.config import ConfigError
@@ -72,5 +73,6 @@ class ExecutionStates(DesktopFixture):
         self.assertLess(first.index(words[0]), first.index(words[1]))
         self.assertEqual(len(self.turns("codex")), 2)
         stored = Archive.read(w.session)[0][-1]
-        self.assertEqual([stored["request"].count(word) for word in words], [1, 1])
-        self.assertFalse(any(word in repr(stored["events"]) for word in words))
+        shown = "\n".join(text for _, text in room.messages(stored))
+        self.assertEqual([shown.count(word) for word in words], [1, 1], shown)
+        self.assertLess(shown.index(words[0]), shown.index(words[1]))

@@ -460,13 +460,11 @@ class MoreWork(Answers):
         self.reopen()
         self.assertEqual(self.ask("codex").count(ANSWER), 2)
 
-    def retry_and_switch(self, main, *, enable_history=False):
+    def retry_and_switch(self, main):
         self.state(**{main: {"text": REPORT}})
         w = self.reopen()
         self.assertTrue(w.session.retryable)
         self.assertEqual(self.shown(ANSWER), 1)
-        if enable_history:
-            w.save(lambda d: edit_preferences(d, history=True))
         w.chat.retry()
         self.wait(lambda: w.prompt is not None or w.state == "idle")
         if w.prompt:
@@ -488,14 +486,26 @@ class MoreWork(Answers):
                     self.assertEqual(self.shown(ANSWER), 1)
                     self.retry_and_switch(main)
 
-    def test_close_while_waiting_then_retry_without_full_history(self):
+    def test_close_while_waiting_keeps_the_complete_answer_without_retry(self):
         for enable in (False, True):
             with self.subTest(enable_history=enable):
                 self.state(claude={"background": 1, "endless": True, "update": DRAFT, "text": ANSWER})
                 w = self.begin(history=False)
                 self.send(FIRST, provider="claude")
                 self.wait(lambda: self.shown(ANSWER) and any(e[1] == handover.COMPLETE for e in w.session.chat_events))
-                self.retry_and_switch("claude", enable_history=enable)
+                sid = w.active_id
+                w.close()
+                self.wait(lambda: w.bus.closed)
+                self.state()
+                w = self.launch()
+                w.restore(sid)
+                self.idle()
+                self.assertFalse(w.session.retryable)
+                self.assertEqual(self.shown(ANSWER), 1)
+                if enable:
+                    w.save(lambda d: edit_preferences(d, history=True))
+                self.assertEqual(self.ask("codex").count(ANSWER), 1)
+                w.close()
 
     def test_a_stop_during_the_next_part_keeps_the_answer_and_not_the_draft_as_one(self):
         """The first answer is there, then a message of the user is worked on, and that part is stopped halfway."""
@@ -526,7 +536,14 @@ class MoreWork(Answers):
                     w = self.reopen()
                     prompt = self.ask(self.other(main))
                     self.assertEqual([prompt.count(t) for t in (ANSWER, FIRST, DRAFT)], [1, 1, 1], prompt)
-                    whole = prompt.partition(WHOLE)[2].partition("Last progress")[0]
+                    heading = WHOLE
+                    if history:
+                        turn = Archive.read(w.session)[0][-2]
+                        order = [body for _, body in room.messages(turn) if body in (ANSWER, FIRST)]
+                        self.assertEqual(order, sorted((ANSWER, FIRST), key=prompt.index))
+                        if order[0] == ANSWER:
+                            heading = room.LABELS[main] + " answered: "
+                    whole = prompt.partition(heading)[2].partition("Last progress")[0]
                     self.assertIn(ANSWER, whole)
                     self.assertNotIn(DRAFT, whole)
                     w.close()

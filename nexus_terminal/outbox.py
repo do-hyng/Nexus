@@ -103,6 +103,12 @@ def due(link, left):
     return [*missed, *(row for row in left if row["id"] not in known and not holds(link, row))]
 
 
+def still_unread(rows, links):
+    """Whoever took a later turn was told then. Only the old conversation itself still lacks it."""
+    latest = max((link["round"] for link in links.values()), default=0)
+    return [row for row in rows if (place(row)[0] or latest) >= latest]
+
+
 def split(rows):
     """(left over from an earlier task, part of this one)"""
     return [row for row in rows if row.get("earlier")], [row for row in rows if not row.get("earlier")]

@@ -470,6 +470,10 @@ class KeyboardFocus:
 
 class Button(KeyboardFocus, QPushButton):
     """The style centers the icon and label. Navigation rows set text-align in the sheet."""
+    def mouseDoubleClickEvent(self, event):
+        # The first click may already have replaced this button or the request it decides.
+        event.accept()
+
     def paintEvent(self, event):
         if self.text().strip() or self.icon().isNull() or not self.property("symbol"):
             super().paintEvent(event)

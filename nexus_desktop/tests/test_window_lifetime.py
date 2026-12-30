@@ -5,7 +5,6 @@ from threading import Event
 from unittest.mock import patch
 
 from PySide6.QtCore import QEvent
-from PySide6.QtWidgets import QMessageBox
 
 from nexus_desktop import modes
 from nexus_desktop.engine import Archive, available_models
@@ -24,70 +23,47 @@ class Closing(ChoiceFixture):
         super().setUp()
         self.project = Path(folder)
 
-    def test_close_warns_before_losing_a_more_restrictive_permission(self):
+    def test_close_retries_a_more_restrictive_permission_in_the_background(self):
         w = self.launch("codex")
         sid = self.chat("One request")
         w.session.access.select("full", w.session.cwd, confirmed=True)
         w.chat.keep_choices()
         self.idle()
+        store, attempts = Archive.keep_choices, []
+
+        def busy(*args):
+            attempts.append(1)
+            if len(attempts) <= 2:
+                raise ConfigError("busy")
+            return store(*args)
+
         self.dialog.reset_mock()
-        self.dialog.return_value = QMessageBox.StandardButton.No
-        with patch.object(Archive, "keep_choices", side_effect=ConfigError("disk error")) as save:
+        with patch.object(Archive, "keep_choices", busy):
             choose(w.composer.access, "read")
-            w.close()  # no event loop between the user's last choice and closing
-            self.assertFalse(w.bus.closed)
-            self.dialog.assert_called_once()
-            self.assertIn("권한", self.dialog.call_args.args[2])
-            self.assertEqual(save.call_count, 2)
-            self.assertEqual(modes.mode_for(w), "read")
+            w.close()
+            self.assertFalse(w.isVisible())
+            self.wait(lambda: w.bus.closed)
+            self.assertGreaterEqual(len(attempts), 3)
+        self.dialog.assert_not_called()
         self.restart().restore(sid)
         self.idle()
         self.assertEqual(modes.mode_for(self.win), "read")
         self.assertEqual(len(self.turns()), 1)
 
-    def test_cancel_close_after_stopping_a_running_chat_restores_controls(self):
+    def test_a_permanent_choice_save_failure_never_brings_the_window_back(self):
         self.state(codex={"mode": "await_addition"})
         w = self.launch("codex")
         self.send("Background")
         self.wait(lambda: w.accept and self.turns("codex") and not w.choice_writer.wanted)
         self.dialog.reset_mock()
-        self.dialog.side_effect = lambda *_: (QMessageBox.StandardButton.Yes if self.dialog.call_count == 1
-                                              else QMessageBox.StandardButton.No)
-        try:
-            with patch.object(Archive, "keep_choices", side_effect=ConfigError("disk error")):
-                choose(w.composer.access, "read")
-                w.close()
-                self.wait(lambda: self.dialog.call_count >= 2 or w.bus.closed)
-                self.idle()
-                QT.processEvents()
-                self.assertFalse(w.bus.closed or w.closing)
-                self.assertEqual(self.dialog.call_count, 2)
-                self.assertTrue(w.composer.access.isEnabled() and w.fresh.isEnabled())
-                self.assertEqual(modes.mode_for(w), "read")
-        finally:
-            self.dialog.side_effect = None
-
-    def test_close_waits_for_a_successful_retry_without_asking(self):
-        w = self.launch("codex")
-        sid = self.chat("One request")
-        store, attempts = Archive.keep_choices, []
-
-        def fail_once(*args):
-            attempts.append(1)
-            if len(attempts) == 1:
-                raise ConfigError("busy")
-            return store(*args)
-
-        self.dialog.reset_mock()
-        with patch.object(Archive, "keep_choices", fail_once):
+        with patch.object(Archive, "keep_choices", side_effect=ConfigError("disk error")) as save:
             choose(w.composer.access, "read")
             w.close()
-            self.assertTrue(w.bus.closed)
-            self.assertEqual(len(attempts), 2)
+            self.assertFalse(w.isVisible())
+            self.wait(lambda: w.bus.closed)
+            self.assertGreaterEqual(save.call_count, 2)
         self.dialog.assert_not_called()
-        self.restart().restore(sid)
-        self.idle()
-        self.assertEqual(modes.mode_for(self.win), "read")
+        self.assertFalse(w.isVisible())
 
 
 class WindowLifetime(ChoiceFixture):

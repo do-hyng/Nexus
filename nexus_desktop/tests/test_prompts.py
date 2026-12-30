@@ -36,7 +36,7 @@ class Wording(unittest.TestCase):
         self.english(team.rules(cfg, PROVIDERS, "claude"))
 
     def test_the_answer_stays_in_the_users_language(self):
-        for text in (lead.TITLE, app.CONTINUE, handover.HEAD, team.helper_prompt(
+        for text in (lead.AGY_TITLE, app.CONTINUE, handover.HEAD, team.helper_prompt(
                 Stage("조사", "research", "claude", "m", "low"), {"task": "한글 과제", "files": []}, ".")):
             self.assertRegex(text, "(?i)language")
 

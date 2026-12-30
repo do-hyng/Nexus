@@ -15,7 +15,7 @@ from .bridge import Bridge
 from .config import ConfigError
 from .sessions import Journal, Superseded, digest, valid_id
 from .textutil import one_line, redact
-from .transport import CannotResume, Clock, Interrupted, Pipe
+from .transport import CannotResume, Clock, Interrupted, Pipe, prompt_queued
 
 
 # Seconds Claude may take to go on after a subagent in the background is done, and after it answered for each of them.
@@ -232,6 +232,8 @@ class Worker:
         """Forget the old receipts only once a distinct conversation has actually opened."""
         if not valid_id(self.remote) or any(v["id"] == self.remote for v in journal.links.values()):
             raise Interrupted("session", "공식 CLI가 다른 대화 번호를 보냈습니다.")
+        # What only the old conversation missed belongs in the new one's summary, in order.
+        self.stage.owed[:] = outbox.still_unread(self.stage.owed, journal.links)
         journal.links.pop(self.key)
         self.total, self.loose, self.resumed = {}, {}, False
 
@@ -320,9 +322,9 @@ class Worker:
             uid = str(uuid.uuid4())
             outstanding.add(uid)
             clock.replied[uid] = batch
-            self.started = True
-            self.pipe.send({"type": "user", "uuid": uid, "parent_tool_use_id": None,
-                            "message": {"role": "user", "content": content}})
+            sent = self.pipe.send({"type": "user", "uuid": uid, "parent_tool_use_id": None,
+                                   "message": {"role": "user", "content": content}})
+            prompt_queued(self, sent)
             return uid
 
         def taken(uid):
@@ -427,8 +429,7 @@ class Worker:
                 # Neither copy is ours. An interrupted run must not rescue this as a finished answer.
                 col.success = False
                 if col.shown:
-                    title, rest = providers.split_title(col.text)
-                    col.retract = rest if title and title == col.opening else col.text
+                    col.retract = col.named(col.text, draft=True)
                 raise Interrupted("unfinished", "Claude 결과가 보낸 요청과 일치하지 않습니다.")
             for uid in matched:
                 taken(uid)
@@ -458,8 +459,8 @@ class Worker:
 
     def _agy(self, prompt, clock, col):
         seen = False
-        self.started = True
-        self.pipe.send({"event": "user", "message": {"content": prompt}})
+        sent = self.pipe.send({"event": "user", "message": {"content": prompt}})
+        prompt_queued(self, sent)
         while not col.done and not col.fatal:
             clock.poll()
             if clock.nudged:
@@ -579,8 +580,8 @@ class _Run:
             self.noted()
 
     def named(self, col) -> None:
-        """A later message that starts with a title means it."""
-        if col.opening is not None:
+        """Only the first message of this client conversation can use the old HTML tag to name the chat."""
+        if self.worker.untitled and col.opening is not None:
             self.worker.untitled = False
             if self.journal.links.get(self.key, {}).get("id") == self.worker.remote:
                 self.journal.links[self.key].pop("untitled", None)
@@ -616,6 +617,10 @@ class _Run:
                         self.named(answer.col)
         finally:
             self.release(pool, keep=bool(result and result.ok))
+        # A queued prompt can still have been withheld by the writer. On interruption,
+        # consult its receipt only after the writer has finished, including any interrupt.
+        if result and not result.ok and self.worker and self.worker.written is not None:
+            result.started = self.worker.written.is_set()
 
     def release(self, pool: Pool, *, keep: bool) -> None:
         """A failed helper checkpoint must not strand the client or leave a stale inbox callback."""
@@ -644,6 +649,7 @@ class Pool:
         self.validate_access = None
         self.on_message = None
         self.on_answer = None  # a complete answer that the turn does not end with, see ``run``
+        self.on_complete = None  # a message that the client has already declared final
         self.on_followup = None  # a new prompt within this same turn
         self.on_step = None
         self.on_draft = None
@@ -709,9 +715,15 @@ class Pool:
             crew.record(stage.owed, clock.store)
         if interactive and not early:
             clock.approval = self.approval
+
+        def attach(worker):
+            worker.started = worker.bound = False  # an earlier turn proves nothing about this one
+            worker.written = None  # receipt for the first prompt, independent of any later additions
+            worker.pipe.cancelled = cancelled or (lambda: False)
+
         worker = self.hot.get(name)
         if worker:
-            worker.started = worker.bound = False  # an earlier turn proves nothing about this one
+            attach(worker)
         link = journal.links.get(key, {})
         run = _Run(stage, journal, key, clock, checkpoint, worker)
         clock.confirmed, clock.watch = run.noted, run.accepted
@@ -768,6 +780,7 @@ class Pool:
                         progress("저장된 공식 CLI 대화로 이어갑니다.")
                     if checked and changed(providers.fingerprint(exe)):
                         raise Interrupted("session", compatibility.CHANGED)
+                    clock.check_cancel()  # replacing a client can take longer than stopping the turn
                     worker = (main.LeadWorker(stage, cwd, exe, saved, lead, journal) if lead else
                               Worker(stage, cwd, exe, saved, interactive, full, journal, native=native,
                                      questions=self.on_input is not None, lead=served))
@@ -776,6 +789,7 @@ class Pool:
                     worker.untitled = stage.kind == "chat" and (
                         saved.get("untitled") is True if saved else name != "agy" or not journal.rounds)
                     run.worker = self.hot[name] = worker
+                    attach(worker)
                 worker.early = early
                 # Both a compact and an early connection must leave a missing session for the next message.
                 worker.kept = dict(saved) if compact or early else None
@@ -832,7 +846,9 @@ class Pool:
                 col = providers.Collector(name, stage.model, progress, **({} if compact else dict(
                     on_message=self.on_message, on_activity=self.on_activity, on_step=self.on_step, on_draft=self.on_draft,
                     on_answer=self.on_answer if stage.kind == "chat" else None, on_followup=self.on_followup,
-                    on_touch=crew.touched if crew else None, on_title=self.on_title if worker.untitled else None)))
+                    on_complete=self.on_complete if stage.kind == "chat" else None,
+                    on_touch=crew.touched if crew else None, on_title=self.on_title if stage.kind == "chat" else None,
+                    opening=None if worker.untitled else "")))
                 run.answer = answer = _Answer(col, kept=compact)  # why a client could not do it is no answer in the chat
                 worker.bound = False
                 if name == "codex":

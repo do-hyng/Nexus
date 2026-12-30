@@ -116,23 +116,49 @@ def _image(pid):
         kernel.CloseHandle(handle)
 
 
+class Clients:
+    """Only processes owned by this application. Login consoles are independent."""
+
+    def __init__(self):
+        self.closed = False
+        self.running = set()
+
+    def close(self):
+        self.closed = True
+
+    def check(self):
+        if self.closed:
+            raise InterruptedError("작업을 취소했습니다.")
+
+    def kill(self):
+        for child in self.running.copy():
+            child.kill(wait=False)
+
+
+clients = Clients()
+
+
 class Child:
     """A process plus everything it starts. On Windows it cannot run before it is owned."""
 
     def __init__(self, argv: list[str], cwd: str, env: dict, stdin=subprocess.PIPE, stderr=subprocess.PIPE):
         self.job = None
+        self._lock = threading.Lock()
         kwargs: dict = {"creationflags": _NO_WINDOW | _NEW_GROUP | _SUSPENDED} if WINDOWS \
             else {"start_new_session": True}
+        clients.check()
         self.proc = subprocess.Popen(argv, cwd=cwd, env=env, shell=False, stdin=stdin,
                                      stdout=subprocess.PIPE, stderr=stderr, **kwargs)
-        if WINDOWS:
-            try:
+        try:
+            if WINDOWS:
                 self._own()
-            except BaseException:
-                self.proc.kill()
-                self.proc.wait(10)
-                self.close()
-                raise
+            clients.running.add(self)
+            clients.check()  # closing can overtake process creation
+        except BaseException:
+            self.proc.kill()
+            self.proc.wait(10)
+            self.close()
+            raise
 
     def _own(self) -> None:
         ctypes, k, nt, extended = _kernel()
@@ -143,7 +169,7 @@ class Child:
         if not (self.job
                 and k.SetInformationJobObject(self.job, 9, ctypes.byref(info), ctypes.sizeof(info))
                 and k.AssignProcessToJobObject(self.job, handle)
-                and nt.NtResumeProcess(handle) >= 0):
+                and not clients.closed and nt.NtResumeProcess(handle) >= 0):
             raise OSError("프로세스를 안전하게 관리할 수 없어 시작하지 않았습니다")
 
     def alone(self):
@@ -176,11 +202,13 @@ class Child:
             helpers.remove(image)
         return True
 
-    def kill(self) -> None:
+    def kill(self, *, wait=True) -> None:
         if WINDOWS and self.job:
             kernel = _kernel()[1]
             outside = _descendants(self.proc.pid) if self.proc.poll() is None else []
-            kernel.TerminateJobObject(self.job, 1)
+            with self._lock:  # the application deadline may coincide with ordinary cleanup
+                if self.job:
+                    kernel.TerminateJobObject(self.job, 1)
             for _, handle in outside:
                 kernel.TerminateProcess(handle, 1)
                 kernel.CloseHandle(handle)
@@ -189,14 +217,17 @@ class Child:
                 os.killpg(self.proc.pid, signal.SIGKILL)
         with contextlib.suppress(OSError):
             self.proc.kill()
-        with contextlib.suppress(subprocess.TimeoutExpired):
-            self.proc.wait(10)
+        if wait:
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                self.proc.wait(10)
 
     def close(self) -> None:
-        if self.job:
-            _kernel()[1].CloseHandle(self.job)  # also ends any leftover descendant
-            self.job = None
-        elif not WINDOWS:
+        clients.running.discard(self)
+        with self._lock:
+            if self.job:
+                _kernel()[1].CloseHandle(self.job)  # also ends any leftover descendant
+                self.job = None
+        if not WINDOWS:
             with contextlib.suppress(OSError):
                 os.killpg(self.proc.pid, signal.SIGKILL)
 
@@ -207,6 +238,7 @@ def capture(argv: list[str], cwd: str, env: dict, timeout: float = 30, merge: bo
     child = Child(argv, cwd, env, stdin=subprocess.PIPE if payload is not None else subprocess.DEVNULL,
                   stderr=subprocess.STDOUT if merge else subprocess.DEVNULL)
     try:
+        clients.check()
         out, _ = child.proc.communicate(input=payload, timeout=timeout)
         return child.proc.returncode, out.decode("utf-8", "replace")
     except subprocess.TimeoutExpired:
@@ -219,6 +251,7 @@ def capture(argv: list[str], cwd: str, env: dict, timeout: float = 30, merge: bo
 
 def foreground(argv: list[str], cwd: str, env: dict) -> int:
     """Hand the real console to an official CLI (login or its own UI)."""
+    clients.check()
     proc = subprocess.Popen(argv, cwd=cwd, env=env, shell=False)
     interrupts = 0
     while True:
@@ -256,6 +289,7 @@ def stream(argv: list[str], cwd: str, env: dict, payload: bytes, collector, *, k
 
     def write():
         with contextlib.suppress(OSError, ValueError):
+            clients.check()
             proc.stdin.write(payload)
             proc.stdin.flush()
         if not keep_stdin:

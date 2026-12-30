@@ -171,6 +171,7 @@ def unpack(data: dict):
                                for k in ("files", "denials"))):
                 raise ValueError
         if (not isinstance(plan.dialog, list) or not isinstance(plan.stop_reason, str) or not isinstance(plan.spent, list)
+                or not isinstance(plan.completed, str)
                 or not isinstance(plan.added, list) or any(type(n) is not int or n < 0 for n in plan.added)
                 or plan.sizes is not None and (not isinstance(plan.sizes, list)
                                                or any(type(n) is not int or n < 0 for n in plan.sizes))
@@ -193,6 +194,8 @@ def unpack(data: dict):
                 if (n != len(plan.dialog) - 1 or position != len(job["results"])
                         or (q["role"], q["provider"]) != (stage.role, stage.provider)):
                     raise ValueError
+            elif entry["answer"] == "" and q.get("asked") is True:
+                continue  # No reply in this attempt. Unlike a legacy waiting step, it is over.
             elif not isinstance(entry["answer"], str) or not entry["answer"].strip():
                 raise ValueError
         for s in plan.stages:

@@ -16,6 +16,14 @@ from verify_release import verify  # noqa: E402
 
 
 class Policies(unittest.TestCase):
+    def test_both_languages_document_the_title_tags_for_each_client(self):
+        guide = (ROOT / "docs/ARCHITECTURE.md").read_text(encoding="utf8")
+        english, korean = guide.split("## 한국어")
+        for section in (english, korean):
+            for client, tag in (("Codex", "nexus-title"), ("Claude Code", "nexus-title"), ("Antigravity", "title")):
+                lines = [line for line in section.splitlines() if client in line]
+                self.assertTrue(any(f"`<{tag}>`" in line for line in lines), f"Missing <{tag}> for {client}")
+
     def test_downloads_in_both_readmes_match_this_release(self):
         tag = "v" + publish.__version__
         prefix = f"https://github.com/do-hyng/Nexus/releases/download/{tag}/"

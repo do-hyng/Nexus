@@ -104,7 +104,7 @@ class CommandTests(td.DesktopFixture):
         dlg.close()
         self.pick("manual", "/permissioins")
         self.assertEqual(modes.mode_for(w), "manual")
-        self.pick("read", "/ permissions")
+        self.pick("read", " /permissions ")
         self.assertEqual(modes.mode_for(w), "read")
         self.assertFalse(self.turns())
 
@@ -220,13 +220,38 @@ class CommandTests(td.DesktopFixture):
         self.assertEqual(modes.mode_for(w), "auto")
         self.assertFalse(self.turns())
 
+    def test_permissions_during_approval_changes_only_the_next_turn(self):
+        self.state(codex={"mode": "ask"})
+        w = self.launch("codex")
+        self.send("Build", provider="codex")
+        self.wait(lambda: w.prompt)
+        card = w.prompt
+        try:
+            for by_key, mode in ((True, "read"), (False, "auto")):
+                def choose(box):
+                    box.options[mode].click()
+                    return box.result()
+                with intercept(PermissionPicker, choose):
+                    QTest.keyClicks(w.composer.editor, "/permissions")
+                    if by_key:
+                        QTest.keyClick(w.composer.editor, Qt.Key.Key_Return)
+                    else:
+                        w.composer.commands.rows["/permissions"].click()
+                self.assertEqual(w.composer.editor.toPlainText(), "")
+                self.assertIs(w.prompt, card)
+                self.assertEqual(w.session.next_access.override, mode)
+                self.assertEqual(modes.mode_for(w), "auto")
+        finally:
+            card.no.click()
+            self.idle()
+
     def test_slash_in_a_running_chat_is_local_and_defers_until_the_boundary(self):
         w = self.launch("claude")
         def select_read(box):
             self.assertFalse(box.settings.isEnabled())
             box.options["read"].click()
             return box.result()
-        with patch.object(w, "add") as add, intercept(PermissionPicker, select_read):
+        with patch.object(w.chat, "add") as add, intercept(PermissionPicker, select_read):
             w.state, w.accept, w.active_id = "running", True, "test"
             w.session.planned_mode = modes.mode_for(w)
             try:
@@ -242,7 +267,8 @@ class CommandTests(td.DesktopFixture):
                 self.assertIsNone(w.session.access_change)
                 w.composer.editor.setPlainText("Explain /permissions")
                 w.submit()
-                add.assert_called_once_with("Explain /permissions")
+                add.assert_called_once_with("Explain /permissions", held=False)
+                w.chat.messages.storing = ""
             finally:
                 w.state, w.accept, w.active_id = "idle", False, None
 

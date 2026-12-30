@@ -1,140 +1,249 @@
-"""Keyboard-first answers in the conversation. The editor keeps IME and draft ownership."""
+"""One answer editor for a whole set of questions, independent of the message composer."""
 from __future__ import annotations
 
-from PySide6.QtCore import QEvent, Qt, Signal
-from PySide6.QtWidgets import QFrame, QSizePolicy
+from PySide6.QtCore import QEvent, QSize, Qt, Signal
+from PySide6.QtWidgets import QFrame, QScrollArea, QSizePolicy, QWidget
 
+from nexus_terminal.providers import LABELS
 from nexus_terminal.textutil import trim_message
 
 from .locales.interface import bind, ui
-from .visuals import box, button, label, plain_key, row
+from .visuals import Page, PathText, box, button, label, plain_key, row, wipe
+from .widgets import Editor
+
+NUMBER_WIDTH = 28
+
+
+class Options(QScrollArea):
+    """Ask for the height of the wrapped rows. Only this part can shrink."""
+    resized = Signal()
+
+    def __init__(self):
+        super().__init__()
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setWidgetResizable(True)
+        self.setWidget(Page())
+        self.items = box(self.widget(), spacing=2)
+
+    def sizeHint(self):
+        return QSize(0, self.items.heightForWidth(self.viewport().width()))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if event.size().width() != event.oldSize().width():
+            self.updateGeometry()
+        self.resized.emit()
 
 
 class ChoicePanel(QFrame):
-    submitted = Signal()
-    dismissed = Signal()
-    selection_changed = Signal()
+    submitted = Signal(list)
 
-    def __init__(self, editor, options, multiple, area, *, custom=True):
+    def __init__(self, draft, messages):
         super().__init__()
-        self.editor, self.options, self.multiple, self.area = editor, options, multiple, area
+        self.draft = draft
+        self.messages = messages
         self.index = 0
-        self.custom = custom
-        self.selected = set()
-        self.rows = []
+        self.rows, self.selected = [], set()
+        self.ticket = None
         self.active = False
-        layout = box(self, 0, 6)
-        if options.intro:
-            layout.addWidget(label(options.intro.replace("**", ""), "strong", True))
-        choices = QFrame()
-        choices.setObjectName("card")
-        layout.addWidget(choices)
-        items = box(choices, 5, 2)
-        captions = (*options.items, ui("직접 입력")) if custom else options.items
-        for n, text in enumerate(captions):
+        self.setObjectName("card")
+        self.setMaximumWidth(760)
+        layout = box(self, 10, 6)
+        self.options = Options()
+        self.options.resized.connect(self.reveal)
+        layout.addWidget(self.options)
+        self.editor = Editor()
+        self.editor.document().setDocumentMargin(0)
+        self.editor.layout_changed.connect(self.editor.adapt)
+        self.editor.content_changed.connect(self.refresh)
+        layout.addWidget(self.editor)
+        line = row(spacing=8)
+        layout.addLayout(line)
+        self.hint = label("", "small", True)
+        line.addWidget(self.hint, 1)
+        self.send = button("", "send", "arrow", ui("답변 보내기"))
+        self.send.setFixedSize(36, 36)
+        self.send.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.send.pressed.connect(self.focus_field)
+        self.send.clicked.connect(self.submit)
+        line.addWidget(self.send)
+        self.editor.installEventFilter(self)
+        self.editor.viewport().installEventFilter(self)
+        draft.installEventFilter(self)
+        draft.content_changed.connect(self.refresh)
+
+    def target(self):
+        return self.draft if self.editor.isHidden() else self.editor
+
+    def focus_field(self):
+        self.target().setFocus()
+
+    def write_answer(self):
+        self.focus_field()
+        if self.ticket and self.ticket.request.custom:
+            self.select(len(self.rows))
+
+    def mousePressEvent(self, event):
+        self.write_answer()
+        event.accept()
+
+    def ask(self, ticket, body):
+        self.ticket = ticket
+        self.body = body
+        request = ticket.request
+        self.selected.clear()
+        self.index = 0
+        for n, text in enumerate(request.details):
             item = button("", "command")
             item.setCheckable(True)
             item.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-            item.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
-            line = row(item, (12, 9, 12, 9), 10)
-            symbol = "…" if n == len(options.items) else str(n + 1)
-            line.addWidget(label(symbol, "muted"))
-            line.addWidget(label(text, "normal", True), 1)
-            indicator = label("", "strong")
-            line.addWidget(indicator)
-            bind(item, "accessibleName", text)
+            item.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+            line = row(item, (0, 7, 10, 7))
+            number = label(str(n + 1), "muted")
+            number.setFixedWidth(NUMBER_WIDTH)
+            number.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            line.addWidget(number)
+            words = PathText(text, "normal")
+            # The button's layout must reserve the height of every wrapped line.
+            policy = words.sizePolicy()
+            policy.setHeightForWidth(True)
+            words.setSizePolicy(policy)
+            words.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            words.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+            line.addWidget(words, 1)
+            line.addSpacing(10)
+            mark = label("", "strong")
+            mark.setFixedWidth(20)  # Moving the highlight must not rewrap the option.
+            line.addWidget(mark)
+            item.setAccessibleName(text)
+            item.pressed.connect(self.focus_field)
             item.clicked.connect(lambda checked=False, i=n: self.clicked(i))
-            items.addWidget(item)
-            self.rows.append((item, indicator))
-        if options.tail:
-            layout.addWidget(label(options.tail.replace("**", ""), "desc", True))
-        self.select(0, scroll=False)
-        editor.installEventFilter(self)
-        editor.textChanged.connect(self.refresh)
+            self.options.items.addWidget(item)
+            self.rows.append((item, mark))
+        self.options.setVisible(bool(self.rows))
+        self.options.verticalScrollBar().setValue(0)
+        self.editor.setViewportMargins(NUMBER_WIDTH if self.rows else 0, 0, 0, 0)
+        if not request.custom:
+            focused = self.window().focusWidget() is self.editor
+            self.draft.append_reply(self.editor.take(), focused)
+            if focused:
+                self.draft.setFocus()
+        self.editor.setVisible(request.custom)
+        QWidget.setTabOrder(self.draft, self.editor)
 
-    def set_active(self, enabled):
-        self.active = enabled
-        self.setVisible(enabled)
+    def between(self):
+        self.editor.show()
+        self.ticket = None
+        wipe(self.options.items)
+        self.options.hide()
+        self.rows.clear()
+        self.selected.clear()
         self.refresh()
 
-    def detach(self):
-        self.set_active(False)
-        self.editor.removeEventFilter(self)
-        self.editor.textChanged.disconnect(self.refresh)
+    def action(self):
+        """Who receives keys, what the hint offers, and whether Send has an answer."""
+        choosing = self.index < len(self.rows)
+        key = "enter" if self.rows and self.editor.empty else self.editor.key
+        can_send = self.active and self.ticket is not None and (choosing or self.editor.has_text or bool(self.selected))
+        return choosing, key, can_send
 
     def refresh(self):
-        custom = self.custom and bool(self.editor.toPlainText())
-        focus = len(self.options.items) if custom else self.index
+        if not self.editor.empty:
+            self.index = len(self.rows)
+        choosing, key, can_send = self.action()
+        self.send.setEnabled(can_send)
         for n, (item, mark) in enumerate(self.rows):
-            item.setChecked(n == focus)
-            mark.setText("✓" if n in self.selected else "↵" if n == focus else "")
+            item.setEnabled(self.active or self.ticket.request.multiple)
+            focus = choosing and n == self.index
+            item.setChecked(focus or n in self.selected)
+            mark.setText("✓" if n in self.selected else "↵" if focus else "")
+        if not self.ticket:
+            self.hint.setText(ui("지금 입력하고 잠시 후에 보내세요."))
+            return
+        t = self.ticket
+        name = ui("{client}에게 답변하기", client=LABELS[t.question["provider"]])
+        self.editor.setPlaceholderText(ui("직접 입력") if self.rows else name)
+        bind(self.editor, "accessibleName", name)
+        if not self.active:
+            text = ui("지금 입력하고 잠시 후에 보내세요.")
+        elif not t.request.custom and not self.draft.empty:
+            text = ui("보기를 클릭하세요. 입력창의 글은 메시지로 보내요.")
+        elif choosing:
+            keys = "↓" if not t.request.custom and self.messages.can_recall else "↑↓"
+            text = (ui("{keys} 이동 · Space 선택 · Enter 전송 · Esc 취소", keys=keys) if t.request.multiple else
+                    ui("{keys} 또는 숫자로 선택 · Enter 전송 · Esc 취소", keys=keys))
+        elif self.rows and self.editor.empty:
+            text = ui("↑ 보기로 이동 · Enter 선택한 답 전송") if self.selected else ui("↑ 보기로 이동 · 직접 입력")
+        else:
+            text = ui("{key}로 답변 보내기 · Esc 취소", key="Enter" if key == "enter" else "Ctrl + Enter")
+        self.hint.setText((f"{t.current}/{t.count}   " if t.count > 1 else "") + text)
 
-    def select(self, n, *, scroll=True):
-        self.index = n % len(self.rows)
+    def select(self, n):
+        self.index = n % (len(self.rows) + self.ticket.request.custom)
         self.refresh()
-        if scroll:
-            self.area.ensureWidgetVisible(self.rows[self.index][0], 0, 14)
+        self.reveal()
+
+    def reveal(self):
+        if self.index < len(self.rows):
+            self.options.ensureWidgetVisible(self.rows[self.index][0], 0, 0)
 
     def clicked(self, n):
-        if not self.active:
+        if not self.ticket.request.multiple:
+            self.submitted.emit([self.ticket.request.labels[n]])
             return
-        self.editor.setFocus()
+        self.selected.symmetric_difference_update({n})
         self.select(n)
-        if n == len(self.options.items):
+
+    def submit(self):
+        choosing, _, can_send = self.action()
+        if not can_send:
             return
-        if self.multiple:
-            self.selected.symmetric_difference_update({n})
-            self.refresh()
-            self.selection_changed.emit()
-        elif not (self.custom and self.editor.toPlainText()):
-            self.submitted.emit()
-        else:
-            # Never replace or submit a draft as a side effect of a mouse click.
-            self.refresh()
-
-    def answer(self, typed):
-        if typed and (not self.multiple or not self.selected):
-            return typed
-        use = sorted(self.selected) if self.multiple else []
-        if not use and self.index < len(self.options.items):
-            use = [self.index]
-        answers = [f"{i + 1}. {self.options.items[i]}" for i in use]
-        return trim_message("\n".join([*answers, typed]))
-
-    def native_answer(self, typed, request):
-        values = [typed] if typed and request.custom else []
-        if request.multiple and self.selected:
-            return [request.labels[n] for n in sorted(self.selected)] + values
-        if not values and self.index < len(request.labels):
-            values.append(request.labels[self.index])
-        return values
+        text = trim_message(self.editor.committed())
+        labels = self.ticket.request.labels
+        values = [labels[n] for n in sorted(self.selected)]
+        if text:
+            values.append(text)
+        elif not values and choosing:
+            values.append(labels[self.index])
+        if values:
+            self.submitted.emit(values)
 
     def eventFilter(self, watched, event):
-        # The editor can receive a key before Qt paints a newly inserted row.
-        if (event.type() != QEvent.Type.KeyPress or not self.active
-                or self.editor.composing or not plain_key(event) or self.custom and self.editor.isReadOnly()
-                or self.custom and self.editor.toPlainText()):
+        if event.type() == QEvent.Type.MouseButtonPress and watched is not self.draft:
+            self.write_answer()
+        if event.type() != QEvent.Type.KeyPress or watched is not self.target():
             return False
-        key = event.key()
-        if key in (Qt.Key.Key_Up, Qt.Key.Key_Left, Qt.Key.Key_Down, Qt.Key.Key_Right):
-            self.select(self.index + (1 if key in (Qt.Key.Key_Down, Qt.Key.Key_Right) else -1))
-        elif key in (Qt.Key.Key_Home, Qt.Key.Key_End):
-            self.select(0 if key == Qt.Key.Key_Home else -1)
-        elif key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
-            if not event.isAutoRepeat():
-                self.submitted.emit()
-        elif key == Qt.Key.Key_Escape:
-            if not event.isAutoRepeat():
-                self.dismissed.emit()
-        elif self.index == len(self.options.items):
+        k, key = Qt.Key, event.key()
+        if watched is self.draft:
+            if not self.draft.empty or key == k.Key_Up and self.messages.can_recall:
+                return False
+            if (key in (k.Key_Return, k.Key_Enter) and event.modifiers() & Qt.KeyboardModifier.ControlModifier
+                    and self.messages.route("", True) == "handover"):
+                return False
+        choosing, shortcut, can_send = self.action()
+        if key in (k.Key_Return, k.Key_Enter):
+            modifiers = event.modifiers() & ~Qt.KeyboardModifier.KeypadModifier
+            if modifiers & ~Qt.KeyboardModifier.ControlModifier:
+                return False
+            if not modifiers and (self.editor.composing or shortcut == "ctrl" and self.ticket):
+                return False
+            if can_send and not event.isAutoRepeat():
+                self.submit()
+        elif not self.rows or not watched.empty or not plain_key(event):
             return False
-        elif Qt.Key.Key_1 <= key < Qt.Key.Key_1 + len(self.options.items):
-            self.select(key - Qt.Key.Key_1)
-        elif self.multiple and key == Qt.Key.Key_Space:
+        elif key in (k.Key_Up, k.Key_Left, k.Key_Down, k.Key_Right):
+            self.select(self.index + (1 if key in (k.Key_Down, k.Key_Right) else -1))
+        elif choosing and key == k.Key_Tab and self.ticket.request.custom:
+            self.select(-1)
+        elif key in (k.Key_Home, k.Key_End):
+            self.select(0 if key == k.Key_Home else -1)
+        elif choosing and k.Key_1 <= key < k.Key_1 + len(self.rows):
+            self.select(key - k.Key_1)
+        elif choosing and self.ticket.request.multiple and key == k.Key_Space:
             if not event.isAutoRepeat():
                 self.clicked(self.index)
-        elif key == Qt.Key.Key_Tab:
-            self.select(-1)
         else:
             return False
         return True

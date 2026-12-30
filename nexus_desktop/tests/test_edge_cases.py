@@ -321,19 +321,21 @@ class Access(DesktopFixture):
     def test_a_permission_changed_during_preparation_is_the_one_used(self):
         w = self.launch("claude")
         self.choose("read")
-        ready, gate = w.session.prepare, threading.Event()
-        self.addCleanup(gate.set)
+        ready, prepared, gate = w.session.prepare, threading.Event(), threading.Event()
         def slow(*args):
             result = ready(*args)
-            gate.wait(5)
+            prepared.set()
+            gate.wait(60)
             return result
         with mock.patch.object(w.session, "prepare", slow):
-            self.send("x")
-            self.wait(lambda: w.state == "planning")
-            QTest.qWait(80)
-            w.session.access.select("auto", w.session.cwd)
-            w.access_changed()
-            gate.set()
+            try:
+                self.send("x")
+                self.wait(prepared.is_set)
+                self.assertEqual(w.state, "planning")
+                w.session.access.select("auto", w.session.cwd)
+                w.access_changed()
+            finally:
+                gate.set()
             self.idle()
         args = self.turns("claude")[-1]["args"]
         self.assertEqual(args[args.index("--permission-mode") + 1], "auto")
@@ -474,19 +476,22 @@ class Handing(TestCase):
     """The order of helpers, without a client."""
 
     def crew(self, *parts, background=False):
-        self.log, self.gates = [], {}
+        self.log = []
+        self.release = release = threading.Event()
+        self.done = done = threading.Event()
         def work(job):
             self.log.append(("start", job.stage.kind))
-            self.gates.setdefault(job.stage.kind, threading.Event()).wait(5)
+            release.wait(60)
             self.log.append(("end", job.stage.kind))
             job.finish(True, "r", job.call["files"])
+        def changed(job):
+            if job.state == "done" and not made.active():
+                done.set()
         rows = [(planner.Stage(kind, kind, who, "m", None, write=kind in ("code", "docs")),
                  {"role": kind, "task": kind, "files": files, "level": "normal"}) for kind, who, files in parts]
-        made = Crew(".", SimpleNamespace(links={}), lambda raw, clock, main: (rows, background), work, lambda job: None)
+        made = Crew(".", SimpleNamespace(links={}), lambda raw, clock, main: (rows, background), work, changed)
         self.addCleanup(made.finish)
-        self.addCleanup(lambda: [g.set() for g in self.gates.values()])
-        for kind, _, _ in parts:
-            self.gates[kind] = threading.Event()
+        self.addCleanup(release.set)
         made.call("delegate", {}, None, None, lambda ok, text: None)
         return made
 
@@ -494,12 +499,9 @@ class Handing(TestCase):
         for order in (("code", "review"), ("review", "code")):
             with self.subTest(order):
                 made = self.crew(*((kind, {"code": "claude", "review": "codex"}[kind], ["app.py"]) for kind in order))
-                [g.set() for g in self.gates.values()]
-                made_done = threading.Event()
-                for _ in range(300):
-                    if all(j.state == "done" for j in made.jobs.values()):
-                        break
-                    made_done.wait(.01)
+                self.assertEqual({j.stage.kind: j.state for j in made.jobs.values()}, {"code": "running", "review": "queued"})
+                self.release.set()
+                self.assertTrue(self.done.wait(16))
                 self.assertEqual(self.log, [("start", "code"), ("end", "code"), ("start", "review"), ("end", "review")])
 
     def test_a_file_promised_to_a_queued_helper_is_held(self):

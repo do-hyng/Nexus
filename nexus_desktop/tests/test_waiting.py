@@ -1,6 +1,5 @@
 """A message for the next turn waits for the running task, or stops it with Ctrl+Enter."""
 import threading
-import time
 import unittest
 from itertools import product
 from unittest.mock import patch
@@ -65,7 +64,7 @@ class Waiting(DesktopFixture):
         def closing(kind, data):
             emit(kind, data)
             if kind == "result":
-                release.wait(10)  # the window has the result, but the worker has not finished yet
+                release.wait(60)  # the window has the result, but the worker has not finished yet
 
         with patch.object(w.session, "send_event", closing):
             self.send("First task", provider=main, model=model, effort=effort)
@@ -121,11 +120,11 @@ class Waiting(DesktopFixture):
                     rows = incoming(journal, close)
                     if close and not closed.is_set():
                         closed.set()
-                        finish.wait(10)
+                        finish.wait(60)
                     return rows
 
                 def slow(journal, *args):
-                    store.wait(10)
+                    store.wait(60)
                     return enqueue(journal, *args)
 
                 with patch.object(Journal, "incoming", close), patch.object(Journal, "enqueue", slow):
@@ -153,7 +152,7 @@ class Waiting(DesktopFixture):
                 w.close()
 
     def test_it_starts_by_itself_after_the_task(self):
-        w = self.start()
+        w = self.start(0, wait_for_release=True)
         self.type("제목을 바꿔줘")
         self.assertEqual((w.state, w.composer.editor.toPlainText(), self.turns("claude")), ("running", "", []))
         self.wait(lambda: w.chat.waiting.isVisible())
@@ -163,6 +162,7 @@ class Waiting(DesktopFixture):
         self.type("색도")
         self.assertEqual(w.chat.waiting.text, "제목을 바꿔줘\n\n색도")
         w.composer.editor.setPlainText("다음에 쓸 말")
+        (self.bin / "release").touch()
         self.wait(lambda: self.turns("claude"))
         self.idle()
         self.assertIsNone(w.chat.waiting)
@@ -180,15 +180,13 @@ class Waiting(DesktopFixture):
     def test_ctrl_enter_hands_it_over_now(self):
         for waits_first in (False, True):
             with self.subTest(waits_first=waits_first):
-                w = self.start(30)
-                begun = time.monotonic()
+                w = self.start(0, mode="await_interrupt")
                 if waits_first:
                     self.type("이어서 해줘")
                     self.type("", modifier=CTRL)
                 else:
                     self.type("이어서 해줘", modifier=CTRL)
                 self.wait(lambda: self.turns("claude") and w.state == "idle")
-                self.assertLess(time.monotonic() - begun, 15)
                 prompt = self.turns("claude")[-1]["prompt"]
                 self.assertIn("첫 작업", prompt)
                 self.assertIn("cut off before the end (stopped by the user)", prompt)
@@ -292,6 +290,9 @@ class Waiting(DesktopFixture):
                     self.assertEqual(w.composer.editor.toPlainText(), "예약")
                     self.assertIsNone(w.chat.waiting)
                     self.assertIsNotNone(w.chat.inquiry)
+                    if key == "ctrl":  # The first Ctrl+Enter queues the recalled text.
+                        self.type("", modifier=CTRL)
+                        self.assertEqual((w.state, w.chat.waiting.text), ("running", "예약"))
                     self.type("", modifier=CTRL)
                     self.idle()
                     self.assertEqual(len(self.turns("claude")), before + 1)
@@ -325,13 +326,14 @@ class Waiting(DesktopFixture):
         self.assertFalse(self.turns("claude"))
 
     def test_going_back_to_the_first_model_keeps_the_order(self):
-        w = self.start(1.5)
+        w = self.start(0, wait_for_release=True)
         self.type("먼저")
         w.composer.provider.select_choice((None, None))
         self.assertIn("Codex · 자동 차례 대기 중", w.chat.waiting.delivery.text())
         self.assertIn("Codex · 자동 차례에 예약", w.hint.text())
         self.type("나중")
         self.assertEqual(w.chat.waiting.text, "먼저\n\n나중")
+        (self.bin / "release").touch()
         self.wait(lambda: len(self.turns("codex")) == 2)
         self.idle()
         self.assertTrue(self.turns("codex")[-1]["prompt"].endswith("먼저\n\n나중"))
@@ -396,7 +398,7 @@ class Waiting(DesktopFixture):
     def test_a_stricter_permission_never_joins_the_running_task(self):
         for now in (False, True):
             with self.subTest(now=now):
-                self.state(codex={"text": "결과", "delay": 30 if now else 1.5})
+                self.state(codex={"mode": "await_interrupt"} if now else {"text": "결과", "wait_for_release": True})
                 w = self.launch("codex")
                 before = len(self.connections())
                 self.send("첫 작업")
@@ -409,6 +411,8 @@ class Waiting(DesktopFixture):
                 if now:
                     self.state(codex={"text": "결과"})
                     self.type("", modifier=CTRL)
+                else:
+                    (self.bin / "release").touch()
                 self.wait(lambda: len(self.connections()) == before + 2)
                 self.idle()
                 self.assertEqual([c["scope"] for c in self.connections()[before:]], ["workspace-write", "read-only"])

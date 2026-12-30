@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import threading
-import time
 from types import SimpleNamespace
 import unittest
 from unittest import mock
@@ -42,7 +41,7 @@ class Resuming(Chat):
 
         def hold():
             here.set()
-            made[0].stop.wait(5)  # until the main AI's side cleans up
+            made[0].stop.wait(60)  # until the main AI's side cleans up
 
         def finished(job, ok, *args):
             finish(job, ok, *args)
@@ -234,7 +233,7 @@ class Late(Chat):
                 def probe(who, folder, waiting=waiting, go=go):
                     if who == "codex" and threading.current_thread().name.startswith("code-") and not waiting.is_set():
                         waiting.set()
-                        go.wait(20)
+                        go.wait(60)
                     return real(who, folder)
 
                 def seat(crew, *args, seats=seats):
@@ -254,10 +253,9 @@ class Late(Chat):
                     self.send("Create a parser", provider="claude")
                     self.wait(lambda: w.accept and waiting.is_set())
                     old, = w.session.crew.jobs.values()
-                    began = time.monotonic()
                     w.stop()
                     self.idle()
-                    self.assertLess(time.monotonic() - began, 3)
+                    self.assertTrue(old.thread.is_alive())
                     self.state(claude={"delay": 5, **({} if question else {
                         "handoffs": [{**CODE, "task": "Another module.", "background": True}]})}, codex={"text": "Module done"})
                     before = len(self.turns("claude"))
@@ -305,10 +303,14 @@ class CutOff(unittest.TestCase):
         return list(self.crew.jobs.values())
 
     def test_one_that_waited_for_its_turn_never_started(self):
+        def work(job):
+            job.stop.wait(60)
+            job.halt()
+
+        self.crew._work = work
         running, queued = self.open("first", "second")
         running.started = True
         self.assertEqual((running.state, queued.state), ("running", "queued"))
-        threading.Timer(.1, self.gates[running.id].set).start()
         self.crew.finish()
         self.crew.finish()  # closing the chat does it once more
         self.assertEqual([UNSTARTED in text for text in self.texts()], [False, True])
@@ -327,12 +329,13 @@ class CutOff(unittest.TestCase):
 
     def test_the_end_is_waited_for_once(self):
         """The turn and the chat both close the helpers."""
-        self.open("first")
-        with mock.patch("nexus_terminal.crew.CLOSING", .4):
-            began = time.monotonic()
+        job, = self.open("first")
+        with mock.patch("nexus_terminal.crew.CLOSING", .4), mock.patch.object(job.thread, "join", wraps=job.thread.join) as join:
             self.crew.finish()
+            self.assertTrue(join.called)
+            join.reset_mock()
             self.crew.finish()
-        self.assertLess(time.monotonic() - began, .7)
+            join.assert_not_called()
 
     def test_asking_again_says_what_is_known_about_a_report(self):
         first, = self.open("first")
@@ -368,12 +371,15 @@ class CutOff(unittest.TestCase):
         self.assertEqual(self.texts(), [])
 
     def test_a_helper_that_got_no_client_because_of_the_stop_did_not_crash(self):
+        started = threading.Event()
+
         def work(job):
-            job.stop.wait(5)
+            started.set()
+            job.stop.wait(60)
             raise KeyboardInterrupt
         self.crew._work = work
         self.open("first")
-        time.sleep(.05)
+        self.assertTrue(started.wait(16))
         self.crew.finish()
         self.assertIn(UNSTARTED, self.texts()[0])
         self.assertNotIn("unexpectedly", self.texts()[0])

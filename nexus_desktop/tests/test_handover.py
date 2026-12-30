@@ -730,8 +730,17 @@ class Switching(DesktopFixture):
         self.idle()
         page, before = w.chat, len(self.turns("codex"))
         self.assertFalse(w.resume.isHidden())
-        page.run_job(lambda: page.session.finish_paused(silent=True), lambda *_: None)
-        page.retry()
+        release = threading.Event()
+
+        def finish():
+            release.wait()
+            page.session.finish_paused(silent=True)
+
+        page.run_job(finish, lambda *_: None)
+        try:
+            page.retry()
+        finally:
+            release.set()
         self.idle()
         self.assertEqual((w.notice_label.text(), len(self.turns("codex"))), ("이어갈 단계가 없습니다.", before))
 
@@ -786,7 +795,7 @@ class Switching(DesktopFixture):
             if broken[0]:
                 if broken[0] == "slow":
                     inside.set()
-                    go.wait(10)
+                    go.wait(60)
                 raise ConfigError("세션 저장소 오류")
             return record(*args, **more)
 
@@ -797,10 +806,12 @@ class Switching(DesktopFixture):
             self.idle()
             sid, page = w.active_id, w.chat
             broken[0] = "slow"
-            page.save_again()
-            self.wait(inside.is_set)
-            w.new()
-            go.set()
+            try:
+                page.save_again()
+                self.wait(inside.is_set)
+                w.new()
+            finally:
+                go.set()
             self.idle()
             self.assertIsNot(w.chat, page)
             broken[0] = False

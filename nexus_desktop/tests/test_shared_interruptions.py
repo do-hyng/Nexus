@@ -82,12 +82,12 @@ class PreparingHelper(Chat):
 
         def during(*args):
             entered.set()
-            (jobs[0].stop if cleanup_first else w.session.cancel).wait(8)
+            (jobs[0].stop if cleanup_first else w.session.cancel).wait(60)
             return snapshot(*args)
 
         def cleanup(crew, *args, **kwargs):
             if entered.is_set() and not cleanup_first:
-                finished.wait(8)
+                finished.wait(60)
             return finish(crew, *args, **kwargs)
 
         before = len(self.turns(helper))

@@ -23,7 +23,7 @@ if __name__ == "__main__":
 
     class Reopen(Chat):
         def runTest(self):
-            self.state(codex={"mode": "native_question", "handoffs": [CODE], "text": "Done", "delay": .5},
+            self.state(codex={"mode": "native_question", "handoffs": [CODE], "text": "Done", "await_addition_at": [2, 3, 4]},
                        claude={"text": "Helper finished."})
             window = self.launch("codex", "claude")
             window.save(lambda cfg: team.set_helper(cfg, "code", provider="claude"))

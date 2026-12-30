@@ -188,22 +188,23 @@ class DuringTheTask(Saving):
         self.state(**{main: {"update": "Go", "delay": 9}})
         w = self.launch(*MAINS)
         entered, go = threading.Event(), threading.Event()
-        self.addCleanup(go.set)
 
         def before():
             self.cols[0].files.append("probe.txt")
             self.cols[0].usage = {"input": 123}
             entered.set()
-            go.wait(6)
+            go.wait(60)
 
         self.begin(fault, lambda state, pending: state == "running" and pending and pending[0].added, before=before)
-        self.send("Build it", provider=main)
-        self.wait(lambda: w.accept and self.turns(main) and self.cols)
-        self.send("Add docs")
-        self.wait(entered.is_set)
-        if stop:
-            w.stop()
-        go.set()
+        try:
+            self.send("Build it", provider=main)
+            self.wait(lambda: w.accept and self.turns(main) and self.cols)
+            self.send("Add docs")
+            self.wait(entered.is_set)
+            if stop:
+                w.stop()
+        finally:
+            go.set()
         self.idle()
         return w
 

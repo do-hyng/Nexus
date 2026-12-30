@@ -46,7 +46,7 @@ class EarlyStart(ChoiceFixture):
         self.state(**{name: {"opening": action, **options}})
         before = len(self.starts(name))
         w.composer.editor.insertPlainText("Draft only")
-        self.wait(lambda: len(self.starts(name)) > before, 4)
+        self.wait(lambda: len(self.starts(name)) > before)
         if action != "wait":
             self.idle()
         self.assertEqual(old, record())
@@ -189,7 +189,7 @@ class EarlyStart(ChoiceFixture):
                 self.idle()
                 picker.select_choice((others[1], MODELS[others[1]][0]))
                 picker.select_choice((name, MODELS[name][0]))
-                self.wait(lambda: len(self.starts(name)) > before[name], 4)
+                self.wait(lambda: len(self.starts(name)) > before[name])
                 self.idle()
                 self.assertEqual(len(self.starts(others[1])), before[others[1]])
                 pid = self.starts(name)[-1]
@@ -290,10 +290,10 @@ class EarlyStart(ChoiceFixture):
                     w.follow_logins()
                 else:
                     w.close()
-                self.wait(lambda: proc.poll() is not None, 3)
+                self.wait(lambda: proc.poll() is not None)
                 self.assertFalse(any(c["pid"] == pid for c in self.turns()))
                 if action == "close":
-                    self.wait(lambda: w.bus.closed, 3)
+                    self.wait(lambda: w.bus.closed)
                 else:
                     self.idle()
                 if action == "stop":

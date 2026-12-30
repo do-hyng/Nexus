@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from unittest import mock
 
-from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QSize, Qt
+from PySide6.QtCore import QEvent, QEventLoop, QPoint, QPointF, QRect, QSize, Qt
 from PySide6.QtGui import (QColor, QDesktopServices, QEnterEvent, QFocusEvent, QImage, QInputMethodEvent, QPalette, QTextCursor,
                            QTextDocument)
 from PySide6.QtTest import QTest
@@ -54,7 +54,8 @@ class Interface(td.DesktopFixture):
         apply_style(td.QT, "light")
 
     def settle(self):
-        QTest.qWait(40)
+        # Drain layout requests posted by earlier resizes, including those posted while processing them.
+        QApplication.processEvents(QEventLoop.ProcessEventsFlag.AllEvents, 3000)
 
     def test_nothing_explains_itself_in_a_floating_box(self):
         w = self.launch(*PROVIDERS)
@@ -106,6 +107,7 @@ class Interface(td.DesktopFixture):
         self.settle()
         text = TextView("[Open the site](http://localhost:8000/) and more", 15)
         text.resize(400, 60)
+        text.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
         text.show()
         self.addCleanup(text.deleteLater)
         about = w.chat.about
@@ -158,7 +160,8 @@ class Interface(td.DesktopFixture):
             self.assertLessEqual(max(abs(across), abs(down)), .5, b.property("symbol"))
         self.assertEqual(self.middle(w.composer.send)[0], 0)
         before = copied.grab().toImage()
-        copied.click()
+        with mock.patch.object(QApplication, "clipboard"):
+            copied.click()
         self.assertEqual(copied.property("symbol"), "check")
         self.assertNotEqual(copied.grab().toImage(), before)
 

@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from math import ceil
 
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QTextOption
-from PySide6.QtWidgets import QFrame, QTextEdit, QSizePolicy
+from PySide6.QtCore import QEvent, Qt, Signal
+from PySide6.QtGui import QRegion, QTextOption
+from PySide6.QtWidgets import QFrame, QTextEdit, QSizePolicy, QWidget
 from nexus_desktop.locales.interface import ui
 from nexus_terminal.providers import LABELS
 from .engine import strings
@@ -16,6 +16,8 @@ from .visuals import Dialog, Page, label, button, frame, row, box, scroll, pic, 
 
 class ApprovalText(QTextEdit):
     """Let paths wrap at the actual chat width. Long requests scroll inside the card."""
+    reveal = Signal(QWidget)
+
     def __init__(self, name, text, limit):
         super().__init__()
         self.limit = limit
@@ -36,11 +38,33 @@ class ApprovalText(QTextEdit):
         if self.minimumHeight() != height:
             self.setFixedHeight(height)
 
+    def inputMethodQuery(self, query):
+        # On Tab the chat should reveal the box. Its hidden text cursor can be pages away.
+        return QWidget.inputMethodQuery(self, query)
+
+    def keyPressEvent(self, event):
+        if event.key() not in (Qt.Key.Key_Space, Qt.Key.Key_PageUp, Qt.Key.Key_PageDown,
+                               Qt.Key.Key_Up, Qt.Key.Key_Down, Qt.Key.Key_Home, Qt.Key.Key_End):
+            return super().keyPressEvent(event)
+        bar, view = self.verticalScrollBar(), self.viewport()
+        line = self.fontMetrics().lineSpacing()
+        if view.visibleRegion().boundingRect().height() <= line:
+            self.reveal.emit(self)
+        # Leave one line of overlap, using the height visible after scrolling the chat.
+        page = bar.pageStep()
+        bar.setPageStep(max(bar.singleStep(), view.visibleRegion().boundingRect().height() - line))
+        try:
+            super().keyPressEvent(event)
+        finally:
+            bar.setPageStep(page)
+
 
 class InlinePrompt(QFrame):
     """A single-use, non-modal decision at the bottom of the current conversation."""
 
     decided = Signal(bool)
+    details_changed = Signal()
+    reveal = Signal(QWidget)
 
     def __init__(self, owner, title):
         super().__init__(owner)
@@ -55,7 +79,19 @@ class InlinePrompt(QFrame):
         self.yes = button(self.t("once"), "primary")
         for decision in (self.no, self.yes):
             decision.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+            decision.installEventFilter(self)
         self.yes.clicked.connect(self.accept)
+
+    def eventFilter(self, watched, event):
+        if (event.type() in (QEvent.Type.KeyPress, QEvent.Type.KeyRelease)
+                and event.key() in (Qt.Key.Key_Space, Qt.Key.Key_Select)):
+            if event.isAutoRepeat():
+                return True
+            if watched.visibleRegion() != QRegion(watched.rect()):
+                watched.setDown(False)
+                self.reveal.emit(watched)
+                return True
+        return super().eventFilter(watched, event)
 
     def mousePressEvent(self, event):
         event.accept()  # A press on the card is not a press on the conversation behind it.
@@ -84,6 +120,7 @@ class InlinePrompt(QFrame):
         self.more.setText(self.t("fold" if expanded else "details"))
         self.details.setVisible(expanded)
         self.more.setAccessibleName(self.more.text())
+        self.details_changed.emit()
 
 
 class ToolPrompt(InlinePrompt):
@@ -123,6 +160,7 @@ class ToolPrompt(InlinePrompt):
             detail += "\n\n" + t("files") + "\n" + "\n".join(req.files)
         self.details = ApprovalText(t("detailName"), detail, 182)
         self.details.hide()
+        self.details.reveal.connect(self.reveal)
         self.more.toggled.connect(self.toggle_details)
         self.body.addWidget(self.details)
         actions = row(spacing=8)
@@ -130,6 +168,7 @@ class ToolPrompt(InlinePrompt):
         actions.addStretch()
         self.repeat = button(t("repeat"), "outline")
         self.repeat.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self.repeat.installEventFilter(self)
         self.reach = label(t("repeatCommandTip" if "command" in req.categories else "repeatTip"), "small", True)
         self.repeat.clicked.connect(self.allow_matching)
         actions.addWidget(self.repeat)

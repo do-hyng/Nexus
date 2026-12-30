@@ -90,7 +90,7 @@ class WindowLifetime(ChoiceFixture):
         release = Event()
 
         def delayed(*args):
-            release.wait(10)
+            release.wait(60)
             return available_models(*args)
 
         with patch("nexus_desktop.window.available_models", delayed):

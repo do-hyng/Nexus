@@ -53,6 +53,7 @@ class ChoicePanel(QFrame):
         layout = box(self, 10, 6)
         self.options = Options()
         self.options.resized.connect(self.reveal)
+        self.options.verticalScrollBar().rangeChanged.connect(self.reveal)  # Options rewrap after a resize.
         layout.addWidget(self.options)
         self.editor = Editor()
         self.editor.document().setDocumentMargin(0)

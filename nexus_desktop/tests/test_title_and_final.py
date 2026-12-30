@@ -50,14 +50,16 @@ class TitleAndFinal(Answers):
                 update = "<nexus-title>New title</nexus-title>\nWorking on the page."
                 page = "<title>Home</title>\n<body>Welcome</body>"
                 self.state(**{name: {"text": "<nexus-title>First title</nexus-title>\nReady.",
-                                     "then": {"partial": update, "events": [{"pause": .5}], "update": update,
+                                     "then": {"partial": update, "wait_for_release": True, "update": update,
                                               "text": "<nexus-title>Last title</nexus-title>\n" + page}}})
                 w = self.begin()
                 self.ask(name, "Start a site")
                 self.send("Write the page", provider=name)
                 self.wait(lambda: w.chat.draft_panel)
                 draft = w.chat.draft_panel[1].view.toPlainText()
+                (self.bin / "release").touch()
                 self.idle()
+                (self.bin / "release").unlink()
                 self.assertTrue(draft.startswith("Working on"), draft)
                 self.assertEqual(w.chat.caption, "First title")
                 self.assertEqual(w.activity.answers[-1]["text"], page)

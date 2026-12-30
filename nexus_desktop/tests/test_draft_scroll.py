@@ -45,13 +45,12 @@ class DraftScroll(DesktopFixture):
         self.assertGreater(bar.maximum(), 20)
         bar.setValue(0)
         self.mouse(view, QPoint(60, 36))
-        QT.clipboard().clear()
-        for key in (Qt.Key.Key_A, Qt.Key.Key_C):
-            QTest.keyClick(handle, key, Qt.KeyboardModifier.ControlModifier)
-            settle()
-            with self.subTest(key=key):
-                self.assertEqual(editor.firstVisibleBlock().blockNumber(), 0)
-        self.assertEqual(QT.clipboard().text(), text)
+        QTest.keyClick(handle, Qt.Key.Key_A, Qt.KeyboardModifier.ControlModifier)
+        settle()
+        self.assertEqual(editor.firstVisibleBlock().blockNumber(), 0)
+        self.assertEqual(editor.createMimeDataFromSelection().text(), text)
+        settle()
+        self.assertEqual(editor.firstVisibleBlock().blockNumber(), 0)
 
         bar.setValue(1)
         self.mouse(view, QPoint(60, 36))

@@ -244,7 +244,7 @@ class FailedLookup(Lookups):
                 self.pick(name)
                 gate = threading.Event()
                 self.addCleanup(gate.set)
-                with patch.object(window, "available_models", lambda *args: (gate.wait(20), real(*args))[1]):
+                with patch.object(window, "available_models", lambda *args: (gate.wait(60), real(*args))[1]):
                     w.forget_lookup(name)  # like after signing in or switching the service on
                     w.refresh_provider(name)
                     self.assertFalse(self.listed(name))

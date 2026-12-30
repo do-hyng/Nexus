@@ -62,10 +62,7 @@ class CardKeyboard(DesktopFixture):
         handle = self.win.windowHandle()
         QTest.mouseDClick(handle, Qt.MouseButton.LeftButton, pos=view.viewport().mapTo(self.win, pos))
         self.assertEqual(view.textCursor().selectedText(), word)
-        if QT.platformName() == "offscreen":  # Keep the desktop clipboard untouched.
-            QT.clipboard().clear()
-            QTest.keyClick(handle, Qt.Key.Key_C, Qt.KeyboardModifier.ControlModifier)
-            self.assertEqual(QT.clipboard().text(), word)
+        self.assertEqual(view.createMimeDataFromSelection().text(), word)
         self.assert_focus(view)
 
     def test_copy_answer_and_approval_command_then_resume_typing(self):

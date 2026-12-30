@@ -21,7 +21,7 @@ class InboxOrder(DesktopFixture):
         def gated(kind, *args, **kwargs):
             if kind == "inquiry":
                 ready.set()
-                release.wait(8)
+                release.wait(60)
             return real(kind, *args, **kwargs)
 
         def unavailable(journal, close=False):

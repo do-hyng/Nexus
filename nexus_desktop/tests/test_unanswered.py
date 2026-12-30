@@ -31,7 +31,7 @@ class Unanswered(DesktopFixture):
         release, posted = Event(), Event()
 
         def ready(*args):
-            release.wait(8)
+            release.wait(60)
             return ask(*args)
 
         def post(event, *args):
@@ -40,13 +40,15 @@ class Unanswered(DesktopFixture):
                 posted.set()
 
         with patch.object(session.pool, "on_input", ready), patch.object(session, "send_event", post):
-            self.send("Design a site", provider=main)
-            self.wait(lambda: w.accept)
-            sid = w.active_id
-            w.composer.editor.setFocus()
-            QTest.keyClicks(w.composer.editor, "Keep the date")
-            release.set()
-            self.assertTrue(posted.wait(5))  # Keep Qt from showing the panel until after Enter.
+            try:
+                self.send("Design a site", provider=main)
+                self.wait(lambda: w.accept)
+                sid = w.active_id
+                w.composer.editor.setFocus()
+                QTest.keyClicks(w.composer.editor, "Keep the date")
+            finally:
+                release.set()
+            self.assertTrue(posted.wait(16))  # Keep Qt from showing the panel until after Enter.
             self.assertIsNone(w.chat.inquiry)
             QTest.keyClick(w.windowHandle(), Qt.Key.Key_Return)
             self.wait(lambda: w.chat.inquiry and not w.adding)

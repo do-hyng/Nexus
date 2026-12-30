@@ -7,7 +7,6 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QDialog, QLabel
 
 from nexus_desktop import modes
@@ -129,7 +128,7 @@ class ChatChoices(ChoiceFixture):
         self.assertEqual(modes.mode_for(self.win), "read")
 
     def test_model_and_effort_can_change_during_a_task(self):
-        self.state(codex={"text": "Done", "delay": 1.5}, claude={"text": "Done"})
+        self.state(codex={"text": "Done", "wait_for_release": True}, claude={"text": "Done"})
         w = self.launch("codex", "claude")
         c = w.composer
         c.provider.select_choice(("codex", "gpt-top"))
@@ -143,6 +142,7 @@ class ChatChoices(ChoiceFixture):
         c.effort.activated.emit(c.effort.currentIndex())
         self.assertIn("Claude · 자동 차례에 예약", w.hint.text())
         self.assertEqual(w.state, "running")
+        (self.bin / "release").touch()
         self.idle()
         # The task that was running finished with what it began with, and its record says so.
         self.assertEqual(w.activity.answers[-1]["provider"], "codex")
@@ -201,13 +201,14 @@ class ChatChoices(ChoiceFixture):
         for by_itself in (True, False):
             with self.subTest(by_itself=by_itself), patch("nexus_desktop.workspace.SAVE_AGAIN", 50 if by_itself else 60_000):
                 mode = "read" if by_itself else "manual"
-                with patch.object(Archive, "keep_choices", side_effect=ConfigError("x")):
+                with self.failing():
                     self.pick((None, None), None, mode)
-                    self.wait(lambda: w.choice_writer.failed)
-                    self.assertNotEqual(self.stored(sid)["access"], mode)
-                if not by_itself:
-                    self.chat("다음 메시지")
-                self.wait(lambda: self.stored(sid)["access"] == mode)
+                    if not by_itself:
+                        self.assertIn(sid, w.choice_writer.failed)
+                        self.assertNotEqual(self.stored(sid)["access"], mode)
+                        self.chat("다음 메시지")
+                    self.wait(lambda: self.stored(sid)["access"] == mode)
+                    self.idle()
 
     def test_two_windows_only_store_what_each_changed(self):
         w = self.launch("codex")
@@ -262,17 +263,27 @@ class ChatChoices(ChoiceFixture):
         self.idle()
         self.assertEqual(self.stored(sid), {"model": ["codex", "gpt-top"], "effort": None, "access": "read"})
 
-    def failing(self):
-        return patch.object(Archive, "keep_choices", side_effect=ConfigError("x"))
+    def failing(self, times=1):
+        keep = Archive.keep_choices
+
+        def fail(*args, **kwargs):
+            nonlocal times
+            if times:
+                times -= 1
+                raise ConfigError("x")
+            return keep(*args, **kwargs)
+
+        return patch.object(Archive, "keep_choices", fail)
 
     def test_a_failed_write_is_done_again_after_moving_on(self):
         w = self.launch("codex")
         sid = self.chat("하나")
-        with patch("nexus_desktop.workspace.SAVE_AGAIN", 300):
+        with patch("nexus_desktop.workspace.SAVE_AGAIN", 60_000):
             with self.failing():
                 self.access("read")
                 self.wait(lambda: w.choice_writer.failed)
             w.new()
+            w.choice_writer.repeat(sid)
             self.wait(lambda: self.stored(sid)["access"] == "read")
         self.idle()
         self.assertFalse(w.choice_writer.failed)
@@ -285,39 +296,42 @@ class ChatChoices(ChoiceFixture):
         sid = self.chat("하나")
         self.access("manual")
         self.idle()
-        with patch("nexus_desktop.workspace.SAVE_AGAIN", 300):
+        with patch("nexus_desktop.workspace.SAVE_AGAIN", 60_000):
             for here in (False, True):
                 with self.subTest(here=here):
-                    with self.failing():
+                    with self.failing(2):
                         self.access("auto")
                         w.composer.provider.select_choice(("codex", "gpt-top") if here else (None, None))
-                        self.wait(lambda: w.choice_writer.failed)
+                        self.idle()
+                        self.assertIn(sid, w.choice_writer.failed)
                     if here:
                         self.access("read")
                     else:
                         self.other_window(sid, access="read")
+                    w.choice_writer.repeat(sid)
                     self.wait(lambda: not w.choice_writer.failed and not w.bus.callbacks)
                     self.assertEqual(self.stored(sid)["access"], "read")
                     self.assertEqual(self.stored(sid)["model"], ["codex", "gpt-top"] if here else [None, None])
         # Back to the first value: the failed one in between must not return.
-        with patch("nexus_desktop.workspace.SAVE_AGAIN", 300):
+        with patch("nexus_desktop.workspace.SAVE_AGAIN", 60_000):
             with self.failing():
                 self.access("manual")
+                self.wait(lambda: w.choice_writer.failed)
             self.access("read")
-            self.wait(lambda: not w.bus.callbacks)
-            QTest.qWait(500)
+            self.idle()
+            w.choice_writer.repeat(sid)
             self.idle()
         self.assertEqual(self.stored(sid)["access"], "read")
 
     def test_the_last_pick_is_stored_whatever_fails(self):
         for fails in (1, 2):
             for then in ("stay", "leave", "reopen", "reopen and pick a model", "restart", "other window"):
-                with self.subTest(fails=fails, then=then), patch("nexus_desktop.workspace.SAVE_AGAIN", 700):
+                with self.subTest(fails=fails, then=then), patch("nexus_desktop.workspace.SAVE_AGAIN", 60_000):
                     w = self.launch("codex")
                     sid = self.chat("하나")
                     self.access("manual")
                     self.idle()
-                    with self.failing():
+                    with self.failing(fails):
                         for mode in ("auto", "read")[-fails:]:
                             self.access(mode)
                             self.wait(lambda: not w.bus.callbacks)
@@ -338,6 +352,7 @@ class ChatChoices(ChoiceFixture):
                     if then == "restart":
                         w = self.restart()
                     else:
+                        w.choice_writer.repeat(sid)
                         self.wait(lambda: not w.choice_writer.wanted)
                     self.wait(lambda: self.stored(sid)["access"] == last)
                     if then.endswith("model"):
@@ -391,8 +406,7 @@ class ChatChoices(ChoiceFixture):
         with patch("nexus_desktop.workspace.SAVE_AGAIN", 50):
             with self.failing():
                 self.access("manual")
-                self.wait(lambda: w.choice_writer.failed)
-            self.wait(lambda: self.stored(sid)["access"] == "manual")
+                self.wait(lambda: self.stored(sid)["access"] == "manual")
 
     def test_closing_while_a_long_chat_opens(self):
         self.launch("codex")
@@ -405,7 +419,7 @@ class ChatChoices(ChoiceFixture):
             self.assertEqual(w.state, "loading")
             w.close()
             with patch.object(w.chat, "append_message", side_effect=AssertionError("still drawing")):
-                self.wait(lambda: w.bus.closed, 5)
+                self.wait(lambda: w.bus.closed)
 
     def test_a_damaged_record_opens_as_read_only(self):
         self.launch("codex")

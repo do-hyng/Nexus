@@ -9,7 +9,7 @@ from PySide6.QtTest import QTest
 from nexus_desktop.tests import test_waiting
 from nexus_desktop.tests.test_desktop import DesktopFixture
 from nexus_desktop.widgets import Request
-from nexus_terminal import providers
+from nexus_terminal import providers, workers
 from nexus_terminal.config import ConfigError, PROVIDERS
 from nexus_terminal.sessions import Journal, writing
 
@@ -31,7 +31,7 @@ class Typing(DesktopFixture):
         self.addCleanup(gate.set)
 
         def slow(*args, **kwargs):
-            if not gate.wait(12) or fail:
+            if not gate.wait(60) or fail:
                 raise ConfigError("Simulated failure")
             return original(*args, **kwargs)
 
@@ -41,14 +41,19 @@ class Typing(DesktopFixture):
     def test_enter_during_preparation_joins_once_and_keeps_the_next_draft(self):
         for main in PROVIDERS:
             with self.subTest(main=main):
-                self.state(**{main: {"delay": .65}})
+                self.state(**{main: {} if main == "agy" else {"mode": "await_addition"}})
                 w = self.launch(*PROVIDERS)
                 before = len(self.turns(main))
                 gate = self.pause(w.session, "prepare")
+                if main == "agy":
+                    turn = self.pause(workers.Worker, "turn")
                 self.send("First", provider=main)
                 self.enter("Second")
                 self.enter("Third", send=False)
                 gate.set()
+                if main == "agy":  # ACP takes the addition only after the first reply.
+                    self.wait(lambda: w.accept and not w.adding)
+                    turn.set()
                 self.idle()
                 self.assertEqual(w.composer.editor.toPlainText(), "Third")
                 self.assertEqual(self.shown().count("Second"), 1)
@@ -59,9 +64,9 @@ class Typing(DesktopFixture):
                 w.close()
 
     def test_a_pending_and_an_applied_permission_agree_while_the_insert_is_late(self):
-        self.state(codex={"delay": .6})
         w = self.launch("codex")
         gate = self.pause(Journal, "enqueue")
+        turn = self.pause(workers.Worker, "turn")
         self.send("First")
         self.wait(lambda: w.accept)
         self.enter("Second")
@@ -69,6 +74,7 @@ class Typing(DesktopFixture):
         self.access("read")
         self.enter("Draft", send=False)
         self.assertFalse(w.chat.routing().same)
+        turn.set()
         self.wait(lambda: w.state == "idle")
         self.assertTrue(w.adding)
         self.assertFalse(w.chat.routing().same)
@@ -103,7 +109,7 @@ class Typing(DesktopFixture):
         w = self.launch("codex", "claude", language="en")
         self.send("Draw a page", provider="codex")
         self.idle()
-        self.state(codex={"delay": .7})
+        self.state(codex={"mode": "await_addition"})
         gate = self.pause(w.session, "prepare")
         w.chat.retry()
         self.enter("Use blue")
@@ -132,7 +138,7 @@ class Typing(DesktopFixture):
         self.assertEqual(w.composer.editor.toPlainText(), "Draw\n\nUse blue")
 
     def test_no_handover_shortcut_during_a_save_and_permission_always_named(self):
-        self.state(codex={"delay": 2})
+        self.state(codex={"mode": "slow_steer", "taken": True})
         w = self.launch("codex", "claude", language="en")
         gate = self.pause(Journal, "enqueue")
         self.send("First")
@@ -143,7 +149,7 @@ class Typing(DesktopFixture):
         self.enter("Third")
         tip, line = w.hint.text(), w.chat.waiting.delivery.text()
         gate.set()
-        self.wait(lambda: not w.adding)
+        self.wait(lambda: not w.adding and any(c.get("waiting_for_stop") for c in self.calls("codex")))
         self.assertIn("Ctrl+Enter", w.chat.waiting.delivery.text())
         w.stop()
         self.idle()
@@ -152,7 +158,7 @@ class Typing(DesktopFixture):
         self.assertIn("Claude", line)
 
     def test_ctrl_enter_twice_before_the_first_checkpoint_never_stops_the_task(self):
-        self.state(codex={"delay": .7})
+        self.state(codex={"mode": "await_addition"})
         w = self.launch("codex", "claude", language="en")
         gate = self.pause(w.session, "execute_gui")
         self.send("First", provider="codex")
@@ -233,7 +239,7 @@ class Typing(DesktopFixture):
         self.assertEqual(w.composer.editor.toPlainText(), "Second\n\nThird")
 
     def test_an_early_addition_keeps_its_destination_and_the_draft_after_two_questions(self):
-        self.state(codex={"mode": "native_question", "delay": .5})
+        self.state(codex={"mode": "native_question", "await_addition_at": [1]})
         w = self.launch("codex", "claude")
         gate = self.pause(w.session, "prepare")
         self.send("Choose a style", provider="codex")
@@ -453,10 +459,10 @@ class Typing(DesktopFixture):
         w.close()
 
     def test_failed_store_restores_followups_before_a_newer_draft(self):
-        self.state(claude={"delay": 2})
+        self.state(claude={"mode": "await_interrupt"})
         w = self.launch("claude")
         self.send("First")
-        self.wait(lambda: w.accept)
+        self.wait(lambda: w.accept and self.turns("claude"))
         gate = self.pause(Journal, "enqueue", fail=True)
         self.enter("Second")
         self.assertTrue(w.adding)
@@ -487,7 +493,7 @@ class Typing(DesktopFixture):
             rows = incoming(journal, close)
             if close and not closed.is_set():
                 closed.set()
-                finish.wait(12)
+                finish.wait(60)
             return rows
 
         store = self.pause(Journal, "enqueue")

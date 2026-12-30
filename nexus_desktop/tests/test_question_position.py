@@ -1,5 +1,6 @@
 """Only an unanswered question belongs below the waiting message."""
 from itertools import product
+from unittest.mock import patch
 
 from PySide6.QtCore import QPoint, Qt
 from PySide6.QtGui import QTextCursor
@@ -9,16 +10,13 @@ from PySide6.QtWidgets import QPushButton
 from nexus_desktop import room
 from nexus_desktop.engine import Archive
 from nexus_desktop.tests import test_waiting
-from nexus_desktop.tests.test_desktop import DesktopFixture, QT
+from nexus_desktop.tests.test_desktop import DesktopFixture
 from nexus_desktop.tests.test_question_geometry import settle
 from nexus_desktop.widgets import TextView
 
 
 class QuestionPosition(DesktopFixture):
     def test_copy_includes_options_while_open_after_answer_or_stop_and_on_reopening(self):
-        if QT.platformName() != "offscreen":
-            self.skipTest("Keep the desktop clipboard untouched")
-
         def check(request, stage):
             settle()
             body = next(v for v in w.chat.thread_view.findChildren(TextView)
@@ -27,11 +25,11 @@ class QuestionPosition(DesktopFixture):
                           if b.property("symbol") in ("copy", "check"))
             w.chat.thread_area.ensureWidgetVisible(button)
             settle()
-            QT.clipboard().clear()
-            self.mouse(button)
+            with patch("nexus_desktop.widgets.QApplication.clipboard") as board:
+                self.mouse(button)
             with self.subTest(provider=name, stage=stage, question=request.text):
                 self.assertEqual(body.raw, request.text if stage == "open" else request.display())
-                self.assertEqual(QT.clipboard().text(), request.display())
+                board.return_value.setText.assert_called_once_with(request.display())
 
         for name in ("codex", "claude"):
             self.state(**{name: {"mode": "native_question"}})
@@ -66,7 +64,7 @@ class QuestionPosition(DesktopFixture):
         self.assertEqual(sorted(words, key=text.index), words)
 
     def test_both_questions_stay_readable_above_their_choices(self):
-        self.state(claude={"mode": "native_question", "text": "Finished pages", "delay": .6})
+        self.state(claude={"mode": "native_question", "text": "Finished pages", "await_addition_at": [1]})
         w = self.launch("claude", language="en")
         self.activate_window()
         for size, lines in product(((935, 630), (1200, 800)), (1, 6, 40)):

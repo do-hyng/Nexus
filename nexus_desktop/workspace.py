@@ -254,6 +254,12 @@ class DeletionNotice(QFrame):
 class Transcript(QWidget):
     pressed = Signal()
 
+    def minimumSizeHint(self):
+        size = super().minimumSizeHint()
+        if self.hasHeightForWidth():
+            size.setHeight(0)  # The scroll area measures wrapped labels at the actual width.
+        return size
+
     def mousePressEvent(self, event):
         self.pressed.emit()
         event.accept()
@@ -281,13 +287,18 @@ class ConversationView(QWidget):
         self.thread_area.hide()
         work.addWidget(self.thread_area, 1)
         self.jump = button(ui(" 최신 메시지"), "link", "down", ui("맨 아래로 이동"))
-        self.jump.clicked.connect(self.bottom)
         self.jump.hide()
         work.addWidget(self.jump, 0, CENTER)
         bar = self.thread_area.verticalScrollBar()
+        self.jump.clicked.connect(self.jump_to_end)
+        # Showing the button changes the layout that just set the scrollbar range.
+        self.jump_timer = QTimer(self, singleShot=True, interval=0)
+        self.jump_timer.timeout.connect(self.show_jump)
         self.follow = True
+        self.inside = 0  # How far the user scrolled into the open request.
+        self.placing = False
         bar.valueChanged.connect(self.scroll_position)
-        bar.rangeChanged.connect(self.track_end)
+        bar.rangeChanged.connect(self.keep_place)
 
         self.start = QWidget()
         self.start.setMaximumWidth(730)
@@ -382,7 +393,6 @@ class ConversationView(QWidget):
         self.centered(work, self.composer)
         self.footer = QWidget()
         self.footer.setMaximumWidth(730)
-        self.footer.setMinimumHeight(58)
         foot = box(self.footer, (0, 8, 0, 10))
         self.hint = label("", "small")
         self.hint.hide()
@@ -641,7 +651,7 @@ class ConversationView(QWidget):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        if self.choices:
+        if self.choices or self.prompt:
             self.fit_editors()
         self.fit_header()  # The window resizes first, while this page still has its old height.
 
@@ -662,19 +672,55 @@ class ConversationView(QWidget):
         self.hint.setVisible(not self.thread_area.isHidden() and self.deletion.isHidden())
         self.fit_header()
 
-    def scroll_position(self, value):
-        self.follow = self.thread_area.verticalScrollBar().maximum() - value < 55
-        self.jump.setVisible(not self.follow and not self.thread_area.isHidden())
+    def chat_end(self):
+        """The end of the conversation, or the start of a request too tall to fit."""
+        end = self.thread_area.verticalScrollBar().maximum()
+        if self.prompt and self.thread_view.isAncestorOf(self.prompt):
+            # A new message can briefly squeeze the card below its required height.
+            height = self.prompt.heightForWidth(self.prompt.width())
+            space = self.thread_area.viewport().height() - self.thread_body.contentsMargins().bottom() - 8
+            end = max(0, end - max(0, height - space))
+        return end
 
-    def track_end(self, low, high):
-        if self.follow:
-            self.thread_area.verticalScrollBar().setValue(high)
+    def scroll_position(self, value):
+        if self.placing:
+            return
+        start = self.chat_end()
+        self.inside = max(0, value - start)
+        target = self.thread_area.verticalScrollBar().maximum() if self.inside else start
+        self.follow = target - value < 55
+        self.jump_timer.start()
+
+    def show_jump(self):
+        bar = self.thread_area.verticalScrollBar()
+        self.jump.setVisible((not self.follow or bar.maximum() - bar.value() >= 55) and not self.thread_area.isHidden())
+
+    def keep_place(self):
+        """A layout change can move the scrollbar without changing where the user was reading."""
+        bar = self.thread_area.verticalScrollBar()
+        start = self.chat_end()
+        if self.inside:
+            target = bar.maximum()
+            position = start + self.inside
+        else:
+            target = start
+            position = bar.value()
+        self.placing = True
+        bar.setValue(target if self.follow else min(position, target))
+        self.placing = False
+        if bar.value() == target:
+            # A resize can briefly fit the whole request between layout passes.
+            self.inside, self.follow = target - start or self.inside, True
+        self.jump_timer.start()
 
     def bottom(self):
+        self.inside, self.follow = 0, True
+        self.keep_place()
+
+    def jump_to_end(self):
+        self.inside = self.thread_area.verticalScrollBar().maximum() - self.chat_end()
         self.follow = True
-        self.jump.hide()
-        bar = self.thread_area.verticalScrollBar()
-        bar.setValue(bar.maximum())
+        self.keep_place()
 
     def show_chat(self, enabled):
         self.work.setStretch(self.start_index, 0 if enabled else 4)
@@ -689,7 +735,7 @@ class ConversationView(QWidget):
             self.clear_question()
             self.clear_permissions()
             self.jump.hide()
-            self.follow = True
+            self.inside, self.follow = 0, True
             self.works.clear()
             self.undelivered.clear()
             self.work_panel = self.draft_panel = None
@@ -709,7 +755,16 @@ class ConversationView(QWidget):
 
     def fit_editors(self):
         # Share the space left after the conversation, choices and controls.
-        limit = min(180, max(48, (self.height() - 470) // 2)) if self.choices else 180
+        limit, options = 180, 16_777_215
+        if self.prompt:
+            # Give the request priority, keeping room for one option and the editors.
+            extra = max(0, self.height() - 580)
+            options = 60 + extra // 2
+            limit = min(180, 48 + extra // 4)
+        elif self.choices:
+            limit = min(180, max(48, (self.height() - 470) // 2))
+        if self.choices:
+            self.choices.options.setMaximumHeight(options)
         for editor in (self.composer.editor, self.choices.editor if self.choices else None):
             if editor and editor.height_limit != limit:
                 editor.height_limit = limit
@@ -931,7 +986,7 @@ class ConversationView(QWidget):
         self.pending_rows[sending] = item
         self.pending_slot.addWidget(item)
         if self.follow:
-            QTimer.singleShot(0, self.bottom)
+            QTimer.singleShot(0, self.keep_place)
 
     def take_pending(self, sending):
         item = self.pending_rows.pop(sending)
@@ -999,7 +1054,7 @@ class ConversationView(QWidget):
         self.thread_body.insertLayout(self.thread_body.count()-2 if at is None else at, band)
         self.work_panel = None  # later steps start below this message
         if self.follow:
-            QTimer.singleShot(0, self.bottom)
+            QTimer.singleShot(0, self.keep_place)
         return band
 
     def undo_submission(self, band, draft):
@@ -1031,6 +1086,7 @@ class ConversationView(QWidget):
             if self.prompt is not card:
                 return
             self.prompt = None
+            self.inside = 0
             self.last_event_at = time.monotonic()
             self.card_slot.removeWidget(card)
             card.hide()
@@ -1043,6 +1099,8 @@ class ConversationView(QWidget):
                 self.focus_editor()
 
         card.decided.connect(finish)
+        card.details_changed.connect(self.bottom)
+        card.reveal.connect(self.thread_area.ensureWidgetVisible)
         card.show()
         self.refresh_controls()
         self.host.draw_list()
@@ -1084,6 +1142,8 @@ class ConversationView(QWidget):
         self.composer.enable_run(self.routing())
         for ctrl in (self.composer.provider, self.composer.effort, self.composer.access):
             ctrl.setEnabled(self.can_choose_access())  # during a task they are for the message after it
+        self.footer.setMinimumHeight(0 if self.choices and self.prompt else 58)
+        self.fit_editors()
         if self.choices:
             # Keep the decision buttons and the question above the fixed panel.
             self.thread_area.setMinimumHeight(170 if self.prompt else 100)

@@ -3,7 +3,7 @@ from pathlib import Path
 import unittest
 from unittest.mock import patch
 
-from PySide6.QtCore import QPoint, QUrl
+from PySide6.QtCore import QPoint, Qt, QUrl
 from PySide6.QtGui import QTextCursor
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QMessageBox
@@ -75,9 +75,9 @@ class Links(DesktopFixture):
                 shown.assert_called_once_with(folder / "a b.html")
             shown.reset_mock()
             for href in ("missing.html", "//server/share/a.html", "file://server/share/a.html", "javascript:1"):
-                QApplication.clipboard().clear()
-                view.follow(QUrl(href))
-                self.assertTrue(QApplication.clipboard().text())
+                with patch.object(QApplication, "clipboard") as board:
+                    view.follow(QUrl(href))
+                board.return_value.setText.assert_called_once_with(QUrl(href).toDisplayString())
             shown.assert_not_called()
             opened.assert_not_called()
 
@@ -92,16 +92,18 @@ class Links(DesktopFixture):
             menu = view.file_menu(path)
             names = [a.text() for a in menu.actions()]
             self.assertEqual(names, [*(["열기"] if opens else []), "폴더에서 보기", "경로 복사"], name)
-            with patch.object(links, "reveal") as shown, patch("nexus_desktop.widgets.QDesktopServices.openUrl") as opened:
+            with (patch.object(links, "reveal") as shown, patch("nexus_desktop.widgets.QDesktopServices.openUrl") as opened,
+                  patch.object(QApplication, "clipboard") as board):
                 for action in menu.actions():
                     action.trigger()
                 shown.assert_called_once_with(path)
                 self.assertEqual(opened.call_count, int(opens))
-            self.assertEqual(QApplication.clipboard().text(), str(path))
+            board.return_value.setText.assert_called_once_with(str(path))
 
     def test_only_the_link_below_the_pointer_is_underlined(self):
         view = TextView("앞 [일부 **굵게** 끝](https://a.example) 뒤 [둘](https://b.example)", 15)
         view.resize(600, 60)
+        view.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
         view.show()
         QTest.qWait(20)
 

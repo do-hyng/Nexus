@@ -203,7 +203,7 @@ class ModelPicker(DesktopFixture):
                 self.send_in_a_new_folder(busy)
 
     def send_in_a_new_folder(self, busy):
-        self.state(codex={"delay": 6 if busy else 0})
+        self.state(codex={"wait_for_release": busy})
         w = self.launch(*PROVIDERS)
         first = w.chat
         if busy:  # the window then opens a second chat instead of reusing this one
@@ -215,7 +215,7 @@ class ModelPicker(DesktopFixture):
         gate = threading.Event()
         self.addCleanup(gate.set)
         with patch("nexus_desktop.window.available_models", side_effect=lambda name, *_: (
-                gate.wait(10), (w.states[name], before[name], time.monotonic()))[1]):
+                gate.wait(60), (w.states[name], before[name], time.monotonic()))[1]):
             w.new(folder=str(other))
             self.wait(lambda: w.state == "idle" and w.session.cwd == str(other.resolve()))
             self.assertTrue(w.fetching)
@@ -229,6 +229,8 @@ class ModelPicker(DesktopFixture):
             w.switch_chat(first)
             self.assertEqual(w.catalogs, before)
             gate.set()
+            if busy:
+                (self.bin / "release").touch()
             self.wait(lambda: not w.has_work() and not w.bus.callbacks)
         self.assertIn("claude-opus-9-9", self.turns("claude")[-1]["args"])
         self.assertEqual(w.catalogs, before)

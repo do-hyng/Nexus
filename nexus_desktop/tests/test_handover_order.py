@@ -20,7 +20,7 @@ class Takeover(replies.Answers):
                 def arriving(event, data):
                     if event == "message" and data["text"] == replies.ANSWER:
                         ready.set()
-                        release.wait(10)
+                        release.wait(60)
                     emit(event, data)
 
                 with mock.patch.object(w.session, "send_event", arriving):
@@ -46,10 +46,13 @@ class Takeover(replies.Answers):
     def test_a_correction_after_an_answer_while_a_helper_works(self):
         for main in replies.MAINS:
             with self.subTest(main=main):
-                w = self.waiting(main, delay=3, then={"text": "Followed up."})
+                w = self.waiting(main, delay=None, then={"text": "Followed up."})
                 self.assertEqual(self.shown(replies.ANSWER), 1)
                 self.send(replies.SECOND)
+                self.wait(lambda: not w.adding)
+                (self.bin / "release").touch()
                 self.idle()
+                (self.bin / "release").unlink()
                 self.state()
                 w = self.reopen()
                 turn = replies.Archive.read(w.session)[0][-1]

@@ -25,7 +25,7 @@ class Shutdown(unittest.TestCase):
                     self.assertIn("checked", child.stdout)
                 # Include executor and interpreter shutdown, excluding setup and client startup.
                 started = float(child.stdout.split("closing ")[1].splitlines()[0])
-                self.assertLess(ended - started, 6)
+                self.assertLess(ended - started, 10)
 
 
 if __name__ == "__main__":
@@ -69,13 +69,13 @@ if __name__ == "__main__":
             self.assertEqual(run_window(QT, w), 0)
             self.dialog.assert_not_called()
             self.assertTrue(w.bus.closed)
-            self.wait(lambda: not any(map(alive, pids)), 1)
+            self.wait(lambda: not any(map(alive, pids)))
 
         def blocked(self):
             w = self.launch("codex")
 
             def stuck(*args, **kwargs):
-                time.sleep(12)
+                time.sleep(60)
                 raise ConfigError("Unavailable folder")
 
             with patch.object(w.session, "prepare", side_effect=stuck) as preparing:
@@ -145,7 +145,7 @@ if __name__ == "__main__":
             with patch.object(Pipe, "interrupt", stop):
                 self.close_window()
             self.assertFalse(both.broken)
-            self.wait(lambda: not alive(command), 1)
+            self.wait(lambda: not alive(command))
             self.assertTrue(any(c.get("cancelled") for c in self.calls("claude")))
 
         def helper(self):

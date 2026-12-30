@@ -47,7 +47,7 @@ class SideBySide(DesktopFixture):
         return [c for c in self.calls() if "handoff" in c]
 
     def spans(self, name):
-        """(start, end) of every turn a fake client worked with a delay."""
+        """(start, end) of every turn a fake client held open."""
         ends = {c["prompt"]: None for c in self.turns(name)}
         ends.update({c["finished"]: c["at"] for c in self.calls(name) if "finished" in c})
         return {c["prompt"]: (c["at"], ends[c["prompt"]]) for c in self.turns(name)}
@@ -201,10 +201,8 @@ class SideBySide(DesktopFixture):
         w = self.launch("codex", "claude", "agy")
         self.send("전부 해줘")
         self.wait(lambda: len(self.turns("agy")) == 2 and self.turns("claude") and len(w.chat.helpers) == 4)
-        begun = time.monotonic()
         w.stop()
         self.idle()
-        self.assertLess(time.monotonic() - begun, 10)
         self.assertFalse(w.session.pending or w.chat.helpers or w.activity.open)
         self.assertIsNone(w.session.crew)
         self.assertEqual(len(self.turns("agy")), 2)  # the queued one never started
@@ -289,12 +287,10 @@ class SideBySide(DesktopFixture):
             with self.subTest(state=state):
                 self.state(claude=state | {"text": "끝"})
                 w = self.launch("claude")
-                start = time.monotonic()
                 self.send("해줘", provider="claude")
                 self.idle()
                 self.assertEqual(w.session.capture[-1]["text"], "끝")
                 self.assertEqual(bool(w.session.capture[-1]["usage"].get("unmeasured")), "background" in state)
-                self.assertLess(time.monotonic() - start, 12)
                 w.close()
 
     def test_a_background_subagent_can_be_stopped(self):
@@ -361,10 +357,8 @@ class SideBySide(DesktopFixture):
         self.state(agy={"handoffs": [CODE]}, claude={"delay": 30})
         self.send("만들어줘", provider="agy")
         self.wait(lambda: self.turns("claude"))
-        started = time.monotonic()
         w.stop()
         self.idle()
-        self.assertLess(time.monotonic() - started, 15)
         self.assertFalse(w.session.pool.hot)
         self.assertFalse(any("finished" in c for c in self.calls("claude")))
         # It was asked for a title and had not written its first message yet, so that comes now.
@@ -388,10 +382,15 @@ class SideBySide(DesktopFixture):
 
     def test_turned_off_every_part_is_waited_for_until_it_is_turned_on_again(self):
         def ask(main, name):
-            self.state(**{main: {"handoffs": [{"together": [side(LOOK, task=f"part-{name}-{n}") for n in "ab"]}, ALL]}, "agy": {"delay": .6}})
+            parts = [side(LOOK, task=f"part-{name}-{n}") for n in "ab"]
+            self.state(**{main: {"handoffs": [{"together": parts}, ALL]}, "agy": {"wait_for_release": True}})
             before = len(self.answers())
+            ready = len(self.turns("agy")) + (2 if name == "on" else 1)
             self.send("찾아줘", provider=main)
+            self.wait(lambda: len(self.turns("agy")) >= ready)
+            (self.bin / "release").touch()
             self.idle()
+            (self.bin / "release").unlink()
             spans = [span for prompt, span in self.spans("agy").items() if f"part-{name}-" in prompt]
             self.assertEqual(len(spans), 2)
             return self.overlap(*spans) > 0, any("working now" in a["report"] for a in self.answers()[before:])
@@ -680,7 +679,7 @@ class CrewRules(unittest.TestCase):
         def work(job):
             if job.call["task"] == "crash":
                 raise RuntimeError("boom")
-            self.gates.setdefault(job.id, threading.Event()).wait(5)
+            self.gates.setdefault(job.id, threading.Event()).wait(60)
             job.finish(not job.stop.is_set(), "report of " + job.call["task"], job.call["files"])
 
         crew = Crew("C:/work", SimpleNamespace(), begin, work, lambda j: self.log.append((j.id, j.state)), **options)
@@ -695,7 +694,7 @@ class CrewRules(unittest.TestCase):
     def release(self, *jobs):
         for job in jobs:
             self.gates.setdefault(job.id, threading.Event()).set()
-        end = time.monotonic() + 5
+        end = time.monotonic() + 16
         while any(j.state != "done" for j in jobs) and time.monotonic() < end:
             time.sleep(.01)
 

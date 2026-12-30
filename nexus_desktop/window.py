@@ -704,7 +704,8 @@ class Conversation(ConversationView):
             self.clear_draft()
             self.stage_updates.clear()
             self.messages.gate = "before"
-            self.bottom()
+            if self.prompt is None:
+                self.bottom()
             # The worker records an addition already in flight just before this question.
             self.question_at = self.thread_body.count()-2
             for item in self.pending_rows.values():

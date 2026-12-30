@@ -25,7 +25,7 @@ from nexus_terminal.config import ConfigError
 from nexus_terminal.crew import Crew, Job
 from nexus_terminal.sessions import Journal, seal, unseal
 
-from nexus_desktop.tests.test_desktop import QT, DesktopFixture
+from nexus_desktop.tests.test_desktop import DesktopFixture
 
 CODE = {"role": "code", "task": "Add a parser.", "files": ["app.py"]}
 DOCS = {"role": "docs", "task": "Update the guide.", "files": ["guide.md"]}
@@ -78,19 +78,20 @@ class Conversation(Chat):
         def late(event, *args):
             if name != "codex_message" or event.get("questions"):
                 here.set()
-                sent.wait(10)
+                sent.wait(60)
             return real(event, *args)
 
         self.state(**{provider: {"mode": mode}})
         w = self.launch("codex", "claude")
         w.save(lambda c: edit_preferences(c, history=history))
         with mock.patch.object(inquiries, name, late):
-            self.send("Help with choices", provider=provider)
-            self.wait(lambda: here.is_set() and w.accept)
-            self.send("Make it plain")
-            QTest.qWait(50)
-            QT.processEvents()
-            sent.set()
+            try:
+                self.send("Help with choices", provider=provider)
+                self.wait(lambda: here.is_set() and w.accept)
+                self.send("Make it plain")
+                self.wait(lambda: not w.chat.adding)
+            finally:
+                sent.set()
             self.reply_to_both("Bold", "Gallery" if provider == "codex" else "")
             self.idle()
         return w
@@ -125,7 +126,7 @@ class Conversation(Chat):
 
         for main, other in (("codex", "claude"), ("claude", "codex")):
             with self.subTest(main=main):
-                self.state(**{main: {"mode": "native_question", "text": "Finished pages", "delay": .6}})
+                self.state(**{main: {"mode": "native_question", "text": "Finished pages", "await_addition_at": [1]}})
                 w = self.launch(main, other)
                 before = len(self.additions(main))
                 self.send("Choose the pages", provider=main)
@@ -172,14 +173,15 @@ class Conversation(Chat):
         self.addCleanup(gate.set)
 
         def slow(journal, *args):
-            gate.wait(10)
+            gate.wait(60)
             return real(journal, *args)
 
         ask, here, sent = getattr(inquiries, name), threading.Event(), threading.Event()
+        self.addCleanup(sent.set)
 
         def late(event, *args):
             here.set()
-            sent.wait(10)
+            sent.wait(60)
             return ask(event, *args)
 
         self.state(**{provider: {"mode": mode}})
@@ -209,7 +211,7 @@ class Conversation(Chat):
         w = self.launch("codex", "claude")
         self.send("Help with choices", provider="codex")
         self.wait(lambda: w.chat.inquiry is not None)
-        with mock.patch.object(Journal, "enqueue", lambda j, *args: gate.wait(10) and real(j, *args)):
+        with mock.patch.object(Journal, "enqueue", lambda j, *args: gate.wait(60) and real(j, *args)):
             w.chat.messages.storing = "Make it plain"  # Enter preceded the question
             w.chat.add("Make it plain")
             QTest.keyClick(w.chat.choices.target(), Qt.Key.Key_Down)
@@ -283,16 +285,18 @@ class Conversation(Chat):
                 w = self.launch("codex")
                 w.save(lambda c, history=history: edit_preferences(c, history=history))
                 shown, sent, stored = threading.Event(), threading.Event(), threading.Event()
+                self.addCleanup(sent.set)
+                self.addCleanup(stored.set)
                 dispatch, enqueue = w.session.send_event, Journal.enqueue
 
                 def hold(event, *args, dispatch=dispatch, shown=shown, sent=sent):
                     if event == "inquiry":
                         shown.set()
-                        sent.wait(6)
+                        sent.wait(60)
                     return dispatch(event, *args)
 
                 def slow(journal, *args, stored=stored):
-                    stored.wait(6)
+                    stored.wait(60)
                     return enqueue(journal, *args)
 
                 with mock.patch.object(w.session, "send_event", hold), mock.patch.object(Journal, "enqueue", slow):
@@ -577,12 +581,11 @@ class Receipts(Chat):
         for who, reply in (("codex", "codex_reply"), ("claude", "claude_reply")):
             with self.subTest(who):
                 started, gate = threading.Event(), threading.Event()
-                self.addCleanup(gate.set)
                 asked, arrived = getattr(inquiries, reply), transport.Clock.arrived
 
                 def slow(*args, asked=asked, started=started, gate=gate):
                     started.set()
-                    gate.wait(8)
+                    gate.wait(60)
                     return asked(*args)
 
                 def cut(clock, call, only=None, arrived=arrived):
@@ -594,11 +597,13 @@ class Receipts(Chat):
                 self.state(**{who: {"mode": "native_question"}})
                 w = self.launch("codex", "claude")
                 with mock.patch.object(inquiries, reply, slow), mock.patch.object(transport.Clock, "arrived", cut):
-                    self.send("Set the style.", provider=who)
-                    self.wait(lambda w=w, started=started: started.is_set() and w.accept)
-                    self.send("Use Minimal style.")
-                    self.wait(lambda w=w: not w.chat.adding)
-                    gate.set()
+                    try:
+                        self.send("Set the style.", provider=who)
+                        self.wait(lambda w=w, started=started: started.is_set() and w.accept)
+                        self.send("Use Minimal style.")
+                        self.wait(lambda w=w: not w.chat.adding)
+                    finally:
+                        gate.set()
                     self.reply_to_both("Bold", "Gallery" if who == "codex" else "")
                     self.idle()
                 self.state()
@@ -1362,7 +1367,7 @@ class Reports(unittest.TestCase):
 
                 def work(job, gate=gate, ran=ran, good=outcome != "failed"):
                     ran.append(job.call["task"])
-                    gate.wait(5)
+                    gate.wait(60)
                     job.finish(good, "THE REVIEW")
 
                 made = Crew(".", SimpleNamespace(links={}), lambda raw, clock, main: ([(stage, c) for c in team.arguments(raw)[0]], False),
@@ -1372,16 +1377,19 @@ class Reports(unittest.TestCase):
                 two = {"parts": [{"role": "review", "task": "one", "files": ["a.py"]}, {"role": "review", "task": "two", "files": ["b.py"]}]}
 
                 def until(n, made=made, clock=clock, got=got):
-                    limit = time.monotonic() + 5
+                    limit = time.monotonic() + 16
                     while len(got) < n and time.monotonic() < limit:
                         made.tick(clock)
                         time.sleep(.01)
+                    self.assertEqual(len(got), n)
 
-                made.call("delegate", two, None, None, lambda ok, text: got.append(text), 1)
-                if outcome != "running":
-                    until(1)
-                made.call("delegate", {"role": "review", "task": "three"}, None, None, lambda ok, text: got.append(text), 2)
-                gate.set()
+                try:
+                    made.call("delegate", two, None, None, lambda ok, text: got.append(text), 1)
+                    if outcome != "running":
+                        until(1)
+                    made.call("delegate", {"role": "review", "task": "three"}, None, None, lambda ok, text: got.append(text), 2)
+                finally:
+                    gate.set()
                 until(2)
                 self.assertEqual(ran, ["1. one\nFiles: a.py\n\n2. two\nFiles: b.py"])
                 self.assertEqual(str(got).count("THE REVIEW"), 1)

@@ -28,7 +28,8 @@ class CloseBoundary(DesktopFixture):
 
         def slow(*args):
             waiting.set()
-            release.wait(5)
+            release.wait(60)
+            waiting.clear()
             interrupt(*args)
 
         journal = w.session.journal
@@ -52,7 +53,8 @@ class CloseBoundary(DesktopFixture):
             try:
                 w.close()
                 self.wait(waiting.is_set)
-                self.wait(saved, 2)
+                self.wait(saved)
+                self.assertTrue(waiting.is_set())
                 self.assertGreaterEqual(len(attempts), 2)
                 with journal.connect() as db:
                     turn = unseal(db.execute("SELECT body FROM desktop_turns WHERE sid=?", (journal.sid,)).fetchone()[0])
@@ -79,31 +81,44 @@ class CloseBoundary(DesktopFixture):
         self.state(codex={"handoffs": [CODE]})
         w = self.launch("codex", "claude")
         working, release = threading.Event(), threading.Event()
+        stop_helpers = w.session.stop_helpers
 
         def delayed(job):
             working.set()
-            release.wait(6)
+            release.wait(60)
+            working.clear()
             job.halt()
 
-        with patch.object(w.session, "run_helper", delayed):
-            self.send("Edit a page", provider="codex")
-            self.wait(working.is_set)
-            crew = w.session.crew
-            w.stop()
-            self.wait(lambda: crew.closed)
-            self.assertEqual(w.state, "stopping")
+        def delayed_stop():
+            stop_helpers()
+            if w.session.cancelled():
+                release.wait(60)  # The worker has not yet marked its own copy as stopped.
+
+        with patch.object(w.session, "run_helper", delayed), patch.object(w.session, "stop_helpers", delayed_stop):
             try:
+                self.send("Edit a page", provider="codex")
+                self.wait(working.is_set)
+                crew, journal = w.session.crew, w.session.journal
+                w.stop()
+                self.wait(lambda: crew.closed)
+                self.assertEqual(w.state, "stopping")
                 w.close()
-                self.wait(lambda: w.bus.closed, 3)
-                self.assertTrue(w.session.by_user)
-                self.assertTrue(Archive.read(w.session)[0][0]["by_user"])
+                self.wait(lambda: w.bus.closed)
+                with journal.connect() as db:
+                    row = db.execute("SELECT data FROM sessions WHERE id=?", (journal.sid,)).fetchone()
+                    self.assertIsNone(unseal(row[0])["job"])
+                    turn = db.execute("SELECT body FROM desktop_turns WHERE sid=? AND round=1", (journal.sid,)).fetchone()
+                    body = unseal(turn[0])
+                self.assertTrue(body["by_user"])
+                self.assertEqual(body["request"], "Edit a page")
+                self.assertTrue(working.is_set())
             finally:
                 release.set()
 
     def test_initial_request_and_steer_already_built_but_not_sent(self):
         for method in ("turn/start", "turn/steer"):
             with self.subTest(method=method):
-                self.state(codex={"delay": 4})
+                self.state(codex={"mode": "await_interrupt"})
                 w = self.launch("codex")
                 before = len(self.turns())
                 ready, release = threading.Event(), threading.Event()
@@ -112,25 +127,27 @@ class CloseBoundary(DesktopFixture):
                 def delayed(pipe, obj):
                     if obj.get("method") == method:
                         ready.set()
-                        release.wait(5)
+                        release.wait(60)
                     return send(pipe, obj)
 
                 with patch.object(Pipe, "send", delayed):
-                    self.send("First")
-                    if method == "turn/steer":
-                        self.wait(lambda: w.accept and len(self.turns()) > before)
-                        self.send("More")
-                    self.wait(ready.is_set)
-                    self.dialog.reset_mock()
-                    w.close()
-                    release.set()
-                    self.wait(lambda: w.bus.closed, 3)
+                    try:
+                        self.send("First")
+                        if method == "turn/steer":
+                            self.wait(lambda: w.accept and len(self.turns()) > before)
+                            self.send("More")
+                        self.wait(ready.is_set)
+                        self.dialog.reset_mock()
+                        w.close()
+                    finally:
+                        release.set()
+                    self.wait(lambda: w.bus.closed)
                 self.assertEqual(len(self.turns()) - before, int(method == "turn/steer"))
                 self.assertFalse(any(c.get("addition") for c in self.calls("codex")))
                 self.dialog.assert_not_called()
 
     def test_slow_inbox_write_and_another_message_behind_it(self):
-        self.state(codex={"delay": 5})
+        self.state(codex={"mode": "await_interrupt"})
         w = self.launch("codex")
         self.send("First")
         self.wait(lambda: w.accept and self.turns())
@@ -139,19 +156,22 @@ class CloseBoundary(DesktopFixture):
 
         def paused(*args):
             ready.set()
-            release.wait(5)
+            release.wait(60)
             return enqueue(*args)
 
         with patch.object(Journal, "enqueue", paused):
-            self.send("Not stored")
-            self.wait(ready.is_set)
-            self.send("Behind")
-            self.dialog.reset_mock()
-            w.close()
-            release.set()
-            self.assertFalse(w.isVisible())
-            self.wait(lambda: w.bus.closed, 3)
+            try:
+                self.send("Not stored")
+                self.wait(ready.is_set)
+                self.send("Behind")
+                self.dialog.reset_mock()
+                w.close()
+                self.assertFalse(w.isVisible())
+            finally:
+                release.set()
+            self.wait(lambda: w.bus.closed)
         self.dialog.assert_not_called()
+        w.chat.lane.shutdown(wait=True)
         self.assertFalse(any(c.get("addition") for c in self.calls("codex")))
         self.assertEqual(len(self.turns()), 1)
         self.assertFalse(w.session.retryable)
@@ -170,7 +190,7 @@ class CloseBoundary(DesktopFixture):
             self.dialog.reset_mock()
             w.close()
             self.assertFalse(w.isVisible())
-            self.wait(lambda: w.bus.closed, 3)
+            self.wait(lambda: w.bus.closed)
             self.dialog.assert_not_called()
             self.assertGreaterEqual(write.call_count, 2)
             w.chat.lane.shutdown(wait=True)

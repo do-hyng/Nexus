@@ -41,7 +41,7 @@ class TurnIsolation(Chat):
         def fail_ready(journal, state, *args, **kwargs):
             if state == "ready" and not here.is_set():
                 here.set()
-                release.wait(10)
+                release.wait(60)
                 raise ConfigError("세션 저장소 오류(OperationalError)")
             return save(journal, state, *args, **kwargs)
 

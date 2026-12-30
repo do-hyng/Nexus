@@ -27,7 +27,7 @@ class LateReply(DesktopFixture):
         def show(kind, *args, **kwargs):
             notify(kind, *args, **kwargs)
             if kind == "inquiry" and args[0].current == 2:
-                release.wait(8)  # the worker cannot see the loss until released
+                release.wait(60)  # the worker cannot see the loss until released
 
         def asking(provider, request, n, count):
             try:
@@ -53,7 +53,7 @@ class LateReply(DesktopFixture):
                 proc.wait(timeout=5)
                 if late:
                     release.set()
-                    self.assertTrue(done.wait(5))  # no Qt callbacks until after the key
+                    self.assertTrue(done.wait(16))  # no Qt callbacks until after the key
                 if when != "before loss":
                     QTest.keyClick(field, Qt.Key.Key_Return)
                 self.assertEqual(field.toPlainText(), "Gallery" if late else "")

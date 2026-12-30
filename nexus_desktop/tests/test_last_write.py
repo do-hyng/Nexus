@@ -40,7 +40,7 @@ def before_write(needle):
         item = original(q, *args, **kwargs)
         if isinstance(item, tuple) and item and isinstance(item[0], bytes) and needle in item[0]:
             ready.set()
-            release.wait(6)
+            release.wait(60)
         return item
 
     with patch.object(queue.Queue, "get", delayed), patch.object(Pipe, "_write", observed):
@@ -106,9 +106,10 @@ class LastWrite(DesktopFixture):
 
         def delayed(pipe, force=False):
             closing.set()
-            finish.wait(6)
+            finish.wait(60)
             original(pipe, force)
 
+        self.addCleanup(finish.set)
         with patch.object(Pipe, "close", delayed):
             self.send("Second")
             self.wait(closing.is_set)

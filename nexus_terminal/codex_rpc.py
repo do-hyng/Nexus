@@ -9,9 +9,26 @@ from . import __version__, approvals, inquiries, leftovers, outbox, planner, pro
 from .codex_children import Child, ChildFact, tag
 from .process import WINDOWS
 from .sessions import digest, path_key
-from .transport import Clock, Interrupted, Refused
+from .transport import CannotResume, Clock, Interrupted, Refused
 
 BASE = "https://chatgpt.com/backend-api"
+SERVER = "nexus"  # what the AIs know our tools by
+# In a conversation that hangs on another one, Codex repeats the effort after the first message, after every resume and after
+# each change. A small model then answers at once and only claims the work. This goes into the settings of the conversation:
+# a Codex that doesn't know the name ignores it there, but wouldn't start with it on the command line.
+PLAIN_EFFORT = {"features.reasoning_effort_override": False}
+
+
+def offer(tools, later=False) -> dict:
+    """The tools a new conversation gets. ``later``: its model opens them when it needs them.
+
+    Codex puts the definitions of its tools in front of everything else. With ours among them, nothing that other
+    conversations begin with fits any more, and the first call pays the full price for all of it. A namespace is only
+    named, further back."""
+    rows = [{"type": "function", **tool, **({"deferLoading": True} if later else {})} for tool in tools]
+    if rows and later:
+        rows = [{"type": "namespace", "name": SERVER, "description": team.summary(tools), "tools": rows}]
+    return {"dynamicTools": rows} if rows else {}
 
 
 def arguments(exe, stage, interactive=False, full=False):
@@ -44,7 +61,8 @@ def _messages(event, col):
     col.steps.codex(method, p)
     if method == "item/agentMessage/delta":
         if p.get("itemId") != col.writing:
-            col.writing, col._drafts = p.get("itemId"), ""
+            col.discard_draft()
+            col.writing = p.get("itemId")
         col.draft(str(p.get("delta") or ""))
     elif method in ("item/started", "item/completed"):
         item = dict(p.get("item") or {})
@@ -86,6 +104,8 @@ class Codex:
         self.child_main = 0
         self.child_facts = deque(maxlen=256)
         self.base = ""  # the empty conversation a hidden one hangs on
+        self.deferred = False
+        self.recoverable = False
 
     def _fact(self, kind, thread, turn, item=None):
         """Keep only structural facts in arrival order. Each rule consumes the new fact immediately."""
@@ -220,16 +240,22 @@ class Codex:
                 or "openai" in (cfg.get("model_providers") or {})):
             raise Interrupted("permission", "Codex 서비스 주소 또는 검색 설정이 일치하지 않습니다.")
 
-    def begin(self, clock, opts, tools, brief=False):
+    def begin(self, clock, opts, tools, brief=False, later=False):
         """A new conversation that the lists of Codex and ChatGPT leave out, or a plain one if this Codex can't.
 
         Codex hides a conversation that is attached to another one, so each gets an empty one to hang on.
         That one starts with the same settings, so the model reads what it would read in a plain conversation.
         """
         opts = {**opts, "ephemeral": False}
-        own = {"dynamicTools": tools} if tools else {}
         try:
-            base = self.call(clock, "thread/start", {**opts, **own, "historyMode": "paginated"})["thread"]["id"]
+            hidden = {**opts, "historyMode": "paginated"}
+            try:
+                base = self.call(clock, "thread/start", {**hidden, **offer(tools, later)})["thread"]["id"]
+            except Refused:
+                if not later:
+                    raise
+                later = False
+                base = self.call(clock, "thread/start", {**hidden, **offer(tools)})["thread"]["id"]
             leftovers.note("codex", base, brief=brief)
             # Codex saves a conversation once it has content.
             self.call(clock, "thread/inject_items", {"threadId": base, "items": [
@@ -238,9 +264,10 @@ class Codex:
             result = self.call(clock, "thread/fork", {**opts, "threadId": base, "attachToSource": True, "excludeTurns": True})
         except Refused:
             base = ""
-            result = self.call(clock, "thread/start", {**opts, "ephemeral": False, **own})
+            result = self.call(clock, "thread/start", {**opts, "ephemeral": False, **offer(tools)})
         leftovers.note("codex", result["thread"]["id"], base, brief=brief)
         self.base = base
+        self.deferred = bool(base and later and tools)
         return result
 
     def discard(self):
@@ -251,31 +278,24 @@ class Codex:
         leftovers.done("codex", self.worker.remote)
 
     def resume(self, clock, journal, opts):
-        """Continue the linked conversation, or None when the user archived it."""
+        """Only an explicit refusal of this exact conversation permits a fresh start."""
         w = self.worker
         try:
             return self.call(clock, "thread/resume", {**opts, "threadId": w.remote, "excludeTurns": True})
-        except Interrupted as exc:
-            # An archive is a deliberate choice. Leave it untouched. Only a
-            # refusal for this exact link before turn/start is safe to replace.
+        except Refused as exc:
             key = re.escape(w.remote)
+            archived = re.fullmatch(rf"(?:session|thread) {key} is archived\.?"
+                                    rf"(?: Run `codex unarchive {key}` to unarchive it first\.?)?",
+                                    exc.detail.strip(), re.IGNORECASE)
             if (w.started or journal.links.get(w.key, {}).get("id") != w.remote
-                    or not re.fullmatch(rf"(?:session|thread) {key} is archived\.?"
-                                        rf"(?: Run `codex unarchive {key}` to unarchive it first\.?)?",
-                                        exc.detail.strip(), re.IGNORECASE)):
+                    or not (archived or exc.detail.strip() == f"no rollout found for thread id {w.remote}")):
                 raise
             clock.check_cancel()
+            if w.kept is not None:
+                raise CannotResume()
+            if archived:
+                clock.progress("보관된 Codex 대화는 그대로 두고 새 세션에서 이어갑니다.")
             return None
-
-    def replace(self, previous, incoming, journal):
-        """Drop an archived link only after the server opened a genuinely new conversation."""
-        w = self.worker
-        if previous:
-            if any(v["id"] == incoming for v in journal.links.values()):
-                raise Interrupted("session", "공식 CLI가 다른 대화 번호를 보냈습니다.")
-            journal.links.pop(w.key)
-            w.total = {}
-        w.remote = None
 
     def connect(self, clock, journal):
         w, st = self.worker, self.worker.stage
@@ -291,11 +311,13 @@ class Codex:
         if cfg.get("web_search") != ("live" if st.web else "disabled"):
             raise Interrupted("permission", "Codex 서비스 주소 또는 검색 설정이 일치하지 않습니다.")
         # Empty maps from -c can merge with existing entries. Disable each known server.
-        overrides = {"mcp_servers": {name: {"enabled": False} for name in cfg.get("mcp_servers") or {}}}
+        overrides = {**PLAIN_EFFORT, "mcp_servers": {name: {"enabled": False} for name in cfg.get("mcp_servers") or {}}}
         if st.effort:
             overrides["model_reasoning_effort"] = st.effort
         policy = "on-request" if w.interactive else "never"
         sandbox_mode = "danger-full-access" if w.full else "workspace-write" if st.write else "read-only"
+        if sandbox_mode == "workspace-write":
+            overrides["sandbox_workspace_write.network_access"] = False
         opts = {"modelProvider": "openai", "approvalPolicy": policy, "cwd": w.cwd,
                 "sandbox": sandbox_mode, "config": overrides}
         # Keep on-request and the sandbox. Let the app server review eligible
@@ -307,12 +329,13 @@ class Codex:
         previous, result = w.remote, None
         if previous:
             result = self.resume(clock, journal, opts)
-        if result is None:
+        opening = result is None
+        if opening:
             # A helper's conversation ends with the turn it helped in. Codex has to save it all the same: it finds no
             # record to start a subagent from otherwise. It is hidden and removed again, see ``discard``.
             result = (self.begin(clock, opts, (), brief=True) if w.brief else
                       self.call(clock, "thread/start", {**opts, "ephemeral": False}))
-            self.replace(previous, result["thread"]["id"], journal)
+            w.remote = None
         thread = result["thread"]
         w.bind(thread["id"])
         # Older servers predate reviewer selection. An account may also
@@ -330,8 +353,8 @@ class Codex:
                 st.effort and result.get("reasoningEffort") != st.effort):
             raise Interrupted("switched", "Codex 모델 또는 추론 강도가 승인한 계획과 다릅니다.")
         w.model = result["model"]
-        if previous and previous != w.remote:
-            clock.progress("보관된 Codex 대화는 그대로 두고 새 세션에서 이어갑니다.")
+        if previous and opening:
+            w.replace_link(journal)
         w.initialized = True
 
     def turn(self, prompt, clock, col):
@@ -340,6 +363,13 @@ class Codex:
         finally:
             if any(child.worked and (child.busy or not child.told) for child in self.children.values()):
                 col.usage["unmeasured"] = 1  # also when the user stopped it before Codex could say
+
+    def _check_history(self, error):
+        # Only the server's final refusal counts, never a transient error or text in an answer.
+        message = str(error.get("message") or "").strip()
+        if self.recoverable and (error.get("code") == "invalid_encrypted_content" or message == "invalid_encrypted_content"
+                                 or re.search(r'"code"\s*:\s*"invalid_encrypted_content"', message)):
+            raise CannotResume()
 
     def _turn(self, prompt, clock, col):
         w = self.worker
@@ -377,6 +407,7 @@ class Codex:
             mid = ev.get("id")
             if mid == request:
                 if "error" in ev:
+                    self._check_history(ev["error"])
                     _rpc_error(ev["error"])
                 if compact:
                     w.bound = True  # the number of the turn follows
@@ -416,6 +447,8 @@ class Codex:
             elif item.get("type") == "dynamicToolCall" and item.get("tool") != team.RECALL and item.get("contentItems") is not None:
                 said = "\n".join(str(part.get("text") or "") for part in item["contentItems"])
                 clock.ended(item.get("id"), None if item.get("success") is True and said else said)
+            if child or (ev.get("method", "").startswith("item/") and item.get("type") != "userMessage"):
+                self.recoverable = False
             if child:
                 self.child_event(ev, col)
                 continue
@@ -451,6 +484,8 @@ class Codex:
                 col.success = finished["status"] == "completed" and not finished.get("error")
                 if not col.success:
                     error = finished.get("error") or {}
+                    if all(it.get("type") == "userMessage" for it in finished.get("items") or ()):
+                        self._check_history(error)
                     col.error = str(error.get("message") or finished["status"])
                     if error.get("codexErrorInfo") == "usageLimitExceeded":  # its words may only name credits or a spend cap
                         col.kind = "quota"

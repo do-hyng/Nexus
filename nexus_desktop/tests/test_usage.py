@@ -162,6 +162,38 @@ class UsageInterface(td.DesktopFixture):
         self.assertFalse(self.turns())
         self.assertFalse(panel.tokens)
 
+    def test_account_change_during_chat_discards_other_periods_and_rechecks_while_idle(self):
+        self.state(claude={"user": "first", "limit_events": [
+            {"status": "allowed", "rateLimitType": "seven_day", "utilization": .99}]})
+        w = self.launch("claude")
+        panel = w.usage
+        self.send("Check")
+        self.idle()
+        old = w.session.journal.accounts["claude"]
+        first = panel.tokens["claude"]
+        self.assertEqual([row.remaining for row in panel.limits["claude"]], [1])
+        with patch.object(w.bus, "submit") as queued:
+            w.refresh_provider("claude", force=True)
+            stale = queued.call_args.args[0]()
+            finish = queued.call_args.args[1]
+        self.state(claude={"user": "second", "limit_events": [
+            {"status": "allowed", "rateLimitType": "five_hour", "utilization": .02}]})
+        self.send("Again")
+        self.idle()
+        finish(stale, None)
+        self.idle()
+        self.assertEqual(w.states["claude"].identity, w.session.journal.accounts["claude"])
+        # A different chat was still using the old login when this one switched.
+        panel.record({"provider": "claude", "usage": {"input": 250}}, {"seven_day": (.99, None)}, old)
+        self.assertEqual(panel.limits["claude"], [usage.Limit("5시간", 98, None)])
+        self.assertEqual(panel.tokens["claude"], first)
+        self.state(claude={"user": "third"})
+        panel.sync(force=True)
+        self.idle()
+        self.assertFalse(panel.limits["claude"])
+        self.assertNotIn("claude", panel.tokens)
+        self.assertEqual(len(self.turns()), 2)
+
     def test_claude_event_wins_during_lookup_then_account_change_clears_it(self):
         (self.bin / "claude.version").write_text("2.1.358")
         w = self.launch("claude")
@@ -295,6 +327,34 @@ class UsageInterface(td.DesktopFixture):
         w.pages.addWidget(page)
         self.assertEqual(page.session.prepare("Next", {}).stages[0].model, "gpt-replacement")
         self.assertFalse(self.turns())
+
+    def test_unanswered_login_keeps_usage_until_the_account_is_known(self):
+        names = ("codex", "claude", "agy")
+        w = self.launch(*names)
+        panel = w.usage
+        for name in names:
+            panel.tokens[name] = 129
+            panel.limits[name] = [usage.Limit("주간", 80, int(time.time()) + 3600)]
+        with patch.object(providers.process, "capture", return_value=(None, "")):
+            panel.sync(force=True)
+            self.idle()
+            for name in names:
+                self.assertTrue(w.states[name].unanswered)
+                w.refresh_provider(name, force=True)
+            self.idle()
+        for name in names:
+            with self.subTest(name):
+                self.assertEqual(panel.tokens.get(name), 129)
+                self.assertEqual(panel.limits[name][0].remaining, 80)
+        for name in names:
+            w.refresh_provider(name, force=True)
+        self.idle()
+        self.assertEqual(panel.tokens, dict.fromkeys(names, 129))
+        self.state(**{name: {"auth": "none"} for name in names})
+        panel.sync(force=True)
+        self.idle()
+        self.assertFalse(panel.tokens)
+        self.assertFalse(panel.limits)
 
     def test_external_account_switch_and_sign_out_clear_old_values(self):
         self.state(codex={"user": "profile-one", "limits": {"rateLimits": {"primary": {"usedPercent": 25}}}})

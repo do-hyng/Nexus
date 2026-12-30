@@ -15,6 +15,7 @@ from PySide6.QtGui import QColor, QTextBlockFormat, QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import QFrame, QPlainTextEdit, QSizePolicy, QTextEdit, QWidget
 
 from nexus_terminal.providers import LABELS
+from nexus_terminal.textutil import trim_message
 from nexus_terminal.steps import COMMAND, DENIED, EDIT, FAILED, OK, PLAN, READ, RUNNING, SEARCH, STOPPED, THINK, TOOL, UNKNOWN, WEB
 from .locales.interface import bind, count_ui, joined, ui
 from .locales.notifications import notice
@@ -73,7 +74,7 @@ def remark(step):
         parts.append(ui("결과 없음"))
     if step["kind"] == PLAN:
         parts.append(ui("{done}/{total} 완료", done=sum(s == "done" for s, _ in step["items"]), total=len(step["items"])))
-    if step["kind"] == READ and step["count"]:
+    if step["kind"] == READ and step["state"] == OK and step["count"]:
         parts.append(count_ui(step["count"], "1줄", "{num}줄"))
     if step.get("seconds", 0) >= 1:
         parts.append(ui("{seconds:.0f}초", seconds=step["seconds"]))
@@ -82,16 +83,18 @@ def remark(step):
 
 def summary(steps):
     """One line for a finished piece of work: what kind of steps, and how many."""
-    ran = [s for s in steps if s["state"] != DENIED]
+    ran = [s for s in steps if s["state"] == OK or
+           (s["kind"] == COMMAND and s["state"] == FAILED and s["code"] is not None)]
     count = {kind: [s for s in ran if s["kind"] == kind] for kind in SYMBOLS}
-    files = {name for s in count[EDIT] if s["state"] == OK for name in s["title"].split(", ")}
+    files = {name for s in count[EDIT] for name in s["title"].split(", ")}
     parts = [(len(count[COMMAND]), "명령 1개 실행", "명령 {num}개 실행"), (len(files), "파일 1개 수정", "파일 {num}개 수정"),
-             (len({s["title"] for s in count[READ]}), "파일 1개 읽음", "파일 {num}개 읽음"),
+             (len({name for s in count[READ] for name in s["title"].split(", ")}), "파일 1개 읽음", "파일 {num}개 읽음"),
              (len(count[SEARCH]), "검색 1회", "검색 {num}회"), (len(count[WEB]), "웹 확인 1회", "웹 확인 {num}회"),
              (len(count[TOOL]), "도구 1회 사용", "도구 {num}회 사용")]
     named = [count_ui(n, one, many) for n, one, many in parts if n]
-    return joined(named or [ui("생각") if count[THINK] else ui("할 일") if count[PLAN] else ui("실행 안 함") if len(ran) < len(steps)
-                            else ui("중지됨") if any(s["state"] == STOPPED for s in ran) else ui("수정")])
+    states = {s["state"] for s in steps}
+    return joined(named or [ui("생각") if count[THINK] else ui("할 일") if count[PLAN] else ui("실패") if FAILED in states
+                            else ui("중지됨") if STOPPED in states else ui("결과 확인 안 됨") if UNKNOWN in states else ui("실행 안 함")])
 
 
 def refusals(steps):
@@ -635,7 +638,7 @@ class Draft(QFrame):
         lay.addWidget(self.view)
 
     def show_text(self, text):
-        text = text.lstrip()
+        text = trim_message(text)
         old = self.view.toPlainText()
         if text.startswith(old):
             cursor = QTextCursor(self.view.document())

@@ -8,13 +8,13 @@
 
 **Switch between Codex, Claude Code and Antigravity in one chat, or put them to work together.**
 
-<a href="https://github.com/do-hyng/Nexus/releases/download/v0.4.5/Nexus-v0.4.5-Setup.msi"><img src="docs/images/windows.svg" height="50" alt="Windows installer" /></a> &nbsp; <a href="https://github.com/do-hyng/Nexus/releases/download/v0.4.5/Nexus-v0.4.5-portable-x64.zip"><img src="docs/images/portable.svg" height="50" alt="Portable ZIP" /></a>
+<a href="https://github.com/do-hyng/Nexus/releases/download/v0.5.0/Nexus-v0.5.0-Setup.msi"><img src="docs/images/windows.svg" height="50" alt="Windows installer" /></a> &nbsp; <a href="https://github.com/do-hyng/Nexus/releases/download/v0.5.0/Nexus-v0.5.0-portable-x64.zip"><img src="docs/images/portable.svg" height="50" alt="Portable ZIP" /></a>
 
-Windows x64 &nbsp;·&nbsp; English and Korean &nbsp;·&nbsp; Unsigned downloads &nbsp;·&nbsp; [SHA-256](https://github.com/do-hyng/Nexus/releases/download/v0.4.5/SHA256SUMS.txt)
+Windows x64 &nbsp;·&nbsp; English and Korean &nbsp;·&nbsp; Unsigned downloads &nbsp;·&nbsp; [SHA-256](https://github.com/do-hyng/Nexus/releases/download/v0.5.0/SHA256SUMS.txt)
 
-[![Nexus v0.4.5](docs/images/version.svg)](https://github.com/do-hyng/Nexus/releases/latest) [![Windows CI](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml) [![Installation and use only](docs/images/usage.svg)](LICENSE.md)
+[![Nexus v0.5.0](docs/images/version.svg)](https://github.com/do-hyng/Nexus/releases/latest) [![Windows CI](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml) [![Installation and use only](docs/images/usage.svg)](LICENSE.md)
 
-**[Features](#what-you-can-do-in-nexus) · [Quick start](#quick-start) · [How it works](#how-it-works) · [Switching AIs](#switching-ais) · [User guide](nexus_desktop/README.md) · [Release notes](docs/releases/v0.4.5.md)**
+**[Features](#what-you-can-do-in-nexus) · [Quick start](#quick-start) · [How it works](#how-it-works) · [Switching AIs](#switching-ais) · [User guide](nexus_desktop/README.md) · [Release notes](docs/releases/v0.5.0.md)**
 
 </div>
 
@@ -116,7 +116,9 @@ When the main AI calls `delegate` with a role and assignment, Nexus checks the m
 
 ## Switching AIs
 
-**One Nexus chat can span several independent client sessions.** Each official client manages its own context limit and summarization. Nexus tracks where each session left off, whatever model, effort, permission or helper settings you change. When you switch to another AI, it gets the turns it missed. When you return, the first one resumes its own session.
+**One Nexus chat can span several independent client sessions.** Each official client manages its own context limit and summarization. Nexus tracks where each session left off, whatever model, effort, permission or helper settings you change. When you switch to another AI, it gets the turns it missed. When you return, the first one resumes its own session. A handover can include passwords or tokens from recorded messages, even when Nexus masked them in the progress view.
+
+If you sign in with another account for a service, the chat continues with that account. Earlier messages may be shared with it. Nexus clears that service’s old balances and checks the new account. If the client confirms that its copy of the conversation is gone, Nexus starts a new session with the history it still has.
 
 This time, choose **Antigravity as the main AI** to design the calendar. Switch to Claude Code to build it, then to Codex for a review. When you return to Antigravity, it can use the review to fix the bug.
 
@@ -182,7 +184,7 @@ Each service handles approvals differently. See [Permissions](nexus_desktop/READ
 | --- | --- |
 | Continue after a service hits its limit | Choose a model from another service below the message box and ask it to continue. Nexus passes along the status and progress of the interrupted task. |
 | Change models mid-task | Select the AI, model, effort or permission below the message box. The current task keeps its settings. A message sent with changed settings waits for the next turn. |
-| Add instructions | With the same settings, press **Enter**. Codex and Claude Code can take follow-ups during work. Antigravity gets them after the current turn. |
+| Add instructions | With the same settings, press **Enter**. Codex and Claude Code can take follow-ups during work. Antigravity handles them after its current reply. If you stop first, undelivered follow-ups go with your next message. |
 | Stop and continue | **Stop** ends the task and its helpers. Edits stay on disk. **Esc** stops work unless a permission prompt is open, in which case it declines that prompt. |
 | [Retry an interrupted step](nexus_desktop/README.md#continue-a-task) | Check the files, then use **Activity → Retry interrupted step**. Retry keeps the original main model and effort with current permissions and helper settings. If saving fails, Nexus retries the save without running the AI again. |
 | Set rules for every chat | Write them under **Settings → Main AI and helpers → Custom instructions**. Every main AI and helper follows them, and a change also reaches chats that are already open. |

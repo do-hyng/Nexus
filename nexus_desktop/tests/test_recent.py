@@ -14,6 +14,7 @@ from nexus_desktop.outputs import Candidate, MISSING, MODIFIED, Preview, Removal
 from nexus_desktop.visuals import PathText
 from nexus_terminal.config import ConfigError
 from nexus_terminal.providers import Result
+from nexus_terminal.sessions import seal
 
 
 def intercept(cls, run, module="window"):
@@ -50,6 +51,58 @@ class RecentTests(td.DesktopFixture):
         self.assertEqual(recent.itemAt(center), item)
         QTest.mouseClick(target, Qt.MouseButton.LeftButton)
         self.idle()
+
+    def test_bad_status_or_date_in_one_row_does_not_hide_another_chat(self):
+        self.setup_threads()
+        self.lib.thread(self.two, pinned=True)
+        with self.lib.journal.connect(True) as db:
+            db.execute("UPDATE sessions SET state='unknown' WHERE id=?", (self.one,))
+        w = self.launch()
+        self.assertIn(self.two, w.recents.show_rows)
+        with self.assertRaises(ConfigError):
+            self.lib.journal.load(self.one)
+        with self.lib.journal.connect(True) as db:
+            db.execute("UPDATE sessions SET state='done', updated='broken' WHERE id=?", (self.one,))
+        w.reload_list()
+        self.idle()
+        self.click_row(self.two)
+        self.assertEqual(w.active_id, self.two)
+        self.assertIn(self.one, w.recents.show_rows)
+
+    def test_unreadable_groups_leave_chats_available_and_the_record_untouched(self):
+        self.setup_threads()
+        group = self.lib.save_group("Design", [self.one])
+        self.lib.thread(self.two, pinned=True)
+        with self.lib.journal.connect(True) as db:
+            saved = db.execute("SELECT body FROM desktop_sidebar").fetchone()[0]
+            db.execute("UPDATE desktop_sidebar SET body=?", (b"broken",))
+        w = self.launch(language="en")
+        self.assertEqual(set(w.recents.show_rows), {self.one, self.two})
+        self.assertIn("groups", w.notice_label.text())
+        self.assertFalse(any(r["group"] or r["pinned"] for r in w.entries))
+        self.click_row(self.one)
+        self.assertEqual(w.active_id, self.one)
+        with self.assertRaises(ConfigError):
+            self.lib.thread(self.one, title="Replace")
+        with self.lib.journal.connect(True) as db:
+            self.assertEqual(db.execute("SELECT body FROM desktop_sidebar").fetchone()[0], b"broken")
+            db.execute("UPDATE desktop_sidebar SET body=?", (saved,))
+        w.reload_list()
+        self.idle()
+        self.assertIn(group, w.organization.groups)
+        self.assertTrue(w.organization.threads[self.two]["pinned"])
+
+    def test_a_damaged_label_cannot_hide_other_chats_or_be_replaced_by_a_pin(self):
+        self.setup_threads()
+        self.lib.thread(self.one, title="Design")
+        damaged = seal({"scope": self.lib.journal.scope, "v": 1, "groups": {}, "threads": {self.one: None}})
+        with self.lib.journal.connect(True) as db:
+            db.execute("UPDATE desktop_sidebar SET body=?", (damaged,))
+        w = self.launch()
+        self.assertEqual(set(w.recents.show_rows), {self.one, self.two})
+        self.assertIn("그룹 없이", w.notice_label.text())
+        with self.assertRaises(ConfigError):
+            self.lib.thread(self.two, pinned=True)
 
     def test_create_group_via_button_fold_search_and_open(self):
         self.setup_threads()

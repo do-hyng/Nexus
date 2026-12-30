@@ -21,26 +21,35 @@ from nexus_terminal.sessions import Journal
 
 
 class Recap(unittest.TestCase):
+    def test_older_turn_names_each_author_and_the_interrupted_reviewer(self):
+        turn = {"request": "Implement and review", "answers": [
+            {"provider": "claude", "text": "I wrote it."}, {"provider": "codex", "text": "I reviewed it."}],
+            "provider": "agy", "stopped": True}
+        for search in (False, True):
+            text = handover.recap([turn], 1, numbers=[1], search=search)
+            self.assertIn("Claude answered: I wrote it.\nCodex answered: I reviewed it.", text)
+            self.assertIn("Antigravity was cut off", text)
+
     def test_the_newest_turns_keep_their_detail_and_the_size_is_bounded(self):
         turns = [{"request": f"요청 {n} " + "가" * 5000, "answers": [{"provider": "codex", "text": f"답 {n} " + "나" * 9000}]}
                  for n in range(60)]
         for search, size in ((False, handover.WIDE), (True, handover.BUDGET)):
             text = handover.recap(turns, 80, numbers=range(21, 81), search=search)
-            self.assertLess(len(text), size + 2_000)
+            self.assertLessEqual(len(text), size)
             self.assertGreater(len(text), size * 3 // 4)  # the room is used
             self.assertLess(text.index("요청 55 "), text.index("요청 59 "))
             kept = text.count("User: ")
-            self.assertGreater(kept, 3 if search else 40)
+            self.assertGreaterEqual(kept, 2 if search else 41)
             self.assertGreater(text.count("가", text.index("요청 59 ")), 2 * text.count("가", text.index("요청 55 "), text.index("요청 56 ")))
             self.assertEqual(handover.LOOK_UP in text, search)
-            if search:  # it can read the rest, so it hears what there is and where
-                listed = min(60 - kept, handover.LISTED)
-                self.assertIn(f"({80 - kept - listed} older turns left out)", text)
-                self.assertEqual([f"\n{n}: 요청 {n - 21} " in text for n in range(21, 81)],
-                                 [80 - kept - listed < n <= 80 - kept for n in range(21, 81)])
-                self.assertEqual([f"[Turn {n}]\nUser: 요청 {n - 21} " in text for n in range(21, 81)], [n > 80 - kept for n in range(21, 81)])
-            else:
-                self.assertIn(f"({80 - kept} older turns left out)", text)
+            # Unavailable records and known older turns omitted for space are different.
+            listed = min(60 - kept, handover.LISTED)
+            self.assertIn("(20 turns unavailable or outside this summary)", text)
+            if kept + listed < 60:
+                self.assertIn(f"({60 - kept - listed} older turns left out)", text)
+            self.assertEqual([f"\n{n}: 요청 {n - 21} " in text for n in range(21, 81)],
+                             [80 - kept - listed < n <= 80 - kept for n in range(21, 81)])
+            self.assertEqual([f"[Turn {n}]\nUser: 요청 {n - 21} " in text for n in range(21, 81)], [n > 80 - kept for n in range(21, 81)])
         self.assertEqual(handover.recap([], 0), "")
 
     def test_everything_travels_word_for_word_while_it_fits(self):
@@ -154,7 +163,7 @@ class Recap(unittest.TestCase):
     def test_a_short_record_tells_the_users_answers_from_the_ais(self):
         made = planner.Plan("디자인", "question", "normal", "auto", [])
         made.dialog = [{"question": {"text": "Which style?\n1. Minimal\n2. Bold"}, "answer": "Bold"}, {"question": {"text": "Name?"}, "answer": "가" * 3000}]
-        for answer in ("만들었습니다", "", "나" * 5000):
+        for answer in ("만들었습니다", "    if ok:\n        run()", "", "나" * 5000):
             history = planner.remember_turn([], made, answer)
             text = handover.recap([{"request": q, "answers": [{"role": "저장된 요약", "text": a}]} for q, a in history], 1)
             self.assertIn("AI asked: Which style?\nThe user answered: Bold\nAI asked: Name?\nThe user answered: 가", text)
@@ -213,6 +222,22 @@ class Switching(DesktopFixture):
 
     def last(self, name):
         return self.turns(name)[-1]["prompt"]
+
+    def test_an_older_review_stopped_after_a_different_ai_finished_writing(self):
+        journal = Journal(self.config, self.project)
+        stages = [planner.Stage("코드 작성", "code", "claude", None, None, True),
+                  planner.Stage("검토", "review", "codex", None, None)]
+        plan = planner.Plan("Implement and review", "code", "normal", "auto", stages)
+        answer = {"role": "코드 작성", "provider": "claude", "text": "I wrote it.", "files": [], "denials": []}
+        with journal.own():
+            journal.save("paused", [], (plan, 1, [answer]), {})
+        w = self.launch("agy")
+        w.restore(journal.sid)
+        self.idle()
+        self.send("What happened?")
+        self.idle()
+        self.assertIn("Claude answered: I wrote it.", self.last("agy"))
+        self.assertIn("Codex was cut off", self.last("agy"))
 
     def test_all_three_can_take_over_from_each_other_in_one_chat(self):
         w = self.launch(*PROVIDERS)
@@ -383,6 +408,7 @@ class Switching(DesktopFixture):
 
     def test_add_a_message_press_escape_then_change_model_and_permission(self):
         # Whatever the user says next goes out as it is. No wording is special.
+        addition = "    색은 파란색으로"
         said = ("버튼은 오른쪽으로 옮겨줘", "그거 말고 로그인 화면부터 만들어줘", "왜 멈춘 거야?", "계속해", "README도 써줘")
         models = {"codex": "gpt-mini", "claude": "claude-opus-9-9", "agy": "gemini-9-pro"}
         w = self.launch(*PROVIDERS)
@@ -397,10 +423,11 @@ class Switching(DesktopFixture):
                 self.send("페이지 만들어줘", provider=first)
                 self.wait(lambda: len(self.turns(first)) > turns and w.accept)
                 self.assertEqual(self.used(first), before)
-                self.send("색은 파란색으로")
+                self.send(addition)
                 self.wait(lambda: w.composer.editor.toPlainText() == "" and not w.adding)
                 if first != "agy":
                     self.wait(lambda: any(c.get("addition") for c in self.calls(first)[-3:]))
+                    self.assertEqual([c["addition"] for c in self.calls(first) if "addition" in c][-1], addition)
                 QTest.keyClick(w, Qt.Key.Key_Escape)
                 self.idle()
                 self.assertFalse(w.session.pending)
@@ -422,7 +449,7 @@ class Switching(DesktopFixture):
                     self.assertEqual(turn["prompt"], message)  # it remembers the rest itself
                     self.assertEqual(turn["sid"], self.turns(first)[-2]["sid"])
                 else:
-                    for part in ("페이지 만들어줘", "색은 파란색으로", "cut off before the end"):
+                    for part in ("페이지 만들어줘", addition, "cut off before the end"):
                         self.assertEqual(turn["prompt"].count(part), 1, turn["prompt"])
 
     def test_a_failed_attempt_stays_in_the_record(self):

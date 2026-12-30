@@ -412,6 +412,36 @@ class SideBySide(DesktopFixture):
         (_, told), = [row for call in self.calls("codex") for row in call.get("injected", ())]
         self.assertNotIn(team.ONE_BY_ONE, told)
 
+    def test_antigravity_helpers_resume_with_new_secret_paths(self):
+        for part, name in ((LOOK, ".env.local"), (DOCS, "new.pem")):
+            with self.subTest(role=part["role"]):
+                self.state(codex={"handoffs": [part, {**part, "task": "Check the new settings."},
+                                                {**part, "task": "Check again."}]})
+                w = self.launch("codex", "agy")
+                w.session.access.select("full", w.session.cwd, confirmed=True)
+                w.refresh_access()
+                before, run = len(self.turns("agy")), w.session.run_helper
+                path = self.project / name
+
+                def work(job):
+                    run(job)
+                    if job.call["task"] == part["task"]:
+                        path.touch()  # another change between two assignments in the same turn
+
+                with mock.patch.object(w.session, "run_helper", work):
+                    self.send("Check the settings.", provider="codex")
+                    self.idle()
+                first, changed, again = self.turns("agy")[before:]
+                self.assertEqual({t["sid"] for t in (first, changed, again)}, {first["sid"]})
+                self.assertNotEqual(first["pid"], changed["pid"])
+                self.assertEqual(changed["pid"], again["pid"])
+                args = changed["args"]
+                rules = json.loads(args[args.index("--settings") + 1])["permissions"]
+                self.assertIn(f"read_file({path.as_posix()})", rules["deny"])
+                self.assertEqual("write_file(*)" in rules["deny"], part == LOOK)
+                self.assertEqual("--dangerously-skip-permissions" in args, part == DOCS)
+                w.close()
+
     def test_research_is_read_only_with_web_access_everywhere(self):
         for who in ("agy", "claude", "codex"):
             with self.subTest(who):

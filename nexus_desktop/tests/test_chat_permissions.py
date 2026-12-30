@@ -178,8 +178,9 @@ class Chat(td.DesktopFixture):
                 self.assertEqual("write_file(*)" in turn["rules"]["deny"], access == "read")
                 if n:
                     self.assertEqual(turn["prompt"], f"Check the title {n}.")
+                    self.assertEqual(turn["pid"] == self.turns("agy")[-2]["pid"], access == steps[n-1][1])
         self.assertEqual(len({turn["sid"] for turn in self.turns("agy")}), 1)
-        self.assertEqual([r["connect"] for r in self.connections("agy")], ["session/new"] + ["session/resume"] * (len(steps) - 1))
+        self.assertEqual([r["connect"] for r in self.connections("agy")], ["session/new"] + ["session/resume"] * 4)
 
     def test_unavailable_pinned_model_keeps_draft_and_never_falls_back(self):
         w = self.launch("codex")

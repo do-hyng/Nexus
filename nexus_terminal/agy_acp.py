@@ -6,11 +6,13 @@ import json
 import os
 from pathlib import Path
 import re
+import time
 
 from . import __version__, approvals, bridge, providers, steps, team
 from .config import base_dir, file_lock
 from .sessions import digest, path_key
-from .transport import Interrupted
+from .textutil import trim_message
+from .transport import CannotResume, Interrupted
 
 
 # On Windows the sandbox cannot start programs from the user's own folders, such as Python. Left alone,
@@ -42,7 +44,7 @@ def using_home(folder):
             marker.unlink()
 
 
-def home(stage, cwd, full=False, tools=(), chat_id=None):
+def home(stage, cwd, full=False, tools=(), chat_id=None, *, denied=None):
     """A client folder that belongs to Nexus: one for each chat, and for helpers one for each project and rights.
 
     `agy acp` ignores --settings, --mode, --model and --effort. It reads the rules from the
@@ -59,6 +61,8 @@ def home(stage, cwd, full=False, tools=(), chat_id=None):
     if full:
         # Otherwise the client asks before it uses these. Now it would not.
         settings["permissions"]["deny"] += [f"mcp({name}/*)" for name in _project_servers(cwd)]
+    if denied is not None:
+        denied.update(settings["permissions"]["deny"])
     client = folder / "antigravity-cli"
     client.mkdir(parents=True, exist_ok=True, mode=0o700)
     _save(client / "settings.json", json.dumps(settings, ensure_ascii=False, indent=1).encode("utf-8"))
@@ -250,11 +254,15 @@ def _usage(result):
     return counters
 
 
+_FIRST = "Later Nexus settings notes replace these rules.\n\n"
+
+
 class Antigravity:
     def __init__(self, worker):
         self.worker = worker
         self.counter = 0
         self.declined = False
+        self.note = ""
         # ACP usage_update is a context size, which can include earlier prompts.
         self.context_used = None if getattr(worker, "resumed", False) else 0
         self.counted = None  # how much text of this turn the client had counted tokens for by its last count
@@ -321,6 +329,11 @@ class Antigravity:
                     elif kind == "usage_update":
                         used = update.get("used")
                         if type(used) is int and used >= 0:
+                            if getattr(w, "lead", None):
+                                # Only the first count can predate a note in this prompt.
+                                if used * 2 < w.last_used and (self.counted is not None or len(params["prompt"]) == 1):
+                                    self.shortened()
+                                w.last_used = used
                             grown = self.context_used is not None and used > self.context_used
                             if grown:
                                 if collector.text:
@@ -337,6 +350,14 @@ class Antigravity:
                 continue
             if "error" in msg:
                 error = msg.get("error") or {}
+                if w.remote and not w.started and params.get("sessionId") == w.remote:
+                    reason = error.get("message")
+                    if (method == "session/resume" and error.get("code") == -32603
+                            and reason == f"Failed to read session {w.remote}; retry, or load it with session/load"):
+                        return self.call(clock, "session/load", params)
+                    if (method == "session/load" and error.get("code") == -32002
+                            and reason == f"Session not found: {w.remote}"):
+                        raise CannotResume()
                 kind = providers.classify_error(str(error.get("message", "")))
                 raise Interrupted(kind if kind != "error" else "unfinished",
                                   f"Antigravity ACP {method} 요청에 실패했습니다. ({error.get('code') or 'error'})")
@@ -384,6 +405,24 @@ class Antigravity:
                 collector.deny(title if isinstance(title, str) and title.strip() else "Antigravity")
                 self.declined = decision is False
         w.pipe.send(reply)
+
+    def switch(self, stage, clock):
+        """Try the last confirmed options before sending a prompt. Otherwise resume the same session."""
+        w = self.worker
+        previous, w.stage = w.stage, stage
+        if (previous.model, previous.effort) == (stage.model, stage.effort):
+            return True
+        if not stage.model:
+            return False  # only a fresh start restores the client's default
+        deadline = clock.deadline
+        try:
+            clock.deadline = min(deadline, time.monotonic() + 3)
+            self.configure(clock, self.settings)
+            return True
+        except (Interrupted, OSError, KeyError, TypeError, ValueError, AttributeError):
+            return False
+        finally:
+            clock.deadline = deadline
 
     def configure(self, clock, result):
         w = self.worker
@@ -438,6 +477,7 @@ class Antigravity:
         if not actual or w.stage.model and actual != w.stage.model:
             raise Interrupted("switched", "Antigravity 실행 모델이 지정한 모델과 다릅니다.")
         w.model = actual
+        self.settings = {"configOptions": list(options.values())}
 
     def connect(self, clock, journal):
         w = self.worker
@@ -448,16 +488,28 @@ class Antigravity:
         if type(result.get("protocolVersion")) is not int or result.get("protocolVersion") != 1:
             raise Interrupted("unfinished", "지원하지 않는 Antigravity ACP 버전입니다.")
         caps = result.get("agentCapabilities") or {}
+        try:
+            self._session(clock, caps)
+        except CannotResume:
+            if w.kept is not None or journal.links.get(w.key, {}).get("id") != w.remote:
+                raise
+            clock.check_cancel()
+            w.remote, w.resumed = None, False
+            w.total, w.loose, w.last_used = {}, {}, 0
+            w.began, w.told_rules, w.noted = None, "", None
+            w.untitled = not journal.rounds
+            self.context_used = 0
+            self._session(clock, caps)
+            w.replace_link(journal)
+
+    def _session(self, clock, caps):
+        w = self.worker
         opts = {"cwd": w.cwd, "mcpServers": [w.bridge.entry()] if w.bridge else []}
-        rules, before = w.lead.rules if w.lead else "", "\n".join(filter(None, (w.began, w.told_rules)))
         if w.lead and not w.remote:
-            w.began = rules
-        elif w.lead and (rules != w.began and (rules or before) or team.deleted(rules, before)):
-            # The rules a conversation began with stay in front of these for good, so these have to say that they replace them.
-            # Those of a later connection are not there any more, but the answers that followed them are.
-            rules = team.changed_rules(rules, None if w.began is None and not before else before)
-        if rules:
-            opts["_meta"] = {"antigravity": {"systemPrompt": {"append": rules}}}
+            w.began = _FIRST + w.lead.rules
+            w.told_rules, w.noted = w.lead.rules, digest(w.lead.rules)
+        if w.lead and w.began:
+            opts["_meta"] = {"antigravity": {"systemPrompt": {"append": w.began}}}
         method = "session/new"
         if w.remote:
             opts["sessionId"] = w.remote
@@ -472,8 +524,35 @@ class Antigravity:
         if result.get("cwd") and Path(result["cwd"]) != Path(w.cwd):
             raise Interrupted("permission", "Antigravity 작업 폴더가 일치하지 않습니다.")
         self.configure(clock, result)
-        w.told_rules = rules or w.told_rules
         w.initialized = True
+
+    def shortened(self):
+        # Only the original system prompt is sure to survive a shorter conversation.
+        w = self.worker
+        if w.began is None or w.noted != digest(w.began.removeprefix(_FIRST)):
+            w.noted = None
+
+    def prepare_rules(self, link, compact):
+        w = self.worker
+        self.note = ""
+        if link:
+            # Only the link has a receipt. Even a running client may have refused the previous prompt.
+            w.noted = link.get("noted")
+            if not w.noted and w.began == w.told_rules == w.lead.rules:  # unchanged since 0.4.3–0.4.5
+                w.noted = digest(w.lead.rules)
+        if compact:
+            self.shortened()
+            return
+        current = digest(w.lead.rules)
+        if w.noted == current:
+            return
+        before = "\n".join(filter(None, (w.began, w.told_rules)))
+        self.note = w.lead.changed_rules(None if w.began is None and not before else before)
+        # The checkpoint remembers what might need revoking, even on a crash. Only
+        # acceptance writes the worker's new digest back to the conversation.
+        link.pop("noted", None)
+        link["rules"] = self.note
+        w.told_rules, w.noted = self.note, current
 
     def update(self, update, col, pending):
         kind = update.get("sessionUpdate")
@@ -483,7 +562,7 @@ class Antigravity:
                 col.text += content["text"]
                 self.notice = _notice_start(col.text, content["text"], self.notice)
                 col.steps.rest()
-                col.draft(col.text[col.published:].lstrip(), fresh=True)
+                col.draft(col.text[col.published:], fresh=True)
         elif kind == "agent_thought_chunk":
             content = update.get("content") or {}
             if content.get("type") == "text" and isinstance(content.get("text"), str):
@@ -528,10 +607,14 @@ class Antigravity:
             return
         w.started, self.declined, self.counted = True, False, None
         self.notice = None  # where the text ends and the client says why it stopped
+        blocks = [{"type": "text", "text": prompt}]
+        if self.note:
+            blocks.insert(0, {"type": "text", "text": self.note})
+            self.note = ""
         try:
             with w.bridge.prompt(w.remote) if getattr(w, "bridge", None) else nullcontext():
                 result = self.call(clock, "session/prompt", {"sessionId": w.remote,
-                                   "prompt": [{"type": "text", "text": prompt}]}, collector=col)
+                                   "prompt": blocks}, collector=col)
         except KeyboardInterrupt:
             w.pipe.interrupt({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": w.remote}},
                              lambda e: (e.get("result") or {}).get("stopReason") == "cancelled")
@@ -555,6 +638,7 @@ class Antigravity:
             # During its work the client counts tokens after everything the model writes, but not after its own notice.
             late = failed or self.counted is not None and self.counted <= quota.start("notice")
             if unused or late:
+                col.discard_draft()
                 col.success, col.error, col.text = False, said, before
                 if late:
                     if before[col.published:].strip():
@@ -569,6 +653,6 @@ class Antigravity:
             col.text, seen = col.text[col.published:], 0
         col.usage = {**usage, **({"unmeasured": 1} if col.delegated else {})}  # it does not say what they used
         if col.declined:
-            col.text = "\n\n".join(filter(None, (col.text[seen:].strip(), DECLINED if self.declined else BLOCKED)))
+            col.text = "\n\n".join(filter(None, (trim_message(col.text[seen:]), DECLINED if self.declined else BLOCKED)))
         if not col.success:
             col.error = str(result.get("stopReason") or "Antigravity ACP 작업이 끝나지 않았습니다.")

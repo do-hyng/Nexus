@@ -137,6 +137,7 @@ class CommandTests(td.DesktopFixture):
             box.allow.click()
             return box.result()
 
+        self.wait(lambda: w.session.checking and w.session.checking[-1].done())
         select("manual")
         with intercept(FullWarning, click_cancel, "settings"):
             select("full")
@@ -227,6 +228,7 @@ class CommandTests(td.DesktopFixture):
             return box.result()
         with patch.object(w, "add") as add, intercept(PermissionPicker, select_read):
             w.state, w.accept, w.active_id = "running", True, "test"
+            w.session.planned_mode = modes.mode_for(w)
             try:
                 w.composer.editor.setPlainText("/permissions")
                 w.submit()
@@ -236,7 +238,8 @@ class CommandTests(td.DesktopFixture):
                 self.assertFalse(w.composer.editor.toPlainText())
                 add.assert_not_called()
                 w.select_session_access(w.composer.access.findData("auto"))
-                self.assertIsNone(w.session.next_access)
+                self.assertEqual(w.session.next_access.override, "auto")
+                self.assertIsNone(w.session.access_change)
                 w.composer.editor.setPlainText("Explain /permissions")
                 w.submit()
                 add.assert_called_once_with("Explain /permissions")

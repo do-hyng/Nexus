@@ -21,6 +21,7 @@ class ToolRequest:
     categories: tuple = ()
     for_turn: bool = False
     repeat_id: bytes = field(default=b"", repr=False, compare=False)
+    files: tuple[str, ...] = ()
 
 
 def _valid_id(value):

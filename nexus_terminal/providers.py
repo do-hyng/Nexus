@@ -23,7 +23,7 @@ from . import compatibility, process
 from .compatibility import compatibility_error as compatibility_error, fingerprint as fingerprint
 from .config import EFFORT_NAME, EFFORTS as RANK
 from .steps import Steps
-from .textutil import clean, one_line, redact
+from .textutil import clean, one_line, public_text, redact, streaming, trim_message
 
 LABELS = {"codex": "Codex", "claude": "Claude", "agy": "Antigravity"}
 _AGY_LEVEL = re.compile(r"(.+)-(" + "|".join(RANK) + r")$")
@@ -317,11 +317,19 @@ class Model:
     family: str = ""
     display: str = ""
     provisional: bool = False
+    opens_tools: bool = False  # it can load tools that its conversation only names, see ``open_tools``
 
 
 def reported(models) -> bool:
     """Whether the client listed its models. Names that Nexus only assumes do not count."""
     return any(not model.provisional for model in models)
+
+
+def open_tools(models, selected=None) -> bool:
+    """Whether every model the user can choose is able to load its tools later. A conversation keeps its tools when the model changes."""
+    shown = [model for model in models if not model.hidden or model.name == selected]
+    return bool(shown) and all(model.opens_tools for model in shown) and (
+        not selected or any(model.name == selected for model in shown))
 
 
 def ordered_efforts(values) -> tuple[str, ...]:
@@ -346,7 +354,9 @@ def parse_codex_catalog(text: str) -> list[Model]:
         out.append((priority if isinstance(priority, (int, float)) else 9999,
                     Model(clean(row["slug"]), efforts, one_line(str(row.get("description") or "")),
                           row.get("visibility", "list") != "list",
-                          display=one_line(str(row.get("display_name") or row["slug"])))))
+                          display=one_line(str(row.get("display_name") or row["slug"])),
+                          opens_tools=row.get("supports_search_tool") is True
+                          or str(row.get("tool_mode")).startswith("code_mode"))))
     return [m for _, m in sorted(out, key=lambda item: item[0])]
 
 
@@ -474,6 +484,12 @@ def can_pin(provider: str, name: str | None) -> bool:
     return bool(name and (provider != "claude" or name.startswith("claude-")))
 
 
+def reported_as(chosen: str, seen: str) -> bool:
+    """A client can omit the context suffix or append its dated revision."""
+    base = chosen.removesuffix("[1m]")
+    return seen.removesuffix("[1m]") == base or bool(re.fullmatch(re.escape(base) + r"-\d{8}", seen))
+
+
 def model_allowed(provider: str, name: str | None, allowed: list[str] | None) -> bool:
     """Check a concrete dispatch ID, including a previously approved or resumed stage."""
     if allowed is None:
@@ -537,6 +553,8 @@ def _resolve_model(provider: str, models: list[Model], tier: str, effort: str,
         if not _CLAUDE_ID.fullmatch(model):
             raise ValueError(f"Claude 모델 이름이 올바르지 않습니다: {model}")
         selected = next((m for m in models if model in (m.name, m.family)), None)
+        if models and not selected and not want_model:
+            return None, None  # its list has none of the usual families any more. Its own default always works
         if model == "haiku" and selected:
             model = selected.name  # in plan mode the client replaces the alias with Sonnet, but not the full name
         levels = selected.efforts if selected else CLAUDE_EFFORTS
@@ -627,6 +645,8 @@ def secret_paths(cwd, seconds=2.0, room=14_000) -> list[str]:
         try:
             with os.scandir(folder) as entries:
                 for entry in entries:
+                    if time.monotonic() >= limit:
+                        return found
                     path = f"{folder}/{entry.name}"
                     folded = entry.name.casefold()
                     inside = entry.is_dir(follow_symlinks=False) and not entry.is_junction()
@@ -805,7 +825,7 @@ def cache_stats(provider, usage):
             "percent": round(cached / total * 100, 2)}
 
 
-_TITLE = re.compile(r"\A\s*< ?title>([^\n]{1,200}?)</ ?title>[ \t]*\n?\s*")  # small models may add a space
+_TITLE = re.compile(r"\A\s*< ?title>([^\n]{1,200}?)</ ?title>[ \t]*(?:\r?\n)?")  # small models may add a space
 _ACCESS_DENIED = re.compile(
     r"\baccess (?:is )?denied\b|\bpermission denied\b|액세스가? 거부|\bos error 5\b"
     r"|\baccess to the path '[^\r\n]+' is denied\b"
@@ -836,6 +856,10 @@ class Collector:
     usage: dict = field(default_factory=dict)
     limits: dict = field(default_factory=dict, repr=False)
     on_message: Callable[[str, str], bool | None] | None = field(default=None, repr=False)
+    on_answer: Callable[[str, str], bool | None] | None = field(default=None, repr=False)
+    on_followup: Callable[[], None] | None = field(default=None, repr=False)
+    earlier: list[str] = field(default_factory=list, init=False, repr=False)
+    kept: bool = field(default=False, init=False, repr=False)  # the last answer was already marked complete
     writing: str = field(default="", init=False, repr=False)  # the message Codex is writing
     denied_at: int = field(default=0, init=False, repr=False)  # how much text there was when a request was declined last
     declined: bool = field(default=False, init=False, repr=False)  # the client ended its turn on that
@@ -862,25 +886,44 @@ class Collector:
         if self.on_step and not self.fatal:
             self.on_step(provider, step)
 
+    def writing_title(self, text):
+        if not self.on_title or self.opening is not None or len(text) >= 250 or _TITLE.match(text):
+            return False
+        start = text.lstrip()
+        return any(start.startswith(tag) or tag.startswith(start) for tag in ("<title>", "< title>"))
+
     def draft(self, more, *, fresh=False):
         """Text the client is still writing. The window replaces it with the finished message."""
         self._drafts = more if fresh else self._drafts + more
         now = time.monotonic()
-        # Hold back the word being written: half a key would not be recognised as one.
-        ready = self._drafts[:len(self._drafts) - len(re.search(r"\S*\Z", self._drafts)[0])]
+        if not self.on_draft or self.fatal or now - self._drafted < .12:
+            return
+        ready = streaming(self._drafts)
         if self.on_title:
-            if self.opening is None and ready.lstrip().startswith(("<title>", "< title>")) and not _TITLE.match(ready) and len(ready) < 250:
+            if self.writing_title(ready):
                 return
             title, rest = split_title(ready)
             if self.opening in (None, title):
                 ready = rest
-        if self.on_draft and not self.fatal and ready.strip() and now - self._drafted >= .12:
+        if ready.strip():
             self._drafted = now
-            self.on_draft(self.provider, redact(ready))
+            self.on_draft(self.provider, public_text(ready))
+
+    def keep_draft(self):
+        """Keep even the last, not yet displayed delta of an interrupted message."""
+        if self.on_message and self._drafts.strip() and not self.writing_title(self._drafts):
+            self.on_message(self.provider, self.named(self._drafts))
+
+    def discard_draft(self):
+        if self._drafts and self._drafted and self.on_draft:
+            self.on_draft(self.provider, "")
+        self._drafts = ""
+        self._drafted = 0
 
     def message(self, text: object) -> bool:
         """Only user-facing assistant text goes here. Diagnostics stay on the progress channel."""
-        if isinstance(text, str):
+        if isinstance(text, str) and text.strip():
+            self._drafts = ""
             text = self.named(text)
         if self.on_message and not self.fatal and isinstance(text, str) and text.strip():
             if self.on_message(self.provider, text) is True:
@@ -937,7 +980,7 @@ class Collector:
             self.progress(one_line(redact(text)))  # type: ignore[operator]
 
     def deny(self, what: object) -> None:
-        what = one_line(redact(str(what or "도구")), 100)
+        what = one_line(public_text(str(what or "도구")), 100)
         self.denied_at = len(self.text)
         if what not in self.denials:
             self.denials.append(what)
@@ -964,14 +1007,14 @@ class Collector:
     def check_model(self, seen: object) -> None:
         if not isinstance(seen, str) or not seen or seen.startswith("<"):
             return
-        self.actual_model = one_line(seen, 80)
+        self.actual_model = one_line(seen, 100)  # as long as a name may be in the settings
         if not self.model:
             return
-        want = self.model.replace("[1m]", "")
+        want = self.model.removesuffix("[1m]")
         if self.provider == "claude" and not want.startswith("claude-") and want not in CLAUDE_MODELS:
             return  # an alias newer than this app: only the CLI knows which model it means
         same = want in seen.split("-") if self.provider == "claude" and want in CLAUDE_MODELS \
-            else seen.replace("[1m]", "") == want or re.fullmatch(re.escape(want) + r"-\d{8}", seen)
+            else reported_as(self.model, seen)
         if not same:
             self.fatal = ("switched", f"{self.model} → {self.actual_model}")
 
@@ -985,6 +1028,7 @@ class Collector:
             if not finished and what not in ("agent_message", "assistant_message", "reasoning", "plan"):
                 self.activity(what)
             if what in ("agent_message", "assistant_message") and finished:
+                self._drafts = ""
                 phase = item.get("phase")
                 if phase in (None, "final_answer"):
                     self.text = item.get("text") or self.text
@@ -1033,10 +1077,10 @@ class Collector:
         elif kind == "stream_event":
             part = ev.get("event") if isinstance(ev.get("event"), dict) else {}
             delta = part.get("delta") if isinstance(part.get("delta"), dict) else {}
-            if ev.get("parent_tool_use_id"):
+            if ev.get("parent_tool_use_id") or ev.get("isSidechain") or ev.get("isReplay"):
                 return
             if part.get("type") == "content_block_start":
-                self._drafts = ""
+                self.discard_draft()
                 block = part.get("content_block") if isinstance(part.get("content_block"), dict) else {}
                 if block.get("type") == "tool_use":
                     self.steps.rest()
@@ -1091,7 +1135,12 @@ class Collector:
             if info.get("isUsingOverage") is True:
                 self.fatal = ("paid", "구독 한도를 넘는 추가 사용")
             elif str(info.get("status")).lower() in ("rejected", "blocked", "exhausted"):
-                self.fatal = ("quota", "")
+                if period or not info.get("errorCode"):
+                    self.fatal = ("quota", "")
+                else:
+                    # No limit is used up: this account may not use the model. Waiting would not help, and the
+                    # result that follows at once says what would.
+                    self.kind = "model"
         elif kind == "result":
             self.usage = token_counts("claude", ev)
             self.done = True
@@ -1104,6 +1153,7 @@ class Collector:
                 target = args.get("file_path") or args.get("command") or args.get("url") or ""
                 self.deny(f"{denied.get('tool_name')} {target}")
             if self.success:
+                self._drafts = ""
                 self.text = text
             else:
                 name = "" if ev.get("subtype") == "success" else ev.get("subtype")  # it calls a refused request so as well
@@ -1217,9 +1267,9 @@ def assessed(col: Collector, out: process.Outcome, write: bool) -> Result:
     elif out.returncode != 0 and out.stopped != "linger":
         res.kind, res.detail = "unfinished", f"종료 코드 {out.returncode}"
     elif write and col.denials and not col.files:
-        res.kind, res.detail, res.text = "permission", ", ".join(col.denials[:3]), clean(col.text).strip()
+        res.kind, res.detail, res.text = "permission", ", ".join(col.denials[:3]), trim_message(clean(col.text))
     elif not clean(col.text).strip():
         res.kind, res.detail = "unfinished", "답변이 비어 있습니다"
     else:
-        res.ok, res.kind, res.text = True, "ok", col.named(clean(col.text)).strip()
+        res.ok, res.kind, res.text = True, "ok", trim_message(col.named(clean(col.text)))
     return res

@@ -113,6 +113,8 @@ class ToolPrompt(InlinePrompt):
         if req.reason:
             detail += "\n" + t("reason") + "   " + req.reason
         detail += "\n\n" + req.title + "\n" + req.detail
+        if req.files:
+            detail += "\n\n" + t("files") + "\n" + "\n".join(req.files)
         self.details = ApprovalText(t("detailName"), detail, 182)
         self.details.hide()
         self.more.toggled.connect(self.toggle_details)

@@ -11,12 +11,12 @@ import json
 import time
 import uuid
 
-from . import __version__, approvals, codex_rpc, leftovers, outbox, providers, team
+from . import __version__, approvals, codex_rpc, leftovers, outbox, planner, providers, team
 from .sessions import digest
-from .transport import Interrupted, Pipe, Refused
+from .transport import CannotResume, Interrupted, Pipe, Refused
 from .workers import Worker, check_claude
 
-SERVER = "nexus"
+SERVER = codex_rpc.SERVER
 # The same words in every turn, so the client's prompt cache stays valid.
 TITLE = ("Nexus shows this conversation in a list. Begin your very first message of the conversation with one line "
          "<title>…</title>: what it is about, in the user's language, at most 6 words. Nexus takes that line out. "
@@ -49,6 +49,10 @@ class Lead:
     rules: str = ""
     crew: object = None
     always: tuple = ()  # roles the user never leaves to the main agent
+    later: bool = False  # every model of this client can open tools that a new conversation only names
+
+    def changed_rules(self, before):
+        return team.changed_rules(self.rules, before, delegate=any(t["name"] == team.TOOL for t in self.tools))
 
 
 def key_for(provider):
@@ -68,10 +72,9 @@ def join(links, spent=()):
                 row["source"] = key
 
 
-def launch_key(stage, lead):
-    # Codex takes the model with every turn. Everything else is fixed when the client starts.
-    model = (stage.model, stage.effort) if stage.provider != "codex" else ()
-    return digest(json.dumps([lead.access, lead.tools, lead.rules, model], sort_keys=True))
+def launch_key(lead):
+    # Codex takes model and effort with every turn. Claude can change them before it.
+    return digest(json.dumps([lead.access, lead.tools, lead.rules], sort_keys=True))
 
 
 def _serve(worker, name, args, clock, reply, ref):
@@ -85,9 +88,12 @@ def _serve(worker, name, args, clock, reply, ref):
 
 
 class NativeCodex(codex_rpc.Codex):
+    prepared = None
+
     def _received(self, clock, turn=None, pending=None):
         msg = clock.receive(self.worker.pipe)
         if "method" in msg and "id" in msg:
+            self.recoverable = False  # even a tool request before its item/started rules out a replay
             p = msg.get("params") if isinstance(msg.get("params"), dict) else {}
             thread, own_turn, items = self.scope(p, turn, pending)
             here = own_turn and p.get("threadId") == thread and p.get("turnId") in (None, own_turn)
@@ -97,7 +103,7 @@ class NativeCodex(codex_rpc.Codex):
                         "contentItems": [{"type": "inputText", "text": text}], "success": ok}})
                 if here and thread != self.worker.remote:
                     reply(False, team.not_yours(self.worker.lead.always))
-                elif here and not p.get("namespace") and (p.get("tool") in team.TOOLS or (
+                elif here and p.get("namespace") in (None, SERVER) and (p.get("tool") in team.TOOLS or (
                         p.get("tool") == team.RECALL and p.get("turnId") == own_turn)):
                     _serve(self.worker, p["tool"], p.get("arguments", {}), clock, reply, p.get("callId"))
                 else:
@@ -114,40 +120,53 @@ class NativeCodex(codex_rpc.Codex):
 
     def connect(self, clock, journal):
         w, st, lead = self.worker, self.worker.stage, self.worker.lead
-        if not w.initialized:
-            self.call(clock, "initialize", {"clientInfo": {"name": "nexus_desktop", "version": __version__},
-                                            "capabilities": {"experimentalApi": True}})
-            w.pipe.send({"method": "initialized", "params": {}})
-        self.identify(clock, journal)
-        if w.initialized:
-            return
-        cfg = self.call(clock, "config/read", {"includeLayers": False, "cwd": w.cwd})["config"]
-        self.check_endpoint(cfg)
-        overrides = {"model_reasoning_effort": st.effort} if st.effort else {}
+        if self.prepared:
+            (identity, cfg), self.prepared = self.prepared, None
+            w.check_account(journal, identity)
+            if w.initialized:
+                return
+        else:
+            if not w.initialized:
+                self.call(clock, "initialize", {"clientInfo": {"name": "nexus_desktop", "version": __version__},
+                                                "capabilities": {"experimentalApi": True}})
+                w.pipe.send({"method": "initialized", "params": {}})
+            # Wait for account/read before opening a thread. Otherwise inject_items can freeze the
+            # thread's skill list before Codex loads remote plugins, losing them for the whole chat.
+            self.identify(clock, journal)
+            if w.initialized:
+                return
+            cfg = self.call(clock, "config/read", {"includeLayers": False, "cwd": w.cwd})["config"]
+            self.check_endpoint(cfg)
+            if w.early:
+                self.prepared = journal.accounts[w.name], cfg
+                if not w.remote or lead.rules != w.told_rules:
+                    return  # Creating a thread or injecting changed rules must wait for Send.
+        overrides = {**codex_rpc.PLAIN_EFFORT, **({"model_reasoning_effort": st.effort} if st.effort else {})}
         opts = {"modelProvider": "openai", "cwd": w.cwd, "config": overrides}
         if st.model:
             opts["model"] = st.model
         opts["developerInstructions"] = "\n\n".join(filter(None, (TITLE, lead.rules)))
         chosen = CODEX_ACCESS[lead.access]
         opts.update(zip(("sandbox", "approvalPolicy", "approvalsReviewer"), chosen))
+        if chosen[0] == "workspace-write":
+            overrides["sandbox_workspace_write.network_access"] = False
         if codex_rpc.WINDOWS and not (cfg.get("windows") or {}).get("sandbox"):
             # Without a configured sandbox the Windows client falls back to read-only.
             overrides["windows.sandbox"] = "unelevated"
         previous, result = w.remote, None
         if previous:
             result = self.resume(clock, journal, opts)
-        if result is None:
-            tools = [{"type": "function", **tool} for tool in lead.tools]
-            result = self.begin(clock, opts, tools)
-            self.replace(previous, result["thread"]["id"], journal)
-            if previous:
-                clock.progress("보관된 Codex 대화는 그대로 두고 새 세션에서 이어갑니다.")
+        opening = result is None
+        if opening:
+            result = self.begin(clock, opts, lead.tools, later=lead.later)
+            w.remote = None
         thread = result["thread"]
         w.bind(thread["id"])
-        kind = (result.get("sandbox") or {}).get("type")
+        sandbox = result.get("sandbox") or {}
         if (thread.get("ephemeral") or codex_rpc.path_key(thread["cwd"]) != codex_rpc.path_key(w.cwd)
                 or result["modelProvider"] != "openai"
-                or kind != _SANDBOX[chosen[0]] or result["approvalPolicy"] != chosen[1]):
+                or sandbox.get("type") != _SANDBOX[chosen[0]] or result["approvalPolicy"] != chosen[1]
+                or chosen[0] == "workspace-write" and sandbox.get("networkAccess") is not False):
             raise Interrupted("permission", "Codex 작업 폴더나 샌드박스가 선택한 권한과 다릅니다.")
         reviewer = result.get("approvalsReviewer") or "user"
         reviewed = reviewer in REVIEWERS
@@ -156,9 +175,12 @@ class NativeCodex(codex_rpc.Codex):
         if st.model and result["model"] != st.model:
             raise Interrupted("switched", "Codex 모델 또는 추론 강도가 승인한 계획과 다릅니다.")
         w.model = result["model"]
-        w.can_write = kind != "readOnly"
+        self.effort = result.get("reasoningEffort", st.effort)
+        w.can_write = sandbox["type"] != "readOnly"
         w.reviewed = reviewed
-        if w.remote != previous:
+        if opening:
+            if previous:
+                w.replace_link(journal)
             w.has_tools = team.offered(lead.tools)
             w.untitled = True
             w.told_rules = lead.rules
@@ -167,13 +189,23 @@ class NativeCodex(codex_rpc.Codex):
             # What a conversation from before 0.2.3 was told is unknown, so it hears the current rules once.
             with suppress(Refused):  # the conversation still goes on, and the next connection tries again
                 self.call(clock, "thread/inject_items", {"threadId": w.remote, "items": [{"type": "message", "role": "developer",
-                          "content": [{"type": "input_text", "text": team.changed_rules(lead.rules, w.told_rules)}]}]})
+                          "content": [{"type": "input_text", "text": lead.changed_rules(w.told_rules)}]}]})
                 w.told_rules = lead.rules
         w.initialized = True
 
     def turn(self, prompt, clock, col):
         w = self.worker
-        w.model = w.stage.model or w.model
+        model = w.stage.model or w.model
+        if prompt == planner.COMPACT:
+            # Unlike turn/start, thread/compact/start only takes a thread id.
+            try:
+                self.call(clock, "thread/settings/update",
+                          {"threadId": w.remote, "model": model, "effort": w.stage.effort})
+            except Refused:
+                # An older server compacts with the last settings it accepted.
+                model = w.stage.model = col.model = w.model
+                w.stage.effort = self.effort
+        w.model, self.effort = model, w.stage.effort
         return super().turn(prompt, clock, col)
 
 
@@ -186,7 +218,7 @@ class LeadWorker(Worker):
         self.lead = lead
         self.stage, self.cwd, self.exe = stage, cwd, exe
         self.key = key_for(stage.provider)
-        self.launch = launch_key(stage, lead)
+        self.launch = launch_key(lead)
         self.name = stage.provider
         self.full = lead.access == "full"
         self.interactive = True
@@ -207,9 +239,10 @@ class LeadWorker(Worker):
             argv = exe + ["app-server", "--stdio", "--forced-login-method", "chatgpt",
                           "-c", 'model_provider="openai"', "-c", f'chatgpt_base_url="{codex_rpc.BASE}/"']
             self.rpc = NativeCodex(self)
+            self.rpc.deferred = link.get("deferred", False)
         else:
             argv = self._claude_arguments()
-        self.pipe = Pipe(argv, cwd, self.name, journal=journal, write=False)
+        self.pipe = Pipe(argv, cwd, self.name, journal=journal, write=False, main=True)
 
     def _claude_arguments(self):
         st, lead = self.stage, self.lead
@@ -232,9 +265,8 @@ class LeadWorker(Worker):
         if self.remote:
             return argv + ["--resume", self.remote]
         self.told_rules = self.standing
-        self.remote = str(uuid.uuid4())
-        leftovers.note("claude", self.remote)
-        return argv + ["--session-id", self.remote]
+        self.new_id = str(uuid.uuid4())
+        return argv + ["--session-id", self.new_id]
 
     @property
     def standing(self):
@@ -249,16 +281,67 @@ class LeadWorker(Worker):
     def link(self, journal):
         # A Codex conversation keeps the tools it started with. Both have to be told about new rules.
         extra = {"tools": self.has_tools, "rules": self.told_rules} if self.name == "codex" else {"rules": self.told_rules}
+        if self.name == "codex" and self.rpc.deferred:
+            extra["deferred"] = True
         return {**super().link(journal), **extra}
 
     def follow(self, rows):
         return outbox.words(rows)
 
     # Claude only -----------------------------------------------------------
+    def switch(self, stage, clock):
+        """Before sending anything from the user, fall back to a resume if either change is uncertain."""
+        model = stage.model != self.stage.model
+        effort = stage.effort != self.stage.effort
+        if (model and not stage.model) or (effort and not stage.effort):
+            return False  # only a fresh start can reliably restore the client's default
+        if model and not self._setting(clock, {"subtype": "set_model", "model": stage.model}):
+            return False
+        if stage.effort and (effort or model):
+            return self._setting(clock, {"subtype": "apply_flag_settings", "settings": {"effortLevel": stage.effort}})
+        return True
+
+    def _setting(self, clock, request):
+        rid = str(uuid.uuid4())
+        try:
+            self.pipe.send({"type": "control_request", "request_id": rid, "request": request})
+            until = time.monotonic() + 3
+            while time.monotonic() < until:
+                event = clock.receive(self.pipe)
+                if event.get("type") == "control_request":
+                    answer = self.control(event, clock)
+                    if answer:
+                        self.pipe.send(answer)
+                elif event.get("type") == "control_response":
+                    reply = event.get("response")
+                    if isinstance(reply, dict) and reply.get("request_id") == rid:
+                        data = reply.get("response")
+                        return reply.get("subtype") == "success" and (
+                            "model" not in request or isinstance(data, dict) and data.get("model") == request["model"])
+        except Interrupted:
+            if self.pipe.proc.poll() is None:
+                raise
+        return False
+
     def open(self, clock):
         """Register the host tool before the first message, so the first turn can use it."""
-        if self.name != "claude" or self.initialized:
+        if self.name != "claude":
             return
+        if not self.remote and not self.early:
+            self.remote = self.new_id
+            leftovers.note("claude", self.remote)
+        if self.initialized:
+            return
+        try:
+            self._initialize(clock)
+        except Interrupted as exc:
+            # Some starts end on stderr alone. Only the client, before the prompt, can refuse a resume.
+            if self.resumed and (exc.detail.strip() == f"No conversation found with session ID: {self.remote}"
+                                 or "--allow-account-switch" in exc.detail):
+                raise CannotResume() from exc
+            raise
+
+    def _initialize(self, clock):
         self.listed = not self.lead.tools
         rid = str(uuid.uuid4())
         self.pipe.send({"type": "control_request", "request_id": rid, "request": {
@@ -272,6 +355,14 @@ class LeadWorker(Worker):
                     raise Interrupted("unfinished", "Claude가 시작 확인에 응답하지 않았습니다.")
                 break  # the conversation works without a helper
             ev = clock.receive(self.pipe)
+            if (self.resumed and ev.get("type") == "result" and ev.get("is_error") is True
+                    and ev.get("subtype") == "error_during_execution" and ev.get("session_id") == self.remote
+                    and ev.get("num_turns") == 0 and not ev.get("duration_api_ms")):
+                errors = ev.get("errors") or []
+                missing = (ev.get("startup_failure_reason") == "resume_target_not_found"
+                           and f"No conversation found with session ID: {self.remote}" in errors)
+                if missing or any("--allow-account-switch" in str(error) for error in errors):
+                    raise CannotResume()
             if ev.get("type") == "control_request":
                 answer = self.control(ev, clock)
                 if answer:
@@ -375,7 +466,7 @@ class LeadWorker(Worker):
         access = READ_ONLY if self.lead.access == "read" else WRITABLE if before is None or READ_ONLY in before else ""
         self._unsure()  # until this turn has ended: one that is cut short may have heard them or not
         return {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext":
-                                       "\n\n".join(filter(None, (team.changed_rules(self.lead.rules, before), access)))}}
+                                       "\n\n".join(filter(None, (self.lead.changed_rules(before), access)))}}
 
     def _unsure(self):
         """It may go by the present rules or by those from before, so it is told once more, also if the user takes the change back."""

@@ -9,11 +9,11 @@ import time
 import unittest
 from unittest import mock
 
-from nexus_desktop import engine, handover
+from nexus_desktop import engine, handover, room
 from nexus_desktop.engine import Archive, DesktopSession, edit_preferences
 from nexus_desktop.tests.test_delivery import CODE, Chat
 from nexus_desktop.widgets import TextView
-from nexus_terminal import team
+from nexus_terminal import team, workers
 from nexus_terminal.config import ConfigError
 from nexus_terminal.sessions import Journal, Superseded
 from nexus_terminal.transport import Clock, Interrupted
@@ -68,7 +68,217 @@ class Answers(Chat):
         return w
 
 
+class InterruptedAnswer(Answers):
+    def test_stop_keeps_the_last_delta_once_for_the_window_and_the_next_ai(self):
+        words = "    " + DRAFT + " password=Example789\n계속 쓰는 중 abc"
+        for main in MAINS:
+            with self.subTest(main=main):
+                self.state(**{main: {"mode": "await_interrupt", "partial": "<title>Notes</title>\n" + words}})
+                w = self.begin()
+                self.send(FIRST, provider=main)
+                self.wait(lambda: w.chat.draft_panel)
+                w.stop()
+                self.idle()
+                self.assertTrue(any(c.get("cancelled") == main for c in self.calls(main)))
+                self.assertEqual((self.shown(DRAFT), self.shown("Example789")), (1, 0))
+                self.assertIsNone(w.chat.draft_panel)
+                self.state()
+                w = self.reopen()
+                self.assertEqual((self.shown(DRAFT), self.shown("Example789"), self.recorded(DRAFT)), (1, 0, 1))
+                row = Archive.read(w.session)[0][-1]
+                self.assertEqual([t for _, who, t in row["events"] if who == main], [words])
+                self.assertFalse(any(link.get("untitled") for link in w.session.journal.links.values()))
+                self.assertNotIn("Example789", room.recall({"turn": 1}, [(1, row)]))
+                prompt = self.ask(self.other(main))
+                self.assertEqual(prompt.count(DRAFT), 1, prompt)
+                self.assertIn("Last progress:\n" + words, prompt)
+                self.assertNotIn(WHOLE, prompt)
+                w.close()
+
+    def test_interruption_while_naming_the_chat_has_no_answer_yet(self):
+        for main in MAINS:
+            with self.subTest(main=main):
+                self.state(**{main: {"mode": "noend", "partial": "<title>" + DRAFT}})
+                w = self.begin()
+                self.send(FIRST, provider=main)
+                self.idle()
+                self.assertEqual((self.shown(DRAFT), self.recorded(DRAFT)), (0, 0))
+                w.close()
+
+    def test_limit_without_history_and_disconnect_before_retry(self):
+        for main in MAINS:
+            for mode in ("quota", "noend"):
+                with self.subTest(main=main, mode=mode):
+                    self.state(**{main: {"mode": mode, "partial": DRAFT, "text": ""}})
+                    w = self.begin(history=mode != "quota")
+                    self.send(FIRST, provider=main)
+                    self.idle()
+                    self.assertTrue(w.session.retryable)
+                    self.assertEqual(self.shown(DRAFT), 1)
+                    self.state(**{main: {"text": ANSWER}})
+                    w = self.reopen()
+                    if mode == "quota":
+                        self.assertIn("Last progress:\n" + DRAFT, self.ask(self.other(main)))
+                    else:
+                        self.assertEqual(self.shown(DRAFT), 1)
+                        w.chat.retry()
+                        self.wait(lambda: w.prompt is not None or w.state == "idle")
+                        if w.prompt:
+                            w.prompt.yes.click()
+                        self.idle()
+                        self.assertNotIn(DRAFT, self.turns(main)[-1]["prompt"])
+                        self.assertEqual((self.shown(DRAFT), self.shown(ANSWER)), (1, 1))
+                        self.assertNotIn(DRAFT, self.ask(self.other(main)))
+                    w.close()
+
+    def test_an_addition_replaces_only_the_codex_draft(self):
+        first = DRAFT + " so far"
+        for main in MAINS:
+            with self.subTest(main=main):
+                case = {"mode": "slow_steer", "taken": True, "replacement": NEWER} if main == "codex" else {
+                    "mode": "await_interrupt" if main == "agy" else "queued", "delay": 15}
+                self.state(**{main: {**case, "partial": first}})
+                w = self.begin()
+                self.send(FIRST, provider=main)
+                self.wait(lambda: w.chat.draft_panel)
+                band, _ = w.chat.draft_panel
+                self.send(SECOND)
+                self.wait(lambda: w.received and not w.adding)
+                if main == "codex":
+                    self.wait(lambda: w.chat.draft_panel and "Ignore red" in w.chat.draft_panel[1].view.toPlainText())
+                w.stop()
+                self.idle()
+                if main != "codex":
+                    view = band.itemAt(1).widget().findChild(TextView)
+                    self.assertTrue(view.isVisible())
+                    self.assertEqual(view.toPlainText(), first)
+                self.state()
+                w = self.reopen()
+                expected = NEWER if main == "codex" else first
+                self.assertEqual(self.shown(expected), 1)
+                if main == "codex":
+                    self.assertEqual(self.shown(DRAFT), 0)
+                else:
+                    events = [t for _, who, t in Archive.read(w.session)[0][-1]["events"] if who in ("", main)]
+                    self.assertEqual(events, [first, SECOND])
+                prompt = self.ask(main, "Carry on")
+                self.assertNotIn(expected, prompt)
+                self.assertEqual(prompt.count(SECOND), int(main != "codex"))
+                w.close()
+
+    def test_stop_after_steer_before_codex_starts_the_replacement(self):
+        first = DRAFT + " so far"
+        self.state(codex={"mode": "slow_steer", "taken": True, "partial": first})
+        w = self.begin()
+        self.send(FIRST)
+        self.wait(lambda: w.chat.draft_panel)
+        time.sleep(.15)  # Let the next delta through the display throttle.
+        self.send(SECOND)
+        self.wait(lambda: w.received and not w.adding and w.chat.draft_panel and
+                  w.chat.draft_panel[1].view.toPlainText().endswith("and more"))
+        self.assertEqual(w.chat.draft_panel[1].view.toPlainText(), first + " and more")
+        w.stop()
+        self.idle()
+        self.assertEqual((self.shown(DRAFT), self.recorded(DRAFT)), (1, 1))
+        self.assertIn("Last progress:\n" + first + " and more", self.ask("claude"))
+
+    def test_a_published_update_survives_a_disconnect_just_once(self):
+        for main in MAINS:
+            with self.subTest(main=main):
+                # ACP already streams the update before the tool call.
+                self.state(**{main: {"mode": "noend", "update": DRAFT, "partial": DRAFT if main != "agy" else ""}})
+                w = self.begin()
+                self.send(FIRST, provider=main)
+                self.idle()
+                self.assertEqual((self.shown(DRAFT), self.recorded(DRAFT)), (1, 1))
+                self.assertEqual(self.ask(self.other(main)).count(DRAFT), 1)
+                w.close()
+
+    def test_a_helpers_interrupted_answer_is_never_the_mains_progress(self):
+        for helper in MAINS:
+            with self.subTest(helper=helper):
+                main = self.other(helper)
+                self.state(**{main: {"handoffs": [CODE], "text": ANSWER}, helper: {"mode": "noend", "partial": DRAFT}})
+                w = self.begin()
+                w.save(lambda d: team.set_helper(d, "code", provider=helper))
+                self.send(FIRST, provider=main)
+                self.idle()
+                self.assertTrue(self.turns(helper))
+                self.assertEqual((self.shown(DRAFT), self.recorded(DRAFT)), (0, 0))
+                w.close()
+
+    def test_a_question_replaces_its_streamed_text(self):
+        for main in ("codex", "claude"):
+            with self.subTest(main=main):
+                self.state(**{main: {"mode": "native_question", "partial": DRAFT}})
+                w = self.begin()
+                self.send(FIRST, provider=main)
+                self.wait(lambda: w.chat.inquiry)
+                w.stop()
+                self.idle()
+                self.assertEqual((self.shown(DRAFT), self.recorded(DRAFT)), (0, 0))
+                w.close()
+
+    def test_stop_as_the_completed_answer_arrives(self):
+        turn = workers.Worker.turn
+        for main in MAINS:
+            with self.subTest(main=main):
+                self.state(**{main: {"partial": ANSWER, "text": "" if main == "agy" else ANSWER}})
+                w = self.begin()
+                here, go = threading.Event(), threading.Event()
+
+                def complete(*args):
+                    turn(*args)
+                    here.set()
+                    go.wait(10)
+
+                with mock.patch.object(workers.Worker, "turn", complete):
+                    self.send(FIRST, provider=main)
+                    self.wait(here.is_set)
+                    w.stop()
+                    go.set()
+                    self.idle()
+                self.assertEqual((self.shown(ANSWER), self.recorded(ANSWER)), (1, 1))
+                self.state()
+                prompt = self.ask(self.other(main))
+                self.assertEqual(prompt.count(ANSWER), 1)
+                self.assertIn(WHOLE, prompt)
+                w.close()
+
+
 class WhileAHelperWorks(Answers):
+    def test_claude_answers_before_its_own_background_agents_finish(self):
+        for history in (True, False):
+            for stop in (False, True):
+                with self.subTest(history=history, stop=stop):
+                    self.state(claude={"background": 2, "endless": stop, "text": ANSWER, "plain_end": not history})
+                    w = self.begin(history=history)
+                    self.send("Check both parts", provider="claude")
+                    if stop:
+                        self.wait(lambda: any(e[1] == handover.COMPLETE for e in w.session.chat_events))
+                        w.stop()
+                    self.idle()
+                    replies = [ANSWER] if stop else [ANSWER, "task-0 완료", "task-1 완료"]
+                    self.assertEqual([self.shown(t) for t in replies], [1] * len(replies))
+                    self.state()
+                    w = self.reopen()
+                    self.assertEqual([self.shown(t) for t in replies], [1] * len(replies))
+                    prompt = self.ask("agy")
+                    self.assertEqual([prompt.count(t) for t in replies], [1] * len(replies), prompt)
+                    self.assertEqual(sorted(replies, key=prompt.index), replies)
+                    w.close()
+
+    def test_waiting_for_a_second_helper_does_not_turn_progress_into_an_answer(self):
+        w = self.waiting("claude", background=1, update=DRAFT)
+        w.stop()
+        self.idle()
+        self.state()
+        self.reopen()
+        prompt = self.ask("codex")
+        self.assertEqual(prompt.count(ANSWER), 1, prompt)
+        self.assertEqual(prompt.count("task-0 완료"), 1, prompt)
+        self.assertIn("Last progress:\n" + DRAFT, prompt)
+
     def stopped(self, main, *, history, plain=False):
         with self.subTest(main=main, history=history, plain=plain):
             w = self.waiting(main, history=history, plain_end=plain)
@@ -84,6 +294,44 @@ class WhileAHelperWorks(Answers):
             self.assertEqual(prompt.count(ANSWER), 1, prompt)
             self.assertIn(WHOLE, prompt)  # it is no note on the way
             w.close()
+
+    def test_stopped_answers_keep_literals_only_for_the_next_main(self):
+        for main in MAINS:
+            with self.subTest(main):
+                answer = 'private String password = "Synthetic123";'
+                note = 'Checking password=Example789'
+                w = self.waiting(main, text="\x1b[31m" + answer + "\x1b[0m", update=note)
+                kept = Archive.attempt(w.session)
+                self.assertEqual(self.shown("Synthetic123") + self.shown("Example789"), 0)
+                w.stop()
+                self.idle()
+                self.state()
+                w = self.reopen()
+                self.assertEqual(self.shown("Synthetic123") + self.shown("Example789"), 0)
+                turn = Archive.read(w.session)[0][-1]
+                recall = room.recall({"turn": 1}, [(1, turn)])
+                prompt = self.ask(self.other(main), "Save the code")
+                for raw in (answer, note):
+                    self.assertIn(raw, [body for _, who, body in kept["events"] if who == main])
+                    self.assertNotIn(raw, recall)
+                    self.assertEqual(prompt.count(raw), 1, prompt)
+                self.assertIn(answer, kept["progress"])
+                self.assertNotIn("Synthetic123", handover.snapshot("", {1: turn}, {"request": "Continue"}))
+                self.assertIn("<secret>", recall)
+                w.close()
+
+    def test_short_record_masks_an_earlier_answer_only_on_display(self):
+        first = "First part password=Example555"
+        w = self.waiting("codex", text=first, history=False, delay=2, then={"text": "Done", "handoffs": []})
+        self.idle()
+        self.assertIn(first, w.session.history[-1][1])
+        self.assertFalse(self.shown("Example555"))
+        self.state()
+        w = self.reopen()
+        self.assertFalse(self.shown("Example555"))
+        self.assertEqual(self.shown("First part"), 1)
+        self.assertEqual(self.ask("claude").count(first), 1)
+        w.close()
 
     def test_a_stop_keeps_the_answer(self):
         for main in MAINS:
@@ -165,6 +413,90 @@ class WhileAHelperWorks(Answers):
 
 
 class MoreWork(Answers):
+    def two_prompts(self, main, *, history=True, **second):
+        self.state(**{main: {"mode": "queued", "text": ANSWER, "delay": 1,
+                             "then": {"delay": 0, "text": REPORT, **second}}})
+        w = self.begin(history=history)
+        before = len(self.turns(main))
+        if main == "codex":
+            # Before the first answer Codex would steer the current prompt instead.
+            incoming, late = Journal.incoming, []
+
+            def once(journal, close=False):
+                if close and not late:
+                    late.append(1)
+                    journal.enqueue(SECOND)
+                return incoming(journal, close)
+
+            with mock.patch.object(Journal, "incoming", once):
+                self.send(FIRST, provider=main)
+                self.idle()
+        else:
+            self.send(FIRST, provider=main)
+            self.wait(lambda: w.accept and len(self.turns(main)) > before)
+            self.send(SECOND)
+            self.idle()
+        self.assertEqual(len(self.turns(main)), before + 2)
+        return w
+
+    def test_progress_between_answers_does_not_double_the_first_one(self):
+        for main in MAINS:
+            with self.subTest(main):
+                self.two_prompts(main, update=DRAFT)
+                for count in (self.shown, self.recorded):
+                    self.assertEqual([count(t) for t in (ANSWER, DRAFT, REPORT)], [1, 1, 1])
+                self.state()
+                w = self.reopen()
+                self.assertEqual([self.shown(t) for t in (ANSWER, DRAFT, REPORT)], [1, 1, 1])
+                prompt = self.ask(self.other(main))
+                self.assertEqual([prompt.count(t) for t in (ANSWER, REPORT)], [1, 1], prompt)
+                self.assertLess(prompt.index(ANSWER), prompt.index(REPORT))
+                w.close()
+
+    def test_identical_results_without_a_second_assistant_block(self):
+        self.two_prompts("claude", text=ANSWER, plain_end=True)
+        self.assertEqual((self.shown(ANSWER), self.recorded(ANSWER)), (2, 2))
+        self.state()
+        self.reopen()
+        self.assertEqual(self.ask("codex").count(ANSWER), 2)
+
+    def retry_and_switch(self, main, *, enable_history=False):
+        self.state(**{main: {"text": REPORT}})
+        w = self.reopen()
+        self.assertTrue(w.session.retryable)
+        self.assertEqual(self.shown(ANSWER), 1)
+        if enable_history:
+            w.save(lambda d: edit_preferences(d, history=True))
+        w.chat.retry()
+        self.wait(lambda: w.prompt is not None or w.state == "idle")
+        if w.prompt:
+            w.prompt.yes.click()
+        self.idle()
+        self.assertFalse(w.session.retryable)
+        prompt = self.ask(self.other(main))
+        self.assertEqual([prompt.count(t) for t in (ANSWER, REPORT)], [1, 1], prompt)
+        self.assertLess(prompt.index(ANSWER), prompt.index(REPORT))
+        self.assertNotIn(DRAFT, prompt)
+        w.close()
+
+    def test_limit_on_the_next_prompt_keeps_the_finished_answer_through_retry(self):
+        for main in MAINS:
+            for history in (True, False):
+                with self.subTest(main=main, history=history):
+                    w = self.two_prompts(main, history=history, mode="quota", text="")
+                    self.assertTrue(w.session.retryable)
+                    self.assertEqual(self.shown(ANSWER), 1)
+                    self.retry_and_switch(main)
+
+    def test_close_while_waiting_then_retry_without_full_history(self):
+        for enable in (False, True):
+            with self.subTest(enable_history=enable):
+                self.state(claude={"background": 1, "endless": True, "update": DRAFT, "text": ANSWER})
+                w = self.begin(history=False)
+                self.send(FIRST, provider="claude")
+                self.wait(lambda: self.shown(ANSWER) and any(e[1] == handover.COMPLETE for e in w.session.chat_events))
+                self.retry_and_switch("claude", enable_history=enable)
+
     def test_a_stop_during_the_next_part_keeps_the_answer_and_not_the_draft_as_one(self):
         """The first answer is there, then a message of the user is worked on, and that part is stopped halfway."""
         for main in MAINS:

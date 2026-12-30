@@ -13,7 +13,7 @@ from itertools import count
 import re
 import time
 
-from .textutil import clean, redact
+from .textutil import clean, public_text, streaming
 
 READ, SEARCH, EDIT, COMMAND, WEB, THINK, PLAN, TOOL = KINDS = (
     "read", "search", "edit", "command", "web", "think", "plan", "tool")
@@ -38,6 +38,7 @@ class Step:
     items: list = field(default_factory=list)  # a plan: [state, text]
     count: int = 0  # lines read. The text itself is neither shown nor stored.
     seconds: float = 0
+    multiple_files = False  # a failed read may mix the contents of one file with errors for another
 
     def snapshot(self):
         return asdict(self)
@@ -45,7 +46,7 @@ class Step:
 
 def tail(text, limit=OUTPUT, more=0):
     """The end of an output says how it went. Say what is missing above it."""
-    text = redact(str(text)).strip("\n")
+    text = public_text(str(text)).strip("\n")
     more += max(0, len(text) - limit)
     return f"… {more:,}\n{text[-limit:]}" if more else text
 
@@ -113,7 +114,7 @@ def patch(step, lines):
         elif not line.startswith("\\"):
             rows.append([" ", new, line[1:]])
             old, new = old + 1, new + 1
-    step.diff = [[sign, number, redact(text.rstrip("\r\n"))[:400]] for sign, number, text in rows[:LINES]]
+    step.diff = [[sign, number, public_text(text.rstrip("\r\n"))[:400]] for sign, number, text in rows[:LINES]]
     step.added, step.removed = added, removed
 
 
@@ -165,12 +166,16 @@ class Steps:
         self.shown_at = 0
 
     def show(self, step):
-        step.title = redact(step.title).strip()[:4000]
-        if step.kind == READ and step.state != FAILED:
-            # Like the clients, say how much was read instead of repeating a file that may hold anything.
-            text = re.sub(r"\AShowing lines .*\n|\n\d+\t\Z", "", step.output)
-            told = re.match(r"(\d+) lines, \d+ bytes\Z", text)  # Antigravity's print mode only counts
-            step.count, step.output = int(told[1]) if told else len(_lines(text)) or step.count, ""
+        step.title = public_text(step.title).strip()[:4000]
+        if step.kind == READ:
+            # Count the client's full result before clipping. Only a failure message is shown.
+            if step.state == OK:
+                text = re.sub(r"\AShowing lines .*\n|\n\d+\t\r?\n?\Z", "", step.output)
+                told = re.match(r"(\d{1,12}) lines, \d+ bytes\s*\Z", text)  # Antigravity's print mode only counts
+                step.count = int(told[1]) if told else len(_lines(text)) or step.count
+            else:
+                step.count = 0
+            step.output = tail(step.output) if step.state == FAILED and not step.multiple_files else ""
         if step.state != RUNNING:
             self.open.pop(step.id, None)
             self.live.pop(step.id, None)
@@ -186,7 +191,7 @@ class Steps:
         step = self.open.get(ident)
         if step:
             if output is not None:
-                step.output = tail(output)
+                step.output = output if step.kind == READ else tail(output)
             step.state = state or (OK if ok else DENIED if not step.code and _REFUSED.match(step.output) else FAILED)
             self.show(step)
 
@@ -195,8 +200,7 @@ class Steps:
         self.heard += text
         if self.thought and time.monotonic() - self.shown_at < .15:
             return
-        # Hold back the word being written: half a key would not be recognised as one.
-        ready = self.heard[:len(self.heard) - len(re.search(r"\S*\Z", self.heard)[0])]
+        ready = streaming(self.heard)
         if not ready.strip():
             return
         self.shown_at = time.monotonic()
@@ -206,7 +210,7 @@ class Steps:
         if not self.thought:
             ident = f"think-{next(_NUMBER)}"
             self.thought = self.open[ident] = Step(ident, THINK)
-        self.thought.output = redact(text).strip()[-OUTPUT:]
+        self.thought.output = public_text(text).strip()[-OUTPUT:]
         self.show(self.thought)
 
     def rest(self):
@@ -223,7 +227,7 @@ class Steps:
         done = all(state == "done" for state, _ in items)
         self.rest()
         if items:
-            self.todo = Step("plan", PLAN, state=OK if done else RUNNING, items=[[s, redact(t)[:300]] for s, t in items[:40]])
+            self.todo = Step("plan", PLAN, state=OK if done else RUNNING, items=[[s, public_text(t)[:300]] for s, t in items[:40]])
             self.show(self.todo)
 
     def close(self, ok=True):
@@ -248,7 +252,11 @@ class Steps:
             step = self.open.get(params.get("itemId"))
             if step:
                 gone, text = self.live.get(step.id, (0, ""))
-                text += clean(str(params.get("delta") or ""))
+                delta = clean(str(params.get("delta") or ""))
+                if step.kind == READ:  # A read can end without aggregatedOutput. Keep only a count and its last character.
+                    self.live[step.id] = gone + delta.count("\n"), delta[-1:] or text
+                    return
+                text += delta
                 extra = max(0, len(text) - 2 * OUTPUT)
                 self.live[step.id] = gone + extra, text[extra:]
                 step.output = tail(text[extra:], more=gone + extra)
@@ -287,17 +295,23 @@ class Steps:
     def _codex_commandExecution(self, item, step=None):
         actions = [a for a in item.get("commandActions") or [] if isinstance(a, dict)]
         kinds = {a.get("type") for a in actions}
+        if kinds == {"read"}:
+            paths = dict.fromkeys(str(a.get("path") or a.get("name")) for a in actions)
+            step = step or Step(item["id"], READ, ", ".join(paths))
+            step.multiple_files |= len(paths) > 1
         if not step:
             kind, title = COMMAND, "; ".join(_shell(str(a.get("command") or "")) for a in actions) or _shell(str(item.get("command") or ""))
-            if kinds == {"read"}:
-                kind, title = READ, ", ".join(dict.fromkeys(str(a.get("path") or a.get("name")) for a in actions))
-            elif kinds and kinds <= {"search", "listFiles"}:
+            if kinds and kinds <= {"search", "listFiles"}:
                 kind = SEARCH
                 title = ", ".join(str(a.get("query") or a.get("path") or a.get("command")) for a in actions)
             return Step(item["id"], kind, title)
         step.code = item.get("exitCode") if isinstance(item.get("exitCode"), int) else None
         if item.get("aggregatedOutput") is not None:
-            step.output = tail(item["aggregatedOutput"])
+            output = item["aggregatedOutput"]
+            step.output = str(output) if step.kind == READ else tail(output)
+        elif step.kind == READ and step.id in self.live:
+            lines, last = self.live[step.id]
+            step.count = lines + bool(last and last != "\n")
         return step
 
     def _codex_fileChange(self, item, step=None):
@@ -313,7 +327,7 @@ class Steps:
             sign = {"add": "+", "delete": "-"}.get(what)
             patch(step, [sign + line for line in _lines(text)] if sign and not _HUNK.match(text) else _lines(text))
             if len(changes) > 1:
-                rows.append(["@", None, redact(str(change.get("path")))])
+                rows.append(["@", None, public_text(str(change.get("path")))])
             rows += step.diff
             added, removed = added + step.added, removed + step.removed
         step.diff, step.added, step.removed = rows[:LINES], added, removed
@@ -431,8 +445,8 @@ class Steps:
         if not step and (status in ("completed", "failed") or call.get("_refused")) and call.get("_shown"):
             return
         call["_shown"] = True
-        path = next((str(p["path"]) for p in call.get("locations") or [] if isinstance(p, dict) and p.get("path")), "")
-        path = _argument(args, "Path", "TargetFile", "file_path", "AbsolutePath", "DirectoryPath") or path
+        paths = dict.fromkeys(str(p["path"]) for p in call.get("locations") or [] if isinstance(p, dict) and p.get("path"))
+        path = _argument(args, "Path", "TargetFile", "file_path", "AbsolutePath", "DirectoryPath") or next(iter(paths), "")
         title = str(call.get("title") or call.get("name") or "")
         group = {"read": READ, "search": SEARCH, "edit": EDIT, "delete": EDIT, "move": EDIT, "execute": COMMAND,
                  "fetch": WEB}.get(kind, TOOL)
@@ -446,10 +460,12 @@ class Steps:
             group, title = WEB, _argument(args, "query", "Query", "Url", "url") or title
         if not step:
             step = self.start(ident, group, title)
-        elif group == step.kind and title and redact(title).strip()[:4000] != step.title:
+        elif group == step.kind and title and public_text(title).strip()[:4000] != step.title:
             step.title = title  # the arguments can arrive after the call itself
             if status not in ("completed", "failed"):
                 self.show(step)
+        if step.kind == READ:
+            step.multiple_files |= len(paths) > 1
         if call.get("_refused"):  # the client may say nothing more about it
             self.end(ident, state=DENIED)
             return
@@ -462,8 +478,8 @@ class Steps:
             told = re.match(r"Command exited with code (-?\d+)\.\s*(?:Command output:\n?)?", output)
             if told:
                 step.code, output = int(told[1]), output[told.end():]
-            if isinstance(raw, dict) and isinstance(raw.get("exit_code"), int):
-                step.code = raw["exit_code"]
+        if (step.kind == COMMAND or step.multiple_files) and isinstance(raw, dict) and isinstance(raw.get("exit_code"), int):
+            step.code = raw["exit_code"]
         self.end(ident, ok=status == "completed" and not step.code, output="" if step.kind == EDIT and status != "failed" else output)
 
     @staticmethod
@@ -473,7 +489,7 @@ class Steps:
         for part in parts:
             compare(step, part.get("oldText") or "", part.get("newText") or "")
             if len(parts) > 1:
-                rows.append(["@", None, redact(str(part.get("path") or ""))])
+                rows.append(["@", None, public_text(str(part.get("path") or ""))])
             rows += step.diff
             added, removed = added + step.added, removed + step.removed
         if len(parts) > 1:

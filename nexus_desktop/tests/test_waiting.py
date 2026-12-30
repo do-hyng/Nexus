@@ -1,6 +1,8 @@
-"""A message for another AI waits for the running task, or stops it with Ctrl+Enter."""
+"""A message for the next turn waits for the running task, or stops it with Ctrl+Enter."""
+import threading
 import time
 import unittest
+from itertools import product
 from unittest.mock import patch
 
 from PySide6.QtCore import Qt
@@ -9,8 +11,10 @@ from PySide6.QtTest import QTest
 from nexus_desktop import modes
 from nexus_desktop.engine import DesktopSession, edit_preferences
 from nexus_desktop.tests.test_desktop import DesktopFixture
+from nexus_desktop.tests.test_failed_lookup import PICKED
 from nexus_desktop.widgets import Request, TextView
 from nexus_terminal.config import ConfigError
+from nexus_terminal.providers import LABELS
 from nexus_terminal.sessions import Journal
 
 CTRL = Qt.KeyboardModifier.ControlModifier
@@ -44,6 +48,109 @@ class Waiting(DesktopFixture):
 
     def order(self):
         return [t["prompt"].split("\n")[-1] for t in self.turns("claude")]
+
+    def test_enter_as_the_answer_ends(self):
+        for main, end in product(PICKED, ("ok", "stop", "quota", "noend")):
+            with self.subTest(main=main, end=end):
+                self.at_end(main, end)
+
+    def at_end(self, main, end):
+        self.state(**{main: {"mode": "ok" if end == "stop" else end, "text": "What should I do next?"}})
+        w = self.launch(main)
+        self.access("read")
+        model, effort = PICKED[main]
+        before = len(self.turns(main))
+        emit, release = w.session.send_event, threading.Event()
+
+        def closing(kind, data):
+            emit(kind, data)
+            if kind == "result":
+                release.wait(10)  # the window has the result, but the worker has not finished yet
+
+        with patch.object(w.session, "send_event", closing):
+            self.send("First task", provider=main, model=model, effort=effort)
+            try:
+                self.wait(lambda: w.activity.answers)
+                self.assertEqual((w.state, w.accept, w.adding), ("running", False, False))
+                self.assertEqual(w.activity.answers[-1]["ok"], end in ("ok", "stop"))
+                self.state()
+                if end == "ok":
+                    self.type("/compact")
+                    self.assertIsNone(w.chat.waiting)
+                    self.assertEqual(w.composer.editor.toPlainText(), "/compact")
+                self.type("    Next task")
+                self.assertEqual(w.composer.editor.toPlainText(), "")
+                self.assertEqual(w.chat.waiting.text, "    Next task")
+                self.type("")  # another Enter without text must not send it twice
+                if end == "ok":
+                    source = self.project / "Notes\u00a01.txt"
+                    source.write_text("Private", encoding="utf-8")
+                    with patch("nexus_desktop.workspace.QFileDialog.getOpenFileNames", return_value=([str(source)], "")):
+                        w.attach()
+                    self.type("")
+                    self.assertIn(source.name, w.chat.waiting.text)
+                expected = w.chat.waiting.text
+                if end == "stop":
+                    w.stop()
+            finally:
+                release.set()
+                self.idle()
+        self.assertIsNone(w.chat.waiting)
+        calls = self.turns(main)[before:]
+        if end == "stop":
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(w.composer.editor.toPlainText(), "    Next task")
+        else:
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(sum(t["prompt"].count("Next task") for t in calls), 1)
+            self.assertTrue(calls[-1]["prompt"].endswith(expected), calls[-1]["prompt"])
+            self.assertEqual((calls[-1]["model"], calls[-1]["effort"]), (model, effort))
+            self.assertEqual(w.session.planned_mode, "read")
+            self.assertEqual(w.session.journal.rounds, 2)
+        w.close()
+
+    def test_inbox_closes_before_the_addition_is_stored(self):
+        for main, late in product(PICKED, (False, True)):
+            with self.subTest(main=main, callback_after_finish=late):
+                w = self.launch(main)
+                before = len(self.turns(main))
+                incoming, enqueue = Journal.incoming, Journal.enqueue
+                closed, finish, store = threading.Event(), threading.Event(), threading.Event()
+
+                def close(journal, close=False):
+                    rows = incoming(journal, close)
+                    if close and not closed.is_set():
+                        closed.set()
+                        finish.wait(10)
+                    return rows
+
+                def slow(journal, *args):
+                    store.wait(10)
+                    return enqueue(journal, *args)
+
+                with patch.object(Journal, "incoming", close), patch.object(Journal, "enqueue", slow):
+                    self.send("First task", provider=main)
+                    try:
+                        self.wait(lambda: closed.is_set() and w.accept)
+                        self.type("One more thing")
+                        self.assertTrue(w.adding)
+                        self.type("")
+                        self.assertIsNone(w.chat.waiting)
+                        if late:
+                            finish.set()
+                            self.wait(lambda: w.state == "idle")
+                        store.set()
+                        self.wait(lambda: not w.adding)
+                    finally:
+                        store.set()
+                        finish.set()
+                        self.idle()
+                calls = self.turns(main)[before:]
+                self.assertEqual(len(calls), 2)
+                self.assertEqual(calls[-1]["prompt"], "One more thing")
+                self.assertIsNone(w.chat.waiting)
+                self.assertEqual(w.composer.editor.toPlainText(), "")
+                w.close()
 
     def test_it_starts_by_itself_after_the_task(self):
         w = self.start()
@@ -240,6 +347,24 @@ class Waiting(DesktopFixture):
         self.idle()
         self.assertEqual(self.order(), ["클로드에게"])
 
+    def test_the_waiting_line_names_both_the_next_ai_and_the_new_permission(self):
+        for current, other in zip(PICKED, ("claude", "agy", "codex")):
+            with self.subTest(current=current):
+                self.state(**{current: {"delay": 15}})
+                w = self.launch(*PICKED)
+                self.send("Start", provider=current)
+                self.wait(lambda: w.accept and self.turns(current))
+                self.pick(other)
+                self.access("read")
+                self.type("Next")
+                lines = w.hint.text(), w.chat.waiting.delivery.text()
+                w.stop()
+                self.idle()
+                w.close()
+                for line in lines:
+                    self.assertIn(LABELS[other], line)
+                    self.assertIn("읽기 전용", line)
+
     def test_the_new_permission_goes_along_and_another_chat_stays_open(self):
         w = self.start()
         page = w.chat
@@ -291,11 +416,43 @@ class Waiting(DesktopFixture):
         self.wait(lambda: w.accept and self.turns("codex"))
         self.access("read")
         self.access("auto")
-        self.type("이것도")
+        self.type("    이것도")
         self.assertIsNone(w.chat.waiting)
         self.idle()
         self.assertEqual(w.session.journal.rounds, 1)
-        self.assertEqual([r["addition"] for r in self.calls("codex") if "addition" in r], ["이것도"])
+        self.assertEqual([r["addition"] for r in self.calls("codex") if "addition" in r], ["    이것도"])
+        self.assertEqual(w.session.access.override, "auto")
+
+    def test_an_accepted_addition_waits_for_delivery_across_stop_and_restart(self):
+        for current, other in zip(PICKED, ("claude", "agy", "codex")):
+            with self.subTest(current=current):
+                self.state(**{current: {"mode": "queued", "delay": 15}})
+                w = self.launch(*PICKED)
+                w.save(lambda d: edit_preferences(d, history=current != "agy"))
+                before = len(self.turns(current))
+                self.send("First", provider=current)
+                self.wait(lambda: w.accept and len(self.turns(current)) > before)
+                self.type("Keep the blue page")
+                self.wait(lambda: w.received and not w.adding)
+                item = next(iter(w.followups.values()))
+                w.stop()
+                self.idle()
+                sid, receipt = w.active_id, item.delivery.text()
+                w.close()
+                self.wait(lambda: w.bus.closed)
+                w = self.launch()
+                w.restore(sid)
+                self.idle()
+                shown = [i for i in w.thread_view.findChildren(Request) if i.delivery.text()]
+                self.assertEqual(receipt, "다음 메시지에 함께 전달")
+                self.assertEqual([i.delivery.text() for i in shown], [receipt])
+                self.assertEqual(shown[0].view.toPlainText(), "Keep the blue page")
+                self.state(**{other: {"text": "Done"}})
+                self.send("Continue", provider=other)
+                self.idle()
+                self.assertEqual(self.turns(other)[-1]["prompt"].count("Keep the blue page"), 1)
+                self.assertFalse(shown[0].delivery.text())
+                w.close()
 
     def test_a_message_the_stopped_task_never_got_goes_along_with_the_next(self):
         for history in (True, False):
@@ -321,6 +478,7 @@ class Waiting(DesktopFixture):
                     prompt = self.turns(who)[-1]["prompt"]
                     self.assertEqual(prompt.count("색은 파란색으로"), 1, prompt)
                     self.assertTrue(prompt.endswith("이어서"))
+                    self.assertFalse(item.delivery.text())
                     w.close()
 
     def test_a_model_that_is_gone_leaves_the_words_with_the_user(self):

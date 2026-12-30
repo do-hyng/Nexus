@@ -131,6 +131,18 @@ class ChatProgress(DesktopFixture):
         self.assertFalse(w.session.pending)
         self.assertEqual(w.visible_entries()[0]["state"], "done")
 
+    def test_an_echo_does_not_repeat_the_answer_or_strip_the_result(self):
+        reply = "    " + FINAL
+        message = {"type": "assistant", "message": {"content": [{"type": "text", "text": FINAL}]}}
+        self.state(claude={"events": [message], "plain_end": True, "text": reply})
+        w = self.launch("claude")
+        self.send("Check the layout.")
+        self.idle()
+        self.assertEqual(self.visible_text().count(FINAL), 1)
+        turn = Archive.read(w.session)[0][-1]
+        self.assertFalse([row for row in turn["events"] if row[1] == "claude"])
+        self.assertEqual(turn["answers"][-1]["text"], reply)
+
     def test_model_prose_is_not_summarised_or_deleted_when_quoted_in_the_answer(self):
         text = "I checked the footer. Here is the exact text."
         reply = "I checked the footer. Here is the exact text. The line break is intentional."
@@ -217,13 +229,13 @@ class ChatProgress(DesktopFixture):
         self.updates("agy", legacy=True)
 
     def test_live_text_is_literal_redacted_and_not_in_compact_history(self):
-        note = "<b>hello</b> account@example.com \x1b[31mtest\x1b[0m"
+        note = "<b>hello</b> account@example.com \x1b[31mtest\x1b[0m password=sensitive42"
         self.state(claude={"update": note, "delay": .55})
         w = self.launch("claude")
         w.save(lambda cfg: edit_preferences(cfg, history=False))
         self.send("Test")
-        self.wait(lambda: "<b>hello</b> <account> test" in self.visible_text())
-        self.assertNotIn("account@example", self.visible_text())
+        self.wait(lambda: "<b>hello</b> account@example.com test password=<secret>" in self.visible_text())
+        self.assertNotIn("sensitive", self.visible_text())
         self.idle()
         self.assertNotIn("hello", str(Archive.read(w.session)))
         self.assertNotIn("hello", str(w.session.history))

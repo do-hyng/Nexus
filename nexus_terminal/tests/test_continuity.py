@@ -165,7 +165,7 @@ class Continuity(baseline.Base):
         self.assertNotEqual(a["sid"], b["sid"])
         self.assertEqual([r["scope"] for r in self.calls() if "scope" in r], ["workspace-write", "read-only"])
 
-    def test_changed_account_and_changed_native_id_refused(self):
+    def test_changed_account_resumes_but_a_foreign_conversation_is_refused(self):
         for name in ("codex", "claude", "agy"):
             with self.subTest(name=name):
                 self.cli("enable", name)
@@ -173,11 +173,11 @@ class Continuity(baseline.Base):
                 self.assertEqual(self.cli("run", "일반 질문")[0], 0)
                 self.state(**{name: {"user": "different"}})
                 rc, _, err = self.cli("run", "이어가기", "--session", "last")
-                self.assertEqual(rc, app.FAILED)
-                self.assertIn("계정", err)
-                self.assertEqual(len(self.turns(name)), 1)
-                self.state(**{name: {"mode": "badid"}})
-                rc, _, err = self.cli("retry")
+                self.assertEqual(rc, app.OK, err)
+                first, second = self.turns(name)
+                self.assertEqual(first["sid"], second["sid"])
+                self.state(**{name: {"mode": "badid", "user": "different"}})
+                rc, _, err = self.cli("run", "다음 질문", "--session", "last")
                 self.assertEqual(rc, app.FAILED)
                 self.assertIn("다른 대화", err)
                 self.cli("disable", name)

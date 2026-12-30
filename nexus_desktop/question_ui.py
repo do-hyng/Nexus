@@ -4,6 +4,8 @@ from __future__ import annotations
 from PySide6.QtCore import QEvent, Qt, Signal
 from PySide6.QtWidgets import QFrame, QSizePolicy
 
+from nexus_terminal.textutil import trim_message
+
 from .locales.interface import bind, ui
 from .visuals import box, button, label, plain_key, row
 
@@ -11,6 +13,7 @@ from .visuals import box, button, label, plain_key, row
 class ChoicePanel(QFrame):
     submitted = Signal()
     dismissed = Signal()
+    selection_changed = Signal()
 
     def __init__(self, editor, options, multiple, area, *, custom=True):
         super().__init__()
@@ -82,6 +85,7 @@ class ChoicePanel(QFrame):
         if self.multiple:
             self.selected.symmetric_difference_update({n})
             self.refresh()
+            self.selection_changed.emit()
         elif not (self.custom and self.editor.toPlainText()):
             self.submitted.emit()
         else:
@@ -95,7 +99,7 @@ class ChoicePanel(QFrame):
         if not use and self.index < len(self.options.items):
             use = [self.index]
         answers = [f"{i + 1}. {self.options.items[i]}" for i in use]
-        return "\n".join([*answers, typed]).strip()
+        return trim_message("\n".join([*answers, typed]))
 
     def native_answer(self, typed, request):
         values = [typed] if typed and request.custom else []

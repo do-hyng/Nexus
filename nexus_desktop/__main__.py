@@ -27,16 +27,17 @@ def choose_project(store, ask, explicit=None):
     if explicit is not None:
         return starting_folder(data, explicit)
     missing = ""
-    if preferences(data)["remember_folder"]:
+    pref = preferences(data)
+    if pref["remember_folder"] or pref["folder_chosen"]:
         try:
             return starting_folder(data)
         except ConfigError:
-            missing = preferences(data)["folder"]
+            missing = pref["folder"]
     chosen = ask(data, missing)
     if not chosen:
         return None
     project = starting_folder(data, chosen)
-    if preferences(data)["remember_folder"] and not store.warnings:
+    if pref["remember_folder"] and not store.warnings:
         store.update(lambda cfg: save_folder(cfg, project))
     return project
 

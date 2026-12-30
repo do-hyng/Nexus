@@ -7,6 +7,7 @@ import re
 from nexus_terminal import planner
 from nexus_terminal.agy_acp import NOTICES
 from nexus_terminal.config import PROVIDERS
+from . import room
 from .locales.interface import ui
 
 # Fixed marks inside saved text and what the window shows instead.
@@ -48,6 +49,10 @@ def transcript(plan, results, kept=()):
         if item["answer"] is not None and len(answers) not in replied:
             events.append((len(answers), "", item["answer"]))
     answers.extend(results[at:])
+    # With history off, the recovery block can be all that remains of earlier answers.
+    if len(plan.stages) == 1 and (earlier := room.answer_block(plan.progress)[0]):
+        if not any(kind == room.COMPLETE for _, kind, _ in room.events({"events": events})):
+            events.extend([(len(answers), plan.stages[0].provider, earlier), (len(answers), room.COMPLETE, {"messages": 1})])
     return answers, events
 
 

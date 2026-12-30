@@ -4,7 +4,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 import unittest
 
-from nexus_terminal import agy_acp, codex_rpc, providers, steps
+from nexus_terminal import agy_acp, codex_rpc, providers, steps, textutil
 
 KEY = "sk-" + "a" * 24
 
@@ -28,17 +28,64 @@ class Codex(Recorder):
         for method in ("item/started", "item/completed")[:1 + done]:
             codex_rpc._messages({"method": method, "params": {"item": item}}, col)
 
-    def test_a_private_path_is_hidden_inside_a_combined_change_as_well(self):
+    def test_literal_addresses_survive_combined_file_changes(self):
         name = "docs/someone@example.com/notes.md"
         col = self.collect("codex")
         self.item(col, id="a", type="fileChange", status="completed",
                   changes=[{"path": p, "kind": {"type": "add"}, "diff": "x"} for p in (name, "b.md")])
-        self.assertNotIn("someone@example.com", str(self.one("edit")))
+        self.assertIn(name, str(self.one("edit")["diff"]))
         col = self.collect("agy")
         agy_acp.Antigravity.update(None, {"sessionUpdate": "tool_call_update", "toolCallId": "call-1", "kind": "edit",
                                           "status": "completed", "content": [
             {"type": "diff", "path": p, "oldText": "", "newText": "x"} for p in (name, "b.md")]}, col, {})
-        self.assertNotIn("someone@example.com", str(self.one("edit")))
+        self.assertIn(name, str(self.one("edit")["diff"]))
+
+    def test_environment_values_can_contain_code_punctuation_and_references(self):
+        for value in ("demo+pass#123!", "hunter2(foo)", "hunter2;again", "demo.pass", "abc/def+ghi=="):
+            line = f"DB_PASSWORD={value}\naccess_token=abc/def+ghi==\n"
+            refs = "DB_PASSWORD=${API_TOKEN}\npassword=$X\npassword=verify(user.password)"
+            refs += '\nconst API_KEY=process.env.EXAMPLE_KEY;\nDB_PASSWORD=os.environ["PASSWORD"]\nACCESS_TOKEN=example_token(user.id)'
+            self.assertEqual(textutil.public_text(line + refs), "DB_PASSWORD=<secret>\naccess_token=<secret>\n" + refs)
+
+    def test_commands_diffs_and_diagnostics_do_not_confuse_versions_with_accounts(self):
+        col = self.collect("codex")
+        pins = "vite@5.4.0 actions/checkout@v4.1.1 git@github.com:org/repo support@example.com"
+        ident = "badf00d1-1234-1234-1234-123456789abc"
+        data = f"{pins} {ident} password=sensitive42"
+        self.item(col, id="a", type="commandExecution", status="completed", command=f"echo {data}",
+                  aggregatedOutput=data, commandActions=[])
+        self.item(col, id="b", type="fileChange", status="completed",
+                  changes=[{"path": "a.txt", "kind": {"type": "add"}, "diff": data}])
+        for text in (self.one("command")["title"], self.one("command")["output"], self.one("edit")["diff"][0][2]):
+            self.assertIn(f"{pins} {ident} password=<secret>", text)
+        self.assertNotIn("sensitive", str(self.seen))
+        self.assertEqual(textutil.redact(f"support@example.com {ident} password=sensitive42"), "<account> <id> password=<secret>")
+
+    def test_long_reads_count_all_lines_and_no_refusal_text(self):
+        col = self.collect("codex")
+        info = dict(type="commandExecution", command="cat app.py", commandActions=[{"type": "read", "path": "app.py"}])
+        data = "a long private line of code\r\n" * 536
+        self.item(col, id="r", status="completed", aggregatedOutput=data, **info)
+        self.item(col, id="d", status="declined", aggregatedOutput="Not permitted", **info)
+        self.item(col, id="e", status="failed", exitCode=1, aggregatedOutput="Missing", **info)
+        self.item(col, False, id="v", **info)
+        for chunk in (data[:3001], data[3001:]):
+            codex_rpc._messages({"method": "item/commandExecution/outputDelta",
+                                 "params": {"itemId": "v", "delta": chunk}}, col)
+        codex_rpc._messages({"method": "item/completed", "params": {"item": dict(id="v", status="completed", **info)}}, col)
+        self.assertEqual([s["count"] for s in self.last().values()], [536, 0, 0, 536])
+        self.assertNotIn("private", str(self.seen))
+
+    def test_read_paths_from_the_start_still_count_when_only_the_exit_code_reports_failure(self):
+        col = self.collect("codex")
+        self.item(col, False, id="r", type="commandExecution", command="cat a b",
+                  commandActions=[{"type": "read", "path": p} for p in ("a", "b")])
+        codex_rpc._messages({"method": "item/completed", "params": {"item": {
+            "type": "commandExecution", "id": "r", "status": "completed", "exitCode": 2,
+            "aggregatedOutput": "Private line\nRead error"}}}, col)
+        step = self.one("read")
+        self.assertEqual((step["state"], step["code"], step["output"]), ("failed", 2, ""))
+        self.assertNotIn("Private line", str(self.seen))
 
     def test_an_exit_code_that_only_the_text_tells_counts(self):
         for code, state in ((2, "failed"), (0, "ok")):
@@ -94,9 +141,8 @@ class Codex(Recorder):
             codex_rpc._messages({"method": "item/reasoning/summaryTextDelta", "params": {"delta": piece}}, col)
         col.steps.rest()
         for step in self.seen:
-            self.assertNotIn("one@exam", step["output"])
             self.assertNotIn(KEY[:9], step["output"])
-        self.assertEqual(self.one("think")["output"], "Ask <account> and use <secret> now")
+        self.assertEqual(self.one("think")["output"], "Ask someone@example.com and use <secret> now")
 
     def test_a_helper_of_its_own_is_named(self):
         col = self.collect("codex")
@@ -192,6 +238,39 @@ class Claude(Recorder):
             self.call(col, name, name, query="x")
         self.assertEqual([s["kind"] for s in self.seen], ["plan"])
 
+    def test_numbered_read_counts_before_clipping_and_denials_do_not_count(self):
+        col = self.collect("claude")
+        self.call(col, "Read", file_path="app.py")
+        self.reply(col, "".join(f"{n}\tline of code {n} goes here\n" for n in range(1, 537)) + "537\t")
+        self.call(col, "Read", "d", file_path="other.py")
+        self.reply(col, "Permission to use Read has been denied.", "d", error=True)
+        self.assertEqual([(s["state"], s["count"]) for s in self.last().values()], [("ok", 536), ("denied", 0)])
+        self.assertNotIn("line of code", str(self.seen))
+
+    def test_streamed_words_without_spaces_and_split_credentials(self):
+        col = self.collect("claude")
+        prose = "日本語と中文。" * 600
+        for kind in ("thinking", "text"):
+            for piece in (prose, KEY[:9], KEY[9:] + " 続き"):
+                col._drafted = col.steps.shown_at = 0
+                col._claude({"type": "stream_event", "event": {"type": "content_block_delta",
+                            "delta": {"type": kind + "_delta", kind: piece}}})
+            seen = [s["output"] for s in self.seen] if kind == "thinking" else self.drafts
+            self.assertEqual(seen[0:2], [prose, prose])
+            self.assertEqual(seen[-1], prose + "<secret> 続き")
+
+    def test_split_quoted_literal_and_following_login_code_in_drafts_and_thoughts(self):
+        col = self.collect("claude")
+        for kind in ("thinking", "text"):
+            for piece in ('{"password": "private ', 'word \\"with quotes\\""}\n', 'const accessToken = await signIn(user)\n'):
+                col._drafted = col.steps.shown_at = 0
+                col._claude({"type": "stream_event", "event": {"type": "content_block_delta",
+                            "delta": {"type": kind + "_delta", kind: piece}}})
+            seen = [s["output"] for s in self.seen] if kind == "thinking" else self.drafts
+            self.assertNotIn("private", str(seen))
+            self.assertNotIn("with quotes", str(seen))
+            self.assertEqual(seen[-1].strip(), '{"password": "<secret>"}\nconst accessToken = await signIn(user)')
+
     def test_streamed_words_restart_with_every_block(self):
         col = self.collect("claude")
         def stream(**event):
@@ -247,6 +326,28 @@ class Antigravity(Recorder):
         run = self.one("command")
         self.assertEqual((run["title"], run["state"], run["code"], run["output"]), ("pytest", "failed", 2, "1 failed"))
         self.assertEqual((self.one("edit")["added"], self.one("edit")["removed"]), (1, 0))
+
+    def test_read_count_excludes_the_heading_and_a_refusal(self):
+        col = self.collect("agy")
+        for ident in ("r", "d"):
+            self.update(col, sessionUpdate="tool_call", toolCallId=ident, kind="read", status="in_progress",
+                        rawInput={"Path": ident + ".py"})
+        self.update(col, toolCallId="r", status="completed",
+                    rawOutput="Showing lines 1 to 536\n" + "long line of source code here\n" * 536)
+        self.update(col, toolCallId="d", status="failed", rawOutput="permission check failed")
+        self.assertEqual([(s["state"], s["count"]) for s in self.last().values()], [("ok", 536), ("denied", 0)])
+        self.assertNotIn("source code", str(self.seen))
+
+    def test_failed_read_hides_mixed_output_only_for_distinct_files(self):
+        col = self.collect("agy")
+        for path in ("a.py", "b.py"):
+            self.update(col, sessionUpdate="tool_call", toolCallId=path, kind="read", status="in_progress",
+                        locations=[{"path": "a.py", "line": 1}, {"path": path, "line": 5}])
+            self.update(col, toolCallId=path, status="failed", rawOutput="Missing line" if path == "a.py" else
+                        {"output": "Private line\nMissing file", "exit_code": 1})
+        self.assertEqual([(s["state"], s["code"], s["output"]) for s in self.last().values()],
+                         [("failed", None, "Missing line"), ("failed", 1, "")])
+        self.assertNotIn("Private line", str(self.seen))
 
     def test_one_call_can_change_two_files(self):
         col = self.collect("agy")

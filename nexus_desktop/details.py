@@ -7,7 +7,7 @@ from PySide6.QtWidgets import QApplication, QPlainTextEdit
 
 from nexus_desktop.locales.interface import ui
 from nexus_terminal.providers import LABELS, cache_stats
-from nexus_terminal.textutil import redact
+from nexus_terminal.textutil import public_text
 from .visuals import Dialog, Page, box, button, frame, label, row, scroll, service_label
 
 
@@ -75,7 +75,7 @@ class Details(Dialog):
                 text.setReadOnly(True)
                 text.setObjectName("logs")
                 text.setFixedHeight(min(150, 37+len(items)*18))
-                text.setPlainText("\n".join(redact(str(f)) for f in items))
+                text.setPlainText("\n".join(public_text(str(f)) for f in items))
                 content.addWidget(text)
         content.addStretch()
         layout.addWidget(scroll(body), 1)

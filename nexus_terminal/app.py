@@ -102,6 +102,7 @@ class Session:
         self.last_request = ""
         self.last_options: dict = {}
         self._catalogs: dict[str, Catalog] = {}
+        self.checking = None
         self.pool = Pool()
         self._journal = None
         self.cancelled = None
@@ -447,6 +448,17 @@ class Session:
             self.notify("accepted", index=i, messages=batch, numbers=[seq for seq, _ in entries[-len(batch):]])
         return batch
 
+    def _probe(self, name, folder):
+        """Use a completed check from this draft once. Never wait for an early check."""
+        checking, self.checking = self.checking, None
+        if checking and checking[0] == name:
+            _, when, cwd, job = checking
+            if cwd == folder and time.monotonic() - when <= 60 and job.done() and not job.cancelled() and not job.exception():
+                status = job.result()
+                if status and status.fingerprint and status.fingerprint == installed_cli(name):
+                    return status
+        return providers.probe(name, folder)
+
     def _ready(self, stage, client):
         """Where the client works, its state, and why it may not start now. None if it may."""
         pref = self.config()["providers"][stage.provider]
@@ -457,7 +469,7 @@ class Session:
             reason = "현재 허용 목록에 없는 모델이라 요청을 보내지 않았습니다."
         else:
             folder = str(workspace.check(Path(self.cwd), self.journal.output))
-            status = providers.probe(stage.provider, folder)
+            status = self._probe(stage.provider, folder)
             if not status.ready:
                 reason = status.detail
             elif client and client.changed(status):
@@ -485,7 +497,12 @@ class Session:
                 take=lambda close: self._take(attempt, close),
                 context=lambda rows: planner.unheard(plan, self.journal.rounds + 1, rows),
                 checkpoint=lambda: self._save_job("running", route=stage.role))
-            if res.ok and not providers.model_allowed(stage.provider, res.model, allowed):
+            # A reported spelling is valid only for the exact Claude ID allowed at dispatch.
+            reported = res.model
+            if (stage.provider == "claude" and stage.model and reported
+                    and providers.reported_as(stage.model, reported)):
+                reported = stage.model
+            if res.ok and not providers.model_allowed(stage.provider, reported, allowed):
                 self.pool.close(stage.provider)
                 res = replace(res, ok=False, kind="switched", text="",
                               detail="허용한 모델로 실행됐는지 확인할 수 없어 중단했습니다.")

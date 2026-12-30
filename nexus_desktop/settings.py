@@ -372,7 +372,7 @@ class Settings(QFrame):
 
     def written(self):
         # PlainText replaces non-breaking spaces. Keep the user's exact spacing.
-        text = self.instructions.document().toRawText().replace("\u2029", "\n")
+        text = self.instructions.document().toRawText().replace("\u2028", "\n").replace("\u2029", "\n")
         return text if text.strip() else ""
 
     def check_instructions(self):
@@ -551,7 +551,7 @@ class Settings(QFrame):
         if self.save(change):
             if self.owner.composer.provider.currentData() == name:
                 self.owner.reset_model()
-            self.owner.bus.submit(lambda: self.owner.session.pool.close(name), self.owner.show_error)
+            self.owner.chat.run_job(lambda session=self.owner.session: session.pool.close(name), self.owner.show_error)
             self.refresh(name)
             self.refresh_roles()
 
@@ -723,7 +723,7 @@ class Settings(QFrame):
 
         def choose_path():
             path = QFileDialog.getExistingDirectory(self, ui("앱 시작 폴더 선택"), self.owner.session.cwd)
-            if path and self.setting("folder", str(Path(path).resolve())):
+            if path and self.save(lambda d: edit_preferences(d, folder=str(Path(path).resolve()), folder_chosen=True)):
                 self.default_path.setPlainText(str(Path(path).resolve()))
                 self.note(ui("다음 실행부터 시작 폴더로 사용합니다."))
 
@@ -732,7 +732,7 @@ class Settings(QFrame):
         self.toggle(layout, "restore", ui("시작 시 최근 대화 열기"), ui("저장한 대화를 불러옵니다. 중단된 작업은 다시 승인해야 합니다."))
         self.toggle(layout, "history", ui("앱에서 전체 대화 보관"),
                     ui("이후 완료한 요청과 답변을 암호화해 저장합니다. 꺼도 복구용 최근 4회 요약, 생성 파일 정보와 공식 CLI 기록은 유지됩니다."))
-        layout.addWidget(caption(ui("세션은 Windows 사용자 계정과 작업 폴더별로 관리합니다. 다른 계정이나 폴더로 대화를 자동 이전하지 않습니다."), "desc"))
+        layout.addWidget(caption(ui("대화는 Windows 사용자와 작업 폴더별로 저장합니다. AI 서비스 계정을 바꾸면 이전 대화 내용도 새 계정에 전달될 수 있습니다."), "desc"))
 
     def display_page(self, layout):
         opts = preferences(self.owner.cfg)

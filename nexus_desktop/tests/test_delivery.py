@@ -442,8 +442,9 @@ class Conversation(Chat):
             self.send("계속")
             self.idle()
             w.session.pool.close()
-            made = [c for c in self.calls("agy") if "connect" in c][-1]
-            self.assertIn("No work is assigned to a helper in advance any more", made["rules"])
+            self.assertIn("This replaces what they said before", self.rules_told("agy"))
+            self.assertNotIn("delegate", self.rules_told("agy"))
+        self.assertEqual([len(t["blocks"]) for t in self.turns("agy")], [1, 2, 1])
 
     # --- how it ended ------------------------------------------------------------
     def test_a_declined_helper_is_not_done_because_it_wrote_something_first(self):

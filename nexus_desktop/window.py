@@ -18,16 +18,16 @@ from nexus_terminal.lead import key_for as main_key
 from nexus_terminal.planner import COMPACT
 from nexus_terminal.config import EFFORT_NAME, PROVIDERS, ConfigError, ConfigStore
 from nexus_terminal.providers import LABELS
-from nexus_terminal.sessions import Journal
+from nexus_terminal.sessions import InboxClosed, Journal
 from nexus_terminal.steps import restored
-from nexus_terminal.textutil import one_line, redact
+from nexus_terminal.textutil import one_line, public_text, redact, trim_message
 from .engine import (
     UNRECORDED, UNSAVED, Archive, DesktopSession, Dispatch, available_models, model_used, preferences, save_folder,
     starting_folder, strings, ui_error,
 )
 from .commands import PermissionPicker, compact_args
 from .settings import ACCESS, GUIDE, Settings, change_access_mode
-from . import modes, questions
+from . import modes, questions, room
 from .permission_ui import ToolPrompt, RetryPrompt
 from .library import Library, SidebarState
 from .organize import DeleteDialog, GroupDialog, RenameDialog
@@ -102,6 +102,55 @@ class Conversation(ConversationView):
         self.clock.timeout.connect(self.tick)
         self.build_chat()
         self.composer.editor.key = preferences(self.cfg)["send_key"]
+        self.typing = False
+        self.prepare_choice = QTimer(self, singleShot=True, interval=250)
+        self.prepare_choice.timeout.connect(lambda: self.check_login(selected=True))
+        self.composer.provider.activated.connect(self.prepare_after_choice)
+        # A paste submitted in the same event has already taken the ordinary login path.
+        self.composer.editor.textChanged.connect(self.check_login, Qt.ConnectionType.QueuedConnection)
+        self.host.providerChanged.connect(self.forget_login)
+
+    def forget_login(self, name):
+        if (checking := self.session.checking) and checking[0] == name:
+            self.session.checking = None
+
+    def prepare_after_choice(self):
+        # Arrow keys can pass several services before the user settles on one.
+        if self.typing and self.state == "idle":
+            self.prepare_choice.start()
+
+    def check_login(self, *, selected=False):
+        was, self.typing = self.typing, not self.composer.editor.document().isEmpty()
+        if not self.typing or self.bus.closed or self.inquiry or self.host.login_procs:
+            return
+        name = self.composer.provider.service()
+        if was and not selected:
+            return
+        if selected and (not self.foreground or self.state != "idle"
+                         or self.session.checking and self.session.checking[0] == name):
+            return
+        if name and self.host.enabled(name):
+            folder = self.session.workdir
+
+            def check():
+                status = providers.probe(name, folder)
+                return status if status.ready else None
+
+            def ready(job):
+                if not self.retired and not self.bus.closed and not job.cancelled() and not job.exception() and job.result():
+                    self.received_event.emit("checked", job)
+
+            self.session.checking = name, time.monotonic(), folder, self.bus.info.submit(check)
+            self.session.checking[-1].add_done_callback(ready)
+
+    def start_early(self, job):
+        session, checking = self.session, self.session.checking
+        if (not checking or checking[-1] is not job or not self.foreground or not self.can_navigate()
+                or not self.has_draft() or session.pending or checking[0] in session.pool.hot or self.host.login_procs
+                or self.composer.provider.service() != checking[0] or not self.host.enabled(checking[0])):
+            return
+        choice, catalog = self.model_choice(), self.host.shared.get(checking[0])
+        self.run_job(lambda: session.start_early(checking, choice, catalog), lambda *_: None)
 
     @property
     def key(self):
@@ -141,7 +190,9 @@ class Conversation(ConversationView):
         if self.retired:
             return
         self.retired = True
+        self.session.checking = None
         self.clock.stop()
+        self.prepare_choice.stop()
         self.saver.stop()
         self.clear_permissions()
         if self.lane is None and self.session.unstored:  # a parked chat has no thread, but still something to store
@@ -150,11 +201,11 @@ class Conversation(ConversationView):
             self.lane.submit(self.session.close)
             self.lane.shutdown(wait=False)
 
-    def clear_task(self, *, keep_model=False):
-        self.composer.editor.clear()
-        if not keep_model:
-            self.composer.effort.pick(None)
-            self.composer.provider.populate(self.cfg, self.host.catalogs, (None, None))
+    def clear_task(self, *, keep_draft=False):
+        if not keep_draft:
+            self.composer.editor.clear()
+        self.composer.effort.pick(None)
+        self.composer.provider.populate(self.cfg, self.host.catalogs, (None, None))
         self.arrange()
 
     def finish_paused(self):
@@ -180,6 +231,8 @@ class Conversation(ConversationView):
             self.plan_and_run(self.session.pending[0].request, self.session.last_options.copy(), True)
 
     def begin_plan(self, options):
+        if self.session.checking and self.session.checking[0] != self.composer.provider.service():
+            self.session.checking = None
         for name, entry in self.host.shared.items():
             self.session._catalogs.setdefault(name, entry)  # a new or reopened chat need not read the lists again
         self.tell()
@@ -245,16 +298,17 @@ class Conversation(ConversationView):
             session.cancel.clear()
             self.accept = False
             pane.reset()
-            pane.step(stage)
             bind(pane.phase, "text", ui("대화 압축 중"))
             self.set_state("running", ui("{client} · 대화 압축 중", client=LABELS[stage.provider]))
-            self.run_job(lambda: session.compact(plan, picks, mode, focus="" if follow else focus), finished)
+            self.run_job(lambda: session.compact(plan, picks, mode, focus="" if follow else focus),
+                         lambda result, error: finished(stage, result, error))
 
-        def finished(result, error):
+        def finished(stage, result, error):
+            pane.step(stage)  # An older Codex can only shorten with its previous model and effort.
             answer, limits, reason, waiting = (None, {}, error, picks) if error else result
             if answer:
                 pane.count(answer)
-                self.host.usage.record(answer, limits)
+                self.host.usage.record(answer, limits, session.journal.accounts.get(stage.provider))
                 self.host.usage.sync()
             seconds = time.monotonic() - self.launch_time
             if reason:
@@ -279,7 +333,7 @@ class Conversation(ConversationView):
         """``waited``: the message was held back until now, so the input may hold something newer."""
         self.begin_plan(options)
         if not self.active_id:
-            self.caption = one_line(redact(text), 100)
+            self.caption = one_line(public_text(text), 100)
             self.parked_draft = False
         self.started_at = time.time()
         if retry:
@@ -315,15 +369,14 @@ class Conversation(ConversationView):
             self.focus_editor()
 
         def prepare():
+            if self.ignore_plan:
+                return
             # Finish placing a held answer in the previous plan before copying or closing that turn.
             if self.session.held:
                 self.session.save_again()
                 if self.session.held:
                     raise ConfigError(UNSAVED)
             if not retry:
-                if self.session.pending:
-                    # New user input ends a failed attempt. It never retries its commands.
-                    self.session.finish_paused(silent=True)
                 return self.session.prepare(text, options)
             if not self.session.retryable:
                 raise ConfigError("이어갈 단계가 없습니다.")  # it was stored as ended meanwhile
@@ -388,7 +441,6 @@ class Conversation(ConversationView):
                 self.finished(code, error)
 
             self.session.manual_stop = False
-            self.session.turn_picks = [*(self.session.turn_picks if retry else ()), *picks]
             self.session.queued_picks, self.session.picks = self.session.picks, []
             self.session.cancel.clear()
             self.received.clear()
@@ -399,8 +451,6 @@ class Conversation(ConversationView):
                 self.activity.logs.appendPlainText(notice(redact(note)))
             if not waited:
                 self.bottom()
-            # A retry opened after a restart still needs the original selection in its transcript.
-            self.session.chat_model, self.session.chat_effort = list(self.sent_choice[0]), self.sent_choice[1]
             if not retry:
                 self.arrange()  # the input was cleared before, and may hold the next message by now
             else:
@@ -413,7 +463,7 @@ class Conversation(ConversationView):
                 self.host.panel(True)
             self.focus_editor()
             self.run_job(lambda: self.session.execute_gui(
-                plan, options, retry, confirmed=unknown, approved_mode=mode), completed)
+                plan, options, retry, confirmed=unknown, approved_mode=mode, picks=picks), completed)
 
         self.run_job(prepare, ready)
 
@@ -428,6 +478,8 @@ class Conversation(ConversationView):
         def store():
             try:
                 return Journal(self.store.path, folder).enqueue(text, sid, sending.noted)
+            except InboxClosed:
+                return None  # the turn closed between Enter and the insert
             finally:
                 sending.set()
 
@@ -439,6 +491,9 @@ class Conversation(ConversationView):
                     self.give_back(text)
                 else:  # it must not turn into the answer
                     self.set_aside = "\n\n".join(filter(None, (text, self.set_aside)))
+            elif result is None:
+                if self.hold(text) and self.state == "idle":
+                    self.start_waiting()  # finished() already ran
             else:
                 queued_sid, number, role = result
                 if queued_sid == self.active_id:
@@ -457,12 +512,14 @@ class Conversation(ConversationView):
     def end_inquiry(self, more=False):
         """The question is gone, answered or not. Without ``more`` of them, what was typed before returns to the input."""
         self.inquiry = None
+        self.composer.commands.setEnabled(True)
         self.clear_question()
         if not more:
             text, self.set_aside = self.set_aside, ""
             self.give_back(text)
 
     def stop(self):
+        self.session.checking = None
         if self.state == "queued":
             self.ignore_plan = True
             self.host.writers.finish(self, closing=self.closing)
@@ -485,6 +542,8 @@ class Conversation(ConversationView):
 
     def set_state(self, state, description=""):
         self.state = state
+        if state in ("loading", "updating"):
+            self.session.checking = None
         if state in ("idle", "planning"):
             self.seen_choice = self.model_choice()
         if state != "running":
@@ -526,6 +585,12 @@ class Conversation(ConversationView):
             return
         if self.bus.closed:
             return
+        if event == "identity":
+            self.host.usage.observe(*data)
+            return
+        if event == "checked":
+            self.start_early(data)
+            return
         if event == "catalog":
             name, entry = data["name"], data["entry"]
             status = self.host.states.get(name)
@@ -544,12 +609,15 @@ class Conversation(ConversationView):
             self.clear_permissions()
             self.refresh_access()
             pane.logs.appendPlainText(ui("권한 변경 · {mode}", mode=ui(modes.ACCESS_NAMES[data["mode"]])))
+        elif event == "account":
+            self.show_choice(data)
         elif event == "inquiry":
             if (self.closing or self.session.cancel.is_set() or self.state != "running"
                     or self.prompt is not None or self.inquiry is not None):
                 data.reply(None)
                 return
             self.inquiry = data
+            self.composer.commands.setEnabled(False)
             # A draft is no answer. It waits until the last question is settled.
             self.set_aside = "\n\n".join(filter(None, (self.set_aside, self.composer.editor.toPlainText())))
             self.composer.editor.clear()
@@ -563,6 +631,8 @@ class Conversation(ConversationView):
             self.host.draw_list()
             self.focus_editor()
         elif event == "checkpoint":
+            for place in self.undelivered.keys() - data["undelivered"]:
+                self.undelivered.pop(place).set_delivery("")
             if data["state"] == "ready" and self.inquiry is None:
                 self.clear_question()
             first = not self.active_id
@@ -594,7 +664,7 @@ class Conversation(ConversationView):
             self.show_draft(data["provider"], data["text"])
         elif event == "message":
             text = data["text"]
-            if self.state in ("running", "stopping"):  # the engine takes none after a stop, so this one is on record
+            if self.state in ("running", "stopping"):  # also the last words of an interrupted answer
                 self.stage_updates.append(self.show_update(data["provider"], text))
         elif event == "result":
             self.accept = False
@@ -606,9 +676,9 @@ class Conversation(ConversationView):
             if answer["text"] or answer["denials"]:
                 self.append_message(answer)
             if answer["files"]:
-                pane.logs.appendPlainText(ui("변경 파일\n") + "\n".join(redact(f) for f in answer["files"][:40]))
+                pane.logs.appendPlainText(ui("변경 파일\n") + "\n".join(public_text(f) for f in answer["files"][:40]))
             pane.count(answer)
-            self.host.usage.record(answer, data["result"].limits)
+            self.host.usage.record(answer, data["result"].limits, self.session.journal.accounts.get(answer["provider"]))
             self.host.usage.sync()
             if ok:
                 pane.bar.setValue(1)
@@ -655,9 +725,9 @@ class Conversation(ConversationView):
         pane.finish_step(ui("{seconds:.1f}초", seconds=answer["elapsed"]) if answer["ok"] else ui("중단"),
                          "ok" if answer["ok"] else "warning", key)
         if answer["files"]:
-            pane.logs.appendPlainText(ui("변경 파일\n") + "\n".join(redact(f) for f in answer["files"][:40]))
+            pane.logs.appendPlainText(ui("변경 파일\n") + "\n".join(public_text(f) for f in answer["files"][:40]))
         pane.count(answer)
-        self.host.usage.record(answer, data["limits"])
+        self.host.usage.record(answer, data["limits"], data.get("identity"))
         self.host.usage.sync()
 
     def answer_inquiry(self, text):
@@ -708,10 +778,13 @@ class Conversation(ConversationView):
             def answer(approved):
                 granted = (approved and self.state == "running" and not self.session.cancel.is_set()
                            and not self.closing and not self.bus.closed)
-                remember = key if granted and card.remember and not self.session.next_access else None
+                remember = key if granted and card.remember and not self.session.access_change else None
                 outcome = "cancelled" if self.state != "running" else "denied"
                 if granted:
                     outcome = "remembered" if remember else "acceptedTurn" if ticket.request.for_turn else "accepted"
+                elif outcome == "denied" and not approved and not ticket.expired():
+                    if not any(kind == "blocked" for _, kind, _ in self.session.chat_events):
+                        self.session.chat_events.append((len(self.session.capture), "blocked", True))
                 ticket.finish(granted)
                 if not self.closing and outcome != "cancelled":
                     self.decision_receipt(ticket.request.provider, ticket.request.categories, outcome, remember)
@@ -735,8 +808,14 @@ class Conversation(ConversationView):
         if stopped := leftovers.take_spent():
             self.host.tidy_records(stopped)
         self.settle_updates()
+        waiting = self.session.undelivered()
         for number, item in self.followups.items():
-            item.set_delivery("" if number in self.received else ui("전송 중지됨") if error else ui("다음 메시지에 함께 전달"))
+            place = self.session.turn.positions.get(number)
+            if place in waiting:
+                self.undelivered[place] = item
+                item.set_delivery(ui("다음 메시지에 함께 전달"))
+            else:
+                item.set_delivery("" if number in self.received else ui("전송 중지됨") if error else ui("다음 메시지에 함께 전달"))
         self.followups.clear()
         self.drop_helpers()
         seconds = time.monotonic()-self.launch_time
@@ -961,6 +1040,7 @@ class Window(Workspace):
             self.seen()
             return
         previous = self.chat
+        previous.session.checking = None
         if not previous.busy and not previous.active_id:
             previous.parked_draft = previous.has_draft()
         changed = previous.session.cwd != chat.session.cwd
@@ -1048,6 +1128,7 @@ class Window(Workspace):
         return True
 
     def access_changed(self):
+        self.session.checking = None
         self.clear_permissions()
         self.chat.run_job(self.session.pool.close, lambda value, error: self.tell(error) if error else None)
 
@@ -1118,11 +1199,15 @@ class Window(Workspace):
     def forget_lookup(self, name):
         self.clear_permissions()
         self.usage.forget(name)
-        self.lookups[name] = self.lookups.get(name, 0)+1
+        self.states.pop(name, None)
+        self.forget_catalog(name)
+
+    def forget_catalog(self, name):
+        # A lookup already in flight may still describe the previous account.
+        self.lookups[name] = self.lookups.get(name, 0) + 1
         self.fetching.discard(name)
         self.catalogs.pop(name, None)
         self.catalog_times.pop(name, None)
-        self.states.pop(name, None)
         self.share_catalog(name, None)
 
     def share_catalog(self, name, entry):
@@ -1286,6 +1371,11 @@ class Window(Workspace):
             rows, self.organization = result
             self.entries = rows
             self.draw_list()
+            warning = ui("그룹과 고정 정보를 읽지 못해 대화를 그룹 없이 표시합니다.")
+            if self.organization.unreadable and not self.notice_label.text():
+                self.tell(warning)
+            elif not self.organization.unreadable and self.notice_label.text() == warning:
+                self.tell()
             # A late startup lookup must not replace a new chat the user has already configured.
             if (auto and self.can_navigate() and not self.active_id and not self.composer.editor.toPlainText()
                     and self.chat.model_choice() == ((None, None), None)
@@ -1480,6 +1570,7 @@ class Window(Workspace):
                         self.activity.reset()
                         self.panel(False)
                         self.show_chat(False)
+                        self.clear_task(keep_draft=True)
                         self.composer.editor.setFocus()
                 self.set_state("idle")
                 self.draw_list()
@@ -1634,7 +1725,16 @@ class Window(Workspace):
 
     def draw_turns(self, turns):
         """One step per exchange, so that the caller can pause in between."""
+        waiting = self.session.undelivered()
         for turn in turns:
+            number = 0
+
+            def followup(text):
+                nonlocal number
+                number += 1  # replies to questions have positions too
+                place = turn.get("number"), number
+                self.append_message({"text": text}, True, delivery=place if place in waiting else None)
+
             for picked in turn.get("picked") or ():
                 self.draw_event("picked", picked)
             request, events = restored_events(turn)
@@ -1642,15 +1742,19 @@ class Window(Workspace):
             for index in range(len(turn["answers"]) + 1):
                 for provider, group in groupby(events.get(index, ()), key=lambda event: event[0]):
                     if provider in PROVIDERS:
-                        self.chat.show_updates(provider, [text for _, text in group])
+                        self.chat.show_updates(provider, [public_text(text) for _, text in group])
                         yield
                         continue
                     for _, text in group:
-                        self.draw_event(provider, text)
+                        if provider:
+                            self.draw_event(provider, text)
+                        else:
+                            followup(text)
                 if index < len(turn["answers"]):
                     answer = turn["answers"][index]
                     if answer.get("role") == "저장된 요약":
-                        answer = {**answer, "text": questions.readable(answer["text"], short=True)}
+                        # A recovery summary may include completed answers from before the final one.
+                        answer = {**answer, "text": public_text(questions.readable(answer["text"], short=True))}
                     if answer.get("text") or answer.get("denials"):
                         self.append_message(answer)
             for work in self.chat.works:
@@ -1660,11 +1764,13 @@ class Window(Workspace):
             if turn.get("stopped"):
                 if turn.get("short"):
                     # Only the structured exchange belongs here. The rest is a note for the next AI.
-                    replies, _ = planner.split_answer(turn.get("progress", ""))
+                    replies, progress = planner.split_answer(turn.get("progress", ""))
                     for _, question, words in replies:
                         if question:
                             self.append_message({"role": ui("저장된 요약"), "text": saved_words(question, short=True)})
-                        self.append_message({"text": saved_words(words, short=True)}, True)
+                        followup(saved_words(words, short=True))
+                    if answer := room.answer_block(progress)[0]:
+                        self.append_message({"role": ui("저장된 요약"), "text": public_text(planner.as_typed(answer))})
                 self.chat.stopped_marker(notice(turn.get("stop_reason", "")))
             elif questions.compacted(turn):
                 self.chat.compacted_marker()
@@ -1679,9 +1785,7 @@ class Window(Workspace):
             yield
 
     def draw_event(self, provider, text):
-        if not provider:
-            self.append_message({"text": text}, True)
-        elif provider == "picked" and isinstance(text, dict):
+        if provider == "picked" and isinstance(text, dict):
             self.chat.show_choice(text)
         elif (provider == "step" and isinstance(text, dict) and text.get("provider") in PROVIDERS
               and (step := restored(text.get("step")))):
@@ -1772,7 +1876,7 @@ class Window(Workspace):
             return
         if self.prompt is not None:
             return
-        text = self.composer.editor.toPlainText().strip()
+        text = trim_message(self.composer.editor.toPlainText())
         if self.chat.inquiry and self.state == "running":
             self.chat.answer_inquiry(text)
             return
@@ -1801,7 +1905,7 @@ class Window(Workspace):
     def submit_now(self):
         """Ctrl+Enter: a message for another model doesn't wait for the running task."""
         page = self.chat
-        text = page.composer.editor.toPlainText().strip()
+        text = trim_message(page.composer.editor.toPlainText())
         if page.state == "running" and not page.composer.commands.current():
             if text and page.reserves() and not page.inquiry and page.prompt is None:
                 if page.hold(text):

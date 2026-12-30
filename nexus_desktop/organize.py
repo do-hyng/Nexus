@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (
     QCheckBox, QLineEdit, QMessageBox, QRadioButton,
 )
 from nexus_desktop.locales.interface import count_ui, ui
+from nexus_desktop.locales.notifications import notice
 from nexus_terminal.config import ConfigError
 from .library import title_of
 from .outputs import MISSING, OBSERVED
@@ -179,7 +180,7 @@ class GroupDialog(Dialog):
                    for other, entry in self.groups.items()):
                 issue = ui("이미 사용 중인 그룹 이름입니다.")
         except ConfigError as exc:
-            issue = str(exc) if self.name.text() else ""
+            issue = notice(str(exc)) if self.name.text() else ""
         self.error.setVisible(bool(issue))
         self.error.setText(issue)
         self.apply.setEnabled(bool(self.name.text().strip()) and not issue)
@@ -259,7 +260,7 @@ class DeleteDialog(Dialog):
                     inside.addWidget(pic("trash" if item.reason == MISSING else "shield", 18))
                 desc = box(spacing=3)
                 gone = item.reason == MISSING
-                name = item.name.removeprefix(preview.output_root)
+                name = item.name.removeprefix(preview.output_root) or ui("파일 목록 확인 불가")
                 filename = file_label(name, "muted" if gone else "strong" if item.enabled else "medium")
                 if gone:
                     filename.setProperty("removed", True)

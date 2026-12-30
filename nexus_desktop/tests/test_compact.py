@@ -598,7 +598,8 @@ class Compact(ChoiceFixture):
         self.compact()
         self.assertTrue(any("이어갈 수 없어 압축하지" in line for line in self.lines()), self.lines()[-3:])
         self.assertFalse(self.compacted("codex"))
-        self.next_start()
+        self.assertEqual(len([c for c in self.connections() if c["connect"] == "thread/start"]), 1)
+        self.next_start(codex={"archived": True})  # /compact left the old link alone
         prompt = self.ask("codex", "Two")
         self.assertIn("One", prompt)
         self.assertTrue(prompt.endswith("Two"))

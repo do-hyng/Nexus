@@ -4,8 +4,9 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+import threading
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QEventLoop, Qt
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from nexus_desktop.locales.interface import activate, ui
@@ -14,7 +15,8 @@ from nexus_desktop.engine import preferences, save_folder, starting_folder, ui_e
 from nexus_desktop.single import SHOWN, SILENT, OneWindow
 from nexus_desktop.visuals import apply_style, brand_icon
 from nexus_desktop.welcome import Welcome
-from nexus_desktop.window import Window
+from nexus_desktop.window import CLOSE_TIME, SAVE_TIME, Window
+from nexus_terminal import process
 from nexus_terminal.config import ConfigError, ConfigStore
 
 
@@ -40,6 +42,36 @@ def choose_project(store, ask, explicit=None):
     if pref["remember_folder"] and not store.warnings:
         store.update(lambda cfg: save_folder(cfg, project))
     return project
+
+
+def run_window(qt, window):
+    """Keep the event loop alive behind the closed window while the chats finish stopping."""
+    def bound_exit():
+        # Python joins executor threads even after shutdown(wait=False). Bound the clients
+        # separately so waiting for disk cannot leave their commands running.
+        process.clients.close()
+        for delay, action in ((CLOSE_TIME, process.clients.kill), (SAVE_TIME + .2, lambda: os._exit(0))):
+            timer = threading.Timer(delay, action)
+            timer.daemon = True
+            timer.start()
+
+    def end_session(manager):
+        if not window.close():
+            manager.cancel()
+        elif not window.bus.closed:
+            # Windows may end the process as soon as commitDataRequest returns.
+            loop = QEventLoop()
+            window.closed.connect(loop.quit)
+            loop.exec()
+
+    qt.setQuitOnLastWindowClosed(False)
+    qt.commitDataRequest.connect(end_session)
+    window.stopping.connect(bound_exit)
+    window.closed.connect(qt.quit)
+    try:
+        return qt.exec()
+    finally:
+        window.stopping.disconnect(bound_exit)
 
 
 def main(argv=None):
@@ -105,7 +137,7 @@ def main(argv=None):
     window.show()
     if welcome:
         welcome.close()
-    return qt.exec()
+    return run_window(qt, window)
 
 
 if __name__ == "__main__":

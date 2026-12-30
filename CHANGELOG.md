@@ -2,6 +2,49 @@
 
 [Releases and downloads](https://github.com/do-hyng/Nexus/releases) · [Release procedure](docs/RELEASING.md)
 
+## [v0.5.1](docs/releases/v0.5.1.md) · 2026-12-31
+
+- You can keep typing as a chat opens, a task starts or stops, or Nexus saves a follow-up. If the task cannot start or fails before it takes a follow-up, the unsent text returns above your new draft.
+- You can keep typing after you click **Send**. Task updates leave you in the field you’re editing.
+- Double-clicking **Allow once** approves only the request you see. Double-clicking an answer leaves the next question for you.
+- An approval request that doesn’t fit in the window now opens at its first line, so you see what you’re allowing before the buttons.
+- Answer questions above the message box without disturbing your draft. Questions stay above their choices even when a long message is waiting. Long options wrap. To start an answer with a number, press **↓** until you reach the answer field or click it.
+- With the same settings, a follow-up sent during preparation or while waiting for a folder joins the task as soon as possible. If the task ends first and you’ve changed settings, the follow-up returns to the input.
+- Nexus blocks slash commands in messages except `/permissions` and `/compact`, so type “review the code” instead of `/review`.
+- If Nexus can’t send a `/compact` command with extra text, the whole command returns to the input. If that text starts with another slash command, neither command runs.
+- Nexus tells you when a permission change also applies to a request that has yet to start.
+- Closing Nexus stops work in every chat, just like **Esc**.
+- Finished answers stay visible when you reopen a chat, even when progress updates are folded.
+- If the connection drops before you answer a question, the question and its options stay in the chat, even after a retry.
+- A follow-up waits below the chat until the task takes it. Replies the AI already wrote appear above it. With full history off, headings such as “Changed files” in an earlier answer no longer cut it short on retry.
+- Codex answers stay in the chat even if you send a follow-up, press **Stop** or lose the connection just as the answer finishes.
+- In chat excerpts sent to helpers, Nexus hides more passwords, including those in database addresses. Placeholders in code stay readable.
+- When you ask in English on a Korean PC, small Codex models now write files in English.
+- Answers from small Codex models no longer start with an extra `<title>` line.
+
+<details>
+<summary>한국어</summary>
+
+- 대화를 열거나 작업을 시작하거나 중지할 때, 추가 요청을 저장할 때도 계속 입력할 수 있습니다. 작업을 시작하지 못하거나 추가 요청을 받기 전에 작업이 실패하면 보내지 못한 내용이 새로 입력한 글 앞에 돌아옵니다.
+- **보내기**를 클릭한 뒤에도 바로 이어서 쓸 수 있습니다. 작업 상태가 바뀌어도 입력하던 칸에서 계속 쓸 수 있습니다.
+- **이번만 허용**을 두 번 클릭해도 화면에 보이는 요청 하나만 승인됩니다. 답을 두 번 클릭해도 다음 질문에까지 답이 전송되지 않습니다.
+- 승인 요청이 창보다 길면 이제 첫 줄부터 보이므로 무엇을 허용하는지 먼저 확인할 수 있습니다.
+- 쓰던 글을 그대로 둔 채 메시지 입력창 위에서 질문에 답할 수 있습니다. 긴 메시지가 대기 중이어도 질문은 보기 바로 위에 표시됩니다. 긴 보기는 줄을 바꿔 끝까지 보여 줍니다. 숫자로 답을 시작하려면 **↓** 키로 답변 칸까지 내려가거나 답변 칸을 클릭하세요.
+- 작업을 준비하거나 폴더를 기다릴 때 같은 설정으로 보낸 추가 요청은 AI가 받을 수 있을 때 바로 전달됩니다. 전달되기 전에 작업이 끝나고 그사이 설정을 바꿨다면 추가 요청은 입력창에 돌아옵니다.
+- 메시지 입력창에서는 `/permissions`와 `/compact` 외의 명령어를 보내지 않으니 `/review` 대신 “코드를 검토해 줘”처럼 요청하세요.
+- `/compact` 뒤에 글을 붙였는데 명령을 보내지 못하면 명령 전체가 입력창에 돌아옵니다. 뒤에 쓴 글이 다른 슬래시 명령어로 시작하면 두 명령 모두 실행하지 않습니다.
+- 아직 시작하지 않은 요청에도 권한 변경이 적용되면 알려 줍니다.
+- Nexus를 닫으면 **Esc**를 누른 것처럼 모든 대화에서 진행 중인 작업이 멈춥니다.
+- 대화를 다시 열면 진행 상황이 접혀 있어도 완료된 답변은 그대로 보입니다.
+- 질문에 답하기 전에 연결이 끊겨도 질문과 보기는 대화에 남습니다. 다시 시도한 뒤에도 볼 수 있습니다.
+- 추가 요청은 대화 아래에서 기다리다가 작업에 접수되면 AI가 이미 쓴 답변 뒤에 표시됩니다. 전체 대화 기록을 꺼도 이전 답변에 ‘Changed files’ 같은 제목이 있으면 다시 시도할 때 그 뒤의 내용까지 전달합니다.
+- Codex가 답변을 마칠 때 추가 요청을 보내거나 **중단**을 눌러도 답변이 대화에 남습니다. 그 순간 연결이 끊겨도 마찬가지입니다.
+- 도우미에게 보내는 대화 발췌문에서 데이터베이스 주소에 들어 있는 비밀번호까지 더 잘 가립니다. 코드의 자리표시자는 그대로 보입니다.
+- 한국어 PC에서 영어로 요청하면 이제 작은 Codex 모델도 파일을 영어로 작성합니다.
+- 작은 Codex 모델의 답변 앞에 불필요한 `<title>` 줄이 더 이상 붙지 않습니다.
+
+</details>
+
 ## [v0.5.0](docs/releases/v0.5.0.md) · 2026-12-30
 
 - Changing accounts keeps the chat open. Nexus shows when your main AI changes accounts and refreshes that service’s balances. If a client has lost its conversation, your next message or retry can continue from the available Nexus history.

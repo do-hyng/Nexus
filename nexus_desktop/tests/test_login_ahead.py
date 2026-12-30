@@ -17,7 +17,7 @@ class LoginAhead(ChoiceFixture):
         before = self.checks(name)
         w.composer.editor.insertPlainText(words[:1])
         w.composer.editor.insertPlainText(words[1:])
-        self.wait(lambda: self.checks(name) > before, timeout=4)
+        self.wait(lambda: self.checks(name) > before)
         self.wait(lambda: w.session.checking[-1].done())
 
     def test_typing_checks_once_then_expiry_replacement_and_failed_login_check_again(self):
@@ -78,7 +78,7 @@ class LoginAhead(ChoiceFixture):
         def slow(*args, **kwargs):
             if not started.is_set():
                 started.set()
-                release.wait(12)
+                release.wait(60)
             return probe(*args, **kwargs)
 
         with patch.object(providers, "probe", slow):

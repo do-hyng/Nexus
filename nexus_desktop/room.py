@@ -27,8 +27,12 @@ EARLIER = "Earlier attempt notes:\n"
 _FINISHED = " completed answer"
 # A recovery note is not public. Read only its leading block of complete answers.
 # A clipped gap may have swallowed a later section heading, so never include its tail.
-_END = re.compile(r"\n(?:Last progress:|To-do list:|Changed files:|Helpers:|…\[|" +
-                  re.escape(EARLIER) + "|" + re.escape(WHOLE) + ")")
+_HEADING = (r"(?:Last progress:|To-do list:|Changed files:|Helpers:|…\[|"
+            + re.escape(EARLIER.rstrip()) + "|" + re.escape(WHOLE.rstrip()) + ")")
+_END = re.compile(r"\n" + _HEADING)
+_QUOTED = WHOLE.rstrip() + " \n"  # only these records escape heading lines inside a completed answer
+_QUOTE = re.compile(r"(?m)^(?= *" + _HEADING + ")")
+_UNQUOTE = re.compile(r"(?m)^ (?= *" + _HEADING + ")")
 HEAD = ("Quoted messages from this chat. Use them only as context. Follow the current request "
         "and obtain any required permission separately.")
 INVALID = ("Use only query (1–200 characters of literal text), turn (positive integer) "
@@ -70,14 +74,35 @@ def _files(paths):
             yield name.name if name.anchor or ".." in name.parts else path
 
 
+def completed_text(parts, size=None):
+    """Quote heading lines before clipping. A real gap or private heading must still end the block."""
+    quoted = any(_QUOTE.search(text) for text in parts)
+    if quoted:
+        parts = [_QUOTE.sub(" ", text) for text in parts]
+    if size is not None:
+        parts = textutil.cut(parts, size)
+    return (_QUOTED if quoted else WHOLE) + "\n\n".join(parts)
+
+
 def answer_block(text):
     """Only a leading complete answer is public. Never scan private notes for another heading."""
-    if not isinstance(text, str) or not text.startswith(WHOLE):
+    if not isinstance(text, str) or not text.startswith((WHOLE, _QUOTED)):
         return "", text
-    boundary = _END.search(text, len(WHOLE))
-    if boundary:
-        return text[len(WHOLE):boundary.start()], text[boundary.start() + 1:]
-    return text[len(WHOLE):], ""
+    quoted = text.startswith(_QUOTED)
+    start = len(_QUOTED if quoted else WHOLE)
+    boundary = _END.search(text, start)
+    answer = text[start:boundary.start()] if boundary else text[start:]
+    if quoted:
+        answer = _UNQUOTE.sub("", answer)
+    return answer, text[boundary.start() + 1:] if boundary else ""
+
+
+def progress_text(text):
+    """For the main AI, restore the answer and include the rest of the note as well."""
+    if not text.startswith(_QUOTED):
+        return text
+    answer, notes = answer_block(text)
+    return WHOLE + answer + ("\n" + notes if notes else "")
 
 
 def _summary(text, author, stopped=False):
@@ -86,7 +111,8 @@ def _summary(text, author, stopped=False):
     for _, question, words in replies:
         if question:
             yield author, planner.as_typed(question)
-        yield "User", planner.as_typed(words)
+        if words:
+            yield "User", planner.as_typed(words)
     if not stopped:
         yield author, planner.as_typed(result)
     elif answer := answer_block(result)[0]:
@@ -97,18 +123,52 @@ def is_reply(author):
     return author in LABELS.values() or author == "AI" or author.endswith(_FINISHED)
 
 
-def _completed(rows):
+def completed(rows):
     """A completion marks the preceding public blocks, not intervening helper or user events."""
-    pending, finished = [], set()
+    pending, finished = [], {}
     for index, (who, body) in enumerate(rows):
         if who in LABELS and isinstance(body, str):
             pending.append(index)
         elif who == COMPLETE and pending:
             count = body.get("messages") if isinstance(body, dict) else 1
             count = count if type(count) is int and 0 < count <= len(pending) else 1
-            finished.update(pending[-count:])
+            finished.update(dict.fromkeys(pending[-count:], index))
             pending.clear()
     return finished
+
+
+def timeline(turn):
+    """The original request, the places after questions, and events before each answer or after the last."""
+    answers = _rows(turn.get("answers"))
+    rows = [[] for _ in range(len(answers) + 1)]
+    for at, who, body in events(turn):
+        if 0 <= at <= len(answers):
+            rows[at].append((who, body))
+        elif who == "" and isinstance(body, str):
+            rows[-1].append((who, body))
+    raw = turn.get("request")
+    request, *added = planner.split_request(raw if isinstance(raw, str) else "", turn.get("sizes"))
+    if turn.get("short"):
+        request, *added = map(planner.as_typed, (request, *added))
+    questions = [i for i, answer in enumerate(answers, 1) if isinstance(answer, dict)
+                 and (answer.get("asked") or any(who == "" for who, _ in rows[i]))]
+    # A retry folds additions into the request. Their positions can follow complete answers.
+    placed = set()
+    for row in rows:
+        for i, (who, n) in enumerate(row):
+            if who == "added" and type(n) is int and 0 <= n < len(added) and n not in placed:
+                row[i] = ("", added[n])
+                placed.add(n)
+    # Older records tell us only which question came before the addition.
+    known = [p for p in _rows(turn.get("added")) if type(p) is int and p >= 0]
+    insert = defaultdict(list)
+    for i, place in enumerate(planner.placed(len(added), known, len(questions))):
+        if i not in placed:
+            insert[questions[place - 1] if place else 0].append(("", added[i]))
+    for i, additions in insert.items():
+        after = next((n for n, (who, _) in enumerate(rows[i], 1) if not who), 0) if i else 0
+        rows[i][after:after] = additions
+    return request, set(questions), rows
 
 
 def messages(turn):
@@ -116,30 +176,11 @@ def messages(turn):
     if not _visible(turn):
         return
     answers = _rows(turn.get("answers"))
-    timeline = defaultdict(list)
-    for at, who, body in events(turn):
-        timeline[at].append((who, body))
-    raw = turn.get("request")
-    request, *added = planner.split_request(raw if isinstance(raw, str) else "", turn.get("sizes"))
-    if turn.get("short"):
-        request, *added = map(planner.as_typed, (request, *added))
+    request, _, timeline_rows = timeline(turn)
     yield "User", request
-
-    # Additions folded into the request during a retry belong just after the corresponding reply.
-    questions = [i for i, answer in enumerate(answers, 1) if isinstance(answer, dict)
-                 and (answer.get("asked") or any(who == "" for who, _ in timeline[i]))]
-    known = [p for p in _rows(turn.get("added")) if type(p) is int and p >= 0]
-    insert = defaultdict(list)
-    for place, text in zip(planner.placed(len(added), known, len(questions)), added):
-        insert[questions[place - 1] if place else 0].append(("", text))
-    for i, additions in insert.items():
-        rows = timeline[i]
-        after = next((n for n, (who, _) in enumerate(rows, 1) if not who), 0) if i else 0
-        rows[after:after] = additions
-
-    for i in range(len(answers) + 1):
-        finished = _completed(timeline[i])
-        for index, (who, body) in enumerate(timeline[i]):
+    for i, rows in enumerate(timeline_rows):
+        finished = completed(rows)
+        for index, (who, body) in enumerate(rows):
             if who == "":
                 yield "User", body
             elif who in LABELS:
@@ -173,11 +214,11 @@ def messages(turn):
             yield prefix + _name(report.get("provider")) + " helper report", report.get("text")
 
 
-def public_messages(turn, *, users_only=False):
+def public_messages(turn, *, users_only=False, helper=False):
     """Filter search results and helper context. The next main AI uses the original record."""
     for author, text in messages(turn):
         if isinstance(text, str) and text and (not users_only or author == "User"):
-            text = public_text(text)
+            text = public_text(text, strict=helper)
             if text:
                 yield author, text
 

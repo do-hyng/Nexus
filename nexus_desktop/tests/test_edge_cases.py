@@ -321,19 +321,21 @@ class Access(DesktopFixture):
     def test_a_permission_changed_during_preparation_is_the_one_used(self):
         w = self.launch("claude")
         self.choose("read")
-        ready, gate = w.session.prepare, threading.Event()
-        self.addCleanup(gate.set)
+        ready, prepared, gate = w.session.prepare, threading.Event(), threading.Event()
         def slow(*args):
             result = ready(*args)
-            gate.wait(5)
+            prepared.set()
+            gate.wait(60)
             return result
         with mock.patch.object(w.session, "prepare", slow):
-            self.send("x")
-            self.wait(lambda: w.state == "planning")
-            QTest.qWait(80)
-            w.session.access.select("auto", w.session.cwd)
-            w.access_changed()
-            gate.set()
+            try:
+                self.send("x")
+                self.wait(prepared.is_set)
+                self.assertEqual(w.state, "planning")
+                w.session.access.select("auto", w.session.cwd)
+                w.access_changed()
+            finally:
+                gate.set()
             self.idle()
         args = self.turns("claude")[-1]["args"]
         self.assertEqual(args[args.index("--permission-mode") + 1], "auto")
@@ -474,19 +476,22 @@ class Handing(TestCase):
     """The order of helpers, without a client."""
 
     def crew(self, *parts, background=False):
-        self.log, self.gates = [], {}
+        self.log = []
+        self.release = release = threading.Event()
+        self.done = done = threading.Event()
         def work(job):
             self.log.append(("start", job.stage.kind))
-            self.gates.setdefault(job.stage.kind, threading.Event()).wait(5)
+            release.wait(60)
             self.log.append(("end", job.stage.kind))
             job.finish(True, "r", job.call["files"])
+        def changed(job):
+            if job.state == "done" and not made.active():
+                done.set()
         rows = [(planner.Stage(kind, kind, who, "m", None, write=kind in ("code", "docs")),
                  {"role": kind, "task": kind, "files": files, "level": "normal"}) for kind, who, files in parts]
-        made = Crew(".", SimpleNamespace(links={}), lambda raw, clock, main: (rows, background), work, lambda job: None)
+        made = Crew(".", SimpleNamespace(links={}), lambda raw, clock, main: (rows, background), work, changed)
         self.addCleanup(made.finish)
-        self.addCleanup(lambda: [g.set() for g in self.gates.values()])
-        for kind, _, _ in parts:
-            self.gates[kind] = threading.Event()
+        self.addCleanup(release.set)
         made.call("delegate", {}, None, None, lambda ok, text: None)
         return made
 
@@ -494,12 +499,9 @@ class Handing(TestCase):
         for order in (("code", "review"), ("review", "code")):
             with self.subTest(order):
                 made = self.crew(*((kind, {"code": "claude", "review": "codex"}[kind], ["app.py"]) for kind in order))
-                [g.set() for g in self.gates.values()]
-                made_done = threading.Event()
-                for _ in range(300):
-                    if all(j.state == "done" for j in made.jobs.values()):
-                        break
-                    made_done.wait(.01)
+                self.assertEqual({j.stage.kind: j.state for j in made.jobs.values()}, {"code": "running", "review": "queued"})
+                self.release.set()
+                self.assertTrue(self.done.wait(16))
                 self.assertEqual(self.log, [("start", "code"), ("end", "code"), ("start", "review"), ("end", "review")])
 
     def test_a_file_promised_to_a_queued_helper_is_held(self):
@@ -525,22 +527,26 @@ class Keys(DesktopFixture):
         self.wait(lambda: w.chat.inquiry and w.chat.choices)
         return w
 
-    def test_a_typed_answer_turns_stop_into_send(self):
+    def test_only_the_question_sends_the_answer_and_stop_stays_stop(self):
         w = self.ask()
+        w.composer.editor.setPlainText("Draft")
         self.assertEqual(w.composer.send.property("symbol"), "stop")
-        w.composer.editor.setPlainText("내 답")
-        self.assertEqual(w.composer.send.property("symbol"), "arrow")
-        w.composer.send.click()
-        self.wait(lambda: w.state == "idle" or w.chat.inquiry and w.chat.inquiry.current == 2)
-        self.assertFalse([c for c in self.calls() if "cancelled" in c])
-        w.stop()
+        w.chat.choices.rows[1][0].click()
+        self.wait(lambda: w.chat.inquiry and w.chat.inquiry.current == 2)
+        w.chat.choices.editor.setPlainText("내 답")
+        self.assertEqual(w.composer.send.property("symbol"), "stop")
+        w.chat.choices.send.click()
         self.idle()
+        self.assertEqual(w.composer.editor.toPlainText(), "Draft")
+        replies, = [c["input_replies"] for c in self.calls() if "input_replies" in c]
+        self.assertEqual(replies["q1"]["answers"], ["내 답"])
+        self.assertFalse([c for c in self.calls() if "cancelled" in c])
 
     def test_the_number_pad_works_like_the_other_keys(self):
         w = self.ask()
-        QTest.keyClick(w.composer.editor, Qt.Key.Key_2, Qt.KeyboardModifier.KeypadModifier)
+        QTest.keyClick(w.chat.choices.target(), Qt.Key.Key_2, Qt.KeyboardModifier.KeypadModifier)
         self.assertEqual(w.chat.choices.index, 1)
-        QTest.keyClick(w.composer.editor, Qt.Key.Key_Enter, Qt.KeyboardModifier.KeypadModifier)
+        QTest.keyClick(w.chat.choices.target(), Qt.Key.Key_Enter, Qt.KeyboardModifier.KeypadModifier)
         self.wait(lambda: w.chat.inquiry and w.chat.inquiry.current == 2)
         w.stop()
         self.idle()

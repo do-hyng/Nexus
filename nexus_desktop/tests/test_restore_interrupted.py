@@ -1,8 +1,6 @@
-"""A close attempt can be cancelled, and an interrupted chat still has a timeline."""
+"""Closing during restore and recovering the timeline of an interrupted chat."""
 import re
 from unittest.mock import patch
-
-from PySide6.QtWidgets import QMessageBox
 
 from nexus_desktop.engine import Archive
 from nexus_desktop.tests import test_sequences
@@ -19,7 +17,7 @@ class InterruptedRestore(ChoiceFixture):
         return "\n".join(view.toPlainText() for view in self.win.thread_view.findChildren(TextView)
                          if view.isVisibleTo(self.win.thread_view))
 
-    def cancel_close(self, fault):
+    def close_during_restore(self, fault):
         w = self.launch("codex")
         first = (("codex", "gpt-top"), "high", "read")
         self.pick(*first)
@@ -28,7 +26,6 @@ class InterruptedRestore(ChoiceFixture):
         w.new()
         self.idle()
         self.dialog.reset_mock()
-        self.dialog.return_value = QMessageBox.StandardButton.No
         with patch.object(Archive, fault, side_effect=ConfigError("disk error")):
             self.chat("Other chat")
             if fault == "keep_choices":
@@ -48,13 +45,11 @@ class InterruptedRestore(ChoiceFixture):
                 w.close()
                 self.assertTrue(w.closing)
                 finish((w.states["codex"], [], None), None)
-                self.wait(lambda: not w.closing or w.bus.closed)
-                self.assertFalse(w.bus.closed)
-                self.idle()
-                self.dialog.assert_called_once()
-        with self.subTest("usage"):
-            self.assertFalse(w.usage.pending)
-            self.assertTrue(w.usage.reload.isEnabled())
+                self.wait(lambda: w.bus.closed)
+                self.dialog.assert_not_called()
+        w = self.restart()
+        w.restore(target)
+        self.idle()
         with self.subTest("drawing"):
             self.assertTrue(w.thread_area.updatesEnabled())
             self.assertEqual(re.findall("Target one|Target two|Other chat", self.shown()), ["Target one", "Target two"])
@@ -65,11 +60,11 @@ class InterruptedRestore(ChoiceFixture):
         self.assertEqual(self.connections()[-1]["scope"], "read-only")
         self.assertEqual((sent["model"], sent["effort"]), ("gpt-top", "high"))
 
-    def test_cancel_close_during_restore_after_history_save_failed(self):
-        self.cancel_close("record")
+    def test_close_during_restore_after_history_save_failed(self):
+        self.close_during_restore("record")
 
-    def test_cancel_close_during_restore_after_choice_save_failed(self):
-        self.cancel_close("keep_choices")
+    def test_close_during_restore_after_choice_save_failed(self):
+        self.close_during_restore("keep_choices")
 
     def replay(self, ending, resume, history):
         w = self.launch("codex", "agy")

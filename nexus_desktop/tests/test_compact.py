@@ -9,7 +9,7 @@ from PySide6.QtWidgets import QLabel
 from nexus_desktop import engine
 from nexus_desktop.commands import matches
 from nexus_desktop.engine import UNSAVED, Archive, edit_preferences
-from nexus_desktop.tests import test_retry_identity
+from nexus_desktop.tests import test_retry_identity, test_typing
 from nexus_desktop.tests.test_chat_choices import ChoiceFixture
 from nexus_desktop.tests.test_main_agent import CODE
 from nexus_desktop.widgets import TextView
@@ -17,6 +17,7 @@ from nexus_terminal import app, lead, team
 from nexus_terminal.config import PROVIDERS, ConfigError, file_lock
 from nexus_terminal.planner import COMPACT
 from nexus_terminal.sessions import Journal, digest, unseal
+from nexus_terminal.transport import Pipe
 from nexus_terminal.workers import Worker
 
 DONE, REFUSED = "대화를 압축했습니다", "압축하지 못했습니다"
@@ -24,6 +25,56 @@ DONE, REFUSED = "대화를 압축했습니다", "압축하지 못했습니다"
 
 class Compact(ChoiceFixture):
     retry = test_retry_identity.RetryIdentity.retry
+    command = "/compact   Keep the test results  "
+
+    def test_stop_or_failed_preparation_returns_the_command_before_waiting_and_new_words(self):
+        for name in ("claude", "agy"):
+            with self.subTest(name=name):
+                w = self.launch(name)
+                self.ask(name, "First")
+                gate = test_typing.Typing.pause(self, w.session, "prepare", fail=name == "agy")
+                self.send(self.command)
+                test_typing.Typing.enter(self, "Second")
+                if name == "claude":
+                    w.stop()
+                QTest.keyClicks(w.composer.editor, "Draft")
+                gate.set()
+                self.idle()
+                self.assertEqual(w.composer.editor.toPlainText(), self.command + "\n\nSecond\n\nDraft")
+                self.assertEqual(len(self.turns(name)), 1)
+                w.close()
+
+    def test_a_declined_permission_keeps_the_unsent_command(self):
+        w = self.launch("claude")
+        self.ask("claude", "First")
+        with patch.object(w.session, "_approved", side_effect=ConfigError("Permission changed")):
+            self.send(self.command)
+            QTest.keyClicks(w.composer.editor, "Later")
+            self.idle()
+        self.assertEqual(w.composer.editor.toPlainText(), self.command + "\n\nLater")
+        self.assertEqual(len(self.turns("claude")), 1)
+
+    def test_the_command_changes_hands_when_the_client_pipe_takes_it(self):
+        send = Pipe.send
+
+        def broken(pipe, packet):
+            if packet.get("type") == "user" or packet.get("method") == "session/prompt":
+                raise BrokenPipeError("failed before dispatch")
+            send(pipe, packet)
+
+        for name in ("claude", "agy"):
+            with self.subTest(name=name):
+                w = self.launch(name)
+                self.ask(name, "First")
+                with patch.object(Pipe, "send", broken):
+                    self.chat(self.command)
+                self.assertEqual(len(self.turns(name)), 1)
+                self.assertEqual(w.composer.editor.toPlainText(), self.command)
+                with patch.object(w.session, "_keep_links", side_effect=ConfigError("failed after dispatch")):
+                    self.chat(self.command)
+                self.assertEqual(len(self.turns(name)), 2)
+                self.assertEqual(w.composer.editor.toPlainText(), "Keep the test results" if name == "agy" else "")
+                w.close()
 
     def ask(self, name, text):
         self.send(text, provider=name)

@@ -174,7 +174,7 @@ class Parallel(DesktopFixture):
         page = self.start("Hidden response")
         w.new()
         release = threading.Event()
-        w.bus.lane.submit(release.wait, 8)
+        w.bus.lane.submit(release.wait, 60)
         try:
             page.prompt.yes.click()
             self.wait(lambda: page.unread)
@@ -318,8 +318,13 @@ class Parallel(DesktopFixture):
         b = self.start("Second page")
         self.wait(lambda: a.prompt is not None)
         self.assertIsNot(a.prompt, b.prompt)
+        self.dialog.reset_mock()
         w.close()
         self.wait(lambda: w.bus.closed)
+        self.dialog.assert_not_called()
+        for page in (a, b):
+            page.lane.shutdown(wait=True)
+        self.assertFalse(any(p.session.retryable for p in (a, b)))
         self.assertTrue(all(p.session.cancel.is_set() for p in (a, b)))
         self.assertFalse(any(row.get("permission") == "allow" for row in self.calls()))
         self.assertFalse(w.writers.active or w.writers.pending)

@@ -28,10 +28,11 @@ class ChatControls(DesktopFixture):
         self.wait(lambda: w.chat.inquiry)
         w.chat.choices.rows[1][0].click()
         self.wait(lambda: w.chat.inquiry and w.chat.inquiry.current == 2)
-        for index, expected in ((1, "arrow"), (1, "stop"), (1, "arrow"), (0, "arrow")):
+        for index, expected in ((1, {1}), (1, set()), (1, {1}), (0, {1, 0})):
             QTest.mouseClick(w.chat.choices.rows[index][0], Qt.MouseButton.LeftButton)
-            self.assertEqual(w.composer.send.property("symbol"), expected)
-        QTest.mouseClick(w.composer.send, Qt.MouseButton.LeftButton)
+            self.assertEqual(w.chat.choices.selected, expected)
+            self.assertEqual(w.composer.send.property("symbol"), "stop")
+        QTest.mouseClick(w.chat.choices.send, Qt.MouseButton.LeftButton)
         self.idle()
         self.assertEqual([c["input_replies"] for c in self.calls() if "input_replies" in c],
                          [{"Which style?": "Bold", "Which pages?": "About, Home"}])

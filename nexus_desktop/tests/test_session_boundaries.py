@@ -18,7 +18,7 @@ class SessionBoundaries(cases.Answers):
 
         def unavailable():
             entered.set()
-            go.wait(5)
+            go.wait(60)
             raise ConfigError("busy")
 
         draft = "Inspect the earlier work"
@@ -50,7 +50,7 @@ class SessionBoundaries(cases.Answers):
         def blocked(journal, state, *args, **kwargs):
             if state == "ready":
                 entered.set()
-                go.wait(5)
+                go.wait(60)
                 raise ConfigError("busy")
             return save(journal, state, *args, **kwargs)
 
@@ -112,7 +112,7 @@ class SessionBoundaries(cases.Answers):
         def delayed(journal, close=False):
             if close and not entered.is_set():
                 entered.set()
-                go.wait(5)
+                go.wait(60)
                 raise ConfigError("busy")
             return incoming(journal, close)
 

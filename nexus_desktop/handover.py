@@ -16,7 +16,7 @@ from nexus_terminal.config import PROVIDERS
 from nexus_terminal.providers import LABELS
 from nexus_terminal.steps import PLAN, restored
 from nexus_terminal.team import HELPERS, OWN_WORK, standing
-from nexus_terminal.planner import COMPACT, as_typed, placed, split_answer, split_request
+from nexus_terminal.planner import COMPACT, as_typed, split_answer
 from nexus_terminal.textutil import clip_middle, cut, fair_limit, one_line, trim_message
 from .locales.notifications import english
 from .questions import unanswered
@@ -95,18 +95,30 @@ def _helper(data):
     return f"- {who}: {state}" + (f" · {task}" if task else "")
 
 
-def _messages(turn):
-    """What the main AI wrote besides its last answer: (whole answers, notes on the way)."""
-    whole, notes = [], []
-    for event in room.events(turn):
-        if event[1] in PROVIDERS and isinstance(event[2], str):
-            notes.append(event[2])
-        elif event[1] == COMPLETE and notes:
-            count = event[2].get("messages") if isinstance(event[2], dict) else 1
-            count = count if type(count) is int and 0 < count <= len(notes) else 1
-            whole.append("\n\n".join(notes[-count:]))
-            del notes[-count:]
+def _messages(timeline):
+    """Completed answers at their original positions, and the other progress updates."""
+    whole, notes = {}, []
+    for at, rows in enumerate(timeline):
+        finished = room.completed(rows)
+        last = None
+        for i, (who, text) in enumerate(rows):
+            if i in finished:
+                if last != finished[i]:
+                    start, last = (at, i), finished[i]
+                    whole[start] = text
+                else:
+                    whole[start] += "\n\n" + text
+            elif who == "":
+                last = None  # the user's words can come between two blocks of an answer
+            elif who in PROVIDERS and isinstance(text, str):
+                notes.append(text)
     return whole, notes
+
+
+def completed(events):
+    """A bounded copy for the short record, drawn only from marked answers."""
+    whole, _ = _messages([[(who, text) for _, who, text in events]])
+    return "\n\n".join(cut(whole.values(), 2_400))
 
 
 def _bounded(text, size):
@@ -119,25 +131,32 @@ def _bounded(text, size):
 
 def progress(turn, size=1_800, *, earlier=""):
     """What a turn left behind, apart from its last answer: earlier ones, files, helpers and, without an answer, how far it came."""
-    helpers = [h for h in _events(turn, "helper") if isinstance(h, dict)]
-    files = [f for a in turn.get("answers") or () if isinstance(a, dict) for f in a.get("files") or ()]
-    files += [*(turn.get("files") or ()), *(f for h in helpers for f in h.get("changed") or ())]
+    whole, said = _messages([[(who, text) for _, who, text in room.events(turn)]])
     lines = []
-    answers = [a for a in turn.get("answers") or () if isinstance(a, dict)]
-    whole, said = _messages(turn)
     if whole and earlier:
         # A stopped retry gets one public block before any private notes. Keep the newest answer
         # inside even the leading portion of the 2,000-character recovery record after clipping.
         old, notes = room.answer_block(earlier)
-        replies = [t for t in (old, "\n\n".join(whole)) if t]
+        replies = [t for t in (old, "\n\n".join(whole.values())) if t]
         each = fair_limit(replies, 1_200)
-        lines.append(room.WHOLE + "\n\n".join(_bounded(t, each) for t in replies))
+        lines.append(room.completed_text([_bounded(t, each) for t in replies]))
         if notes:
             lines.append(room.EARLIER + notes.removeprefix(room.EARLIER))
     elif earlier:
         lines.append(earlier)
     elif whole:
-        lines.append(room.WHOLE + "\n\n".join(cut(whole, size)))
+        lines.append(room.completed_text(whole.values(), size))
+    lines.append(_details(turn, size, whole, said))
+    return "\n".join(filter(None, lines))
+
+
+def _details(turn, size, whole, said):
+    """Progress and file and helper notes. Complete answers have their own place in the conversation."""
+    helpers = [h for h in _events(turn, "helper") if isinstance(h, dict)]
+    answers = [a for a in turn.get("answers") or () if isinstance(a, dict)]
+    files = [f for a in answers for f in a.get("files") or ()]
+    files += [*(turn.get("files") or ()), *(f for h in helpers for f in h.get("changed") or ())]
+    lines = []
     if turn.get("stopped") or answers and not str(answers[-1].get("text") or "").strip():
         if said:
             lines.append("Last progress:\n" + clip_middle("\n".join(said[-3:]), min(size, 1_800) // (2 if whole else 1)))
@@ -157,17 +176,22 @@ def progress(turn, size=1_800, *, earlier=""):
 
 def _replies(text, ask, held, first):
     """What the user said during a task that only a short record is left of, and the rest of that record. ``first``: the number of the first."""
-    said, rest = split_answer(text)
-    said, rest = [(later, as_typed(question), held.shown(n, as_typed(words)))
-                  for n, (later, question, words) in enumerate(said, first)], as_typed(rest)
+    entries, rest = split_answer(text)
+    said = []
+    for later, question, words in entries:
+        if words:
+            words = held.shown(first, as_typed(words))
+            first += 1
+        said.append((later, as_typed(question), words))
     lines = [f"({len(said) - FOLLOW_UPS} earlier messages left out)"] if len(said) > FOLLOW_UPS else []
     said = said[-FOLLOW_UPS:]
     each = max(SHORT, fair_limit([words for *_, words in said], ask * 2))
     for later, question, words in said:
         if question:
-            lines.append("AI asked: " + one_line(question, min(120, ask // 4)))
-        lines.append(("Added during the task: " if later else "The user answered: ") + clip_middle(words, each))
-    return lines, rest
+            lines.append("AI asked: " + (one_line(question, min(120, ask // 4)) if words else clip_middle(question, ask)))
+        if words:
+            lines.append(("Added during the task: " if later else "The user answered: ") + clip_middle(words, each))
+    return lines, as_typed(rest)
 
 
 def _status(turn):
@@ -188,43 +212,56 @@ def _turn(turn, sizes, held):
     ask, reply, first = sizes or (WIDE * 9,) * 3
     answers = [a if isinstance(a, dict) else {} for a in turn.get("answers") or ()]
     who = next((LABELS[p] for p in (turn.get("provider"), *(a.get("provider") for a in reversed(answers))) if p in LABELS), "")
-    events = [(e[0] if e[0] in range(len(answers)) else len(answers), e[2])
-              for e in turn.get("events") or () if len(e) == 3 and e[1] == "" and isinstance(e[2], str)]
-    # A question from the AI is an answer that the user replied to. The words that follow it are the reply.
-    asked = [bool(a.get("asked")) or any(place == at + 1 for place, _ in events) for at, a in enumerate(answers)]
-    # The request of a task that failed, or that only a short record is left of, holds later messages as well.
-    request, *added = split_request(str(turn.get("request", "")), turn.get("sizes"))
-    if turn.get("short"):
-        request, *added = map(as_typed, (request, *added))
-    known = turn.get("added") if isinstance(turn.get("added"), list) else []
-    places = placed(len(added), [p for p in known if type(p) is int], sum(asked))
-    said = []
-    for at in range(len(answers) + 1):
-        words = [text for place, text in events if place == at]
-        replies = 1 if at and asked[at - 1] else 0
-        said += [(at, text) for text in (*words[:replies], *(t for t, p in zip(added, places) if p == at), *words[replies:])]
-    said = [(at, held.shown(n, text)) for n, (at, text) in enumerate(said, 1)]
+    request, questions, timeline = room.timeline(turn)
+    users = (((at, i), text) for at, rows in enumerate(timeline) for i, (kind, text) in enumerate(rows)
+             if kind == "" and isinstance(text, str))
+    said = [(place, held.shown(n, text)) for n, (place, text) in enumerate(users, 1)]
     after = len(said) + 1
     lines = [status, "User: " + clip_middle(held.shown(0, request), first)]
     if sizes and len(said) > FOLLOW_UPS:
         lines.append(f"({len(said) - FOLLOW_UPS} earlier messages left out)")
         said = said[-FOLLOW_UPS:]
-    each = max(SHORT, fair_limit([text for _, text in said], ask * 2))
+    words = dict(said)
+    each = max(SHORT, fair_limit(words.values(), ask * 2))
     short = max(1, reply // 3 // max(1, len(answers) - 1))
     left = trim_message(str(turn.get("progress") or ""))
-    notes = "" if left else progress(turn, reply // 2)
-    for at in range(len(answers) + 1):
-        for n, text in enumerate(text for place, text in said if place == at):
-            lines.append(("The user answered: " if at and asked[at - 1] and not n else "Added during the task: ") + clip_middle(text, each))
-        if at == len(answers) - 1 and not turn.get("stopped") and any(_events(turn, COMPLETE)):
-            lines.append(clip_middle(notes, reply))
+    whole, updates = _messages(timeline)
+    # A correction or a question can follow an already complete answer in the same turn.
+    # Only then split the block. Otherwise even its headings and spacing stay as they were.
+    notes = "" if left else _details(turn, reply // 2, whole, updates)
+    inline = {}
+    limit = reply
+    if whole and min(whole) < max([*words, (len(answers) - 1, -1)]):
+        size = reply // 2
+        if left:
+            saved, left = room.answer_block(left)
+            if saved:
+                size = min(size, len(saved))
+            if left.startswith("…["):  # a clipped tail may repeat part of the answer
+                left = _details(turn, size, whole, updates)
+        for (at, i), part in zip(whole, cut(whole.values(), size)):
+            inline[at, i] = LABELS[timeline[at][i][0]] + " answered: " + part
+        limit = max(0, reply - sum(len(text) + 1 for text in inline.values()))
+    elif whole and not left:
+        notes = (room.WHOLE + "\n\n".join(cut(whole.values(), reply // 2)) + "\n" + notes).rstrip("\n")
+    for at, rows in enumerate(timeline):
+        answering = at in questions and not answers[at - 1].get("unanswered")
+        for i in range(len(rows)):
+            if (at, i) in words:
+                lines.append(("The user answered: " if answering else "Added during the task: ") + clip_middle(words[at, i], each))
+                answering = False
+            elif (at, i) in inline:
+                lines.append(inline[at, i])
+        if at == len(answers) - 1 and not turn.get("stopped") and whole:
+            if limit:
+                lines.append(clip_middle(notes, limit))
             notes = ""
         if at < len(answers) and answers[at].get("text"):
             replies, text = _replies(_said(answers[at]), ask, held, after) if answers[at].get("role") == "저장된 요약" else ([], _said(answers[at]))
             lines += replies
             if text:
                 author = LABELS.get(answers[at].get("provider"), who or "AI")
-                lines.append(f"{author} {'asked' if asked[at] else 'answered'}: "
+                lines.append(f"{author} {'asked' if at + 1 in questions else 'answered'}: "
                              + clip_middle(text, max(1, reply - short * (len(answers) - 1)) if at == len(answers) - 1 else short))
             else:
                 lines.append(f"Status: {who or 'the AI'} finished without an answer")
@@ -238,7 +275,8 @@ def _turn(turn, sizes, held):
         lines.append(f"Status: {who or 'the AI'} finished without an answer")
     if room.blocked(turn):
         lines.append("Status: " + room.BLOCKED)
-    lines.append(clip_middle(left or notes, reply))
+    if limit:
+        lines.append(clip_middle(room.progress_text(left or notes), limit))
     return "\n".join(filter(None, lines))
 
 
@@ -423,7 +461,7 @@ def snapshot(note, prior, live):
     recent = []
     for n in sorted(prior)[-2:]:
         user = later = reply = progress = ""
-        for author, text in room.public_messages(prior[n]):
+        for author, text in room.public_messages(prior[n], helper=True):
             if author == "User":
                 if not user:
                     user = text
@@ -445,7 +483,7 @@ def snapshot(note, prior, live):
             recent.append(row)
     words, reports = [], []
     names = {name + " helper report": key for key, name in LABELS.items()}
-    for author, text in room.public_messages(live):
+    for author, text in room.public_messages(live, helper=True):
         if author == "User":
             words.append(text)
         elif provider := names.get(author.removeprefix(room.LIMITED).removeprefix(room.RECHECK + " · ")):

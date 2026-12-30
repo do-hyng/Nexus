@@ -57,8 +57,9 @@ class Answers(Chat):
     def waiting(self, main, *, delay=12, history=True, **extra):
         """The main AI has answered. Only its helper is still at work."""
         helper = self.other(main)
+        wait = {"wait_for_release": True} if delay is None else {"delay": delay}
         self.state(**{main: {"text": ANSWER, "handoffs": [{**CODE, "background": True}], "delay": .35, **extra},
-                      helper: {"text": REPORT, "delay": delay}})
+                      helper: {"text": REPORT, **wait}})
         w = self.begin(history=history)
         w.save(lambda d: team.set_helper(d, "code", provider=helper))
         self.send("Make a button", provider=main)
@@ -230,13 +231,15 @@ class InterruptedAnswer(Answers):
                 def complete(*args):
                     turn(*args)
                     here.set()
-                    go.wait(10)
+                    go.wait(60)
 
                 with mock.patch.object(workers.Worker, "turn", complete):
-                    self.send(FIRST, provider=main)
-                    self.wait(here.is_set)
-                    w.stop()
-                    go.set()
+                    try:
+                        self.send(FIRST, provider=main)
+                        self.wait(here.is_set)
+                        w.stop()
+                    finally:
+                        go.set()
                     self.idle()
                 self.assertEqual((self.shown(ANSWER), self.recorded(ANSWER)), (1, 1))
                 self.state()
@@ -392,7 +395,7 @@ class WhileAHelperWorks(Answers):
                         def first(provider, text):
                             if ANSWER in text:
                                 here.set()
-                                go.wait(15)
+                                go.wait(60)
                             return call(provider, text)
                         return first
 
@@ -414,8 +417,8 @@ class WhileAHelperWorks(Answers):
 
 class MoreWork(Answers):
     def two_prompts(self, main, *, history=True, **second):
-        self.state(**{main: {"mode": "queued", "text": ANSWER, "delay": 1,
-                             "then": {"delay": 0, "text": REPORT, **second}}})
+        self.state(**{main: {"mode": "queued", "text": ANSWER, "wait_for_release": main != "codex",
+                             "then": {"wait_for_release": False, "text": REPORT, **second}}})
         w = self.begin(history=history)
         before = len(self.turns(main))
         if main == "codex":
@@ -435,7 +438,10 @@ class MoreWork(Answers):
             self.send(FIRST, provider=main)
             self.wait(lambda: w.accept and len(self.turns(main)) > before)
             self.send(SECOND)
+            self.wait(lambda: not w.adding)
+            (self.bin / "release").touch()
             self.idle()
+            (self.bin / "release").unlink()
         self.assertEqual(len(self.turns(main)), before + 2)
         return w
 
@@ -460,13 +466,11 @@ class MoreWork(Answers):
         self.reopen()
         self.assertEqual(self.ask("codex").count(ANSWER), 2)
 
-    def retry_and_switch(self, main, *, enable_history=False):
+    def retry_and_switch(self, main):
         self.state(**{main: {"text": REPORT}})
         w = self.reopen()
         self.assertTrue(w.session.retryable)
         self.assertEqual(self.shown(ANSWER), 1)
-        if enable_history:
-            w.save(lambda d: edit_preferences(d, history=True))
         w.chat.retry()
         self.wait(lambda: w.prompt is not None or w.state == "idle")
         if w.prompt:
@@ -488,14 +492,26 @@ class MoreWork(Answers):
                     self.assertEqual(self.shown(ANSWER), 1)
                     self.retry_and_switch(main)
 
-    def test_close_while_waiting_then_retry_without_full_history(self):
+    def test_close_while_waiting_keeps_the_complete_answer_without_retry(self):
         for enable in (False, True):
             with self.subTest(enable_history=enable):
                 self.state(claude={"background": 1, "endless": True, "update": DRAFT, "text": ANSWER})
                 w = self.begin(history=False)
                 self.send(FIRST, provider="claude")
                 self.wait(lambda: self.shown(ANSWER) and any(e[1] == handover.COMPLETE for e in w.session.chat_events))
-                self.retry_and_switch("claude", enable_history=enable)
+                sid = w.active_id
+                w.close()
+                self.wait(lambda: w.bus.closed)
+                self.state()
+                w = self.launch()
+                w.restore(sid)
+                self.idle()
+                self.assertFalse(w.session.retryable)
+                self.assertEqual(self.shown(ANSWER), 1)
+                if enable:
+                    w.save(lambda d: edit_preferences(d, history=True))
+                self.assertEqual(self.ask("codex").count(ANSWER), 1)
+                w.close()
 
     def test_a_stop_during_the_next_part_keeps_the_answer_and_not_the_draft_as_one(self):
         """The first answer is there, then a message of the user is worked on, and that part is stopped halfway."""
@@ -526,7 +542,14 @@ class MoreWork(Answers):
                     w = self.reopen()
                     prompt = self.ask(self.other(main))
                     self.assertEqual([prompt.count(t) for t in (ANSWER, FIRST, DRAFT)], [1, 1, 1], prompt)
-                    whole = prompt.partition(WHOLE)[2].partition("Last progress")[0]
+                    heading = WHOLE
+                    if history:
+                        turn = Archive.read(w.session)[0][-2]
+                        order = [body for _, body in room.messages(turn) if body in (ANSWER, FIRST)]
+                        self.assertEqual(order, sorted((ANSWER, FIRST), key=prompt.index))
+                        if order[0] == ANSWER:
+                            heading = room.LABELS[main] + " answered: "
+                    whole = prompt.partition(heading)[2].partition("Last progress")[0]
                     self.assertIn(ANSWER, whole)
                     self.assertNotIn(DRAFT, whole)
                     w.close()
@@ -585,7 +608,7 @@ class MoreWork(Answers):
 class AfterTheAnswer(Answers):
     """The inbox cannot be closed at the end of the answer, and it still holds what the user sent meanwhile."""
 
-    def left_over(self, main, texts, *, saves=0, wait=10):
+    def left_over(self, main, texts, *, saves=0, wait=60):
         """``saves``: how many attempts to read it fail."""
         self.state(**{main: {"text": ANSWER, "delay": .4}})
         w = self.begin()
@@ -700,23 +723,24 @@ class BeforeAnythingStarts(Answers):
         if earlier:
             self.ask("claude", "Old request")
         at, go, save, hits = threading.Event(), threading.Event(), Journal.save, []
-        self.addCleanup(go.set)
 
         def storing(journal, state, *args, **more):
             if state == "ready" and not hits:
                 hits.append(1)
                 at.set()
-                go.wait(6)
+                go.wait(60)
                 if fail:
                     raise ConfigError("세션 저장소 오류(OperationalError)")
             return save(journal, state, *args, **more)
 
         with mock.patch.object(Journal, "save", storing), mock.patch("nexus_desktop.window.SAVE_AGAIN", 60_000):
-            self.send("New request", provider="codex")
-            self.wait(lambda: w.state == "running" and at.is_set())
-            if stop:
-                w.stop()
-            go.set()
+            try:
+                self.send("New request", provider="codex")
+                self.wait(lambda: w.state == "running" and at.is_set())
+                if stop:
+                    w.stop()
+            finally:
+                go.set()
             self.idle()
             if w.session.unstored:
                 self.assertTrue(w.session.save_again())

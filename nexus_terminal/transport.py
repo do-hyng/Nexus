@@ -29,6 +29,13 @@ class CannotResume(Interrupted):
         super().__init__("session", "이 AI의 대화를 이어갈 수 없어 압축하지 않았습니다.")
 
 
+def prompt_queued(worker, receipt):
+    """Later additions have their own receipts. Keep the first for an interrupted command."""
+    if not getattr(worker, "started", False):
+        worker.written = receipt
+        worker.started = True
+
+
 class Pipe:
     def __init__(self, argv, cwd, provider, *, journal=None, write=False, main=False):
         env = providers.run_env(provider)
@@ -47,6 +54,7 @@ class Pipe:
         self.proc = self.child.proc
         self.lines = queue.Queue()
         self.send_queue = queue.Queue()
+        self.cancelled = lambda: False
         self.errors = deque(maxlen=10)
         self.closed = False
         self.threads = []
@@ -75,22 +83,32 @@ class Pipe:
     def _write(self):
         try:
             with self.proc.stdin as stream:
-                for payload in iter(self.send_queue.get, None):
+                for payload, cancelled, written in iter(self.send_queue.get, None):
+                    # Configuration, resume and instructions go through the same gate as prompts.
+                    if cancelled and (process.clients.closed or cancelled()):
+                        continue
                     stream.write(payload)
                     stream.flush()
+                    written.set()
         except (OSError, ValueError):
             self.lines.put(None)
 
     def send(self, obj):
+        return self._queue(obj, self.cancelled)
+
+    def _queue(self, obj, cancelled):
         if self.closed or self.proc.poll() is not None:
             self._ended()
-        self.send_queue.put(json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8") + b"\n")
+        payload = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8") + b"\n"
+        written = threading.Event()
+        self.send_queue.put((payload, cancelled, written))
+        return written
 
     def interrupt(self, packet, acknowledged):
         """Give this child a short chance to cancel its turn before process cleanup."""
         deadline = time.monotonic() + .35
         try:
-            self.send(packet)
+            self._queue(packet, None)  # only this interrupt can still go out
             while (left := deadline - time.monotonic()) > 0:
                 if acknowledged(self.receive(left)):
                     return

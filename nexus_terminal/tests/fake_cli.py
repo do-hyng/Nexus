@@ -15,6 +15,7 @@ import uuid
 HERE = os.path.dirname(os.path.abspath(__file__))
 NAME = os.path.splitext(os.path.basename(__file__))[0]
 ARGS = sys.argv[1:]
+HOLD = 60  # Safety limit while the test acts on a running client.
 sys.stdout.reconfigure(encoding="utf-8")
 
 
@@ -163,6 +164,13 @@ def next_turn(count):
 
 
 def response(prompt):
+    if NAME == "claude" and (name := STATE.get("command_file")):
+        command, _, args = prompt.partition(" ")
+        if command == "/" + name:
+            with open(os.path.join(".claude", "commands", name + ".md"), encoding="utf-8") as file:
+                text = file.read().replace("$ARGUMENTS", args)
+            log(expanded=text)
+            return text
     if STATE.get("question") and "[The user's answers]" not in prompt:
         return STATE["question"]
     if STATE.get("second") and "[The user's answers]\nstep one" in prompt:
@@ -261,7 +269,7 @@ def codex_child(sid, turn, count, incoming, late):
         emit({"method": "item/started", "params": {**at, "item": {"type": "commandExecution", "id": "child-cmd", "command": "Get-Date"}}})
         emit({"method": "item/commandExecution/requestApproval", "id": "child-ask", "params": {
             **at, "command": "Get-Date", "cwd": os.getcwd(), "itemId": "child-cmd"}})
-        log(child_permission=incoming.get(timeout=30)["result"]["decision"])
+        log(child_permission=incoming.get(timeout=HOLD)["result"]["decision"])
         return
     emit({"method": "item/completed", "params": {**at, "item": {"type": "agentMessage", "text": "only for the main agent"}}})
     emit({"method": "item/completed", "params": {**at, "item": {
@@ -383,11 +391,15 @@ def opening():
     if action == "fail":
         sys.exit(1)
     if action == "wait":
-        deadline = time.monotonic() + 10
-        while not os.path.exists(os.path.join(HERE, "release")):
-            if time.monotonic() > deadline:
-                sys.exit(1)
-            time.sleep(.02)
+        wait_for_release()
+
+
+def wait_for_release():
+    deadline = time.monotonic() + HOLD
+    while not os.path.exists(os.path.join(HERE, "release")):
+        if time.monotonic() > deadline:
+            sys.exit(1)
+        time.sleep(.02)
 
 
 def run_live():
@@ -639,6 +651,27 @@ def run_live():
                 if prompt == "/compact" or prompt.startswith("/compact "):
                     claude_compacts(sid, ids, claude_mode, model, incoming)
                     continue
+                if prompt in ("/clear", "/model sonnet", "/effort high"):
+                    # A local command uses no model. A settings change shows up on the next prompt.
+                    previous, said = model, ""
+                    if prompt == "/clear":
+                        emit({"type": "conversation_reset", "session_id": sid})
+                        sid = str(uuid.uuid4())
+                    elif prompt == "/model sonnet":
+                        model, said = "sonnet", "Set model to `Sonnet 5.6` for this session only"
+                    else:
+                        effort, said = "high", "Set effort to high"
+                    emit({"type": "system", "subtype": "init", "session_id": sid, "apiKeySource": "none",
+                          "permissionMode": claude_mode, "model": claude_id(previous), "user_message_uuids": ids})
+                    if said:
+                        emit({"type": "assistant", "session_id": sid, "message": {"model": "<synthetic>",
+                              "content": [{"type": "text", "text": said}]}})
+                    command = prompt.split()[0]
+                    emit({"type": "user", "isReplay": True, "uuid": ids[0], "session_id": sid,
+                          "message": {"role": "user", "content": f"<command-name>{command}</command-name>"}})
+                    emit({"type": "result", "subtype": "success", "is_error": False, "result": said, "session_id": sid,
+                          "user_message_uuids": ids, "local_command": command[1:], "num_turns": 0})
+                    continue
                 if LEAD and "UserPromptSubmit" in hooks:
                     emit({"type": "control_request", "request_id": f"prompt-{ids[0]}", "request": {
                         "subtype": "hook_callback", "callback_id": hooks["UserPromptSubmit"][0]["hookCallbackIds"][0],
@@ -668,6 +701,8 @@ def run_live():
             for part in (partial[:3], partial[3:]):
                 emit({"type": "stream_event", "session_id": sid, "event": {"type": "content_block_delta",
                       "index": 0, "delta": {"type": "text_delta", "text": part}}})
+        if STATE.get("wait_for_release"):
+            wait_for_release()
         if MODE in ("native_question", "foreign_question", "secret_question") and count == 1:
             questions = [{"question": "Which style?", "header": "Style",
                           "options": [{"label":"Minimal", "description":"Keep it simple"},
@@ -681,7 +716,7 @@ def run_live():
                     q.update(id=f"q{n}", isOther=n==1, isSecret=MODE=="secret_question")
                 emit({"method":"item/tool/requestUserInput", "id":"input-1",
                       "params":{"threadId":target,"turnId":turn,"itemId":"question-a","questions":questions}})
-                packet = incoming.get(timeout=10)
+                packet = incoming.get(timeout=HOLD)
                 if packet.get("method") == "turn/interrupt":
                     log(cancelled=NAME)
                     emit({"id":packet["id"], "result":{}})
@@ -696,7 +731,7 @@ def run_live():
                 emit({"type":"control_request","request_id":"input-2","session_id":target,
                       "request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","tool_use_id":"question-b",
                                  "input":{"questions":questions}}})
-                packet = incoming.get(timeout=10)
+                packet = incoming.get(timeout=HOLD)
                 assert packet["response"]["request_id"] == "input-2"
                 response_body = packet["response"]["response"]
                 assert "updatedPermissions" not in response_body
@@ -711,13 +746,13 @@ def run_live():
             if MODE == "async_question_ends":
                 emit({"method": "turn/completed", "params": {**context, "turn": {"id": turn, "status": "completed"}}})
                 continue
-            packet = incoming.get(timeout=10)
+            packet = incoming.get(timeout=HOLD)
             assert packet["method"] == "turn/steer" and packet["params"]["expectedTurnId"] == turn
             log(addition=packet["params"]["input"][0]["text"])
             emit({"id": packet["id"], "result": {"turnId": turn}})
             taken(context, packet["params"]["input"][0]["text"], **number(packet["params"]))
         if MODE == "slow_steer":
-            packet = incoming.get(timeout=10)
+            packet = incoming.get(timeout=HOLD)
             emit({"id": packet["id"], "result": {"turnId": turn}})
             if partial:  # The old item keeps streaming after Codex accepts the addition.
                 emit({"method": "item/agentMessage/delta", "params": {**context, "itemId": writing, "delta": " and more "}})
@@ -727,7 +762,7 @@ def run_live():
                 writing = codex_writing(context, STATE["replacement"])
         if MODE in ("await_interrupt", "never_started", "slow_steer"):
             log(waiting_for_stop=True)
-            stop = incoming.get(timeout=10)
+            stop = incoming.get(timeout=HOLD)
             if NAME == "codex":
                 assert stop["method"] == "turn/interrupt" and stop["params"] == context
                 log(cancelled=NAME)
@@ -753,7 +788,7 @@ def run_live():
             elif NAME == "codex":
                 emit({**event, "params": {**context, **event["params"]}})
                 if event["method"] in ("item/commandExecution/requestApproval", "item/fileChange/requestApproval") and "id" in event:
-                    log(approval=incoming.get(timeout=10)["result"]["decision"])
+                    log(approval=incoming.get(timeout=HOLD)["result"]["decision"])
             else:
                 if LEAD and event.get("subtype") == "compact_boundary":  # it was full, in the middle of its work
                     snapshot(sid)
@@ -879,12 +914,12 @@ def run_live():
         if tool := STATE.get("claude_tool"):
             emit({"type": "control_request", "request_id": "approval-t", "session_id": sid, "request": {
                 "subtype": "can_use_tool", "tool_name": tool, "tool_use_id": "call-t", "input": STATE.get("input", {})}})
-            log(permission=incoming.get(timeout=10)["response"]["response"]["behavior"])
+            log(permission=incoming.get(timeout=HOLD)["response"]["response"]["behavior"])
         if MODE == "elicit":
             emit({"method": "mcpServer/elicitation/request", "id": "elicit-1", "params": {
                 **context, "serverName": "calendar", "mode": "form", "message": "Allow calendar to run create?",
                 "requestedSchema": {"type": "object", "properties": STATE.get("fields", {})}}})
-            log(permission=incoming.get(timeout=10)["result"]["action"])
+            log(permission=incoming.get(timeout=HOLD)["result"]["action"])
         if MODE=="ask" and NAME in {"claude","codex"}:
             if NAME=="claude":
                 assert ARGS[ARGS.index("--permission-prompts")+1]=="host"
@@ -894,7 +929,11 @@ def run_live():
                 emit({"type":"control_request","request_id":"approval-a","session_id":sid,
                       "request":{"subtype":"can_use_tool","tool_name":"PowerShell",
                                  "tool_use_id":"call-1","input":{"command":"Get-Date"}}})
-                packet=incoming.get(timeout=10)
+                packet=incoming.get(timeout=HOLD)
+                if packet.get("type") == "control_request" and packet["request"] == {"subtype": "interrupt"}:
+                    log(cancelled=NAME)
+                    emit({"type": "control_response", "response": {"subtype": "success", "request_id": packet["request_id"]}})
+                    continue
                 assert packet["type"]=="control_response" and packet["response"]["request_id"]=="approval-a"
                 answer=packet["response"]["response"]
                 assert "updatedPermissions" not in answer
@@ -908,7 +947,11 @@ def run_live():
             else:
                 emit({"method":"item/commandExecution/requestApproval","id":"approval-b",
                       "params":{**context,"command":"Get-Date","cwd":os.getcwd(),"itemId":"item-1"}})
-                packet=incoming.get(timeout=10)
+                packet=incoming.get(timeout=HOLD)
+                if packet.get("method") == "turn/interrupt" and packet["params"] == context:
+                    log(cancelled=NAME)
+                    emit({"id": packet["id"], "result": {}})
+                    continue
                 assert packet["id"]=="approval-b"
                 log(permission=packet["result"]["decision"])
                 if packet["result"]["decision"] == "decline" and STATE.get("tells_refusal"):
@@ -957,8 +1000,9 @@ def run_live():
         if MODE in ("hang", "tree"):
             time.sleep(60)
         # For live steering, synchronize with input instead of racing a fixed sleep on busy runners.
-        await_addition = STATE.get("additions", 1) if MODE == "await_addition" and count == 1 else 0
-        until = time.monotonic() + (10 if await_addition or STATE.get("wait_at") == count else STATE.get("delay", 0))
+        wait = (MODE == "await_addition" and count == 1) or count in STATE.get("await_addition_at", ())
+        await_addition = STATE.get("additions", 1) if wait else 0
+        until = time.monotonic() + (HOLD if await_addition or STATE.get("wait_at") == count else STATE.get("delay", 0))
         if NAME == "agy" or MODE == "queued":
             time.sleep(max(0, until - time.monotonic()))
         while time.monotonic() < until:
@@ -982,13 +1026,13 @@ def run_live():
                 # A streaming worker can acknowledge steering and keep working.
                 # Stay on the input queue until cancellation in the Stop test.
                 if STATE.get("hold_after_addition"):
-                    until = time.monotonic() + 30
+                    until = time.monotonic() + HOLD
                     continue
                 await_addition -= 1
                 if not await_addition:
                     break
-                until = time.monotonic() + 10
-        if STATE.get("delay"):
+                until = time.monotonic() + HOLD
+        if STATE.get("delay") or STATE.get("wait_for_release"):
             log(finished=prompt)
         text = response(prompt)
         if NAME == "codex":
@@ -1162,7 +1206,7 @@ def run_acp():
                     update("agent_message_chunk", content={"type": "text", "text": part})
             if MODE == "await_interrupt":
                 log(waiting_for_stop=True)
-                stop = incoming.get(timeout=10)
+                stop = incoming.get(timeout=HOLD)
                 assert stop["method"] == "session/cancel" and stop["params"]["sessionId"] == sid
                 log(cancelled=NAME)
                 emit({"jsonrpc":"2.0","id":msg["id"],"result":{"stopReason":"cancelled"}})
@@ -1181,6 +1225,8 @@ def run_acp():
                 continue
             asked = asked + 1
             next_turn(asked)
+            if STATE.get("wait_for_release"):
+                wait_for_release()
             if STATE.get("shorten_at") == asked:
                 used //= 3
                 counted(0)
@@ -1232,7 +1278,11 @@ def run_acp():
                 emit({"jsonrpc": "2.0", "id": ident, "method": "session/request_permission",
                       "params": {"sessionId": "other" if MODE == "foreign" else sid,
                                  "toolCall": {"toolCallId": ident}, "options": choices}})
-                answer = incoming.get(timeout=10)
+                answer = incoming.get(timeout=HOLD)
+                if answer.get("method") == "session/cancel" and answer["params"]["sessionId"] == sid:
+                    log(cancelled=NAME)
+                    emit({**out, "result": {"stopReason": "cancelled"}})
+                    continue
                 assert answer["id"] == ident
                 choice = answer["result"]["outcome"]
                 log(permission=choice.get("optionId", choice["outcome"]))

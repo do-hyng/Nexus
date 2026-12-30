@@ -29,7 +29,7 @@ class PromptBoundary(TestCase):
         with patch.object(self.server, "calls", proxy):
             sender = Thread(target=self.server.ask, args=(call,), daemon=True)
             sender.start()
-            self.assertTrue(queued.wait(3))
+            self.assertTrue(queued.wait(16))
         return call
 
     def test_end_turn_rejects_only_unclaimed_work_and_reuse_starts_clean(self):

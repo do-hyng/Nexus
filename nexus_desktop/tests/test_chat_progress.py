@@ -1,6 +1,6 @@
 """Offline end-to-end checks for the conversation and all three client protocols."""
 from pathlib import Path
-from unittest import TestCase
+from unittest import TestCase, mock
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QLabel, QPushButton
@@ -31,7 +31,7 @@ class PublicMessages(TestCase):
         col = providers.Collector("codex", on_message=lambda p, s: notes.append(s))
         for phase in ("commentary", "analysis", "final_answer"):
             col._codex({"type": "item.completed", "item": {"type": "agent_message", "phase": phase, "text": phase}})
-        self.assertEqual(notes, [NOTE, "commentary"])
+        self.assertEqual(notes, [NOTE, "commentary", "final_answer"])
         self.assertEqual(col.text, "final_answer")
 
     def test_legacy_antigravity_delta_buffers_are_scoped_to_the_step(self):
@@ -243,10 +243,24 @@ class ChatProgress(DesktopFixture):
     def test_followup_order_is_independent_of_ui_and_database_callback_order(self):
         w = self.launch("codex")
         w.set_state("running")
-        w.followup(18, "Repeat")
-        w.followup(18, "Repeat", received=True)
-        w.followup(19, "Repeat", received=True)
-        w.followup(19, "Repeat")
+        w.chat.show_chat(True)
+        w.accept = True
+        for number in (18, 19):
+            with mock.patch.object(w.bus, "submit") as job:
+                w.composer.editor.setPlainText("Repeat")
+                w.submit()
+                store, added = job.call_args.args
+            receipt = (w.active_id, number, "chat")
+            with mock.patch("nexus_desktop.window.Journal.enqueue",
+                            side_effect=lambda text, sid, noted: noted(number) or receipt):
+                self.assertEqual(store(), receipt)
+            if number == 18:
+                added(receipt, None)
+            self.assertEqual(len(w.chat.pending_rows), 1)
+            w.chat.handle("accepted", {"numbers": [number], "messages": ["Repeat"]})
+            if number == 19:
+                added(receipt, None)
+            self.assertFalse(w.chat.pending_rows)
         w.set_state("idle")
         self.wait(lambda: self.visible_text().count("Repeat") == 2)
         self.assertEqual(w.received, {18, 19})

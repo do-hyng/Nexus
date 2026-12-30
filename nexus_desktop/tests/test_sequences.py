@@ -10,6 +10,8 @@ A failing order is shortened and printed as a value for ``Sequences.run_order``.
 from __future__ import annotations
 
 import contextlib
+import copy
+import itertools
 import json
 import os
 from pathlib import Path
@@ -20,12 +22,14 @@ from types import SimpleNamespace
 from unittest import mock
 import uuid
 
-from nexus_desktop.engine import Archive, DesktopSession, edit_preferences
+from nexus_desktop import room
+from nexus_desktop.engine import Archive, DesktopSession, edit_preferences, turn_record
 from nexus_terminal import agy_acp, codex_rpc, inquiries, lead, outbox, planner, providers, workers
 from nexus_terminal.config import PROVIDERS, ConfigError, ConfigStore
 from nexus_terminal.crew import Job
 from nexus_terminal.sessions import Journal
 from nexus_terminal.tests.test_nexus_terminal import Base
+from nexus_terminal.transport import Interrupted
 
 WORD = re.compile(r"\b[WR]\d+\b")
 FILLER = "Keep this in mind while you work on it. " * 90  # longer than any summary leaves a single message
@@ -96,7 +100,6 @@ class World:
             self.stop()
 
     def stop(self):
-        self.session.manual_stop = True
         self.session.cancel.set()
 
     def add(self, long):
@@ -156,6 +159,8 @@ class World:
                 self.reread(worker, clock, *how)
             elif step == "late":
                 self.show(worker, clock)
+            elif step == "progress":
+                col.message(how[0])
             elif step == "end":  # what is left happens after the next message, if there is one
                 break
             elif step == "sick":
@@ -255,7 +260,6 @@ class World:
         session = self.session
         self.sick = False
         session.cancel.clear()
-        session.manual_stop = False
         retry = bool(how == "retry" and session.retryable)
         if retry:
             old = session.pending[0]
@@ -269,10 +273,7 @@ class World:
             first = len(self.said)
             self.said.append(word)
             self.turns[word] = session.journal.rounds
-        plan = session.prepare(text, options)
-        if retry:
-            plan.dialog, plan.spent, plan.progress = old.dialog, old.spent, old.progress
-            plan.added, plan.sizes, plan.stages[0].owed = old.added, old.sizes, old.stages[0].owed
+        plan = session.prepare(text, options, retry=copy.deepcopy(old) if retry else None)
         self.first = first  # with "continue" the words of the earlier attempt belong to the same turn
         try:
             code = session.execute_gui(plan, options, retry, True, session.planned_mode)
@@ -309,6 +310,129 @@ class World:
         self.session = self.open(sid)
 
 
+class LostClient(World):
+    """The client disappears with corrections still in the inbox."""
+    def fail(self, col):
+        if self.blocked:
+            col.touch("prior.py")
+            stage = planner.Stage("Research", "research", "agy", None, None)
+            answer = dict(turn_record(stage, providers.Result(True, "ok"), 0), state="done")
+            call = dict(task="Check", answer=answer, report="Helper finding", limits={})
+            crew = self.session.crew
+            crew._changed(Job(stage, call, crew=crew, id="research-1", state="done"))
+        if self.spoke:
+            col.message("First draft")
+            col.on_complete()
+        for _ in range(self.left):
+            self.add(False)
+        if self.blocked:
+            self.down = True
+            self.clock.fetch()  # neither this correction nor the pause can be saved
+            self.test.fail("expected a failed checkpoint")
+        self.sick = self.fault == "save"
+        raise Interrupted("unfinished")
+
+    def turn(self, worker, prompt, clock, col):
+        if worker.name != self.main:
+            self.check_order(prompt, self.history)
+            # A helper gets the first and last user messages of the previous turn, then the new request.
+            self.test.assertEqual(WORD.findall(self.session.crew.snapshot()), [self.said[0], *self.said[-2:]])
+            if self.blocked and self.history:
+                self.check_work(self.session.crew.recall({"turn": 1}))
+        super().turn(worker, prompt, clock, col)
+
+    def check_work(self, text):
+        for item in ("Helper finding", "prior.py", "Checking layout"):
+            self.test.assertEqual(text.count(item), 1, text)
+
+    def check_order(self, text, full):
+        expected = list(self.said)
+        self.test.assertEqual(text.count("First draft"), int(self.spoke), text)
+        # Short history keeps complete answers together, without their positions.
+        if full and self.spoke:
+            expected.insert(self.before, "First draft")
+        if self.asked:
+            expected.insert(self.before - 1, f"Question {self.before - 1}-0?")
+        pattern = r"\bW\d+\b|Question \d+-0\?"
+        self.test.assertEqual(re.findall(pattern + "|First draft" if full else pattern, text), expected, text)
+
+    def check_record(self, turn, full):
+        self.check_order("\n".join(body for _, body in room.messages(turn)), full)
+
+    def blocked_starts(self, steps):
+        session = self.session
+        save = session.journal.save
+        self.down = False
+        failed = []
+
+        def broken(state, *args, **kwargs):
+            if self.down:
+                failed.append(state)
+                raise ConfigError("disk unavailable")
+            return save(state, *args, **kwargs)
+
+        with mock.patch.object(session.journal, "save", broken):
+            super().play([(self.main, "new", [*steps, ("progress", "Checking layout"), ("fail",)])])
+            self.test.assertTrue(session.unsaved)
+            self.down = self.fault == "storage"
+            guard = mock.patch.object(session, "writer_guard", side_effect=TimeoutError)
+            with contextlib.nullcontext() if self.down else guard as busy:
+                for _ in range(self.blocked):
+                    super().play([(self.main, "retry", [])])
+                    self.test.assertIsNone(self.at)
+                    self.test.assertTrue(session.retryable)
+                self.test.assertEqual(failed.count("ready") if self.down else busy.call_count, self.blocked)
+        self.test.assertTrue(session.save_again())
+
+    def play(self, case):
+        self.main, taken, self.asked, self.spoke, self.left, path, self.fault, self.blocked = case
+        steps = [("add", False, "shown")] * taken + [("ask", [True], True)] * self.asked
+        self.before = 1 + taken + self.asked
+        journal = self.session.journal
+        incoming = journal.incoming
+
+        def read(close=False):
+            if close and self.fault == "read":
+                raise ConfigError("inbox unavailable until Retry")
+            return incoming(close)
+
+        if self.blocked:
+            self.blocked_starts(steps)
+        else:
+            with mock.patch.object(journal, "incoming", read):
+                super().play([(self.main, "new", [*steps, ("fail",)])])
+        self.test.assertTrue(self.session.retryable)
+        self.test.assertEqual(len(self.said), self.before + self.left)
+        if self.fault == "read":
+            self.test.assertTrue(self.session.unsaved)
+        else:
+            self.test.assertFalse(self.sick)
+            self.check_record(self.session.turn_body(False), True)
+            self.check_record(Archive.read(self.session)[0][0], self.history)
+        if path == "reopen":
+            self.restart()
+            self.check_record(Archive.read(self.session)[0][0], self.history)
+        if path == "middle":
+            super().play([(self.main, "retry", [("progress", "Second attempt"), ("sick",), ("add", False, "shown")])])
+            plan = self.session.pending[0]
+            self.test.assertEqual(plan.stop_reason, "busy")
+            self.test.assertEqual(plan.progress.count("Second attempt"), 1)
+            self.check_record(self.session.turn_body(False), True)
+            return
+        if path != "switch":
+            super().play([(self.main, "retry", [])])
+            self.test.assertIsNone(self.session.pending)
+            self.check_record(Archive.read(self.session)[0][0], self.history)
+        other = "claude" if self.main == "codex" else "codex"
+        super().play([(other, "new", [])])
+        self.test.assertIsNone(self.session.pending)
+        self.restart()
+        text = "\n".join(body for turn in Archive.read(self.session)[0] for _, body in room.messages(turn))
+        self.check_order(text, self.history)
+        if self.blocked and self.history:
+            self.check_work(text)
+
+
 def orders(chance):
     """A random order: some turns, each with its AI, how it starts and what happens in it."""
     order = []
@@ -336,7 +460,7 @@ class Sequences(Base):
                        "claude": [providers.Model("sonnet", ("low", "medium", "high"))],
                        "agy": [providers.Model("gemini-9-pro-medium")]}
 
-    def run_order(self, order, history=True):
+    def run_order(self, order, history=True, world_type=World):
         world = None
 
         def connect(rpc, clock, journal):
@@ -362,12 +486,29 @@ class Sequences(Base):
               mock.patch.object(workers.Worker, "turn", turn), mock.patch.object(lead.LeadWorker, "turn", turn),
               mock.patch.object(providers, "command", lambda name: [name]),
               mock.patch.object(providers, "probe", lambda name, cwd: SimpleNamespace(ready=True, detail="", identity="account"))):
-            world = World(self, history)
+            world = world_type(self, history)
             try:
                 world.play(order)
             finally:
                 with contextlib.suppress(ConfigError):
                     world.session.close()
+
+    def test_loss_with_corrections_still_in_the_inbox(self):
+        cases = itertools.product(("codex", "claude"), range(3), (True, False), (True, False),
+                                  (1, 2), ("retry", "reopen", "switch"), ("",), (0,))
+        faults = itertools.product(("codex", "claude"), (1,), (True,), (True,), (2,), ("retry",), ("save", "read"), (0,))
+        for case, history in itertools.product(itertools.chain(cases, faults), (True, False)):
+            with self.subTest(case=case, history=history):
+                self.run_order(case, history, LostClient)
+
+    def test_retry_that_never_starts_preserves_the_previous_attempt(self):
+        for main, history, path, fault, count in itertools.product(
+                ("codex", "claude"), (True, False), ("retry", "switch"), ("storage", "folder"), (1, 2)):
+            with self.subTest(main=main, history=history, path=path, fault=fault, count=count):
+                self.run_order((main, 1, True, True, 1, path, fault, count), history, LostClient)
+
+    def test_save_failure_after_retry_starts_keeps_its_own_reason_and_progress(self):
+        self.run_order(("codex", 1, True, True, 1, "middle", "storage", 1), True, LostClient)
 
     def fails(self, order, history):
         try:

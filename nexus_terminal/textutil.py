@@ -10,12 +10,34 @@ _EMAIL = re.compile(r"(?<![\w.+-])[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
 _SECRET = re.compile(
     r"\b(?:sk-[\w-]{8,}|ya29\.[\w.-]+|AIza[\w-]{20,})|(?<![\w-])eyJ[\w-]{10,}\.[\w.-]+"
     r"|(?<=[Bb]earer )[\w.~+/=-]{8,}", re.ASCII)
+# A template with spaces must be read as one value, including in a string of settings.
+_TEMPLATE = r"\$?\{\{[ \t]*[\w.-]+[ \t]*\}\}"
+_PLACEHOLDER = re.compile(_TEMPLATE + r"|%s|%\w+%|\$\{[\w.-]*\}|\{(?![\w.-]*\d)[\w.-]*\}"
+                          r"|\$(?:\w+:)?\w+|<[^<>\n]+>|\*{3,}")
+# A name such as x-access-token in a URL can look like a setting. Read just the
+# login so a separate password in the query still gets its own check.
+_HOST = r"""(?=@[^/?#\s'"])"""
+_REFERENCE = r"""(?<=://)[^:/?#@\s'"]*:(?:""" + _PLACEHOLDER.pattern + ")" + _HOST
 # Capture the setting's context. Only a query value ends at &. A quote can close a label like "password=".
-_KEY = re.compile(r'''(((?m:^(?:export )?(?:[\w.]+[._])?)|;[ \t]*|(?P<query>[?&](?=[\w-]+=\S)))?'''
-                  r'''(?:\b|(?<=_))(?i:(api[_-]?key|password|client[_-]?secret|access[_-]?token|refresh[_-]?token))'''
-                  r'''(?![ \t]*[:=][ \t]*["'](?:[),;<\s]|/>))["']?[ \t]*[:=](?![=>])[ \t]*)(?![),;<\s]|/>)'''
-                  r'''("[^"\\\n]*(?:\\.[^"\\\n]*)*"?|'[^'\\\n]*(?:\\.[^'\\\n]*)*'?|'''
-                  r'''(?(query)[^\s&#'"]+|(?:(?<=[A-Z]=)(\S+)|[^\s,;()[\]{}'"]+)))''')
+_KEYS = r"api[_-]?key|password|client[_-]?secret|access[_-]?token|refresh[_-]?token"
+_NAME = (r'''(((?m:^(?:export )?(?:[\w.]+[._])?)|;[ \t]*|(?P<query>[?&](?=[\w-]+=\S)))?'''
+         rf'''(?:\b|(?<=_))(?i:({_KEYS}))''')
+_VALUE = (r'''["']?[ \t]*[:=](?![=>])[ \t]*)(?![),;<\s]|/>)'''
+          r'''(?P<value>"[^"\\\n]*(?:\\.[^"\\\n]*)*"?|'[^'\\\n]*(?:\\.[^'\\\n]*)*'?|''')
+_KEY = re.compile(_REFERENCE + "|" + _NAME + r'''(?![ \t]*[:=][ \t]*["'](?:[),;<\s]|/>))''' + _VALUE
+                  + r'''(?(query)[^\s&#'"]+|(?:(?<=[A-Z]=)(\S+)|[^\s,;()[\]{}'"]+)))''')
+# Helper excerpts hide a whole word. Blanks in quotes, braces and templates belong to it.
+_INSIDE = {'"': re.compile(r'(?:\\.|""|[^"\\\n])*+'), "'": re.compile(r"(?:\\.|''|[^'\\\n])*+")}
+_QUOTED = "|".join(q + body.pattern + q for q, body in _INSIDE.items())
+_GROUP = r"\{\{[^{}\n]*\}\}|\{(?:[^{}\n]|\}\})*\}"
+_LOGIN = rf'''(?:{_GROUP}|[^:/?#@\s'"])*+:'''
+_SETTING = rf'''(?:\b|(?<=_))(?P<key>(?i:{_KEYS}|pwd|pgpassword|passwd))["']?[ \t]*[:=](?![=>])[ \t]*'''
+_AUTH = (r'''(?:(?P<header>(?i:\bauthorization["']?[ \t]*[:=][ \t]*))|(?<!\S)(?:-u[ \t]+|--user[ =]))'''
+         rf'''(?P<quote>["'])?(?(header)(?i:basic[ \t]+)|{_LOGIN})''')
+_PART = rf'''{_QUOTED}|{_GROUP}|\\.'''
+_SHELL_WORD = re.compile(rf'''{_QUOTED}|(?:{_PART}|\S)++''')
+_URL_WORD = rf'''(?:(?:{_PART}|[^@/\s])++|[^@/\s]++){_HOST}'''
+_CREDENTIAL = re.compile(rf'''{_SETTING}|://{_LOGIN}(?=(?P<url>{_URL_WORD}))|{_AUTH}''')
 _CONDITIONAL = re.compile(r"[ \t]+if[ \t]+[\w.]+[ \t]+else\b")
 _WORD = string.ascii_letters + string.digits + string.punctuation
 _UUID = re.compile(r"\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b", re.I)
@@ -36,17 +58,24 @@ def streaming(text: str) -> str:
     return text.rstrip(_WORD)
 
 
+def _reference(body, key):
+    return (not body or body == "?" or _PLACEHOLDER.fullmatch(body)
+            or key and body[0] in ":@" and body[1:].lower() == key.lower())
+
+
 def _literal(match):
     """Preserve the assignment and its quotes. A streamed string need not have its closing quote yet."""
     prefix, start, query, key, value, env = match.groups()
+    if not value:
+        return match[0]
     qualified = start and start.endswith((".", "_"))
     quote = value[0] if value[0] in "'\"" else ""
     # A compact uppercase SQL column also matches the .env rule, including the end of the statement.
-    body = value[1:].removesuffix(quote) if quote else value.rstrip("'\";)")
-    if (not any(c.isalnum() for c in body) or body == "%s"
-            or body[0] in ":@" and body[1:].lower() == key.lower()
+    body = value[1:].removesuffix(quote) if quote else value.rstrip("'\";,)")
+    if _reference(body, key):
+        return match[0]
+    if (not any(c.isalnum() for c in body)
             or value == key or qualified and value == start.removeprefix("export ") + key
-            or re.fullmatch(r"\$(?:\w+|\{[\w.]+\})", body)
             or quote == "'" and body.startswith('"') and body.endswith('"')):
         return match[0]
     if quote:
@@ -79,9 +108,47 @@ def _literal(match):
     return prefix + "<secret>" + ("." if value.endswith(".") else "")
 
 
-def public_text(text: str) -> str:
+def _excerpt(text):
+    # Start with all the display filter's redactions. Keep their coordinates until
+    # the end: one redaction may cover the opening quote or name of the next value.
+    hidden = []
+    for m in _KEY.finditer(text):
+        if _literal(m) != m[0]:
+            hidden.append(m.span("value"))
+
+    end = 0
+    for m in _CREDENTIAL.finditer(text):
+        start = m.end()
+        if start < end and text[start] not in "'\"{":
+            continue  # already inside a compact word
+        if m["url"]:
+            value = m["url"]
+        else:
+            rule = _INSIDE.get(m["quote"], _SHELL_WORD)
+            word = rule.match(text, start)
+            if not word:
+                continue
+            value = word[0]
+        quoted = len(value) > 1 and value[0] in "'\"" and value.endswith(value[0])
+        body = value[1:-1] if quoted else value.rstrip("'\";,)")
+        if not _reference(body, m["key"]):
+            end = max(end, start + len(value))
+            hidden.append((start, end))
+
+    parts, end = [], 0
+    for start, stop in sorted(hidden):
+        if start >= end:
+            parts.append(text[end:start])
+            quote = text[start] if text[start] in "'\"" else ""
+            parts.append(quote + "<secret>" + (quote if text[stop - 1] == quote else ""))
+        end = max(end, stop)
+    return "".join((*parts, text[end:]))
+
+
+def public_text(text: str, *, strict=False) -> str:
     """Filter credentials before clipping. Addresses, package versions and IDs are part of the work."""
-    return _KEY.sub(_literal, _SECRET.sub("<secret>", clean(text)))
+    text = _SECRET.sub("<secret>", clean(text))
+    return _excerpt(text) if strict else _KEY.sub(_literal, text)
 
 
 def redact(text: str) -> str:

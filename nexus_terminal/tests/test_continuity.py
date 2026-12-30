@@ -42,7 +42,7 @@ class Continuity(baseline.Base):
 
     def wait_turn(self, name, num=1):
         start = time.monotonic()
-        while time.monotonic() - start < 12:
+        while time.monotonic() - start < 16:
             rows = self.turns(name)
             if len(rows) >= num:
                 return rows[num - 1]

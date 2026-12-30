@@ -123,6 +123,7 @@ class Crew:
         self.jobs, self.seats, self.waiters = {}, [], []
         self.lock = threading.RLock()
         self.closed = False
+        self.stop_by = float("inf")  # the window can shorten an Esc already in progress
         self.recall = None  # current chat only, installed by the desktop for a main turn that may search it
         self.batches = 0
         self.owed, self._store = [], lambda: None
@@ -614,7 +615,8 @@ class Crew:
             limit = time.monotonic() + CLOSING
             for job in list(self.jobs.values()):  # one that is done may still be noting what it did
                 if job.thread and job.thread is not threading.current_thread() and job.thread.ident:
-                    job.thread.join(max(0, limit - time.monotonic()))
+                    while job.thread.is_alive() and (left_time := min(limit, self.stop_by) - time.monotonic()) > 0:
+                        job.thread.join(min(.1, left_time))
             # Once someone else has stored a newer state, nothing of this one may follow.
             if self._note_cut_off(left) and not isinstance(failed, Superseded):
                 failed = self._save()  # with everything that the first one may have missed

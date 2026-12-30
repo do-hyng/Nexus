@@ -1,7 +1,6 @@
 """A clarification is a user message, never an approval or an executed tool."""
 from __future__ import annotations
 
-from dataclasses import dataclass
 import re
 
 from nexus_terminal import planner
@@ -14,13 +13,6 @@ from .locales.interface import ui
 _MARKS = {**planner.OLD_MARKS, **NOTICES}
 _MARK = re.compile("^(?:" + "|".join(map(re.escape, (*_MARKS, *_MARKS.values()))) + ")$", re.M)
 _LEFT_OUT = re.compile(r"^…\[(?:가운데 (\d+)자 생략|(\d+) characters left out)\]…$", re.M)
-
-
-@dataclass(frozen=True)
-class Choices:
-    intro: str
-    items: tuple[str, ...]
-    tail: str
 
 
 def legacy(pending):
@@ -41,17 +33,19 @@ def transcript(plan, results, kept=()):
     for item in plan.dialog:
         answers.extend(results[at:item["at"]])
         at = item["at"]
-        answers.append(item["question"])
+        question = item["question"]
+        # The next user message can be an addition during a retry, not a reply.
+        answers.append(question if item["answer"] else dict(question, unanswered=True))
         if not kept and "display_events" in item:
             # This is a snapshot through the question, before the user's
             # reply. It is never included in context() or a model handoff.
             events = list(item["display_events"])
-        if item["answer"] is not None and len(answers) not in replied:
+        if item["answer"] and len(answers) not in replied:
             events.append((len(answers), "", item["answer"]))
     answers.extend(results[at:])
-    # With history off, the recovery block can be all that remains of earlier answers.
-    if len(plan.stages) == 1 and (earlier := room.answer_block(plan.progress)[0]):
-        if not any(kind == room.COMPLETE for _, kind, _ in room.events({"events": events})):
+    if len(plan.stages) == 1 and not any(kind == room.COMPLETE for _, kind, _ in room.events({"events": events})):
+        # Older records kept earlier answers only in the recovery note when full history was off.
+        if earlier := plan.completed or room.answer_block(plan.progress)[0]:
             events.extend([(len(answers), plan.stages[0].provider, earlier), (len(answers), room.COMPLETE, {"messages": 1})])
     return answers, events
 
@@ -61,7 +55,14 @@ def readable(text, *, request=False, sizes=None, short=False):
     if request:
         text = f"\n\n{ui(_MARKS[planner.ADDED])}\n".join(planner.split_request(text, sizes))
     else:
-        text = _MARK.sub(lambda m: ui(_MARKS.get(m[0], m[0])), text)
+        def show(match):
+            mark = _MARKS.get(match[0], match[0])
+            # End a Markdown list before the next part of a short record.
+            if short and match.start() and mark in planner.OLD_MARKS.values():
+                return "\n" + ui(mark)
+            return ui(mark)
+
+        text = _MARK.sub(show, text)
     if short:
         text = planner.as_typed(text)
     return _LEFT_OUT.sub(lambda m: ui("…[가운데 {count}자 생략]…", count=m[1] or m[2]), text)
@@ -87,10 +88,17 @@ def original_request(plan):
 
 def restated(plan):
     """The request with everything the user said since, in order, for a client that may not have saved it."""
-    first, early, later = planner.in_order(plan)
+    first, early, later = planner.in_order(plan, include_unanswered=True)
     request = first + "".join(f"\n\n{planner.ADDED}\n{text}" for text in early)
     if not later:
         return request
     asked = iter(planner.cut([item["question"]["text"] for item, _ in later if item], 3000))
-    said = [f"Question: {next(asked)}\nThe user answered: {text}" if item else f"Added during the task: {text}" for item, text in later]
+    said = []
+    for item, text in later:
+        if not item:
+            said.append(f"Added during the task: {text}")
+        elif text:
+            said.append(f"Question: {next(asked)}\nThe user answered: {text}")
+        else:
+            said.append(f"Unanswered question: {next(asked)}")
     return f"{request}\n\n[Settled during the task]\n" + "\n\n".join(said) + "\n"

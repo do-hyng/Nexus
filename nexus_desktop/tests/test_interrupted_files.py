@@ -25,7 +25,7 @@ class InterruptedFiles(cases.Answers):
             touch(col, path)
             if path == "app.py":
                 hit.set()
-                resume.wait(12)
+                resume.wait(60)
 
         self.state(codex={"events": edits("app.py")})
         with patch.object(Collector, "touch", edited):

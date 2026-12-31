@@ -40,7 +40,7 @@ INSTRUCTIONS_LIMIT = 4_000
 
 DEFAULTS = {
     "folder": "", "folder_chosen": False, "restore": False, "history": True, "remember_folder": True,
-    "theme": "light", "send_key": "enter", "timeout": 60,
+    "theme": "light", "send_key": "enter", "timeout": 60, "live_tokens": True,
     "font_size": 15, "recent": [], "language": DEFAULT, "instructions": "",
 }
 CHOICES = {"theme": ("system", "dark", "light"), "send_key": ("enter", "ctrl")}

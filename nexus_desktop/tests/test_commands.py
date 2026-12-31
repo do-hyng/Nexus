@@ -44,7 +44,7 @@ class CommandTests(td.DesktopFixture):
             w.save(lambda cfg: edit_preferences(cfg, language=lang))
             editor.setPlainText("/")
             self.assertTrue(menu.isVisible())
-            self.assertEqual([cmd.name for cmd in menu.choices], ["/permissions", "/compact"])
+            self.assertEqual([cmd.name for cmd in menu.choices], ["/permissions", "/compact", "/tokens"])
 
             def check(box):
                 box.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)

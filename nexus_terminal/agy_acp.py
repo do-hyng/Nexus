@@ -335,7 +335,7 @@ class Antigravity:
                         if collector.on_tokens and isinstance(agy, dict) and isinstance(agy.get("turnUsage"), dict):
                             counters = _usage({"usage": agy["turnUsage"]})
                             if counters:
-                                collector.on_tokens("agy", counters)
+                                collector.tokens(counters)
                         used = update.get("used")
                         if type(used) is int and used >= 0:
                             if getattr(w, "lead", None):
@@ -570,11 +570,15 @@ class Antigravity:
             if content.get("type") == "text" and isinstance(content.get("text"), str):
                 col.text += content["text"]
                 self.notice = _notice_start(col.text, content["text"], self.notice)
+                # Ignore possible client errors, including a quota notice split across chunks.
+                if self.notice is None and content["text"]:
+                    col.output_chunk(content["text"])
                 col.steps.rest()
                 col.draft(col.text[col.published:], fresh=True)
         elif kind == "agent_thought_chunk":
             content = update.get("content") or {}
-            if content.get("type") == "text" and isinstance(content.get("text"), str):
+            if content.get("type") == "text" and isinstance(content.get("text"), str) and content["text"]:
+                col.output_chunk(content["text"])
                 col.steps.think(content["text"])
         elif kind == "config_option_update":
             self.validate(_model_options(update))

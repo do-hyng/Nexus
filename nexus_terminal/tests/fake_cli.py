@@ -394,9 +394,9 @@ def opening():
         wait_for_release()
 
 
-def wait_for_release():
+def wait_for_release(name="release"):
     deadline = time.monotonic() + HOLD
-    while not os.path.exists(os.path.join(HERE, "release")):
+    while not os.path.exists(os.path.join(HERE, name)):
         if time.monotonic() > deadline:
             sys.exit(1)
         time.sleep(.02)
@@ -692,6 +692,17 @@ def run_live():
                 emit({"event": "init", "conversation_id": sid, "init": {"model": model}})
         count += 1
         next_turn(count)
+        for index, text in enumerate(STATE.get("thoughts", [])):
+            if NAME == "codex":
+                emit({"method": "item/reasoning/summaryTextDelta", "params": {
+                    **context, "itemId": "summary", "summaryIndex": 0, "delta": text}})
+            elif NAME == "claude":
+                emit({"type": "stream_event", "session_id": sid, "event": {"type": "content_block_delta",
+                      "index": 0, "delta": {"type": "thinking_delta", "thinking": text}}})
+            else:
+                emit({"event": "step_update", "step_update": {"conversation_id": sid, "step_type": "thinking",
+                      "step_index": 0, "state": "ACTIVE", "text_delta": text}})
+            wait_for_release(f"continue-{NAME}-{index}")
         partial = STATE.get("partial")
         if partial and NAME == "codex":
             writing = codex_writing(context, partial)
@@ -1225,6 +1236,9 @@ def run_acp():
                 continue
             asked = asked + 1
             next_turn(asked)
+            for index, text in enumerate(STATE.get("thoughts", [])):
+                update("agent_thought_chunk", content={"type": "text", "text": text})
+                wait_for_release(f"continue-{NAME}-{index}")
             if STATE.get("wait_for_release"):
                 wait_for_release()
             if STATE.get("shorten_at") == asked:

@@ -173,7 +173,7 @@ class Codex:
             more = child.usage(fact, _counts(usage.get("total") or {}), _counts(usage.get("last") or {}))
             if more:
                 _add(col.usage, {**more, "own": providers.all_tokens("codex", more)})
-                col.tokens()
+                col.tokens(child=True)
         elif method in ("item/started", "item/completed"):
             item = p.get("item") or {}
             if child.busy and child.turn and turn == child.turn:
@@ -391,6 +391,7 @@ class Codex:
         turn = None
         pending = {}
         awaiting = {}
+        streams = {}
         ended = False
         col.check_model(w.model)
         # Subagents of Codex may outlast its answer. Their files and approvals still belong to this turn.
@@ -463,6 +464,9 @@ class Codex:
                 continue
             if ev.get("method") in ("item/started", "item/completed") and p.get("turnId") == turn:
                 self.adopt(ev)
+                if (ev["method"] == "item/completed" and item.get("type") in ("agentMessage", "reasoning")
+                        and isinstance(item.get("id"), str)):
+                    streams[item["id"]] = None
                 if item.get("type") == "userMessage":
                     # An older Codex gives no numbers. The first message of a turn is its request all the same, and what
                     # was added later then goes out once more with a note.
@@ -494,6 +498,15 @@ class Codex:
                         col.kind = "quota"
                     break
             else:
+                method = ev.get("method")
+                if not ended and turn and p.get("turnId") == turn and method in (
+                        "item/agentMessage/delta", "item/reasoning/summaryTextDelta", "item/reasoning/textDelta"):
+                    # Prefer the first stream for each item. A summary and reasoning
+                    # text can describe the same work. Never retain raw reasoning.
+                    ident, delta = p.get("itemId"), p.get("delta")
+                    if (isinstance(ident, str) and isinstance(delta, str) and delta
+                            and streams.setdefault(ident, method) == method):
+                        col.output_chunk(delta)
                 _messages(ev, col)
             if col.fatal:
                 break

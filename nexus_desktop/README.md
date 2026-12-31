@@ -1,4 +1,4 @@
-# Nexus v0.5.3
+# Nexus v0.5.4
 
 Use Codex, Claude Code and Antigravity in one workspace. Pick a model to work with it directly, or choose **Nexus** to let your main AI delegate parts of a task to helpers.
 
@@ -8,9 +8,15 @@ Use Codex, Claude Code and Antigravity in one workspace. Pick a model to work wi
 2. Open **Settings → Connections** and turn on a service. Sign in through its official command-line app if prompted. Nexus uses your existing subscription. The installer doesn’t include the services or their command-line apps.
 3. Start a **New chat** and describe what you want to do. Select **+** to add a reference to a file in your project. Press **Shift+Enter** for a new line.
 4. Send your message. The main AI gets it exactly as you wrote it and starts right away. If it needs approval, you’ll see a request in the chat.
-5. Follow progress in the chat. Next to the elapsed time, ↑ is input including cached reads and ↓ is output. They update as the client reports counts, sometimes only at the end. A dash means a counter is unavailable. Choose **Details** below a reply for file changes and blocked tools.
+5. Follow progress in the chat. The timer shows one token count at a time, ↑ for input or ↓ for output. When the task finishes, both reported counts appear together. A dash means the count is unavailable. Choose **Details** below a reply for file changes and blocked tools.
 
-Nexus blocks slash commands in messages except `/permissions` and `/compact`, so type “review the code” instead of `/review`.
+≈ marks an estimate. As Nexus prepares a new request, ↑ ≈1 counts up based on your message alone. The client’s input count includes cache reads and replaces this estimate. ↓ ≈1 counts up as parts of a thought summary or reply arrive. Nexus doesn’t estimate hidden reasoning. The display may skip numbers to catch up, and short replies can finish before you see any estimates.
+
+The timer combines the main AI and its helpers. Open a helper’s block to see its own counts. Reported counts can be lower than the estimates. Nexus makes no extra AI calls and saves only reported usage.
+
+Live token counts are on by default. Type `/tokens` on its own to hide counts beside the timer and in running helpers. Type it again to show them. This works during a task, and the chat confirms each change. Nexus handles the command locally and remembers the setting for all chats across restarts. Elapsed time, final counts and usage tracking stay available.
+
+Type `/` to choose `/permissions`, `/compact` or `/tokens`. Nexus blocks other slash commands. For a review, type “review the code”.
 
 **Language** — Nexus starts in English. Go to **Settings → Display and input → App language** to choose English, 한국어 or **Use system language**. The interface, permission requests and this guide change together. Messages, filenames and the original text supplied by a service stay as written. Press **Ctrl+,** to open settings, **Esc** or **Back to app** to leave them and **F1** to open this guide, the last page in settings.
 

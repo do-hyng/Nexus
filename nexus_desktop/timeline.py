@@ -573,7 +573,7 @@ class HelperWork(Work):
 
     def show_tokens(self, answer):
         # Keep the collapsed summary readable even with long file names and large counters.
-        pair = token_pair([answer])
+        pair = token_pair([answer], answer.get("direction") if self.outcome is None else None)
         if pair and self.tokens is None:
             self.tokens = label("", "small")
             self.tokens.setContentsMargins(6, 2, 6, 4)

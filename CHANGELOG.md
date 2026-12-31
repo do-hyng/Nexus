@@ -2,6 +2,21 @@
 
 [Releases and downloads](https://github.com/do-hyng/Nexus/releases) · [Release procedure](docs/RELEASING.md)
 
+## [v0.5.4](docs/releases/v0.5.4.md) · 2027-01-01
+
+- The timer shows one count at a time. As Nexus prepares a new request, **↑ ≈1** counts up toward an estimate based on your message alone. **↓ ≈1** starts when the first output arrives.
+- The counter may skip numbers to catch up. A short reply can finish before you see any estimates. On completion, the chat and helpers show both reported counts, including cache reads in the input. Nexus saves only reported usage and makes no extra AI calls.
+- Live counts are on by default. Type `/tokens` on its own to switch them off or back on, even during a task. Nexus confirms the change in the chat and remembers it across all chats and restarts. Elapsed time, final counts and usage tracking stay available.
+
+<details>
+<summary>한국어</summary>
+
+- 작업 시간 옆에는 토큰 수가 하나씩 표시됩니다. 새 요청을 준비할 때 **↑ ≈1**부터 입력한 메시지만으로 추정한 토큰 수까지 올라갑니다. 첫 출력이 도착하면 **↓ ≈1**부터 올라갑니다.
+- 한꺼번에 많은 내용이 오면 숫자가 건너뛸 수 있고, 짧은 답변은 중간 수치가 보이기 전에 끝날 수 있습니다. 완료되면 대화와 도우미 항목에 입력(캐시 읽기 포함)과 출력이 함께 표시됩니다. AI를 추가로 호출하지 않으며 CLI가 보고한 사용량만 저장합니다.
+- 실시간 토큰 표시는 기본으로 켜져 있습니다. 작업 중에도 `/tokens`만 입력할 때마다 표시가 켜지거나 꺼지고 대화에 새 상태가 표시됩니다. 모든 대화에 적용되고 앱을 다시 열어도 유지됩니다. 표시를 꺼도 작업 시간과 완료 후 토큰 수는 보이고 사용량은 계속 집계합니다.
+
+</details>
+
 ## [v0.5.3](docs/releases/v0.5.3.md) · 2026-12-31
 
 - See elapsed time, ↑ input and ↓ output in the chat as each client reports usage. **Usage** shows the latest breakdown by role. Retry is above the input. The right-hand Activity panel and Ctrl+J have been removed.

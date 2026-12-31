@@ -69,7 +69,7 @@ class _ClaudeTokens:
         self.counts = {}
         self.total = {}
 
-    def observe(self, ev, settled, callback):
+    def observe(self, ev, settled, col):
         if ev.get("isReplay") or ev.get("isSidechain") or ev.get("error") or ev.get("parent_tool_use_id"):
             return
         if ev.get("type") == "assistant":
@@ -87,6 +87,16 @@ class _ClaudeTokens:
             elif part.get("type") == "message_stop":
                 self.stream = None
                 return
+            elif part.get("type") == "content_block_delta":
+                # Some streams start directly with a block. Never count its assistant echo again.
+                delta = part.get("delta")
+                if isinstance(delta, dict):
+                    for kind, field in (("thinking_delta", "thinking"), ("text_delta", "text"),
+                                        ("input_json_delta", "partial_json")):
+                        if delta.get("type") == kind and isinstance(piece := delta.get(field), str) and piece:
+                            col.output_chunk(piece)
+                            break
+                return
             elif part.get("type") == "message_delta":
                 key, message = self.stream, part
             else:
@@ -103,7 +113,7 @@ class _ClaudeTokens:
         if changed:
             snapshot = settled.copy()
             _sum(snapshot, self.total)
-            callback("claude", snapshot)
+            col.tokens(snapshot)
 
 
 def _host_approval(stage, interactive, full):
@@ -451,7 +461,7 @@ class Worker:
                 return
             if kind != "result":
                 if preview and kind in ("assistant", "stream_event"):
-                    preview.observe(ev, usage, col.on_tokens)
+                    preview.observe(ev, usage, col)
                 continue
             self.awake = False
             own = bool(ev.get("user_message_uuids") or ev.get("user_message_uuid"))
@@ -789,6 +799,10 @@ class Pool:
         def tokens(provider, current):
             nonlocal previous
             total = run.usage.copy()
+            if "estimate" in current:
+                # Only this prompt's outstanding preview. Completed prompts have measured usage.
+                current = current.copy()
+                total["estimate"] = current.pop("estimate")
             _sum(total, current)
             if total != previous:
                 previous = total.copy()

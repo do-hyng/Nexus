@@ -22,6 +22,74 @@ class LiveTokens(TestCase):
         with patch.object(workers, "Pool", return_value=self.pool):
             return self.turn.play(who, act)
 
+    def test_estimates_count_new_bytes_only_and_ignore_child_and_repeated_receipts(self):
+        col = providers.Collector("codex", on_tokens=self.pool.on_tokens)
+        col.usage = {"input": 500, "output": 40}
+        col.tokens()
+        for piece in ["가", "a", "b", "", None]:
+            col.output_chunk(piece)
+        self.assertEqual([s.get("estimate") for _, s in self.updates], [None, 1, 2])
+        col.tokens()
+        col.usage["output"] += 1
+        col.tokens(child=True)
+        self.assertEqual(self.updates[-1][1], {"input": 500, "output": 41, "estimate": 2})
+        col.usage["output"] += 1
+        col.tokens()
+        self.assertEqual(self.updates[-1][1], {"input": 500, "output": 42})
+        col.output_chunk("discard this preview on stop")
+        self.assertEqual(col.usage, {"input": 500, "output": 42})
+
+    def test_codex_uses_one_reasoning_stream_and_only_this_turn(self):
+        def events(turn, packet):
+            params = {"threadId": replay.MAIN, "turnId": f"t{turn}"}
+
+            def piece(method, **extra):
+                return {"method": "item/reasoning/" + method, "params": {
+                    **params, "itemId": "one", "delta": "abcd", **extra}}
+
+            return [piece("summaryTextDelta", turnId="old"), piece("summaryTextDelta"),
+                    piece("textDelta"), piece("summaryTextDelta"),
+                    {"method": "item/completed", "params": {**params, "item": {"type": "reasoning", "id": "one"}}},
+                    piece("summaryTextDelta"),
+                    {"method": "thread/tokenUsage/updated", "params": {
+                        **params, "tokenUsage": {"total": {"inputTokens": 12 * turn, "outputTokens": 3 * turn}}}},
+                    {"method": "item/completed", "params": {**params, "item": {
+                        "type": "agentMessage", "text": "done", "phase": "final_answer"}}}]
+
+        result = self.play("codex", events)
+        self.assertTrue(result.ok, result)
+        self.assertEqual([s.get("estimate") for _, s in self.updates], [1, 2, None, 1, 2, None])
+        self.assertEqual(self.updates[4][1], {"input": 12, "output": 3, "estimate": 2})
+        self.assertEqual(result.usage, {"input": 24, "output": 6})
+
+    def test_claude_streams_do_not_bill_or_echo_the_thinking_or_tool_payload(self):
+        def events(turn, packet):
+            def piece(kind, field, **extra):
+                return {"type": "stream_event", "event": {"type": "content_block_delta",
+                        "delta": {"type": kind, field: "abcd"}}, **extra}
+
+            return [piece("thinking_delta", "thinking", isReplay=True),
+                    piece("text_delta", "text", parent_tool_use_id="sub"),
+                    piece("thinking_delta", "thinking"), piece("text_delta", "text"),
+                    piece("input_json_delta", "partial_json"), piece("signature_delta", "signature"),
+                    {"type": "result", "session_id": replay.MAIN, "subtype": "success", "result": "done",
+                     "user_message_uuids": [self.turn.uid], "usage": {"input_tokens": 14, "output_tokens": 2}},
+                    replay.WAIT]
+
+        result = self.play("claude", events)
+        self.assertTrue(result.ok, result)
+        self.assertEqual([s.get("estimate") for _, s in self.updates], [1, 2, 3, None])
+        self.assertEqual(result.usage, {"input": 14, "output": 2, "unmeasured": 1})  # child had no receipt
+
+    def test_agy_print_skips_tools_and_subagents(self):
+        col = providers.Collector("agy", on_tokens=self.pool.on_tokens)
+        for extra in ({"subagent_info": {"id": "child"}}, {"tool_info": {"name": "read_file"}}, {},
+                      {"step_type": "agent_response"}):
+            col._agy({"event": "step_update", "step_update": {"step_type": "thinking", "step_index": 5,
+                      "text_delta": "part", **extra}})
+        self.assertEqual(self.updates, [("agy", {"estimate": 1}), ("agy", {"estimate": 2})])
+        self.assertFalse(col.usage)
+
     def test_codex_duplicate_updates_and_followup_are_one_run(self):
         def events(turn, packet):
             params = {"threadId": replay.MAIN, "turnId": f"t{turn}"}
@@ -72,13 +140,18 @@ class LiveTokens(TestCase):
         usage = {"inputTokens": 12, "cacheReadTokens": 88, "outputTokens": 17}
         packets = deque([
             {"method": "session/update", "params": {"sessionId": "same", "update": {
+                "sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "abcd"}}}},
+            {"method": "session/update", "params": {"sessionId": "same", "update": {
                 "sessionUpdate": "usage_update", "used": 97122, "size": 200000}}},
+            {"method": "session/update", "params": {"sessionId": "same", "update": {
+                "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "more"}}}},
             {"id": 1, "result": {"stopReason": "end_turn", "_meta": {"antigravity": {"turnUsage": usage}}}}])
         worker = NS(stage=NS(effort="low"), model="example-low", remote="same", started=False, bound=False,
                     bridge=None, resumed=True, pipe=NS(send=lambda packet: None, receive=lambda timeout: packets.popleft()))
         col = providers.Collector("agy", worker.model, on_tokens=self.pool.on_tokens)
         agy_acp.Antigravity(worker).turn("continue", transport.Clock(5, lambda text: None, lambda close: []), col)
-        self.assertEqual(self.updates, [("agy", {"input": 12, "cached": 88, "output": 17})])
+        self.assertEqual(self.updates, [("agy", {"estimate": 1}), ("agy", {"estimate": 2}),
+                                        ("agy", {"input": 12, "cached": 88, "output": 17})])
         self.assertEqual(col.usage, self.updates[-1][1])
 
 
@@ -111,6 +184,8 @@ class CounterClients(Base):
                         self.assertTrue(result.ok, result)
                         self.assertEqual(result.usage, expected)
                         first = [("codex", {"input": 120, "cached": 90, "output": 9})] if who == "codex" else []
+                        if who == "agy" and main:
+                            first = [("agy", {"estimate": 7})]  # ACP streams the answer before its report
                         self.assertEqual(snapshots, [*first, (who, expected)])
                         self.assertEqual(providers.cache_stats(who, snapshots[-1][1])["fresh"], fresh)
                 finally:

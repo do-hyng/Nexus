@@ -1,19 +1,15 @@
-"""Short-lived code and document helpers. No helper receipt is stored in the chat."""
+"""Code and document helpers scoped to an open chat. No helper receipt is stored on disk."""
 from __future__ import annotations
 
 import json
 import threading
-import time
 from dataclasses import dataclass, field
 
 from nexus_terminal import changes, providers, team
 from nexus_terminal.sessions import digest
 
 
-IDLE_SECONDS = 300
-MAX_CALLS = 3
-MAX_TOKENS = 96_000
-_SLOTS = threading.BoundedSemaphore(2)  # across all open chats
+MAX_IDLE = 2
 
 
 @dataclass
@@ -45,10 +41,6 @@ def prepare(seat, stage, folder, mode, choice, rules, context, task):
     """Fall back to the full prompt if the file comparison, client or account changes."""
     earlier, seat.memory = seat.memory, None
     worker = seat.pool.hot.get(stage.provider)
-    if worker and exhausted(worker):
-        seat.pool.close()
-        seat.journal.links.clear()
-        earlier = worker = None
     before = changes.capture(folder)
     key = seat.pool.link_key(stage)
     paths = changes.since(earlier.files, before) if earlier else None
@@ -77,15 +69,15 @@ def prepare(seat, stage, folder, mode, choice, rules, context, task):
     return memory, prompt
 
 
-def exhausted(worker):
-    return worker.helper_calls >= MAX_CALLS or worker.helper_tokens >= MAX_TOKENS
-
-
 class IdleHelpers:
-    """Take and expiry compete for exclusive ownership. Closing a process never holds the cache lock."""
+    """An idle client belongs to one chat and role. Only the memory limit is shared."""
+
+    # Without timeouts an inactive chat must not monopolize the two slots.
+    # Take, eviction and settings changes transfer ownership under the same lock.
+    _lock = threading.Lock()
+    _order = []
 
     def __init__(self):
-        self.lock = threading.Lock()
         self.available = {}
         self.choices = {}
 
@@ -96,10 +88,10 @@ class IdleHelpers:
                 choice = team.helper_choice(cfg, role)
                 if choice["policy"] != "off":
                     allowed[role] = choice
-        with self.lock:
+        with self._lock:
             self.choices = allowed
             discard = []
-            for role, (seat, timer, _) in list(self.available.items()):
+            for role, seat in list(self.available.items()):
                 data = seat.memory
                 service = cfg.get("providers", {}).get(seat.provider, {})
                 if (allowed.get(role) != data.choice or not service["enabled"]
@@ -112,37 +104,41 @@ class IdleHelpers:
             seat.pool.close(force=True)
 
     def _remove(self, role):
-        seat, timer, expiry = self.available.pop(role)
-        timer.cancel()
-        _SLOTS.release()
-        return seat, expiry
+        self._order.remove((self, role))
+        return self.available.pop(role)
 
-    def _expire(self, role, seat):
-        with self.lock:
-            entry = self.available.get(role)
-            if not entry or entry[0] is not seat or entry[1] is not threading.current_thread():
-                return
-            self._remove(role)
-        seat.pool.close(force=True)
+    def close_provider(self, provider):
+        with self._lock:
+            discard = [self._remove(role) for role, seat in list(self.available.items())
+                       if seat.provider == provider]
+        for seat in discard:
+            seat.pool.close(force=True)
 
     def take(self, stage):
-        with self.lock:
+        with self._lock:
             entry = self.available.get(stage.kind)
-            if not entry or entry[0].provider != stage.provider or entry[2] <= time.monotonic():
+            if not entry or entry.provider != stage.provider:
                 return None
-            return self._remove(stage.kind)[0]
+            return self._remove(stage.kind)
 
     def keep(self, seat):
         memory = seat.memory
         worker = seat.pool.hot.get(seat.provider)
-        if (not memory or not worker or exhausted(worker) or not worker.identity
+        if (not memory or not worker or not worker.identity
                 or not worker.login or not worker.pipe.child.alone()
                 or worker.pipe.proc.poll() is not None):
             return False
         role = memory.role
-        with self.lock:
-            if self.choices.get(role) != memory.choice or role in self.available or not _SLOTS.acquire(False):
+        discard = None
+        with self._lock:
+            if self.choices.get(role) != memory.choice:
                 return False
+            if role in self.available:
+                # Automatic selection may have picked another provider for this role.
+                discard = self._remove(role)
+            elif len(self._order) >= MAX_IDLE:
+                owner, oldest = self._order[0]
+                discard = owner._remove(oldest)
             # A seat may have served several roles this turn. Only this assignment may resume.
             links = seat.journal.links
             seat.journal.links = {memory.key: links[memory.key]} if memory.key in links else {}
@@ -150,14 +146,10 @@ class IdleHelpers:
             pool.on_account = pool.on_step = pool.on_activity = pool.on_tokens = None
             pool.approval = pool.validate_access = None
             worker.pipe.cancelled = lambda: False
-            timer = threading.Timer(IDLE_SECONDS, self._expire, args=(role, seat))
-            timer.daemon = True
-            self.available[role] = seat, timer, time.monotonic() + IDLE_SECONDS
-            try:
-                timer.start()
-            except RuntimeError:
-                self._remove(role)
-                return False
+            self.available[role] = seat
+            self._order.append((self, role))
+        if discard:
+            discard.pool.close(force=True)
         return True
 
     def clear(self):

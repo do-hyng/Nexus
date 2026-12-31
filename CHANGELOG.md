@@ -2,6 +2,23 @@
 
 [Releases and downloads](https://github.com/do-hyng/Nexus/releases) · [Release procedure](docs/RELEASING.md)
 
+## [v0.5.5](docs/releases/v0.5.5.md) · 2027-01-01
+
+- Type `/model` to open the chat’s model menu. Choose Nexus in one step or select a model from Codex, Claude or Antigravity. The current task keeps its model.
+- **Reuse helper sessions** is now on by default. If you turned it off, it stays off. Nexus no longer resets code and documentation helpers after three assignments, five idle minutes or 96,000 cumulative tokens. Each client’s limits still apply.
+- With full history on, a new code or documentation helper can pick up earlier requests, reports and file changes for the same role. Nexus can also pass along completed and unconfirmed subagent counts and changed paths when the client reports them.
+- Local file comparisons now cover up to 2,048 entries and 32 MiB within 0.5 seconds, including eligible files under `.githooks`. If the comparison is uncertain, the helper starts fresh.
+
+<details>
+<summary>한국어</summary>
+
+- `/model`을 입력하면 대화의 모델 선택 메뉴가 열립니다. Nexus는 바로 선택되고 Codex, Claude, Antigravity는 모델 목록이 열립니다. 진행 중인 작업은 기존 모델로 계속됩니다.
+- **도우미 세션 이어쓰기**는 이제 기본으로 켜져 있습니다. 직접 꺼 둔 설정은 유지됩니다. 코드·문서 도우미의 작업 3회, 대기 5분, 누적 96,000토큰 제한을 없앴습니다. 각 CLI의 한도는 그대로 적용됩니다.
+- 전체 대화를 보관하면 새 코드·문서 도우미가 같은 역할의 이전 요청과 보고, 파일 변경 기록을 참고할 수 있습니다. CLI가 알려 주는 하위 에이전트의 완료 건수와 완료 여부를 확인하지 못한 건수, 변경된 파일 경로도 전달할 수 있습니다.
+- 이 PC에서 파일을 비교하는 범위를 0.5초 안에 최대 2,048개 항목과 32MiB까지로 늘렸습니다. `.githooks` 폴더의 파일도 조건에 맞으면 비교합니다. 비교가 불확실하면 도우미는 새로 시작합니다.
+
+</details>
+
 ## [v0.5.4](docs/releases/v0.5.4.md) · 2027-01-01
 
 - The timer shows one count at a time. As Nexus prepares a new request, **↑ ≈1** counts up toward an estimate based on your message alone. **↓ ≈1** starts when the first output arrives.

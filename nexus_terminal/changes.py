@@ -1,4 +1,4 @@
-"""Small, in-memory comparisons for reusing a helper. Never infer edits from a partial scan."""
+"""Bounded, in-memory comparisons for reusing a helper. Never infer edits from a partial scan."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -11,9 +11,9 @@ import time
 from . import workspace
 from .textutil import public_text
 
-MAX_ENTRIES = 512
-MAX_BYTES = 8 << 20
-SECONDS = .20
+MAX_ENTRIES = 2_048
+MAX_BYTES = 32 << 20
+SECONDS = .50
 _SKIP = {".git", ".svn", ".hg", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".cache",
          ".venv", "venv", "node_modules", ".tox"}
 _PUBLIC = {".gitignore", ".gitattributes", ".editorconfig", ".github", ".dockerignore"}
@@ -26,11 +26,11 @@ class Snapshot:
     files: dict[str, bytes]
 
 
-def _unsafe(path):
+def _unsafe(path, *, directory=False):
     name = path.name
     key = name.casefold()
     return (not name.isprintable() or name.endswith((" ", ".")) or any(c in name for c in '\\:<>|"*?')
-            or (key.startswith(".") and key not in _PUBLIC)
+            or (key.startswith(".") and key not in _PUBLIC and not (directory and key == ".githooks"))
             or key in {"appdata", "$recycle.bin", "system volume information", "desktop.ini"}
             or key.startswith(("id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", "credential", "secret", "auth.json",
                                "service-account", "service_account", "token.", "tokens.", "password"))
@@ -42,18 +42,27 @@ def _identity(info):
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_nlink
 
 
-def _digest(path, info):
+def _digest(path, info, deadline):
     # Compare the actual bytes even when an editor restores the timestamp and size.
     expected = _identity(info)
+    digest = hashlib.sha256()
     with path.open("rb") as stream:
         if _identity(os.fstat(stream.fileno())) != expected:
             raise OSError
-        data = stream.read(info.st_size + 1)
-        if len(data) != info.st_size or _identity(os.fstat(stream.fileno())) != expected:
+        remaining = info.st_size
+        while remaining:
+            if time.monotonic() >= deadline:
+                raise OSError
+            block = stream.read(min(remaining, 256 << 10))
+            if not block:
+                raise OSError
+            digest.update(block)
+            remaining -= len(block)
+        if stream.read(1) or _identity(os.fstat(stream.fileno())) != expected:
             raise OSError
     if _identity(path.lstat()) != expected:
         raise OSError
-    return hashlib.sha256(data).digest()
+    return digest.digest()
 
 
 def capture(folder) -> Snapshot | None:
@@ -73,16 +82,17 @@ def capture(folder) -> Snapshot | None:
                 attrs = path.lstat()
                 if workspace.linked(attrs) or not attrs.st_ino:
                     raise OSError
-                if item.name.casefold() == ".git" or stat.S_ISDIR(attrs.st_mode) and item.name.casefold() in _SKIP:
+                is_dir = stat.S_ISDIR(attrs.st_mode)
+                if item.name.casefold() == ".git" or is_dir and item.name.casefold() in _SKIP:
                     continue
                 relative = path.relative_to(root).as_posix()
-                if _unsafe(path) or len(relative) > 256 or public_text(relative, strict=True) != relative:
+                if _unsafe(path, directory=is_dir) or len(relative) > 256 or public_text(relative, strict=True) != relative:
                     raise OSError
-                if stat.S_ISDIR(attrs.st_mode):
+                if is_dir:
                     scan(path, attrs)
                 elif stat.S_ISREG(attrs.st_mode) and attrs.st_nlink == 1 and attrs.st_size <= room:
                     room -= attrs.st_size
-                    files[relative] = _digest(path, attrs)
+                    files[relative] = _digest(path, attrs, deadline)
                 else:
                     raise OSError
             if directory.stat().st_mtime_ns != info.st_mtime_ns or time.monotonic() >= deadline:

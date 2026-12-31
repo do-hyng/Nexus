@@ -122,6 +122,18 @@ class CallRecords(Base):
 
 
 class ConfigTests(Base):
+    def test_reuse_defaults_on_without_overriding_an_explicit_or_damaged_choice(self):
+        store = ConfigStore(self.config)
+        self.assertIs(store.load()["reuse_helpers"], True)
+        self.config.parent.mkdir(exist_ok=True)
+        for raw, expected in (({}, True), ({"reuse_helpers": False}, False),
+                              ({"reuse_helpers": True}, True), ({"reuse_helpers": "true"}, False)):
+            with self.subTest(raw=raw):
+                self.config.write_text(json.dumps(raw), encoding="utf-8")
+                self.assertIs(store.load()["reuse_helpers"], expected)
+                store.update(lambda cfg: cfg.update(updates="auto"))
+                self.assertIs(store.load()["reuse_helpers"], expected)
+
     def test_default_is_all_off_outside_workspace(self):
         with mock.patch.dict(os.environ, self.env):
             store = ConfigStore()

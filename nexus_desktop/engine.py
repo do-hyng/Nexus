@@ -1054,12 +1054,22 @@ class DesktopSession(app.Session):
                 result = room.recall(args, stream)
             return result if current() else "This chat is no longer available."
 
-        def snapshot(shorten=None):
+        def snapshot(shorten=None, role=None):
             # A queued helper sees earlier results when it actually starts, even in a later batch.
             if not current():
                 return None
-            said = (row for row in Archive.recent(self) if row[1].get("request") not in (None, planner.COMPACT))
-            text = handover.snapshot(note, dict(itertools.islice(said, 2)), live(), shorten)
+            if not self.preserve or role not in ("code", "docs"):
+                role = None
+            with contextlib.closing(Archive.recent(self)) as rows:
+                said = (row for row in rows if row[1].get("request") not in (None, planner.COMPACT))
+                prior = dict(itertools.islice(said, 16 if role else 2))
+            if role and journal.rounds > 16 and 1 not in prior and current():
+                # Fetch just the first exchange, even in a very long conversation.
+                with contextlib.suppress(ConfigError), contextlib.closing(Archive.searchable(self, 1)) as rows:
+                    for n, body in rows:
+                        if n == 1 and body.get("request") not in (None, planner.COMPACT):
+                            prior[n] = body
+            text = handover.snapshot(note, prior, live(), shorten, role)
             return text if current() else None
 
         crew.recall, crew.snapshot = recall, snapshot
@@ -1206,12 +1216,16 @@ class DesktopSession(app.Session):
             memory = None
             if not seat.returning:
                 seat.memory = None  # another job in this same turn gets the full snapshot
+
+            def context(shorten=None):
+                return job.crew.snapshot(shorten, stage.kind)
+
             if getattr(job.crew, "idle", None) and stage.kind in ("code", "docs") and stage.write:
                 memory, prompt = helpers.prepare(seat, stage, folder, job.crew.mode, call["choice"],
-                                                 job.crew.rules, job.crew.snapshot, prompt)
+                                                 job.crew.rules, context, prompt)
             elif getattr(job.crew, "snapshot", None):
-                context = job.crew.snapshot()
-                prompt = context + prompt if context is not None else None
+                excerpt = context()
+                prompt = excerpt + prompt if excerpt is not None else None
             if prompt is None:
                 return job.halt()
             if stopped():
@@ -1225,11 +1239,8 @@ class DesktopSession(app.Session):
                 stage, folder, seat.journal, status, prompt,
                 progress=lambda text: self.tell_of(job, "progress", {"text": text, "provider": stage.provider}),
                 timeout=self.timeout, take=lambda close: [], checkpoint=lambda: None, cancelled=stopped)
-            if job.crew.idle and (worker := seat.pool.hot.get(stage.provider)):
-                worker.helper_calls += 1
-                worker.helper_tokens += providers.all_tokens(stage.provider, result.usage)
-                if result.ok and not (result.denials or stopped()):
-                    seat.memory = memory
+            if memory and result.ok and not (result.denials or stopped()):
+                seat.memory = memory
         finally:
             seat.returning = False
             seat.journal.borrowed = None
@@ -1238,12 +1249,16 @@ class DesktopSession(app.Session):
         job.started = result.started
         result.text = room.public_text(result.text)  # Filter the whole helper report before clipping or forwarding it.
         call["limits"] = result.limits
+        if self.preserve and getattr(result, "native", None):
+            call["native"] = result.native
         call["answer"] = answer = {**turn_record(stage, result, elapsed), "text": ""}
         # Only what the client reported counts. Nobody reads the answer to guess how it went.
         answer["state"] = ("limited" if result.denials else "done") if result.ok else "stopped" if result.kind == "cancel" else "failed"
         if result.ok:
             if getattr(job.crew, "snapshot", None) and result.text:
-                call["report"] = clip_middle(result.text, team.REPORT_LIMIT)
+                # Filter the whole excerpt before shortening it. A clipped tail can lose the
+                # key that identifies a multiline credential. The direct reply keeps its wording.
+                call["report"] = clip_middle(room.public_text(result.text, strict=True), team.REPORT_LIMIT)
             return job.finish(True, team.report(stage, result, elapsed), answer["files"])
         advice = HELPER_ENDED if result.kind == "cancel" and not self.cancel.is_set() else providers.ADVICE.get(result.kind, "")
         # Without a cause of its own the general explanation is all there is to show.
@@ -1288,6 +1303,7 @@ class DesktopSession(app.Session):
             notes.usage.append(usage_record(answer))
             notes.events.append((len(notes.capture), "helper", {
                 "helper": job.id, "provider": job.stage.provider, "role": job.stage.role, "ok": answer["ok"],
+                **({"native": job.call["native"]} if job.call.get("native") else {}),
                 "state": answer["state"], "usage": dict(answer.get("usage", {})),
                 "elapsed": answer["elapsed"], "reason": answer.get("reason", ""), "model": answer["model"],
                 "effort": answer["effort"], "files": len(answer["files"]), "changed": answer["files"][:200],
@@ -1325,6 +1341,8 @@ class DesktopSession(app.Session):
             lines.append(f"Successful commands recorded: {commands}.")
         if plan.progress:
             lines.append(clip_middle(room.progress_text(plan.progress), 4_000))
+        if self.preserve and (work := room.subwork({"events": self.chat_events})):
+            lines.append(work)
         lines.append("Verify what remains. If you cannot tell whether a side effect already happened, ask before repeating it.")
         return "\n".join(lines) + "\n\n", since
 
@@ -1602,6 +1620,8 @@ class DesktopSession(app.Session):
         """Settle a result once, independently of how many times its record needs saving."""
         answer = data["answer"] = turn_record(data["stage"], data["result"], data["elapsed"])
         self.settle_messages(data)
+        if self.preserve and (native := getattr(data["result"], "native", None)):
+            turn.events.append((len(turn.capture), "native", {"provider": answer["provider"], "native": native}))
         turn.turn_files = list(answer["files"])
         self.written.update({(answer["provider"], name): True for name in answer["files"]})
         if self.preserve and turn.turn_files:
@@ -1986,13 +2006,21 @@ class DesktopSession(app.Session):
         self.has_title = bool(self.journal.rounds)  # the user knows this chat by the name it has
         return turns, missing
 
+    def close_clients(self, provider=None):
+        """Release idle helpers too when permissions, login or the CLI itself change."""
+        super().close_clients(provider)
+        if provider is None:
+            self.idle_helpers.clear()
+        else:
+            self.idle_helpers.close_provider(provider)
+
     def maintain(self, who):
         if who == "auto":
             self.auto_update()
             return None
         if who not in self.enabled():
             raise ConfigError("사용할 서비스를 먼저 켜 주세요.")
-        self.pool.close(who)
+        self.close_clients(who)
         self._catalogs.pop(who, None)
         from nexus_terminal.config import file_lock
         try:

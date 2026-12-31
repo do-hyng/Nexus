@@ -202,13 +202,16 @@ class Session:
         self.notify("catalog", name=name, entry=entry)
         return models
 
+    def close_clients(self, provider=None):
+        self.pool.close(provider)
+
     def _update(self, names: list[str]) -> list[str]:
         """One updater at a time across every Nexus window."""
         states = []
         try:
             with file_lock(self.store.path.with_name(self.store.path.name + ".update-lock"), timeout=0):
                 for name in names:
-                    self.pool.close(name)
+                    self.close_clients(name)
                     states.append(providers.update(name, self.cwd)[0])
                     self._catalogs.pop(name, None)  # new versions may bring new models
         except TimeoutError:

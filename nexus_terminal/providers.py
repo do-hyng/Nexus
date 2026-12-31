@@ -17,7 +17,7 @@ import time
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 from . import compatibility, process
 from .compatibility import compatibility_error as compatibility_error, fingerprint as fingerprint
@@ -877,7 +877,10 @@ class Collector:
     _activity: str = field(default="", init=False, repr=False)
     _drafts: str = field(default="", init=False, repr=False)
     _drafted: float = field(default=0, init=False, repr=False)
-    _writes: dict[str, str] = field(default_factory=dict, init=False, repr=False)
+    _writes: dict[str, tuple[str, bool]] = field(default_factory=dict, init=False, repr=False)
+    _agents: dict = field(default_factory=dict, init=False, repr=False)
+    _native_files: list[str] = field(default_factory=list, init=False, repr=False)
+    _tasks: dict = field(default_factory=dict, init=False, repr=False)
 
     def __post_init__(self):
         self.steps = Steps(self.provider, self._step)
@@ -1011,12 +1014,63 @@ class Collector:
             self.denials.append(what)
             self.say(f"권한 차단: {what}")
 
-    def touch(self, path: object) -> None:
+    @property
+    def native(self) -> dict:
+        """Only public outcomes of this prompt. No child names, IDs, tool output or messages."""
+        done = sum(self._agents.values())
+        result = {}
+        if done:
+            result["completed"] = done
+        if done < len(self._agents):
+            result["unconfirmed"] = len(self._agents) - done
+        if self._native_files:
+            result["files"] = self._native_files.copy()
+        return result
+
+    def agent(self, key, completed=False):
+        """One observation per native agent per prompt, even when several tools report it."""
+        if (isinstance(key, str) and key) or type(key) is int:
+            self._agents[key] = bool(completed or self._agents.get(key))
+
+    def _agent_task(self, task, call):
+        # An async launch and its background notice can arrive in either order.
+        key = self._tasks.setdefault(task, "task:" + task)
+        if isinstance(call, str) and call and key != call and key == "task:" + task:
+            self.agent(call, self._agents.pop(key, False))
+            self._tasks[task] = key = call
+        return key
+
+    def _claude_agents(self, ev):
+        """A background tool can finish launching long before its local agent finishes."""
+        kind = ev.get("subtype")
+        if kind not in ("background_tasks_changed", "task_started", "task_notification"):
+            return
+        rows = ev.get("tasks") if kind == "background_tasks_changed" else [ev]
+        for row in rows if isinstance(rows, list) else ():
+            if not isinstance(row, dict):
+                continue
+            task, call = row.get("task_id"), row.get("tool_use_id")
+            if not isinstance(task, str) or not task:
+                continue
+            if row.get("task_type") not in (None, "local_agent"):
+                continue
+            if kind == "task_notification" or not row.get("task_type"):
+                if task not in self._tasks and not (isinstance(call, str) and call in self._agents):
+                    continue  # a late notice or a command in the background
+            key = self._agent_task(task, call)
+            self.agent(key, kind == "task_notification" and row.get("status") == "completed")
+
+    def touch(self, path: object, *, child=False) -> None:
         if isinstance(path, str) and path:
             if self.on_touch:
                 self.on_touch(path)
             if path not in self.files:
                 self.files.append(path)
+            if child and len(self._native_files) < 10 and len(path) <= 32767:
+                name = PureWindowsPath(path)
+                public = public_text(name.name if name.anchor or ".." in name.parts else path, strict=True)
+                if public and len(public) <= 512 and public not in self._native_files:
+                    self._native_files.append(public)
 
     def feed(self, line: str) -> None:
         try:
@@ -1044,7 +1098,7 @@ class Collector:
             self.fatal = ("switched", f"{self.model} → {self.actual_model}")
 
     # Codex: thread.* / turn.* / item.* JSONL
-    def _codex(self, ev: dict) -> None:
+    def _codex(self, ev: dict, *, child=False) -> None:
         kind = ev.get("type")
         if kind in ("item.started", "item.completed"):
             item = ev["item"]
@@ -1086,7 +1140,7 @@ class Collector:
                     self.deny("파일 변경")
                     return
                 for change in item.get("changes") or []:
-                    self.touch(change.get("path"))
+                    self.touch(change.get("path"), child=child and item.get("status") == "completed")
                     self.say(f"파일 변경: {change.get('path')}")
             elif what == "web_search" and not finished:
                 self.say(f"웹 검색: {item.get('query', '')}")
@@ -1106,6 +1160,10 @@ class Collector:
     def _claude(self, ev: dict) -> None:
         kind = ev.get("type")
         self.delegated = self.delegated or bool(ev.get("parent_tool_use_id"))
+        if not ev.get("isReplay"):
+            self.agent(ev.get("parent_tool_use_id"))
+            if kind == "system":
+                self._claude_agents(ev)
         if kind == "system" and ev.get("subtype") == "init":
             if ev.get("apiKeySource") not in (None, "none"):
                 self.fatal = ("paid", "API 키 인증")
@@ -1140,6 +1198,8 @@ class Collector:
                         if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str)))
             for block in msg.get("content") or []:
                 if block.get("type") == "tool_use":
+                    if not ev.get("isReplay") and block.get("name") in ("Agent", "Task"):
+                        self.agent(block.get("id"))
                     if not ev.get("parent_tool_use_id") and not ev.get("isReplay") and not ev.get("isSidechain"):
                         self.activity(block.get("name"))
                         self.steps.claude_call(block)
@@ -1149,8 +1209,8 @@ class Collector:
                     target = next((args[k] for k in ("file_path", "path", "pattern", "command", "query", "url")
                                    if isinstance(args.get(k), str)), "")
                     changed = args.get("notebook_path" if block.get("name") == "NotebookEdit" else "file_path")
-                    if block.get("name") in ("Edit", "Write", "NotebookEdit") and isinstance(changed, str):
-                        self._writes[str(block.get("id"))] = changed
+                    if not ev.get("isReplay") and block.get("name") in ("Edit", "Write", "NotebookEdit") and isinstance(changed, str):
+                        self._writes[str(block.get("id"))] = changed, bool(ev.get("parent_tool_use_id"))
                     self.say(f"{block.get('name')}: {target}")
         elif kind == "user" and not ev.get("isReplay"):
             # A call is only an attempt. The file belongs to this turn once the client confirms the change.
@@ -1158,9 +1218,19 @@ class Collector:
             for block in content if isinstance(content, list) else ():
                 if isinstance(block, dict) and block.get("type") == "tool_result":
                     self.steps.claude_result(block, ev.get("tool_use_result"))
-                    path = self._writes.pop(str(block.get("tool_use_id")), None)
-                    if path and block.get("is_error") is not True:
-                        self.touch(path)
+                    key = str(block.get("tool_use_id"))
+                    write = self._writes.pop(key, None)
+                    if block.get("is_error") is not True:
+                        if write:
+                            self.touch(write[0], child=write[1])
+                        result = ev.get("tool_use_result")
+                        if key in self._agents and isinstance(result, dict):
+                            if result.get("status") == "completed":
+                                self.agent(key, True)
+                            elif result.get("status") == "async_launched":
+                                task = result.get("agentId")
+                                if isinstance(task, str) and task:
+                                    self._agent_task(task, key)
         elif kind == "rate_limit_event":
             info = ev.get("rate_limit_info") or {}
             if not isinstance(info, dict):
@@ -1206,6 +1276,10 @@ class Collector:
             self.check_model(body.get("model"))
         elif kind == "step_update":
             self.delegated = self.delegated or bool(body.get("subagent_info"))
+            child = body.get("subagent_info")
+            if child:
+                # DONE describes this one step. It cannot certify the rest of the assignment.
+                self.agent((child.get("id") if isinstance(child, dict) else None) or "unknown")
             if (body.get("step_type") in ("thinking", "agent_response") and not body.get("subagent_info")
                     and not body.get("tool_info") and not body.get("tool_name")):
                 self.output_chunk(body.get("text_delta"))
@@ -1245,7 +1319,7 @@ class Collector:
                     filename = next((source[key] for source in fields if isinstance(source, dict)
                                      for key in ("Path", "file_path", "target_file", "TargetFile", "path")
                                      if isinstance(source.get(key), str) and source[key].strip()), None)
-                    self.touch(filename or f"({tool})")
+                    self.touch(filename or f"({tool})", child=bool(child and filename))
                 self.say(f"도구 완료: {tool}")
         elif kind == "result":
             self.usage = token_counts("agy", body) or token_counts("agy", ev)
@@ -1277,6 +1351,7 @@ class Result:
     error: Exception | None = field(default=None, repr=False)  # what broke on the side of Nexus, and not in the client
     earlier: list[str] = field(default_factory=list, repr=False)  # answers of this turn that are in the conversation already
     retract: str = field(default="", repr=False)  # remove this echo from the live transcript, never treat it as an answer
+    native: dict = field(default_factory=dict)
 
 
 def run(provider: str, *, model: str | None, effort: str | None, write: bool, web: bool, cwd: str, prompt: str,
@@ -1295,7 +1370,7 @@ def run(provider: str, *, model: str | None, effort: str | None, write: bool, we
 
 def assessed(col: Collector, out: process.Outcome, write: bool) -> Result:
     res = Result(False, denials=col.denials, files=col.files, model=col.actual_model, started=True,
-                 usage=col.usage, limits=col.limits)
+                 usage=col.usage, limits=col.limits, native=col.native)
     err = one_line(redact(f"{col.error} {out.stderr if not col.success else ''}"), 400)
     if col.fatal:
         res.kind, res.detail = col.fatal

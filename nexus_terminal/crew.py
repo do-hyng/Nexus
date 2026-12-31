@@ -579,19 +579,29 @@ class Crew:
         with self.lock:
             if self.closed:
                 raise KeyboardInterrupt  # the turn ended while this helper was getting ready
-            free = [s for s in self.seats if not s.busy and s.provider == stage.provider]
+            # A code client and a documentation client can use the same provider and model.
+            # Preserve each role's own conversation across successive delegations.
+            free = [s for s in self.seats if not s.busy and s.provider == stage.provider
+                    and (not s.memory or s.memory.role == stage.kind)]
             for seat in free:
                 prepare(seat.pool)
             free.sort(key=lambda s: s.pool.link_key(stage) not in s.journal.links)
-            if not free:
-                borrowed = self.idle.take(stage) if self.idle and stage.kind in ('code', 'docs') else None
-                if borrowed:
-                    borrowed.returning = True
-                free = [borrowed or Seat(stage.provider, self.journal)]
-                prepare(free[0].pool)
-                self.seats.append(free[0])
-            free[0].busy = True
-            return free[0]
+            borrowed = None
+            if self.idle and stage.kind in ('code', 'docs') and not (free and free[0].memory):
+                borrowed = self.idle.take(stage)
+            if free and not borrowed:
+                seat = free[0]
+                # finish() parks seats in order. The last assignment for each role wins.
+                if self.idle:
+                    self.seats.remove(seat)
+                    self.seats.append(seat)
+            else:
+                seat = borrowed or Seat(stage.provider, self.journal)
+                seat.returning = borrowed is not None
+                prepare(seat.pool)
+                self.seats.append(seat)
+            seat.busy = True
+            return seat
 
     def active(self):
         with self.lock:

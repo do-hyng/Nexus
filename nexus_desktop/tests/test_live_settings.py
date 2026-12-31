@@ -126,18 +126,18 @@ class LiveSettings(DesktopFixture):
         self.assertFalse(self.turns("claude"))
         self.assertFalse(self.turns("agy"))
 
-    def test_reuse_is_opt_in_persistent_and_a_failed_save_restores_the_switch(self):
+    def test_reuse_defaults_on_and_a_failed_save_restores_the_switch(self):
         w = self.launch(*PICKED, language="en")
         w.open_settings(AGENTS)
         switch = w.settings.reuse
-        self.assertFalse(switch.isChecked())
+        self.assertTrue(switch.isChecked())
         with patch.object(w.store, "update", side_effect=ConfigError("busy")):
             switch.click()
-        self.assertFalse(switch.isChecked())
+        self.assertTrue(switch.isChecked())
         switch.click()
-        self.assertIs(w.store.load()["reuse_helpers"], True)
+        self.assertIs(w.store.load()["reuse_helpers"], False)
         w.close_settings()
         w.open_settings(AGENTS)
-        self.assertTrue(w.settings.reuse.isChecked())
+        self.assertFalse(w.settings.reuse.isChecked())
         w.settings.reuse.click()
-        self.assertIs(w.store.load()["reuse_helpers"], False)
+        self.assertIs(w.store.load()["reuse_helpers"], True)

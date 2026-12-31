@@ -155,7 +155,6 @@ def _results(ev):
 
 class Worker:
     fingerprint: tuple = ()  # files this process was started from, never part of the saved conversation
-    helper_calls = helper_tokens = 0  # budget of the live process, including extra jobs in one turn
     early = False  # connected while typing, before the first real request
     identity = None  # verified account, also for helpers that have no journal of their own
     login = None  # identity at launch, or Codex's login file stamp
@@ -618,6 +617,7 @@ class _Run:
     limits: dict = field(default_factory=dict)
     files: list[str] = field(default_factory=list)
     usage: dict[str, int] = field(default_factory=dict)
+    native: dict = field(default_factory=dict)
     result: providers.Result | None = None
     finished: bool = False
 
@@ -659,6 +659,11 @@ class _Run:
             col = answer.col
             _sum(self.usage, col.usage)
             self.files.extend(p for p in col.files if p not in self.files)
+            for key, value in col.native.items():
+                if key == "files":
+                    self.native[key] = list(dict.fromkeys(self.native.get(key, []) + value))[:10]
+                else:
+                    self.native[key] = self.native.get(key, 0) + value
             if not answer.result and col.delegated:
                 self.usage["unmeasured"] = 1
 
@@ -675,7 +680,7 @@ class _Run:
         try:
             if result:
                 self.account()
-                result.files, result.usage = self.files, self.usage
+                result.files, result.usage, result.native = self.files, self.usage, self.native
                 if not result.ok and answer and self.stage.kind == "chat":
                     answer.keep(pool.on_answer)
                     if not answer.complete and result.kind not in ("session", "switched", "paid"):

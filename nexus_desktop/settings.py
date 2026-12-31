@@ -557,7 +557,7 @@ class Settings(QFrame):
         if self.save(change):
             if self.owner.composer.provider.currentData() == name:
                 self.owner.reset_model()
-            self.owner.chat.run_job(lambda session=self.owner.session: session.pool.close(name), self.owner.show_error)
+            self.owner.chat.run_job(lambda session=self.owner.session: session.close_clients(name), self.owner.show_error)
             self.refresh(name)
             self.refresh_roles()
 
@@ -637,7 +637,7 @@ class Settings(QFrame):
         self.reuse = Switch(ui("도우미 세션 이어쓰기"), self.owner.cfg.get("reuse_helpers") is True)
         self.reuse.clicked.connect(self.change_reuse)
         layout.addWidget(detail_row(ui("도우미 세션 이어쓰기"),
-                                    ui("작은 프로젝트에서 같은 대화의 코드와 문서 도우미를 최대 5분간 대기시킵니다. 메모리를 더 사용합니다."),
+                                    ui("같은 대화에서 코드·문서 담당 도우미가 이전 작업을 이어갑니다. 대기 중에도 메모리를 사용합니다."),
                                     self.reuse))
         self.time_limit(layout)
         layout.addWidget(caption(ui("도우미는 메인 AI보다 넓은 권한을 갖지 않습니다. 읽기 전용에서는 조사와 검토만 맡깁니다.")))

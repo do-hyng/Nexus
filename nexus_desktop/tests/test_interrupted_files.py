@@ -21,8 +21,8 @@ class InterruptedFiles(cases.Answers):
         # Hold the real file callback, after it accepts the simulated client's change.
         hit, resume, touch = Event(), Event(), Collector.touch
 
-        def edited(col, path):
-            touch(col, path)
+        def edited(col, path, *, child=False):
+            touch(col, path, child=child)
             if path == "app.py":
                 hit.set()
                 resume.wait(60)

@@ -44,7 +44,9 @@ class CommandTests(td.DesktopFixture):
             w.save(lambda cfg: edit_preferences(cfg, language=lang))
             editor.setPlainText("/")
             self.assertTrue(menu.isVisible())
-            self.assertEqual([cmd.name for cmd in menu.choices], ["/permissions", "/compact", "/tokens"])
+            self.assertEqual([cmd.name for cmd in menu.choices], ["/permissions", "/compact", "/tokens", "/model"])
+            title = "Choose Nexus or a model" if lang == "en" else "Nexus 또는 모델 선택"
+            self.assertIn(title, menu.rows["/model"].accessibleName())
 
             def check(box):
                 box.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)

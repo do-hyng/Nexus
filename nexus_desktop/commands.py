@@ -27,13 +27,22 @@ COMMANDS = (
     Command("/permissions", "현재 세션 권한 변경", ("/permissioins",)),
     Command(COMPACT, "지금까지의 대화를 요약해 압축"),
     Command("/tokens", "실시간 토큰 표시 켜기 또는 끄기"),
+    Command("/model", "Nexus 또는 모델 선택"),
 )
 _LEADING = re.compile(r"^[\s\ufeff]+")  # A pasted BOM counts as whitespace at the start.
 
 
+def _command_text(text):
+    """Recognize '/ model' in both the picker and the guard against sending command arguments."""
+    text = _LEADING.sub("", text)
+    if text.startswith("/ "):
+        return re.sub(r"^/ +model(?=\s|$)", "/model", text, flags=re.IGNORECASE)
+    return text
+
+
 def command_word(text):
     """Include a bare slash while typing. A path or punctuation inside the word rules it out."""
-    match = re.match(r"/\S*", _LEADING.sub("", text))
+    match = re.match(r"/\S*", _command_text(text))
     if not match:
         return ""
     word = match[0]
@@ -54,7 +63,7 @@ def unsupported(text):
 
 
 def command_notice():
-    return ui("Nexus 명령어는 {commands}뿐이에요. /permissions와 /tokens는 단독으로 입력하세요. 글로 보내려면 앞에 다른 말을 넣어 주세요.",
+    return ui("Nexus 명령어는 {commands}뿐이에요. /permissions, /tokens, /model은 단독으로 입력하세요. 글로 보내려면 앞에 다른 말을 넣어 주세요.",
               commands=", ".join(cmd.name for cmd in COMMANDS))
 
 
@@ -68,7 +77,7 @@ def matches(text, *, exact=False):
     """Keep autocomplete out of the arguments. Recognize them on submission only."""
     if not exact and ("\n" in text or "\r" in text):
         return []
-    text = _LEADING.sub("", text)
+    text = _command_text(text)
     if not text.startswith("/") or text[1:2].isspace():
         return []
     text = COMPACT if exact and compact_args(text) else text.rstrip()

@@ -42,6 +42,7 @@ def defaults() -> dict:
     return {
         "version": VERSION,
         "updates": "off",
+        "reuse_helpers": True,
         "providers": {p: {"enabled": False, "model": None, "effort": None} for p in PROVIDERS},
     }
 
@@ -86,9 +87,10 @@ def _normalize(raw: object) -> tuple[dict, list[str]]:
     data, bad = defaults(), []
     # Unknown keys may belong to a newer build: carry them through.
     data.update({k: v for k, v in raw.items() if k not in data})
-    if "reuse_helpers" in raw and not isinstance(raw["reuse_helpers"], bool):
-        data["reuse_helpers"] = False
-        bad.append("reuse_helpers")
+    if "reuse_helpers" in raw:
+        data["reuse_helpers"] = raw["reuse_helpers"] is True
+        if not isinstance(raw["reuse_helpers"], bool):
+            bad.append("reuse_helpers")
     if raw.get("updates", "off") in ("auto", "off"):
         data["updates"] = raw.get("updates", "off")
     else:

@@ -26,17 +26,17 @@ class CommandBoundary(DesktopFixture):
         self.enterContext(patch.object(w, "compact"))
         e = w.composer.editor
         ordinary = ("/api/users make this", "/etc/hosts", "/index.html", "//", "/* code */", "/ ",
-                    "/ permissions", "/ compact", "/ p",
-                    "/compact은 뭐야?", "explain /model", "Hello\n/clear", "/memberList.do에서 오류",
+                    "/ permissions", "/ compact", "/ p", "/ m", "/ model은 뭐야?",
+                    "/compact은 뭐야?", "explain /model", "/model은 뭐야?", "/model/file", "Hello\n/clear", "/memberList.do에서 오류",
                     "/a.txt", "/clear?", "/리뷰?", "/사진/2024 정리해줘", "/리뷰？", "/x+y", "/›",
                     "/permissions가 안 열려", normalize("NFD", "/compact은 뭐야?"),
                     normalize("NFD", "/PERMISSIONS가 안 열려"))
         blocked = ("/clear", " \n\n  /ReVIEW this file", "/clear\nKeep this", "/effort\thigh",
-                   "/MODEL sonnet", "/9_-:A", "/plugin:review-file_2", "/new", "/reset", "/compactor",
+                   "/MODEL sonnet", "/ model sonnet", "/ MODEL\nmore", "/9_-:A", "/plugin:review-file_2", "/new", "/reset", "/compactor",
                    "/permissions abc", "/permissioins\nabc", "/com", " /p", "\t/cleaR\u00a0now",
                    "/리뷰", "/리뷰 해줘", "/추론 높게", "/요약", normalize("NFD", " \n /리뷰 하나"),
                    "/리뷰_2:다시-보기", "/レビュー", "/проверка", "/١:تقرير",
-                   "/pr리뷰", "/test실행", "/clear가 안돼", "/model은 뭐야?", "/révision", "/permiſſions",
+                   "/pr리뷰", "/test실행", "/clear가 안돼", "/model\nmore", "/révision", "/permiſſions",
                    normalize("NFD", "/pr리뷰 하나"), "/compact2은", "/permissions_가", "/compactx은",
                    "/समीक्षा", "/รีวิว", normalize("NFD", "/café"), "/123", "/--_9:", "/---", "/한\u200d글",
                    "/⭐", "/∞", " \ufeff/clear", " \n \ufeff \t/รีวิว check", "/compact /review page",

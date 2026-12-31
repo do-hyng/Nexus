@@ -20,6 +20,7 @@ from nexus_terminal.steps import COMMAND, DENIED, EDIT, FAILED, OK, PLAN, READ, 
 from .locales.interface import bind, count_ui, duration, joined, ui
 from .locales.notifications import notice
 from .theme import C
+from .details import token_pair
 from .visuals import ActivityRing, Elided, box, button, label, pic, recolor, row, service_label, set_role, wipe
 
 SYMBOLS = {READ: "file", SEARCH: "search", EDIT: "edit", COMMAND: "terminal", WEB: "globe", THINK: "spark", PLAN: "list",
@@ -534,6 +535,7 @@ class HelperWork(Work):
             self.using.setContentsMargins(6, 2, 6, 4)
             self.inner.addWidget(self.using)
         self.since = self.waiting = self.outcome = None
+        self.tokens = None
         self.ring = ActivityRing()
         self.ring.set_service(provider)
         self.who = service_label(provider, ui("{client} · {role}", client=LABELS[provider], role=ui(role)), "stepVerb")
@@ -541,7 +543,7 @@ class HelperWork(Work):
         line.insertWidget(0, self.ring, 0, Qt.AlignmentFlag.AlignVCenter)
         line.insertWidget(2, self.who, 0, Qt.AlignmentFlag.AlignVCenter)
         self.head.symbol.hide()
-        self.head.can_open = lambda: bool(self.steps or using)
+        self.head.can_open = lambda: bool(self.steps or using or self.tokens and self.tokens.text())
         self.show_state("queued")
 
     def show_state(self, state):
@@ -569,6 +571,19 @@ class HelperWork(Work):
             bind(self.head.note, "text", duration(now - self.since))
             self.head.note.show()
 
+    def show_tokens(self, answer):
+        # Keep the collapsed summary readable even with long file names and large counters.
+        pair = token_pair([answer])
+        if pair and self.tokens is None:
+            self.tokens = label("", "small")
+            self.tokens.setContentsMargins(6, 2, 6, 4)
+            self.inner.insertWidget(int(hasattr(self, "using")), self.tokens)
+        if self.tokens is not None:
+            bind(self.tokens, "text", pair)
+            self.tokens.setVisible(bool(pair))
+            bind(self.head.head, "accessibleDescription", pair)
+            self.head.refresh_arrow()
+
     def describe(self):
         steps = list(self.steps.values())
         if self.outcome is not None:
@@ -586,6 +601,7 @@ class HelperWork(Work):
     def finish(self, outcome):
         """``outcome`` is what the conversation keeps: ok, elapsed, reason and the number of files."""
         self.outcome = outcome
+        self.show_tokens(outcome)
         self.ring.set_state(False, False)
         self.ring.hide()
         self.head.set_symbol(*(("warning", "warn") if outcome.get("state") == "limited" else ("check", "good") if outcome["ok"] else ("close", "bad")))

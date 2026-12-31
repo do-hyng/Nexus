@@ -92,7 +92,7 @@ class Instructions(ChoiceFixture):
         self.write("Earlier words")
         sid = self.chat("One")
         answer = {name: getattr(QMessageBox.StandardButton, name) for name in ("Yes", "No")}
-        for leave in ("Ctrl+N", "Ctrl+K", "Ctrl+J", "Ctrl+B", "Ctrl+O", "close"):
+        for leave in ("Ctrl+N", "Ctrl+K", "Ctrl+B", "Ctrl+O", "close"):
             for said in ("No", "nothing changed", "Yes"):
                 with self.subTest(leave, said=said):
                     w = self.win
@@ -100,7 +100,7 @@ class Instructions(ChoiceFixture):
                         w.restore(sid)
                         self.idle()
                     w.composer.editor.setPlainText("Keep my draft")
-                    pane, before = self.editor(), (w.want_nav, w.activity.isHidden(), folders.call_count)
+                    pane, before = self.editor(), (w.want_nav, folders.call_count)
                     if said != "nothing changed":
                         pane.instructions.setPlainText("Unsaved words")
                     with patch.object(QMessageBox, "question", return_value=answer.get(said)) as ask:
@@ -114,7 +114,7 @@ class Instructions(ChoiceFixture):
                         self.assertTrue(w.isVisible() and not w.bus.closed)
                         self.assertIs(w.settings, pane)
                         self.assertEqual((pane.stack.currentIndex(), pane.written()), (settings.EDITOR, "Unsaved words"))
-                        self.assertEqual((w.want_nav, w.activity.isHidden(), folders.call_count), before)
+                        self.assertEqual((w.want_nav, folders.call_count), before)
                         self.assertEqual((w.active_id, w.composer.editor.toPlainText()), (sid, "Keep my draft"))
                         pane.fill_instructions()
                         w.close_settings()

@@ -8,18 +8,18 @@ from PySide6.QtCore import QEvent, QPoint, QRect, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (QColor, QCursor, QDesktopServices, QFont, QFontMetricsF, QTextBlockFormat, QTextCharFormat, QTextCursor,
                            QTextDocument, QTextFormat, QTextFrameFormat, QTextOption)
 from PySide6.QtWidgets import (QApplication, QFrame, QGraphicsDropShadowEffect, QGridLayout, QLineEdit, QMenu,
-                               QPlainTextEdit, QSizePolicy, QTextBrowser, QTextEdit, QMessageBox, QProgressBar)
+                               QPlainTextEdit, QSizePolicy, QTextBrowser, QTextEdit, QMessageBox)
 from nexus_desktop.locales.interface import bind, duration, joined, ui
 from nexus_terminal import providers
-from .engine import effort_label, effort_routes, main_choice, model_options, model_title, model_used, strings
+from .engine import effort_label, effort_routes, main_choice, model_options, model_title, strings
 from . import links, modes
 from .commands import CommandMenu, permission_description
-from .details import Details
+from .details import Details, token_pair
 from nexus_terminal.providers import LABELS
 from nexus_terminal.config import PROVIDERS
 from nexus_terminal.textutil import trim_message
-from .visuals import (C, Combo, Elided, Page, SubMenu, box, button, frame, icon, label, line, popup, restyle,
-                      row, scroll, service_label, set_role, symbol_icon, wipe)
+from .visuals import (C, Combo, Elided, SubMenu, box, button, frame, icon, label, popup, restyle,
+                      row, service_label, symbol_icon)
 
 
 def typing_in(field):
@@ -993,106 +993,12 @@ def message(answer, size, user=False, folder=None, *, display=None):
     elapsed = answer.get("elapsed")
     if elapsed is not None:
         details.append(duration(elapsed))
-    stats = providers.cache_stats(p, answer.get("usage", {}))
+    if pair := token_pair([answer]):
+        details.append(pair)
+    stats = providers.cache_stats(p, answer.get("usage") or {})
     if stats:
         details.append(ui("캐시 {percent:.1f}%", percent=stats["percent"]))
     foot.addSpacing(6)
     foot.addWidget(Elided(joined(details, "   "), "small"), 1)
     lay.addLayout(foot)
     return panel
-
-
-class Activity(QFrame):
-    closeRequested = Signal()
-
-    def __init__(self):
-        super().__init__()
-        self.setObjectName("right")
-        self.setFixedWidth(300)
-        layout = box(self, (18, 8, 14, 16), 11)
-        head = row()
-        head.addWidget(label(ui("작업 현황"), "head"))
-        head.addStretch()
-        hide = button("", "icon", "close", ui("작업 현황 닫기"))
-        hide.clicked.connect(self.closeRequested)
-        head.addWidget(hide)
-        layout.addLayout(head)
-        self.phase = label(ui("대기 중"), "medium", True)
-        layout.addWidget(self.phase)
-        self.bar = QProgressBar()
-        self.bar.setTextVisible(False)
-        self.bar.setFixedHeight(4)
-        self.bar.setRange(0, 1)
-        self.bar.setValue(0)
-        layout.addWidget(self.bar)
-        stages = Page()
-        self.steps = box(stages, (0, 1, 7, 1), 10)
-        self.steps.addStretch()
-        layout.addWidget(scroll(stages), 2)
-        layout.addWidget(line())
-        layout.addWidget(label(ui("토큰 사용량"), "strong"))
-        self.counts = []
-        for title in (ui("신규 입력"), ui("캐시 읽기"), ui("출력"), ui("캐시 비율")):
-            h = row()
-            h.addWidget(label(title, "desc"))
-            h.addStretch()
-            value = label("—", "normal")
-            self.counts.append(value)
-            h.addWidget(value)
-            layout.addLayout(h)
-        self.caption = label(ui("CLI가 보고한 완료 단계 기준"), "small", True)
-        layout.addWidget(self.caption)
-        layout.addWidget(line())
-        layout.addWidget(label(ui("실행 기록"), "strong"))
-        self.logs = QPlainTextEdit()
-        self.logs.setObjectName("logs")
-        self.logs.setReadOnly(True)
-        self.logs.setMaximumBlockCount(220)
-        self.logs.setMinimumHeight(93)
-        bind(self.logs, "placeholderText", ui("작업이 시작되면 진행 내역을 표시합니다."))
-        layout.addWidget(self.logs, 2)
-        self.reset()
-
-    def reset(self):
-        self.open = {}
-        self.answers = []
-        self.logs.clear()
-        bind(self.phase, "text", ui("대기 중"))
-        self.bar.setRange(0, 1)
-        self.bar.setValue(0)
-        bind(self.caption, "text", ui("CLI가 보고한 완료 단계 기준"))
-        wipe(self.steps)
-        self.steps.addStretch()
-        for value in self.counts:
-            value.setText("—")
-
-    def step(self, stage, status="진행 중", key="main"):
-        r = row(spacing=9)
-        title = ui("{client} · {role}", client=LABELS[stage.provider], role=ui(stage.role))
-        r.addWidget(service_label(stage.provider, role="desc"))
-        r.addWidget(label(ui(stage.role), "desc", True), 1)
-        state = label(ui(status), "accent" if status == "진행 중" else "small")
-        self.open[key] = state
-        r.addWidget(state)
-        self.steps.insertLayout(self.steps.count()-1, r)
-        self.logs.appendPlainText(" · ".join(filter(None, (f"• {title}", model_used(stage.model, stage.effort)))))
-
-    def finish_step(self, text, style="ok", key="main"):
-        state = self.open.pop(key, None)
-        if state:
-            bind(state, "text", text)
-            set_role(state, "navBad" if style == "warning" else style)
-
-    def count(self, answer):
-        self.answers.append(answer)
-        normalized = [providers.cache_stats(a.get("provider"), a.get("usage", {})) for a in self.answers]
-        stats = [s for s in normalized if s]
-        total = sum(s["total"] for s in stats)
-        cached = sum(s["cached"] for s in stats)
-        output = [a["usage"]["output"] for a in self.answers if "output" in a.get("usage", {})]
-        values = [f"{total-cached:,}" if total else "—", f"{cached:,}" if total else "—",
-                  f"{sum(output):,}" if output else "—", f"{100 * cached / total:.1f}%" if total else "—"]
-        for w, text in zip(self.counts, values):
-            w.setText(text)
-        if len(stats) < len(self.answers):
-            bind(self.caption, "text", ui("사용량이 보고된 단계만 집계합니다."))

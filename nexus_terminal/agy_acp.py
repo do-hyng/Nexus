@@ -329,6 +329,13 @@ class Antigravity:
                         if not (_QUOTA_PREFIX.startswith(text) or text.startswith(_QUOTA_PREFIX)):
                             w.bound = True
                     elif kind == "usage_update":
+                        # "used" is the size of this conversation. Only explicit turn counters measure work.
+                        meta = update.get("_meta")
+                        agy = meta.get("antigravity") if isinstance(meta, dict) else None
+                        if collector.on_tokens and isinstance(agy, dict) and isinstance(agy.get("turnUsage"), dict):
+                            counters = _usage({"usage": agy["turnUsage"]})
+                            if counters:
+                                collector.on_tokens("agy", counters)
                         used = update.get("used")
                         if type(used) is int and used >= 0:
                             if getattr(w, "lead", None):
@@ -646,6 +653,7 @@ class Antigravity:
                     if before[col.published:].strip():
                         col.message(before[col.published:])
                     col.usage = {**usage, **({"unmeasured": 1} if col.delegated else {})}
+                    col.tokens()
                 return
         # Progress it wrote before somebody or a rule said no is not an answer.
         col.declined = bool(col.success and col.denials and not col.text[col.denied_at:].strip())
@@ -654,6 +662,7 @@ class Antigravity:
             # Do not send the same progress text back in a subsequent handoff.
             col.text, seen = col.text[col.published:], 0
         col.usage = {**usage, **({"unmeasured": 1} if col.delegated else {})}  # it does not say what they used
+        col.tokens()
         if col.declined:
             col.text = "\n\n".join(filter(None, (trim_message(col.text[seen:]), DECLINED if self.declined else BLOCKED)))
         if not col.success:

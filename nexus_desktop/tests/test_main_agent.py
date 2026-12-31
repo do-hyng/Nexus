@@ -282,7 +282,7 @@ class MainAgent(DesktopFixture):
         w = self.launch("codex")
         self.send("보고서 만들어줘")
         self.idle()
-        self.assertTrue(w.resume.isVisibleTo(w.activity))
+        self.assertTrue(w.resume.isVisible())
         self.state()
         w.chat.retry()
         if w.state != "idle":
@@ -345,7 +345,7 @@ class Delegation(DesktopFixture):
             self.assertIn("설정 기능 만들어줘", excerpt)
             self.assertNotIn("설정 기능 만들어줘", assigned)
             self.assertEqual([a["provider"] for a in w.activity.answers], [helper, main])
-            self.assertFalse(w.activity.open)
+            self.assertFalse(w.activity.live)
             self.assertIsNone(w.session.crew)
             self.assertEqual(set(w.session.journal.links), {lead.key_for(main)})
             w.close()
@@ -631,7 +631,7 @@ class Delegation(DesktopFixture):
         self.idle()
         self.assertFalse(w.session.pending)
         self.assertIsNone(w.session.crew)
-        self.assertFalse(w.activity.open)
+        self.assertFalse(w.activity.live)
 
     def test_a_claude_main_that_asks_about_edits_asks_about_a_writing_helper(self):
         self.state(claude={"handoffs": [CODE]})

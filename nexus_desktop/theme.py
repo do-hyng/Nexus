@@ -66,7 +66,6 @@ def sheet():
     QPushButton#usageGroup {{padding:1px 2px;font-size:12px;color:{C.sub};border-radius:5px;}}
     QProgressBar#limitLow::chunk {{background:{C.bad};border-radius:2px;}}
     QFrame#bar {{background:{C.page};border:0;}}
-    QFrame#right {{background:{C.page};border:0;border-left:1px solid {C.line};}}
     QFrame#nav,QWidget#nav {{background:{C.nav};border:0;}}
     QFrame#bubble {{background:{C.bubble};border-radius:18px;}}
     QFrame#soft {{background:{C.alt};border-radius:12px;}}

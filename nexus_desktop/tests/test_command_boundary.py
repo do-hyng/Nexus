@@ -164,7 +164,6 @@ class CommandBoundary(DesktopFixture):
         w.restore(sid)
         self.idle()
         w.resize(1220, 840)
-        w.panel(True)
         self.assertTrue(w.session.retryable)
         before = w.session.journal.rev
         QTest.keyClicks(w.composer.editor, "Keep drafting")

@@ -21,7 +21,7 @@ class Clarifications(DesktopFixture):
         self.state(codex={"archived": True})
         self.send("Use the third layout")
         self.idle()
-        self.assertEqual(w.session.journal.state, "done", w.activity.logs.toPlainText())
+        self.assertEqual(w.session.journal.state, "done", w.activity.log)
         self.assertEqual(len(self.turns()), 2)
         last = self.turns()[-1]
         self.assertNotEqual(last["sid"], first["sid"])
@@ -31,7 +31,7 @@ class Clarifications(DesktopFixture):
         events = [r for r in self.calls() if "connect" in r]
         self.assertEqual([e["connect"] for e in events], ["thread/start", "thread/resume", "thread/start"])
         self.assertEqual({e["reviewer"] for e in events}, {"auto_review"})
-        self.assertIn("보관된 Codex", w.activity.logs.toPlainText())
+        self.assertIn("보관된 Codex", w.activity.log)
 
     def test_unrelated_archive_and_post_start_failures_never_restart(self):
         w = self.launch("codex")

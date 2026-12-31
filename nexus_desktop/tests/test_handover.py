@@ -984,7 +984,7 @@ class Switching(DesktopFixture):
                         if w.prompt is not None:
                             w.prompt.yes.click()
                         self.idle()
-                        self.assertTrue(w.activity.phase.text().startswith("답변 없이 끝남"), w.activity.phase.text())
+                        self.assertTrue(w.activity.summary.startswith("답변 없이 끝남"), w.activity.summary)
                     self.send("이어서", provider="claude")
                     self.idle()
                     prompt = self.last("claude")
@@ -1023,7 +1023,7 @@ class Switching(DesktopFixture):
         w = self.launch("codex", "claude", "agy")
         self.send("질문", provider="agy")
         self.idle()
-        self.assertTrue(w.activity.phase.text().startswith("답변 없이 끝남"), w.activity.phase.text())
+        self.assertTrue(w.activity.summary.startswith("답변 없이 끝남"), w.activity.summary)
         for state, shown in (({"text": ""}, "답변 없이 끝남"), ({"text": "", "update": "고쳤습니다."}, "작업 완료"),
                              ({"mode": "quota"}, "작업 중단"), ({"text": "네"}, "작업 완료")):
             with self.subTest(state):
@@ -1033,7 +1033,7 @@ class Switching(DesktopFixture):
                 before = len(self.turns("codex"))
                 self.send("질문", provider="codex")
                 self.idle()
-                self.assertTrue(w.activity.phase.text().startswith(shown), w.activity.phase.text())
+                self.assertTrue(w.activity.summary.startswith(shown), w.activity.summary)
                 self.assertEqual(len(self.turns("codex")), before + 1)  # never repeated by itself
                 self.assertEqual(bool(w.session.pending), "mode" in state)
                 if shown == "답변 없이 끝남":

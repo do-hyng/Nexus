@@ -403,7 +403,7 @@ class Conversation(Chat):
         self.assertIn("code (", body["permissionDecisionReason"])
         self.assertEqual(allowed, {})
         self.assertTrue(self.handoffs()[-1]["handoff"])  # the main AI's own call and its turn went on
-        self.assertIn("작업 완료", w.activity.phase.text())
+        self.assertIn("작업 완료", w.activity.summary)
         self.assertNotIn("unless", team.not_yours(()))
 
     # --- Antigravity as the main AI ---------------------------------------------

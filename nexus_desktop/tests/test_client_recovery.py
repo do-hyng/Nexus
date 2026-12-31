@@ -216,7 +216,7 @@ class ClientRecovery(ChoiceFixture):
                 actual = [c for c in self.calls() if c.get("compact")][-1]
                 self.assertEqual(actual["pid"], old["pid"])
                 expected = ("gpt-mini", "low") if older else ("gpt-top", "high")
-                self.assertIn(expected[0], w.activity.logs.toPlainText())
+                self.assertIn(expected[0], w.activity.log)
                 for record in (actual, w.activity.answers[-1]):
                     self.assertEqual((record["model"], record["effort"]), expected)
                 self.chat("Two")

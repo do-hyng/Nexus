@@ -101,7 +101,8 @@ class QuestionGeometry(DesktopFixture):
         draft = p.composer.editor
         for start, lines in product(((935, 630), (1200, 800)), (3, 8, 40)):
             w.resize(*start)
-            w.panel(False)
+            w.want_nav = True
+            w.arrange()
             draft.setFocus()
             draft.clear()
             text = "\n".join(f"Keep line {n}" for n in range(lines))
@@ -116,7 +117,8 @@ class QuestionGeometry(DesktopFixture):
             paste(reply, text + " and this sentence" * 12)
             for size, side in product(((1200, 800), (935, 630)), (True, False)):
                 w.resize(*size)
-                w.panel(side)
+                w.want_nav = side
+                w.arrange()
                 settle()
                 with self.subTest(start=start, lines=lines, size=size, side=side):
                     self.check_caret(draft)
@@ -139,7 +141,8 @@ class QuestionGeometry(DesktopFixture):
         p.handle("inquiry", ticket)
         panel = p.choices
         for side in (False, True, False):
-            w.panel(side)
+            w.want_nav = side
+            w.arrange()
             settle()
             self.assertEqual(panel.options.horizontalScrollBar().maximum(), 0)
             for n, (button, _) in enumerate(panel.rows):
@@ -183,7 +186,8 @@ class QuestionGeometry(DesktopFixture):
             w.save(lambda d: edit_preferences(d, font_size=font))
             for size, side, waiting in product((QSize(935, 630), QSize(1200, 800)), (False, True), (1, 12)):
                 w.resize(size)
-                w.panel(side)
+                w.want_nav = side
+                w.arrange()
                 p.messages.waiting = "\n".join(f"Next {n}" for n in range(waiting))
                 p.show_waiting()
                 for count in (0, 2, 4):
@@ -208,7 +212,6 @@ class QuestionGeometry(DesktopFixture):
         for language, size in product(("en", "ko"), ((935, 630), (1200, 800))):
             w.save(lambda d: edit_preferences(d, language=language))
             w.resize(*size)
-            w.panel(True)
             for asking, retry, wheel in product((False, True), repeat=3):
                 with self.subTest(language=language, size=size, asking=asking, retry=retry, wheel=wheel):
                     try:
@@ -344,7 +347,6 @@ class QuestionGeometry(DesktopFixture):
     def test_highlight_stays_visible_when_the_message_grows(self):
         w, p = self.begin()
         w.resize(935, 630)
-        w.panel(True)
         t = question("other")
         t.request = replace(t.request, labels=OPTIONS, details=OPTIONS)
         p.handle("inquiry", t)

@@ -108,7 +108,7 @@ class DesktopFixture(Base):
                 raise self.errors[0]
             if time.monotonic() > end:
                 w = self.win
-                self.fail(f"timeout {w.state}, {w.notice_label.text()}, {w.activity.logs.toPlainText()}")
+                self.fail(f"timeout {w.state}, {w.notice_label.text()}, {w.activity.log}")
 
     def mouse(self, widget, pos=None):
         w = self.win
@@ -201,7 +201,7 @@ class Desktop(DesktopFixture):
         self.assertFalse(any(w.enabled(p) for p in PROVIDERS))
         self.assertEqual(self.calls(), [])
         self.assertTrue(w.start.isVisible())
-        self.assertFalse(w.activity.isVisible())
+        self.assertFalse(hasattr(w, "status_button"))
         self.assertIsNone(w.composer.provider.currentData())
         self.assertFalse(w.hint.isVisible())
         self.assertTrue(w.usage_button.isVisible())
@@ -254,7 +254,7 @@ class Desktop(DesktopFixture):
         with mock.patch.object(QDialog, "exec", side_effect=AssertionError("unexpected dialog")):
             self.send("코드 구현해 줘")
             self.idle()
-        self.assertTrue(w.activity.isHidden())  # it opens by itself only for those who turned that on
+        self.assertNotIn("Ctrl+J", [key.key().toString() for key in w.keys])
         self.assertIsNone(w.prompt)
         self.assertEqual(w.composer.editor.toPlainText(), "")
         self.assertEqual(len(self.turns()), 1)
@@ -263,7 +263,7 @@ class Desktop(DesktopFixture):
         w.cfg = w.store.load()
         self.send("한 번 더")
         self.idle()
-        self.assertFalse(w.activity.isHidden())
+        self.assertFalse(hasattr(w, "panel"))  # the legacy preference cannot bring it back
 
     def test_question_runs_immediately_even_with_legacy_confirmation_setting(self):
         w = self.launch("claude")
@@ -272,10 +272,8 @@ class Desktop(DesktopFixture):
             self.send("한 문장으로 설명해 줘")
             self.idle()
         self.assertEqual(len(self.turns()), 1)
-        self.assertEqual(w.activity.counts[0].text(), "30")
-        self.assertEqual(w.activity.counts[1].text(), "90")
-        self.assertEqual(w.activity.counts[3].text(), "75.0%")
-        self.assertTrue(w.activity.phase.text().startswith("작업 완료"))
+        self.assertIn("신규 입력 30 · 캐시 읽기 90 (75.0%)", w.activity.report())
+        self.assertTrue(w.activity.summary.startswith("작업 완료"))
         self.assertGreater(w.thread_area.height(), 360)
         self.assertEqual(w.entries[0]["title"], "한 문장으로 설명해 줘")
 
@@ -287,7 +285,7 @@ class Desktop(DesktopFixture):
         self.idle()
         self.assertEqual(self.turns(), [])
         self.assertIn("API 키", w.chat.stopped_reason)
-        self.assertNotIn("abcdefghijk", w.chat.stopped_reason + w.activity.logs.toPlainText())
+        self.assertNotIn("abcdefghijk", w.chat.stopped_reason + w.activity.log)
         self.assertEqual(self.connections(), [])
 
     def test_subscription_login_uses_external_cli(self):
@@ -355,8 +353,7 @@ class Desktop(DesktopFixture):
         self.idle()
         self.assertFalse(w.progress.isVisible())
         self.assertTrue(w.composer.send.isEnabled())
-        self.assertTrue(w.activity.isAncestorOf(w.resume))
-        w.panel(True)
+        self.assertTrue(w.chat.isAncestorOf(w.resume))
         self.assertTrue(w.resume.isVisible())
         self.assertEqual(w.session.journal.state, "uncertain")
         self.assertEqual(len(self.turns()), 1)
@@ -424,11 +421,9 @@ class Desktop(DesktopFixture):
     def test_small_layout_and_theme(self):
         w = self.launch(*PROVIDERS)
         w.resize(935, 630)
-        w.panel(True)
         QT.processEvents()
-        self.assertTrue(w.nav.isHidden())
-        self.assertTrue(w.activity.isVisible())
-        self.assertLess(w.composer.width(), w.width() - w.activity.width())
+        self.assertTrue(w.nav.isVisible())
+        self.assertLess(w.composer.width(), w.width() - w.nav.width())
         w.usage.reveal()
         QT.processEvents()
         for tile in w.usage.cards.values():
@@ -460,10 +455,10 @@ class Desktop(DesktopFixture):
         self.assertEqual(dlg.values["출력"], "5")
         dlg.deleteLater()
         w.activity.count({"provider": "agy", "usage": {}})
-        self.assertIn("보고된 단계만", w.activity.caption.text())
-        self.assertEqual([x.text() for x in w.activity.counts], ["40", "60", "5", "60.0%"])
+        self.assertIn("일부 정보 없음", w.activity.report())
+        self.assertIn("↑ 100 · ↓ 5 토큰 · 신규 입력 40 · 캐시 읽기 60 (60.0%)", w.activity.report())
         w.activity.reset()
-        self.assertEqual([x.text() for x in w.activity.counts], ["—"]*4)
+        self.assertEqual(w.activity.tokens, "")
 
     def test_failure_to_save_setting_reverts_controls(self):
         from nexus_desktop.visuals import Switch

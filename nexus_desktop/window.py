@@ -23,17 +23,18 @@ from nexus_terminal.sessions import InboxClosed, Journal
 from nexus_terminal.steps import restored
 from nexus_terminal.textutil import one_line, public_text, redact, trim_message
 from .engine import (
+    ROLE_LOCK,
     UNRECORDED, UNSAVED, Archive, DesktopSession, Dispatch, available_models, model_used, preferences, save_folder,
     starting_folder, strings, ui_error,
 )
 from .commands import PermissionPicker, command_notice, command_word, compact_args, unsupported
-from .settings import ACCESS, GUIDE, Settings, change_access_mode
+from .settings import ACCESS, AGENTS, GUIDE, Settings, change_access_mode
 from . import modes, questions, room
 from .permission_ui import ToolPrompt, RetryPrompt
 from .library import Library, SidebarState
 from .organize import DeleteDialog, GroupDialog, RenameDialog
 from .outputs import Removal, recycle
-from .visuals import apply_style, icon, set_role
+from .visuals import apply_style, icon
 from .timeline import CodeView, HelperWork
 from .widgets import TextView
 from .workspace import SAVE_AGAIN, About, ChoiceWriter, ConversationView, Workspace
@@ -261,6 +262,7 @@ class Conversation(ConversationView):
         self.permission_changed = False
         # What this task runs with. A later pick is for the next message, and a retry keeps the first choice.
         self.sent_choice = (options.get("provider"), options.get("model")), options.get("effort")
+        self.sent_roles = self.session.pin_roles(self.cfg)
         # Automatic can denote a different main AI by the time the user retries.
         self.retry_target = None
 
@@ -296,7 +298,7 @@ class Conversation(ConversationView):
                 # in the same chat and under the original selection. A retry retries the work alone.
                 if (compacted and not session.cancel.is_set() and self.can_navigate() and not session.unsaved
                         and modes.mode_for(self) == access and self.composer.provider.service() == "agy"
-                        and self.host.shown_choice(self) == options):
+                        and self.host.shown_choice(self) == options and not self.changed_roles()):
                     self.plan_and_run(remaining, options, waited=True)
                     return True
                 self.take_back(abort=True)
@@ -327,13 +329,11 @@ class Conversation(ConversationView):
             stage = plan.stages[0]
             session.cancel.clear()
             pane.reset()
-            bind(pane.phase, "text", ui("대화 압축 중"))
             self.set_state("running", ui("{client} · 대화 압축 중", client=LABELS[stage.provider]))
             self.run_job(lambda: session.compact(plan, picks, mode, focus="" if follow else focus, on_sent=sent),
                          lambda result, error: finished(stage, result, error))
 
         def finished(stage, result, error):
-            pane.step(stage)  # An older Codex can only shorten with its previous model and effort.
             answer, limits, reason, waiting = (None, {}, error, picks) if error else result
             if answer:
                 pane.count(answer)
@@ -343,16 +343,12 @@ class Conversation(ConversationView):
             if reason:
                 desc, reason = ui("압축하지 못했습니다"), notice(redact(reason))
                 self.app_line(desc, reason)
-                pane.logs.appendPlainText(reason)
-                pane.finish_step(ui("중단"), "warning")
+                pane.notes.append(reason)
             else:
                 desc = ui("대화를 압축했습니다")
                 self.compacted_marker()
-                pane.finish_step(duration(seconds))
-                pane.bar.setValue(pane.bar.maximum())
-            summary = joined((desc, duration(seconds)), "   ·   ")
-            bind(pane.phase, "text", summary)
-            pane.logs.appendPlainText(summary)
+            pane.summary = joined((desc, duration(seconds)), "   ·   ")
+            pane.live.clear()
             goes_on = over(waiting, compacted=not reason)
             self.host.task_finished(self, not reason and not goes_on)
 
@@ -481,7 +477,7 @@ class Conversation(ConversationView):
             self.awaiting_stage = True
             self.activity.reset()
             for note in plan.notes:
-                self.activity.logs.appendPlainText(notice(redact(note)))
+                self.activity.notes.append(notice(redact(note)))
             if not waited:
                 self.bottom()
             if not retry:
@@ -490,9 +486,6 @@ class Conversation(ConversationView):
                 self.append_message({"role": ui("이어서 실행"), "text": ui("중단된 작업을 같은 대화에서 이어갑니다.")})
             self.stopped_reason = ""
             self.set_state("running", ui("작업 시작 중"))
-            if (preferences(self.cfg)["show_activity"] and self.foreground
-                    and self.host.width() >= (1170 if self.host.want_nav else 1030)):
-                self.host.panel(True)
             self.focus_editor()
             self.run_job(lambda: self.session.execute_gui(
                 plan, options, retry, confirmed=unknown, approved_mode=mode, picks=picks), completed)
@@ -573,7 +566,7 @@ class Conversation(ConversationView):
                 _, number, role = result
                 if self.state == "idle" and sending in self.pending_rows:
                     self.followup(number, text)
-                self.activity.logs.appendPlainText(ui("추가 요청 {number} · {role} 대기열에 저장", number=number, role=ui(role)))
+                self.activity.notes.append(ui("추가 요청 {number} · {role} 대기열에 저장", number=number, role=ui(role)))
             outcome = "error" if error else "closed" if result is None else "saved"
             self.apply_message(*self.routing().stored(outcome, unfinished=self.session.turn.unfinished))
             if error:
@@ -642,6 +635,8 @@ class Conversation(ConversationView):
                 self.host.update_project()
             self.clock.stop()
             self.elapsed.clear()
+            self.elapsed.setToolTip("")
+            self.elapsed.setAccessibleDescription("")
             self.end_inquiry()
         elif state != "stopping":
             self.launch_time = time.monotonic()
@@ -653,9 +648,21 @@ class Conversation(ConversationView):
         if opening and state == "idle" and not self.closing:
             self.check_login(selected=True)
 
+    def update_tokens(self):
+        report = self.activity.report()
+        self.elapsed.setToolTip(report)
+        self.elapsed.setAccessibleDescription(report)
+        self.display_elapsed(time.monotonic())
+
+    def display_elapsed(self, now):
+        parts = [duration(now - self.launch_time)]
+        if self.state in ("running", "stopping") and (tokens := self.activity.tokens):
+            parts.append(tokens)
+        bind(self.elapsed, "text", joined(parts))
+
     def tick(self):
         now = time.monotonic()
-        self.elapsed.setText(duration(now - self.launch_time))
+        self.display_elapsed(now)
         for line in self.helpers.values():
             line.tick(now)
         self.check_activity(now)
@@ -694,7 +701,7 @@ class Conversation(ConversationView):
         if event == "access":
             self.clear_permissions()
             self.refresh_access()
-            pane.logs.appendPlainText(ui("권한 변경 · {mode}", mode=ui(modes.ACCESS_NAMES[data["mode"]])))
+            pane.notes.append(ui("권한 변경 · {mode}", mode=ui(modes.ACCESS_NAMES[data["mode"]])))
         elif event == "account":
             self.show_choice(data)
         elif event == "inquiry":
@@ -712,7 +719,6 @@ class Conversation(ConversationView):
                 if item.before_question is None:
                     item.before_question = self.question_at
             self.show_question(data)
-            bind(pane.phase, "text", ui("답변 대기 중"))
             self.refresh_controls()
             self.host.draw_list()
         elif event == "checkpoint":
@@ -729,14 +735,19 @@ class Conversation(ConversationView):
             self.awaiting_stage = False
             self.settle_updates()
             step = data["stage"]
-            pane.phase.setText(f"{LABELS[step.provider]}  ·  {ui(step.role)}")
             if self.state == "running":
                 self.running_step(step)
-            pane.bar.setRange(0, 1)
-            pane.bar.setValue(0)
-            pane.step(step)
         elif event == "helper":
             self.show_helper(data)
+        elif event == "tokens":
+            if self.state in ("running", "stopping"):
+                key = data.get("helper")
+                if key is not None and key not in self.helpers:
+                    return  # a late preview must never be added to the helper's final usage
+                pane.preview(data)
+                if key is not None:
+                    self.helpers[key].show_tokens(data)
+                self.update_tokens()
         elif event == "activity":
             self.show_live_activity(data["provider"], data["action"], data.get("helper"))
         elif event == "waiting":
@@ -757,24 +768,21 @@ class Conversation(ConversationView):
             self.refresh_controls()
             answer = data["answer"]
             self.settle_updates(echo=data.get("echo", 0))
-            ok = answer["ok"]
-            pane.finish_step(duration(answer["elapsed"]) if ok else ui("중단"), "ok" if ok else "warning")
             if answer["text"] or answer["denials"]:
                 self.append_message(answer)
             if answer["files"]:
-                pane.logs.appendPlainText(ui("변경 파일\n") + "\n".join(public_text(f) for f in answer["files"][:40]))
+                pane.notes.append(ui("변경 파일\n") + "\n".join(public_text(f) for f in answer["files"][:40]))
             pane.count(answer)
+            self.update_tokens()
             self.host.usage.record(answer, data["result"].limits, self.session.journal.accounts.get(answer["provider"]))
             self.host.usage.sync()
-            if ok:
-                pane.bar.setValue(1)
         elif event == "accepted":
             for number, msg in zip(data["numbers"], data["messages"]):
                 self.followup(number, msg, received=True)
-            pane.logs.appendPlainText(count_ui(len(data["messages"]), "추가 요청 1건 반영 시작", "추가 요청 {num}건 반영 시작"))
+            pane.notes.append(count_ui(len(data["messages"]), "추가 요청 1건 반영 시작", "추가 요청 {num}건 반영 시작"))
         elif event == "progress":
             who = LABELS[data["provider"]] + " · " if data.get("provider") else ""
-            pane.logs.appendPlainText(who + notice(redact(data["text"])))
+            pane.notes.append(who + notice(redact(data["text"])))
         elif event == "titled":
             if data["sid"] == self.active_id or not self.active_id:
                 self.caption = data["title"]
@@ -789,7 +797,7 @@ class Conversation(ConversationView):
                 reason += ui("\n일부 파일은 변경되었을 수 있어요. 이전 명령은 자동으로 다시 실행하지 않아요.")
             self.stopped_reason = reason
             self.stopped_marker(reason)
-            pane.logs.appendPlainText(reason)
+            pane.notes.append(reason)
 
     def show_helper(self, data):
         """Helpers work inside the main agent's turn, side by side. Follow each one on its own line."""
@@ -797,22 +805,17 @@ class Conversation(ConversationView):
         if data["state"] != "done":
             if self.state == "running":
                 self.helper_work(key, step.provider, step.role, model_used(step.model, step.effort)).show_state(data["state"])
-            if key not in pane.open:
-                pane.step(step, "차례 대기 중" if data["state"] == "queued" else "진행 중", key)
-            elif data["state"] == "running":
-                bind(pane.open[key], "text", ui("진행 중"))
-                set_role(pane.open[key], "accent")
             return
         answer = data.get("answer")
         self.end_helper(key, answer and {**answer, "files": len(answer["files"])})
         if not answer:
-            pane.finish_step(ui("실행 안 함"), "muted", key)
+            pane.live.pop(key, None)
+            self.update_tokens()
             return
-        pane.finish_step(duration(answer["elapsed"]) if answer["ok"] else ui("중단"),
-                         "ok" if answer["ok"] else "warning", key)
         if answer["files"]:
-            pane.logs.appendPlainText(ui("변경 파일\n") + "\n".join(public_text(f) for f in answer["files"][:40]))
-        pane.count(answer)
+            pane.notes.append(ui("변경 파일\n") + "\n".join(public_text(f) for f in answer["files"][:40]))
+        pane.count(answer, key)
+        self.update_tokens()
         self.host.usage.record(answer, data["limits"], data.get("identity"))
         self.host.usage.sync()
 
@@ -832,7 +835,6 @@ class Conversation(ConversationView):
         self.bottom()
         if self.live_step:
             self.running_step(self.live_step)
-        bind(self.activity.phase, "text", self.phase.full)
         self.refresh_controls()
         self.host.draw_list()
 
@@ -848,7 +850,7 @@ class Conversation(ConversationView):
         key = ticket.repeat_key
         if key and key in self.permission_grants:
             ticket.finish(True)
-            self.activity.logs.appendPlainText(client + " · " + t("auto"))
+            self.activity.notes.append(client + " · " + t("auto"))
             return
         try:
             card = ToolPrompt(self, ticket.request, can_repeat=bool(key))
@@ -868,7 +870,7 @@ class Conversation(ConversationView):
                 ticket.finish(granted)
                 if not self.closing and outcome != "cancelled":
                     self.decision_receipt(ticket.request.provider, ticket.request.categories, outcome, remember)
-                self.activity.logs.appendPlainText(client + " · " + t(outcome))
+                self.activity.notes.append(client + " · " + t(outcome))
                 if self.state == "running":
                     self.set_phase(prior)
 
@@ -905,10 +907,8 @@ class Conversation(ConversationView):
         pane = self.activity
         if not error and code == app.CANCELLED and not self.session.pending:
             desc = ui("응답 중지됨")
-            pane.finish_step(desc, "muted")
         elif error or code != app.OK:
             desc = ui("작업 중단")
-            pane.finish_step(ui("중단"), "warning")
             if not self.stopped_reason:
                 self.stopped_marker(error or ui("실행할 수 없습니다. 같은 폴더에서 다른 작업이 진행 중인지 확인해 주세요."))
         elif any(a.get("denials") for a in pane.answers):
@@ -918,11 +918,8 @@ class Conversation(ConversationView):
             self.unanswered_marker()
         else:
             desc = ui("작업 완료")
-        if code == app.OK:
-            pane.bar.setValue(pane.bar.maximum())
-        summary = joined((desc, duration(seconds)), "   ·   ")
-        bind(pane.phase, "text", summary)
-        pane.logs.appendPlainText(summary)
+        pane.summary = joined((desc, duration(seconds)), "   ·   ")
+        pane.live.clear()
         self.set_state("idle")
         goes_on = self.finish_messages()
         self.focus_editor()
@@ -1128,7 +1125,6 @@ class Window(Workspace):
         self.seen()
         self.refresh_access()
         self.refresh_services()
-        self.panel(not chat.activity.isHidden())
         self.refresh_controls()
         self.draw_list()
         self.reload_list()
@@ -1160,13 +1156,29 @@ class Window(Workspace):
 
     def save(self, change):
         previous = self.cfg
-        was=modes.mode_for(self)
+        was = modes.mode_for(self)
+        old_roles = DesktopSession.assignments(previous)
+        local = False
+
+        def update(data):
+            nonlocal local
+            # An outside edit is not a choice made here for the next task.
+            local = DesktopSession.assignments(data) == old_roles
+            change(data)
+
         try:
-            self.cfg = self.store.update(change)
+            with ROLE_LOCK:
+                self.cfg = self.store.update(update)
+                changed = old_roles != DesktopSession.assignments(self.cfg)
+                if changed and local:
+                    for chat in self.conversations():
+                        if chat.busy:
+                            chat.session.allow_roles(self.cfg)
         except ConfigError as exc:
             QMessageBox.warning(self, ui("설정을 저장하지 못했습니다"), ui_error(exc))
             return False
         old, current = preferences(previous), preferences(self.cfg)
+        providers_changed = previous["providers"] != self.cfg["providers"]
         if old["language"] != current["language"]:
             activate(current["language"])
             retranslate(self)
@@ -1185,6 +1197,10 @@ class Window(Workspace):
         self.refresh_access()
         for chat in self.conversations():
             chat.composer.editor.key = current["send_key"]
+            if changed or providers_changed:
+                chat.session.evict_helpers(self.cfg)
+                if not chat.foreground:
+                    chat.composer.provider.populate(self.cfg, self.catalogs)
             if chat.choices:
                 chat.refresh_controls()
         if old["theme"] != current["theme"]:
@@ -1192,8 +1208,13 @@ class Window(Workspace):
         elif old["font_size"] != current["font_size"]:
             for view in self.findChildren(TextView):
                 view.update_text(current["font_size"])
-        self.adjust_hint()
         self.refresh_services()
+        if changed:
+            for chat in self.conversations():
+                chat.show_waiting()
+                chat.adjust_hint()
+        else:
+            self.adjust_hint()
         return True
 
     def access_changed(self):
@@ -1205,7 +1226,7 @@ class Window(Workspace):
 
     def open_settings(self, page=0, provider=None):
         if self.has_work():
-            page = GUIDE  # Nothing else can change until the task ends.
+            page = GUIDE if page == GUIDE or self.updating else AGENTS
         elif not self.can_navigate():
             return
         if self.settings:
@@ -1642,7 +1663,6 @@ class Window(Workspace):
                         self.chat.caption = ""
                         self.active_id = None
                         self.activity.reset()
-                        self.panel(False)
                         self.show_chat(False)
                         self.clear_task()
                         self.chat.focus_editor()
@@ -1687,7 +1707,6 @@ class Window(Workspace):
             self.chat.parked_draft = False
             self.chat.unread = False
             self.show_chat(False)
-            self.panel(False)
             self.clear_task()
             self.activity.reset()
             self.tell()
@@ -1739,7 +1758,6 @@ class Window(Workspace):
             self.tell()
             self.clear_task()
             self.show_chat(False)
-            self.panel(False)
             self.activity.reset()
             self.active_id = self.session.journal.sid
             self.chat.parked_draft = False
@@ -1789,8 +1807,8 @@ class Window(Workspace):
             if self.session.pending:
                 reason = self.session.pending[0].stop_reason
                 self.chat.stopped_marker(notice(reason) if reason else ui("이전 작업이 중단됐어요. 새 메시지를 보낼 수 있어요."))
-            bind(self.activity.phase, "text", ui("저장된 작업"))
-            self.activity.logs.appendPlainText(ui("저장된 대화를 열었습니다. 다시 실행한 단계는 없습니다."))
+            self.activity.summary = ui("저장된 작업")
+            self.activity.notes.append(ui("저장된 대화를 열었습니다. 다시 실행한 단계는 없습니다."))
             self.chat.opened()
             self.set_state("idle")
             if self.session.journal.state == "issues":

@@ -72,7 +72,7 @@ class SideBySide(DesktopFixture):
                 self.assertNotIn("app.py:3", started["report"])
                 self.assertIn("app.py:3", collected["report"])
                 self.assertGreater(collected["at"] - started["at"], .5)
-                self.assertFalse(w.chat.helpers or w.activity.open)
+                self.assertFalse(w.chat.helpers or w.activity.live)
                 self.assertEqual(len([t for t in self.turns(main)]), 1)  # nothing left to deliver
                 w.close()
 
@@ -203,7 +203,7 @@ class SideBySide(DesktopFixture):
         self.wait(lambda: len(self.turns("agy")) == 2 and self.turns("claude") and len(w.chat.helpers) == 4)
         w.stop()
         self.idle()
-        self.assertFalse(w.session.pending or w.chat.helpers or w.activity.open)
+        self.assertFalse(w.session.pending or w.chat.helpers or w.activity.live)
         self.assertIsNone(w.session.crew)
         self.assertEqual(len(self.turns("agy")), 2)  # the queued one never started
         self.assertFalse([t for t in threading.enumerate() if t.name.startswith(("code-", "research-", "docs-"))])
@@ -215,7 +215,7 @@ class SideBySide(DesktopFixture):
         self.idle()
         self.assertTrue(w.session.pending)
         self.assertIsNone(w.session.crew)
-        self.assertFalse(w.chat.helpers or w.activity.open)
+        self.assertFalse(w.chat.helpers or w.activity.live)
 
     def test_claude_cannot_edit_a_file_a_helper_is_changing(self):
         ConfigStore(self.config).update(lambda d: team.set_helper(d, "code", provider="codex"))
@@ -303,7 +303,7 @@ class SideBySide(DesktopFixture):
         self.assertEqual(w.state, "running")
         w.stop()
         self.idle()
-        self.assertIn("응답 중지됨", w.activity.phase.text())
+        self.assertIn("응답 중지됨", w.activity.summary)
         self.assertEqual(w.session.capture, [])
 
     def test_claude_subagents_count_once(self):

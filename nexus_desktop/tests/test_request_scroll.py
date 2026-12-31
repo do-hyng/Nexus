@@ -28,7 +28,6 @@ class RequestScroll(DesktopFixture):
         self.addCleanup(p.end_inquiry)
         p.show_chat(True)
         w.resize(935, 630)
-        w.panel(True)
         self.view = p.thread_area.viewport()
         self.bar = p.thread_area.verticalScrollBar()
         self.draft = p.composer.editor
@@ -154,6 +153,10 @@ class RequestScroll(DesktopFixture):
                 settle()
                 self.mouse(self.view, QPoint(3, 33))
                 card = self.request(expanded=expanded)
+                # A wide chat can fit the entire decision. Page away while keeping
+                # focus on Deny, just as when the user rereads the work above it.
+                QTest.keyClick(w.windowHandle(), Qt.Key.Key_PageUp)
+                settle()
                 self.assert_focus(card.no)
                 self.assertNotEqual(card.no.visibleRegion().boundingRect(), card.no.rect())
                 handle, space = w.windowHandle(), Qt.Key.Key_Space
@@ -405,7 +408,7 @@ class RequestScroll(DesktopFixture):
             elif action == "height":
                 w.resize(w.width(), rng.choice((630, 720, 900, 1100)))
             elif action == "side":
-                w.panel(not p.activity.isVisible())
+                w.toggle_nav()
             elif action == "draft":
                 self.draft.setPlainText("line\n" * rng.randrange(40))
             elif action == "message":

@@ -101,7 +101,7 @@ class Chat(td.DesktopFixture):
         self.idle()
         self.assertEqual(self.decisions(), [yes, yes, no])
         self.assertEqual(len(self.turns()), 3)
-        self.assertNotIn("Get-Date", w.activity.logs.toPlainText())
+        self.assertNotIn("Get-Date", w.activity.log)
         self.assertNotIn("Get-Date", self.turns()[-1]["prompt"])
 
     def test_claude_reusable_request_and_revoke(self):

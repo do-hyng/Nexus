@@ -155,7 +155,7 @@ class Compact(ChoiceFixture):
                 sid = w.active_id
                 self.compact()
                 call, = self.compacted(name)
-                self.assertTrue(w.activity.phase.text().startswith(DONE), w.activity.phase.text())
+                self.assertTrue(w.activity.summary.startswith(DONE), w.activity.summary)
                 self.assertEqual(self.lines().count(DONE), 1)
                 self.assertNotIn(COMPACT, self.lines())
                 self.assertFalse(w.notice.isVisible(), w.notice_label.text())
@@ -246,7 +246,7 @@ class Compact(ChoiceFixture):
                     self.idle()
                 self.send_choice(by)
                 self.compact()
-                self.assertTrue(w.activity.phase.text().startswith(DONE), w.activity.phase.text())
+                self.assertTrue(w.activity.summary.startswith(DONE), w.activity.summary)
                 self.assertEqual(self.stored(), before)
                 if restart == "after":
                     w = self.restart()
@@ -291,7 +291,7 @@ class Compact(ChoiceFixture):
                     self.assertNotIn(DONE, self.lines())
                     self.assertEqual(self.lines().count(REFUSED), 1)
                     self.assertTrue(any(why in line for line in self.lines()), self.lines()[-4:])
-                    self.assertTrue(w.activity.phase.text().startswith(REFUSED), w.activity.phase.text())
+                    self.assertTrue(w.activity.summary.startswith(REFUSED), w.activity.summary)
                     self.assertEqual(self.stored(), before)
                     self.assertEqual(not w.resume.isHidden(), open_task)
                     self.next_start()
@@ -446,7 +446,7 @@ class Compact(ChoiceFixture):
                 self.assertTrue(files)
                 self.send_choice(by)
                 self.compact()
-                self.assertTrue(w.activity.phase.text().startswith(DONE))
+                self.assertTrue(w.activity.summary.startswith(DONE))
                 w = self.restart()
                 w.restore(sid)
                 self.idle()
@@ -469,7 +469,7 @@ class Compact(ChoiceFixture):
                 self.assertTrue(w.session.retryable)
                 if name == "claude":
                     self.assertEqual(self.turns(name)[-1]["prompt"], text)
-                    self.assertTrue(w.activity.phase.text().startswith(DONE))
+                    self.assertTrue(w.activity.summary.startswith(DONE))
                 else:
                     self.assertEqual(len(self.turns(name)), 2)
                     self.assertIn("/compact", w.notice_label.text())
@@ -561,7 +561,7 @@ class Compact(ChoiceFixture):
         self.next_start(agy={"mode": "quota_notice"})
         self.chat("/compact Run the tests")
         self.assertEqual([t["prompt"] for t in self.turns("agy")][1:], [COMPACT])
-        self.assertTrue(w.activity.phase.text().startswith(REFUSED))
+        self.assertTrue(w.activity.summary.startswith(REFUSED))
         self.assertEqual(w.composer.editor.toPlainText(), "Run the tests")
         self.assertEqual(self.requests(), ["First"])
 
@@ -666,4 +666,4 @@ class Compact(ChoiceFixture):
         self.ask("claude", "One")
         steps = [e[2]["step"] for e in w.session.chat_events if e[1] == "step" and e[2]["step"]["title"] == COMPACT]
         self.assertEqual([s["state"] for s in steps], ["ok"])
-        self.assertTrue(w.activity.phase.text().startswith("작업 완료"))
+        self.assertTrue(w.activity.summary.startswith("작업 완료"))

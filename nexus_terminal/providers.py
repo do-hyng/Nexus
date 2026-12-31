@@ -870,6 +870,7 @@ class Collector:
     on_touch: Callable[[str], None] | None = field(default=None, repr=False)
     on_title: Callable[[str], None] | None = field(default=None, repr=False)  # only for the main agent
     opening: str | None = field(default=None, repr=False)  # None before the first message, then its legacy title or ""
+    on_tokens: Callable[[str, dict], None] | None = field(default=None, repr=False)
     _responses: dict[int, str] = field(default_factory=dict, init=False, repr=False)
     _activity: str = field(default="", init=False, repr=False)
     _drafts: str = field(default="", init=False, repr=False)
@@ -878,6 +879,11 @@ class Collector:
 
     def __post_init__(self):
         self.steps = Steps(self.provider, self._step)
+
+    def tokens(self):
+        """Publish a snapshot, never a reference to the counters being saved."""
+        if self.on_tokens and self.usage:
+            self.on_tokens(self.provider, self.usage.copy())
 
     def _step(self, provider, step):
         if self.on_step and not self.fatal:

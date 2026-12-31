@@ -185,7 +185,7 @@ class Permissions(td.DesktopFixture):
         card.yes.click()
         self.idle()
         self.assertEqual([r["permission"] for r in self.calls() if "permission" in r], ["deny"])
-        self.assertNotIn("Get-Date", w.activity.logs.toPlainText())
+        self.assertNotIn("Get-Date", w.activity.log)
 
     def test_stop_during_a_permission_request_does_not_grant_or_resume(self):
         self.state(codex={"mode": "ask"})
@@ -490,7 +490,7 @@ class Permissions(td.DesktopFixture):
             self.idle()
         self.assertIsNone(w.active_id)
         self.assertTrue(w.start.isVisible() and w.notice.isHidden())
-        self.assertEqual((w.notice_label.text(), w.activity.logs.toPlainText()), ("", ""))
+        self.assertEqual((w.notice_label.text(), w.activity.log), ("", ""))
         self.assertFalse(w.session.capture)
         self.assertTrue(w.deletion.isVisible())
         self.assertIn("대화만 삭제", w.deletion.message.text())
@@ -601,7 +601,7 @@ class Permissions(td.DesktopFixture):
                 self.send(request, provider=service)
                 self.idle()
                 turns = self.turns(service)
-                self.assertEqual(len(turns), 1, w.activity.logs.toPlainText())
+                self.assertEqual(len(turns), 1, w.activity.log)
                 self.assertIn(request, turns[0]["prompt"])
                 if flag:
                     self.assertIn(flag, turns[0]["args"])

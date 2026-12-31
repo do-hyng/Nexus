@@ -173,6 +173,7 @@ class Codex:
             more = child.usage(fact, _counts(usage.get("total") or {}), _counts(usage.get("last") or {}))
             if more:
                 _add(col.usage, {**more, "own": providers.all_tokens("codex", more)})
+                col.tokens()
         elif method in ("item/started", "item/completed"):
             item = p.get("item") or {}
             if child.busy and child.turn and turn == child.turn:
@@ -476,6 +477,7 @@ class Codex:
             if ev.get("method") == "thread/tokenUsage/updated":
                 # Kept as it arrives. A stopped turn has used its tokens as well.
                 _add(col.usage, w.delta(_counts((p.get("tokenUsage") or {}).get("total") or {})))
+                col.tokens()
             elif ev.get("method") == "turn/completed":
                 finished = p["turn"]
                 if not turn or finished["id"] != turn:

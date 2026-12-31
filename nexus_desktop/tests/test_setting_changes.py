@@ -115,7 +115,7 @@ class SettingChanges(DesktopFixture):
         self.step("default permission again", lambda s: pick(s.tool_mode, "auto"), access="auto")
         before = self.step("nothing")
         for name, key, value in (("time limit", "timeout", 25), ("language", "language", "en"), ("theme", "theme", "dark"),
-                                 ("send key", "send_key", "ctrl"), ("text size", "font_size", 17), ("activity", "show_activity", True)):
+                                 ("send key", "send_key", "ctrl"), ("text size", "font_size", 17)):
             turn = self.step(name, lambda s, k=key, v=value: s.setting(k, v))
             self.assertEqual(turn["pid"], before["pid"], name)  # the client keeps running, and so does its cache
         self.step("history off", lambda s: s.setting("history", False))

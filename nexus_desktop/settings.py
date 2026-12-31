@@ -423,15 +423,18 @@ class Settings(QFrame):
         super().keyPressEvent(event)
 
     def sync(self):
-        """Only the guide can be read while a task runs. A chat that needs the user is announced here."""
+        """In-flight changes are limited to the team for the next request."""
         owner = self.owner
         locked = owner.has_work() and not owner.updating
         for index, tab in enumerate(self.tabs):
-            tab.setEnabled(index == GUIDE or not locked)
+            tab.setEnabled(index in (GUIDE, AGENTS) or not locked)
+        for control in (self.edit, self.limit, *self.access_panels):
+            control.setEnabled(not locked)
+        self.next_task.setVisible(locked)
         if owner.waiting():
             self.note(ui("답변이나 승인을 기다리는 대화가 있습니다."), True)
         elif locked:
-            self.note(ui("진행 중인 작업이 끝나면 설정을 변경할 수 있습니다."))
+            self.note(ui("다른 설정은 작업이 끝나면 변경할 수 있습니다."))
         elif self.locked:
             self.note(ui("변경한 설정은 자동으로 저장됩니다."))
         self.locked = locked
@@ -465,7 +468,10 @@ class Settings(QFrame):
 
     def save(self, change):
         ok = self.owner.save(change)
-        self.note(ui("저장했습니다.") if ok else ui("저장하지 못했습니다. 설정을 다시 확인하세요."), not ok)
+        if ok and self.owner.waiting():
+            self.sync()
+        else:
+            self.note(ui("저장했습니다.") if ok else ui("저장하지 못했습니다. 설정을 다시 확인하세요."), not ok)
         return ok
 
     def note(self, text, error=False):
@@ -586,6 +592,8 @@ class Settings(QFrame):
         self.update_rows[name].setEnabled(enabled and not busy and not self.owner.updating)
 
     def role_page(self, layout):
+        self.next_task = label(ui("메인 AI와 도우미 설정은 다음 작업부터 적용됩니다."), "accent", True)
+        layout.addWidget(self.next_task)
         layout.addWidget(section(ui("메인 AI")))
         layout.addWidget(label(ui("입력창 아래에서 Nexus를 고르면 이 AI가 요청을 처리합니다."), "desc", True))
         layout.addSpacing(10)
@@ -626,12 +634,19 @@ class Settings(QFrame):
         self.side.clicked.connect(self.change_parallel)
         layout.addWidget(detail_row(ui("동시에 작업"), ui("서로 영향을 주지 않는 일은 메인 AI와 도우미가 함께 진행합니다. "
                                     "같은 파일을 바꾸는 도우미는 차례대로 일합니다."), self.side))
+        self.reuse = Switch(ui("도우미 세션 이어쓰기"), self.owner.cfg.get("reuse_helpers") is True)
+        self.reuse.clicked.connect(self.change_reuse)
+        layout.addWidget(detail_row(ui("도우미 세션 이어쓰기"),
+                                    ui("작은 프로젝트에서 같은 대화의 코드와 문서 도우미를 최대 5분간 대기시킵니다. 메모리를 더 사용합니다."),
+                                    self.reuse))
         self.time_limit(layout)
         layout.addWidget(caption(ui("도우미는 메인 AI보다 넓은 권한을 갖지 않습니다. 읽기 전용에서는 조사와 검토만 맡깁니다.")))
         layout.addWidget(section(ui("사용할 모델")))
         layout.addWidget(label(ui("자동 선택과 직접 선택에 나올 모델을 서비스별로 고릅니다. Antigravity에 표시되는 Claude는 Google 계정으로 실행됩니다."), "desc", True))
+        self.access_panels = []
         for name in PROVIDERS:
             panel = frame("row")
+            self.access_panels.append(panel)
             bar = row(panel, (0, 12, 2, 13), 8)
             bar.addWidget(service_label(name, client_name(name)))
             note = label("", "tag")
@@ -680,6 +695,10 @@ class Settings(QFrame):
         if not self.save(lambda data: data.update(parallel=checked)):
             self.side.setChecked(team.parallel(self.owner.cfg))
 
+    def change_reuse(self, checked):
+        if not self.save(lambda data: data.update(reuse_helpers=checked)):
+            self.reuse.setChecked(self.owner.cfg.get("reuse_helpers") is True)
+
     def change_helper(self, role, **value):
         self.save(lambda data: team.set_helper(data, role, **value))
         self.refresh_roles()
@@ -694,7 +713,7 @@ class Settings(QFrame):
         return control
 
     def time_limit(self, layout):
-        limit = Spin()
+        self.limit = limit = Spin()
         limit.setRange(1, 1440)
         limit.setSuffix(ui(" 분"))
         limit.setValue(preferences(self.owner.cfg)["timeout"])
@@ -754,11 +773,9 @@ class Settings(QFrame):
         for key, ctrl in (("theme", theme), ("font_size", font), ("send_key", send)):
             ctrl.activated.connect(lambda _, k=key, c=ctrl: save_choice(k, c))
         layout.addWidget(detail_row(ui("요청 전송"), ui("Shift + Enter로 줄을 바꿀 수 있습니다."), send))
-        self.toggle(layout, "show_activity", ui("실행할 때 작업 현황 열기"),
-                    ui("화면이 충분히 넓으면 메인 AI와 도우미의 상태, 사용량을 옆에 표시합니다."))
         layout.addWidget(section(ui("단축키")))
         for name, key in ((ui("새 대화"), "Ctrl + N"), (ui("대화 검색"), "Ctrl + K"), (ui("작업 폴더 변경"), "Ctrl + O"),
-                          (ui("설정 열기"), "Ctrl + ,"), (ui("작업 현황"), "Ctrl + J")):
+                          (ui("설정 열기"), "Ctrl + ,")):
             r = row(margin=(0, 5, 2, 5))
             r.addWidget(label(name, "medium"))
             r.addStretch()

@@ -261,7 +261,7 @@ class Delivery(DesktopFixture):
         self.assertIn("is working now", accepted["report"])
         (_, told), = [row for call in self.calls() for row in call.get("injected", ())]
         self.assertIn("(code, docs)", told)
-        self.assertNotIn("새 Codex 세션", w.activity.logs.toPlainText() + w.notice_label.text())
+        self.assertNotIn("새 Codex 세션", w.activity.log + w.notice_label.text())
 
 
 class Access(DesktopFixture):
@@ -458,18 +458,25 @@ class Files(DesktopFixture):
         self.assertEqual(w.active_id, sid)
 
     def test_helper_tokens_return_with_the_chat(self):
+        from nexus_desktop.timeline import HelperWork
+
         self.state(codex={"handoffs": [CODE]})
         w = self.launch("codex", "claude")
         self.send("x", provider="codex")
         self.idle()
         self.assertEqual(len(Archive.read(w.session)[0][-1]["helpers"]), 1)
-        sid, counted = w.session.journal.sid, []
+        sid, total = w.session.journal.sid, w.activity.tokens
+        helper = w.thread_view.findChild(HelperWork).tokens.text()
+        self.assertIn("↑", helper)
+        self.assertIn("↓", helper)
         w.new()
         self.idle()
-        with mock.patch.object(type(w.activity), "count", lambda pane, answer: counted.append(answer["provider"])):
-            w.restore(sid)
-            self.idle()
-        self.assertEqual(sorted(counted), ["claude", "codex"])
+        self.assertEqual(w.activity.tokens, "")
+        w.restore(sid)
+        self.idle()
+        self.assertEqual(sorted(a["provider"] for a in w.activity.answers), ["claude", "codex"])
+        self.assertEqual(w.activity.tokens, total)
+        self.assertEqual(w.thread_view.findChild(HelperWork).tokens.text(), helper)
 
 
 class Handing(TestCase):

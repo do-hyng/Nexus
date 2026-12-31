@@ -150,14 +150,14 @@ class Languages(td.DesktopFixture):
             for chat in (False, True):
                 w.show_chat(chat)
                 w.want_nav = True
-                w.panel(chat)
+                w.arrange()
                 for width in (935, 1169, 1170, 1920, 1170, 1169, 935):
                     with self.subTest(code=code, chat=chat, width=width):
                         w.resize(width, max(630, width * 9 // 16))
                         QTest.qWait(15)
                         x = c.mapTo(w, QPoint()).x()
                         left = x - (w.nav.width() if w.nav.isVisible() else 0)
-                        right = w.width() - x - c.width() - (w.activity.width() if chat else 0)
+                        right = w.width() - x - c.width()
                         self.assertLessEqual(abs(left - right), 1)
                         controls = (c.provider, c.effort, c.access)
                         self.assertEqual(len({(b.y(), b.height()) for b in controls}), 1)
@@ -173,7 +173,7 @@ class Languages(td.DesktopFixture):
         c = w.composer
         w.show_chat(True)
         w.want_nav = True
-        w.panel(True)
+        w.arrange()
         for code in ("ko", "en"):
             w.save(lambda cfg: edit_preferences(cfg, language=code))
             c.provider.select_choice(("codex", "gpt-top"))

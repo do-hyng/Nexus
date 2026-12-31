@@ -94,9 +94,9 @@ class DraftScroll(DesktopFixture):
             reading[reply] = self.read_earlier(reply, text, wheel)
             p.refresh_controls()
             check("refresh")
-            for side in (True, False):
-                w.panel(side)
-                check("activity")
+            for _ in range(2):
+                w.toggle_nav()
+                check("sidebar")
             for theme, font in (("dark", 21), ("light", 13), ("dark", 15)):
                 positions = [editor.cursorForPosition(QPoint()).position() for editor in reading]
                 w.save(lambda data: edit_preferences(data, theme=theme))

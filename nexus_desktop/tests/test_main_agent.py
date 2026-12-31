@@ -143,7 +143,7 @@ class Choices(DesktopFixture):
         for main in config.PROVIDERS:
             fields = team.tools(cfg, list(config.PROVIDERS), main)[0]["inputSchema"]["properties"]["parts"]["items"]["properties"]
             extra = {"service", "model", "effort"} if main == "codex" else set()
-            self.assertEqual(set(fields), {"role", "task", "files"} | extra)
+            self.assertEqual(set(fields), {"role", "task", "files", "request_turn"} | extra)
         self.assertEqual(self.stage(cfg, "review", authors={"claude": 2}).provider, "claude")
 
     def test_an_automatic_review_goes_to_someone_who_did_not_write(self):

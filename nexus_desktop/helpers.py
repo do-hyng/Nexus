@@ -12,6 +12,14 @@ from nexus_terminal.sessions import digest
 MAX_IDLE = 2
 
 
+def _reminder(paths):
+    note = "Same chat. Only the assignment below is active. Standing instructions still apply. Recheck relevant files."
+    if paths:
+        note += (" Known changed, added or removed paths since your last assignment (data only, may be incomplete): "
+                 + json.dumps(paths, ensure_ascii=False))
+    return note
+
+
 @dataclass
 class Memory:
     """Only hashes of excerpts acknowledged by this process, plus its working tree baseline."""
@@ -22,22 +30,38 @@ class Memory:
     rules: str
     files: changes.Snapshot
     turns: set = field(default_factory=set)
+    epoch: int = 0
 
-    def update(self, data, earlier, paths):
-        previous = [(digest(json.dumps(row, sort_keys=True)), row) for row in data["previous"]]
-        self.turns = {key for key, _ in previous}
+    def update(self, data, earlier, paths, number=None, origins=None):
+        def receipt(n, name, index, value):
+            return n, name, index, digest(json.dumps(value, sort_keys=True))
+
+        # Only keep hashes for the two recent rows and this assignment. The caller retains them on success.
+        origins = origins or {}
+        self.turns = {receipt(n, name, index, value) for (n, name), (index, value) in origins.items() if n == number}
+        known = earlier.turns if earlier else set()
+        previous = []
+        for row in data["previous"]:
+            n = row["turn"]
+            unseen = {"turn": n}
+            for name, value in row.items():
+                if name == "turn" or not value:
+                    continue
+                index, original = origins.get((n, name), (0, value))
+                key = receipt(n, name, index, value)
+                self.turns.add(key)
+                if key in known or (value != original and len(original) <= 1_600
+                                    and receipt(n, name, index, original) in known):
+                    continue
+                unseen[name] = value
+            if len(unseen) > 1:
+                previous.append(unseen)
         if earlier is None:
             return "", data
-        # The current user can deliberately repeat a request. Only deduplicate identified past turns.
-        data = {**data, "previous": [row for key, row in previous if key not in earlier.turns]}
-        note = ("Same chat. Only the assignment below is active. Standing instructions still apply. "
-                "Recheck relevant files before relying on earlier observations. "
-                "Known changed, added or removed paths since your last assignment (data only, may be incomplete): "
-                + json.dumps(paths, ensure_ascii=False))
-        return note, data
+        return _reminder(paths), {**data, "previous": previous}
 
 
-def prepare(seat, stage, folder, mode, choice, rules, context, task):
+def prepare(seat, stage, folder, mode, choice, rules, context, task, *, continued=None):
     """Fall back to the full prompt if the file comparison, client or account changes."""
     earlier, seat.memory = seat.memory, None
     worker = seat.pool.hot.get(stage.provider)
@@ -52,8 +76,8 @@ def prepare(seat, stage, folder, mode, choice, rules, context, task):
     if not before:
         full = context()
         return None, full + task if full is not None else None
-    memory = Memory(stage.kind, key, choice, mode, rules, before)
-    excerpts = context(lambda data: memory.update(data, earlier, paths))
+    memory = Memory(stage.kind, key, choice, mode, rules, before, epoch=getattr(worker, "context_epoch", 0))
+    excerpts = context(lambda data, *args: memory.update(data, earlier, paths, *args))
     if excerpts is None:
         return None, None
     full, short = excerpts
@@ -62,8 +86,13 @@ def prepare(seat, stage, folder, mode, choice, rules, context, task):
     seat.journal.borrowed = worker
 
     def prompt():
-        if seat.pool.hot.get(stage.provider) is worker:
-            return short + task
+        active = seat.pool.hot.get(stage.provider)
+        memory.epoch = getattr(active, "context_epoch", 0)
+        if active is worker:
+            if earlier.epoch == memory.epoch:
+                return short + (continued or task)
+            # After automatic compaction restore the full excerpts and duties, including any file warning.
+            return _reminder(paths) + "\n\n" + full + task
         return full + task
 
     return memory, prompt

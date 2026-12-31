@@ -8,13 +8,13 @@
 
 **한 대화에서 Codex, Claude Code, Antigravity를 바꿔 쓰고 일을 나눠 맡기세요.**
 
-<a href="https://github.com/do-hyng/Nexus/releases/download/v0.5.5/Nexus-v0.5.5-Setup.msi"><img src="docs/images/windows.ko.svg" height="50" alt="Windows 설치판" /></a> &nbsp; <a href="https://github.com/do-hyng/Nexus/releases/download/v0.5.5/Nexus-v0.5.5-portable-x64.zip"><img src="docs/images/portable.ko.svg" height="50" alt="무설치 ZIP" /></a>
+<a href="https://github.com/do-hyng/Nexus/releases/download/v0.6.0/Nexus-v0.6.0-Setup.msi"><img src="docs/images/windows.ko.svg" height="50" alt="Windows 설치판" /></a> &nbsp; <a href="https://github.com/do-hyng/Nexus/releases/download/v0.6.0/Nexus-v0.6.0-portable-x64.zip"><img src="docs/images/portable.ko.svg" height="50" alt="무설치 ZIP" /></a>
 
-Windows x64 · 영어·한국어 지원 · 코드 서명 없음 · [SHA-256](https://github.com/do-hyng/Nexus/releases/download/v0.5.5/SHA256SUMS.txt)
+Windows x64 · 영어·한국어 지원 · 코드 서명 없음 · [SHA-256](https://github.com/do-hyng/Nexus/releases/download/v0.6.0/SHA256SUMS.txt)
 
-[![Nexus v0.5.5](docs/images/version.svg)](https://github.com/do-hyng/Nexus/releases/latest) [![Windows CI](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml) [![설치와 사용만 허용](docs/images/usage.svg)](LICENSE.md)
+[![Nexus v0.6.0](docs/images/version.svg)](https://github.com/do-hyng/Nexus/releases/latest) [![Windows CI](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml) [![설치와 사용만 허용](docs/images/usage.svg)](LICENSE.md)
 
-**[주요 기능](#nexus에서-할-수-있는-일) · [처음 시작하기](#처음-시작하기) · [작동 원리](#작동-원리) · [AI 바꿔 쓰기](#ai-바꿔-쓰기) · [사용 가이드](nexus_desktop/README.ko.md) · [출시 안내](docs/releases/v0.5.5.md)**
+**[주요 기능](#nexus에서-할-수-있는-일) · [처음 시작하기](#처음-시작하기) · [작동 원리](#작동-원리) · [AI 바꿔 쓰기](#ai-바꿔-쓰기) · [사용 가이드](nexus_desktop/README.ko.md) · [출시 안내](docs/releases/v0.6.0.md)**
 
 </div>
 
@@ -31,7 +31,7 @@ Nexus는 PC에 설치한 공식 AI 코딩 도구를 한 창에서 쓰는 Windows
 | [한 번에 여러 AI에게 맡기기](#작동-원리) | 메인 AI가 코드와 문서 작업을 나눠 맡기고 결과를 모아 답합니다. 같은 서비스에서 서로 다른 모델로 일할 수도 있습니다. |
 | [다른 AI와 이어서 작업하기](#ai-바꿔-쓰기) | Codex에서 Claude Code로 갔다가 돌아오면 그사이의 대화를 Nexus가 전달합니다. 메인 AI는 이 대화에서 이전에 내린 결정도 찾아볼 수 있습니다. |
 | [역할별로 담당 정하기](#역할과-권한) | 역할마다 서비스, 모델, 추론 강도를 직접 고르거나 메인 AI에게 선택을 맡기세요. 조사와 검토는 읽기 전용으로 진행합니다. |
-| [도우미와 이어서 작업하기](nexus_desktop/README.ko.md#도우미-세션-이어쓰기) | 기본 설정에서는 메인 AI를 바꿔도 같은 대화를 열어 둔 동안 코드·문서 도우미가 이어서 일할 수 있습니다. 전체 대화를 보관하면 새 도우미도 같은 역할의 이전 보고를 참고할 수 있습니다. |
+| [도우미와 이어서 작업하기](nexus_desktop/README.ko.md#도우미-세션-이어쓰기) | 기본 설정에서는 메인 AI를 바꿔도 같은 대화를 열어 둔 동안 코드·문서 도우미가 이어서 일할 수 있습니다. 전체 대화를 보관하면 한참 뒤에 담당자를 바꿔도 같은 역할의 이전 작업을 참고할 수 있습니다. |
 | [누가 무엇을 했는지 확인하기](#자주-쓰는-기능) | 변경된 줄과 실행한 명령, 메인 AI와 도우미별 시간과 토큰을 확인하세요. 서비스별 남은 한도도 한곳에서 볼 수 있습니다. |
 
 ## 처음 시작하기
@@ -146,7 +146,7 @@ flowchart TD
 
 - **대화 기록** — Nexus는 이 PC의 Windows 사용자 계정으로 대화 내용을 암호화해 저장합니다. **설정 → 작업 폴더와 대화 → 앱에서 전체 대화 보관**을 끄면 이전 문답은 최근 최대 4회의 복구용 요약만 사용할 수 있습니다. 이미 저장한 기록은 남습니다.
 - **인계 분량** — 놓친 문답은 약 49,500자까지 그대로 전달합니다. 더 길면 그 3분의 1 정도로 요약합니다. 최근 대화에 더 많은 분량을 쓰고 오래된 요청은 목록으로 남깁니다. 나머지는 메인 AI가 기록에서 찾아볼 수 있습니다. 검색한 내용도 토큰을 씁니다.
-- **도우미** — 맡은 일과 사용자 지정 지침, 최근 최대 두 차례의 문답, 현재 요청, 완료된 보고에서 발췌한 내용을 받습니다. 전체 대화를 보관하면 새 코드·문서 도우미는 이전 요청과 같은 역할의 보고 일부, 변경된 파일 경로도 받을 수 있습니다. 검색은 메인 AI만, 이 대화 안에서만 할 수 있습니다.
+- **도우미** — 맡은 일과 사용자 지정 지침, 최근 최대 두 차례의 문답, 현재 요청, 완료된 보고에서 발췌한 내용을 받습니다. 전체 대화를 보관하면 새 코드·문서 도우미는 이전 요청과 같은 역할의 보고 일부, 변경된 파일 경로도 받을 수 있습니다. 메인 AI는 특정 차례의 사용자 메시지를 골라 함께 보낼 수도 있습니다. 검색은 메인 AI만 이 대화 안에서 할 수 있습니다.
 - **각 CLI의 하위 에이전트** — 전체 대화를 보관하면 CLI가 알려 준 완료 건수와 완료 여부를 확인하지 못한 건수, 변경이 확인된 파일 경로를 전달할 수 있습니다. 하위 에이전트의 세션과 비공개 추론은 공유하지 않습니다.
 - **메인 세션** — 일반적으로 서비스마다 대화 하나에 메인 세션 하나를 유지합니다. Codex는 세션을 시작할 때 도우미 도구가 정해지므로, 도우미 역할을 새로 켜면 내용을 전달하고 새 Codex 세션을 열 수 있습니다. 이때 화면에 안내합니다.
 

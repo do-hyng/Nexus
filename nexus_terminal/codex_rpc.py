@@ -470,6 +470,9 @@ class Codex:
                 continue
             if ev.get("method") in ("item/started", "item/completed") and p.get("turnId") == turn:
                 self.adopt(ev)
+                if (ev["method"] == "item/completed" and item.get("type") == "contextCompaction"
+                        and w.stage.kind in ("code", "docs")):
+                    w.shortened()
                 if (ev["method"] == "item/completed" and item.get("type") in ("agentMessage", "reasoning")
                         and isinstance(item.get("id"), str)):
                     streams[item["id"]] = None

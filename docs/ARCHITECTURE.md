@@ -82,7 +82,11 @@ For a running Antigravity main session, Nexus uses the last confirmed ACP option
 
 When a helper starts, its assignment includes excerpts from up to two recent exchanges, current user messages and completed helper reports. Nexus masks recognized passwords and tokens in these excerpts, helper reports and `recall` results. An excerpt or search result grants no permission. With full history on, Nexus also stores helper reports for later lookup.
 
-**Starting a new code or documentation helper.** With full history on, [the chat engine](../nexus_desktop/engine.py) checks up to 16 recent exchanges and the first turn if available. [The handover](../nexus_desktop/handover.py) selects the earliest and latest matches for the same role within that set. It can include excerpts from the original and latest user messages, the last two matching helper results per selected turn and reported file changes. A report must match a unique helper ID within the turn and the recorded provider. Missing or ambiguous records leave less context. Nexus makes no extra model call.
+**Finding previous work.** With full history on, [the chat engine](../nexus_desktop/engine.py) reads up to 16 recent exchanges for code and documentation. For older records it tracks the first and three most recent matching turn numbers per role in memory. The first lookup scans older records for both roles. Later lookups cover new gaps and recheck the selected records in this chat. [The handover](../nexus_desktop/handover.py) quotes the earliest and latest available matching requests and work, up to two intervening corrections, reported files and at most two results per selected turn. A report must match a unique helper ID within the turn and the recorded service.
+
+**Passing a request by number.** A main AI with access to full history and `recall` can set `request_turn` in a delegation. Nexus attaches only public user messages from that one earlier turn in this chat, with recognized secrets masked. A missing, unreadable or short record or a request over 16 messages or 4,000 characters stops that batch before dispatch. The main AI can supply the necessary facts itself. Older Codex sessions keep their original tools.
+
+**Continuing a role.** A successful, unrestricted assignment leaves in-memory receipts for recent excerpts. The receipt identifies the turn, field, position and content digest. A new answer can travel without the request the same helper already saw. Current requests stay active even when repeated. A returning writer gets shorter duties and the essential restrictions. Detected compaction restores full duties and excerpts on the next assignment. Permissions are checked on every assignment. No additional model runs to prepare the handover.
 
 **Native subagents.** Where a client reports activity, full history can retain counts of completed and unconfirmed work and confirmed changed paths. The main AI can receive this information in a handover or look it up with `recall`. Fresh code and documentation helpers can receive a short excerpt for selected turns. These partial records give no assurance that unconfirmed work left files untouched. Nexus never passes a child process, its private session or its reasoning to the receiving AI.
 
@@ -247,7 +251,11 @@ Antigravity가 메인 AI일 때는 실행 중인 클라이언트가 마지막으
 
 도우미는 최근 최대 두 차례의 문답, 현재 사용자 메시지와 완료한 도우미 보고에서 발췌한 내용을 받습니다. 도우미에게 보내는 발췌문과 도우미 보고, `recall` 검색 결과에서는 비밀번호나 토큰으로 인식한 값을 가립니다. 발췌문이나 검색 결과로 권한을 부여할 수 없습니다. 전체 대화 보관을 켜면 도우미의 보고도 나중에 찾아볼 수 있게 저장합니다.
 
-**새 코드·문서 도우미에게 인계하기** — 전체 대화 보관을 켜면 [대화 엔진](../nexus_desktop/engine.py)이 최근 최대 16차례의 문답을 확인합니다. 첫 차례의 기록이 남아 있으면 함께 확인합니다. [인계할 내용](../nexus_desktop/handover.py)은 이 범위에서 같은 역할이 참여한 가장 이른 차례와 가장 최근 차례에서 고릅니다. 각 차례의 첫 요청과 마지막 사용자 메시지 일부, 같은 역할의 마지막 두 작업 결과와 파일 변경 기록을 포함할 수 있습니다. 도우미 보고는 해당 차례 안에서 도우미 ID가 유일하고 기록된 서비스가 일치할 때만 넣습니다. 기록이 없거나 불분명하면 그만큼 내용이 줄어듭니다. 인계용으로 AI를 추가 호출하지 않습니다.
+**이전 작업 찾기** — 전체 대화를 보관하면 [대화 엔진](../nexus_desktop/engine.py)이 코드·문서 작업에 최근 최대 16차례의 문답을 확인합니다. 더 오래된 기록에서는 역할별로 첫 작업과 최근 세 작업의 번호만 메모리에 둡니다. 처음에는 두 역할을 한 번에 찾고 이후에는 새로 생긴 구간과 선택한 기록을 확인합니다. [인계 내용](../nexus_desktop/handover.py)에는 같은 역할의 첫 작업과 최근 작업, 중간 정정 최대 두 건, 변경 파일과 선택한 차례마다 최대 두 건의 결과가 들어갈 수 있습니다. 보고는 해당 차례 안에서 도우미 ID가 유일하고 기록된 서비스가 일치할 때만 넣습니다.
+
+**번호로 요청 전달하기** — 전체 대화를 보관하고 메인 AI가 `recall`을 사용할 수 있으면 위임할 때 `request_turn`으로 같은 대화의 지난 차례 하나를 지정할 수 있습니다. 그때 공개된 사용자 메시지에서 감지한 비밀 정보를 가리고 전달합니다. 기록을 읽지 못하거나 짧은 복구 기록만 있거나 16건 또는 4,000자를 넘으면 해당 묶음을 시작하지 않고 메인 AI에 필요한 내용을 직접 적도록 알립니다. 이전 Codex 세션은 처음에 받은 도구를 그대로 씁니다.
+
+**같은 역할 이어가기** — 작업을 권한 차단 없이 성공적으로 마치면 최근 발췌의 차례, 항목, 순서, 내용 해시를 메모리에 보관합니다. 이미 읽은 요청을 생략하고 이후 답변만 넘길 수 있습니다. 지금 사용자가 다시 한 요청은 항상 전달합니다. 같은 도우미가 이어서 맡으면 역할 지침을 줄이고 필수 제한을 다시 알립니다. CLI의 대화 압축을 감지하면 다음 작업에 원래 지침과 관련 문답을 다시 붙입니다. 권한은 위임할 때마다 확인하며 인계 내용을 준비하기 위해 AI를 추가 호출하지 않습니다.
 
 **각 CLI의 하위 에이전트** — CLI가 알려 주면 전체 대화에 완료 건수와 완료 여부를 확인하지 못한 건수, 변경이 확인된 파일 경로를 기록할 수 있습니다. 메인 AI는 이 내용을 전달받거나 `recall`로 조회합니다. 새 코드·문서 도우미에게 인계할 때도 선택한 차례에서 해당 내용을 짧게 발췌할 수 있습니다. 기록은 일부만 남으므로 완료 여부를 확인하지 못한 작업도 파일을 바꿨을 수 있습니다. 다른 AI에게 하위 에이전트의 프로세스, 비공개 세션이나 추론 과정을 넘기지 않습니다.
 

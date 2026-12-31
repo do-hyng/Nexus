@@ -343,6 +343,9 @@ class Antigravity:
                                 if used * 2 < w.last_used and (self.counted is not None or len(params["prompt"]) == 1):
                                     self.shortened()
                                 w.last_used = used
+                            elif self.context_used is not None and used < self.context_used and w.stage.kind in ("code", "docs"):
+                                # A helper has no main-agent rule receipt. Restore its assignment context next time.
+                                w.shortened()
                             grown = self.context_used is not None and used > self.context_used
                             if grown:
                                 if collector.text:

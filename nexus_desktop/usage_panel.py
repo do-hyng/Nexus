@@ -14,6 +14,7 @@ from nexus_terminal import providers, team
 from nexus_terminal.config import ConfigStore, PROVIDERS
 from nexus_terminal.providers import LABELS
 from . import usage
+from .details import RequestUsage
 from .hover import HoverPanel
 from .visuals import Elided, box, button, label, popup, row, service_label, set_role
 
@@ -215,6 +216,10 @@ class UsagePanel(HoverPanel):
             self.cards[name] = UsageCard(name)
             cards.addWidget(self.cards[name], 1)
         body.addLayout(cards)
+        self.by_role = button(ui("최근 요청의 역할별 토큰 사용량"), "link")
+        self.by_role.clicked.connect(self.show_request)
+        self.by_role.hide()
+        body.addWidget(self.by_role, 0, Qt.AlignmentFlag.AlignRight)
         self.pending, self.due, self.limits = {}, {}, {}
         self.tokens, self.identities, self.checked = {}, {}, {}
         self.codex_account = None
@@ -229,7 +234,13 @@ class UsagePanel(HoverPanel):
         self.owner.open_settings(0)
 
     def prepare(self):
+        activity = self.owner.activity
+        self.by_role.setVisible(bool(activity.answers or activity.live or activity.notes))
         self.sync()
+
+    def show_request(self):
+        self.close()
+        RequestUsage(self.owner, self.owner.activity).show()
 
     def best_width(self):
         # A single service still needs room for the localized stale-balance

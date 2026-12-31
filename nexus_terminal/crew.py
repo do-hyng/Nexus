@@ -40,7 +40,7 @@ ANSWERING = 20  # seconds the user has for a question before the main agent hear
 
 class Links:
     """Give a helper its own short-lived conversations. They never touch the main one."""
-    brief = True  # nothing continues them after the turn, so the clients need not keep a record
+    brief = True  # these conversations never resume from disk
 
     def __init__(self, journal):
         self._journal, self.links = journal, {}
@@ -54,6 +54,8 @@ class Seat:
     def __init__(self, provider, journal):
         self.provider, self.pool, self.journal = provider, Pool(), Links(journal)
         self.busy = False
+        self.memory = None
+        self.returning = False
 
 
 @dataclass(eq=False)
@@ -123,6 +125,7 @@ class Crew:
         self.jobs, self.seats, self.waiters = {}, [], []
         self.lock = threading.RLock()
         self.closed = False
+        self.idle = None  # optional desktop cache, scoped to one open chat
         self.stop_by = float("inf")  # the window can shorten an Esc already in progress
         self.recall = None  # current chat only, installed by the desktop for a main turn that may search it
         self.batches = 0
@@ -581,7 +584,10 @@ class Crew:
                 prepare(seat.pool)
             free.sort(key=lambda s: s.pool.link_key(stage) not in s.journal.links)
             if not free:
-                free = [Seat(stage.provider, self.journal)]
+                borrowed = self.idle.take(stage) if self.idle and stage.kind in ('code', 'docs') else None
+                if borrowed:
+                    borrowed.returning = True
+                free = [borrowed or Seat(stage.provider, self.journal)]
                 prepare(free[0].pool)
                 self.seats.append(free[0])
             free[0].busy = True
@@ -636,6 +642,8 @@ class Crew:
                 failed = self._save()  # with everything that the first one may have missed
         finally:
             for seat in seats:
+                if self.idle and not (force or left or failed or seat.busy) and self.idle.keep(seat):
+                    continue
                 seat.pool.close(force=force or bool(left))
         if failed:
             raise failed

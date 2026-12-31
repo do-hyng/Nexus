@@ -453,7 +453,7 @@ class Typing(DesktopFixture):
         finish.set()
         self.idle()
         self.assertEqual(w.session.pending[0].request, "First")
-        self.assertTrue(w.resume.isVisibleTo(w.activity))
+        self.assertTrue(w.resume.isVisible())
         self.assertEqual(w.composer.editor.toPlainText(), "Second\n\nThird")
         self.assertEqual(len(self.turns(main)) - before, 1)
         w.close()

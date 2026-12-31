@@ -370,7 +370,7 @@ class ChatProgress(DesktopFixture):
         self.idle()
         sid = w.active_id
         self.assertFalse(w.progress.isVisible())
-        self.assertTrue(w.activity.isAncestorOf(w.resume))
+        self.assertTrue(w.chat.isAncestorOf(w.resume))
         self.assertFalse(w.notice.isVisible())
         self.assertTrue(w.composer.send.isEnabled())
         self.assertIn("작업 중단", [x.text() for x in w.thread_view.findChildren(QLabel)])

@@ -422,7 +422,8 @@ class UsageInterface(td.DesktopFixture):
         for chat, width, side in [(False, 1400, False), (False, 935, True), (True, 935, False), (True, 1460, True)]:
             w.resize(width, 630)
             w.show_chat(chat)
-            w.panel(side)
+            if w.want_nav != side:
+                w.toggle_nav()
             QTest.qWait(50)
             original = w.composer.mapTo(w, QPoint())
             w.show_deletion(273)

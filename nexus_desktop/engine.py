@@ -20,7 +20,7 @@ from nexus_terminal.agy_acp import NOTICES
 from nexus_terminal.approvals import ToolRequest
 from nexus_terminal.config import ConfigError, ConfigStore, PROVIDERS
 from nexus_terminal.steps import COMMAND, EDIT, READ, compact
-from nexus_terminal.sessions import InvalidRecord, Journal, Superseded, seal, unseal, unpack
+from nexus_terminal.sessions import InvalidRecord, Journal, Superseded, digest, seal, unseal, unpack
 from nexus_terminal.lead import AGY_TITLE as TITLE, Lead, key_for as main_key
 from nexus_terminal.textutil import clean, clip_middle, one_line, redact, trim_message
 from nexus_terminal.transport import Interrupted
@@ -31,14 +31,16 @@ from .locales.interface import ui
 from .locales.notifications import english, notice
 from .outputs import Capture, Ineligible
 from . import handover, modes, questions, room
+from . import helpers
 
+ROLE_LOCK = threading.RLock()
 STEPS_KEPT = 200  # per request, so that a stored conversation stays small
 INSTRUCTIONS_LIMIT = 4_000
 
 
 DEFAULTS = {
     "folder": "", "folder_chosen": False, "restore": False, "history": True, "remember_folder": True,
-    "theme": "light", "send_key": "enter", "timeout": 60, "show_activity": False,
+    "theme": "light", "send_key": "enter", "timeout": 60,
     "font_size": 15, "recent": [], "language": DEFAULT, "instructions": "",
 }
 CHOICES = {"theme": ("system", "dark", "light"), "send_key": ("enter", "ctrl")}
@@ -517,6 +519,8 @@ class DesktopSession(app.Session):
         self.crew, self.written, self.has_title = None, {}, False
         self.unrecorded = []  # full records whose write failed
         self.unsaved = None  # the state the last turn ended in, while that is not stored yet
+        self._gui_roles = None
+        self.idle_helpers = helpers.IdleHelpers()
         self.read_choices = Archive.choices
         self._asking = threading.Lock()
         super().__init__(store, folder)
@@ -627,6 +631,7 @@ class DesktopSession(app.Session):
         self.save_again()
         self.pool.close(force=self.closing())
         self.stop_helpers()
+        self.idle_helpers.clear()
         self.record_turns()
 
     def record_turns(self, row=None, number=None):
@@ -1049,21 +1054,49 @@ class DesktopSession(app.Session):
                 result = room.recall(args, stream)
             return result if current() else "This chat is no longer available."
 
-        def snapshot():
+        def snapshot(shorten=None):
             # A queued helper sees earlier results when it actually starts, even in a later batch.
             if not current():
                 return None
             said = (row for row in Archive.recent(self) if row[1].get("request") not in (None, planner.COMPACT))
-            text = handover.snapshot(note, dict(itertools.islice(said, 2)), live())
+            text = handover.snapshot(note, dict(itertools.islice(said, 2)), live(), shorten)
             return text if current() else None
 
         crew.recall, crew.snapshot = recall, snapshot
+
+    @staticmethod
+    def assignments(cfg):
+        return {"main": team.main_choice(cfg), "parallel": team.parallel(cfg),
+                "reuse_helpers": cfg.get("reuse_helpers") is True,
+                "helpers": {role: team.helper_choice(cfg, role) for role in team.HELPERS}}
+
+    def pin_roles(self, cfg):
+        # One immutable snapshot per send. Only a known edit from this window can be deferred.
+        saved = self.assignments(cfg)
+        self._gui_roles = saved, saved
+        return saved
+
+    def allow_roles(self, cfg):
+        if self._gui_roles:
+            self._gui_roles = self._gui_roles[0], self.assignments(cfg)
+
+    def evict_helpers(self, cfg):
+        self.idle_helpers.restrict(cfg)
+
+    def _request_config(self):
+        with ROLE_LOCK:
+            live = self.config()
+            pair = self._gui_roles
+        if pair and pair[1] != pair[0] and self.assignments(live) == pair[1]:
+            # Provider availability, allowed models and access are always checked live.
+            return {**live, **pair[0]}
+        return live
 
     def begin_helper(self, raw, clock, worker):
         """Check the main agent's tool call. A helper never holds more access than the main agent."""
         if not any(tool["name"] == team.TOOL for tool in worker.lead.tools):
             raise planner.PlanError("No Nexus helpers are available for this request.")
-        cfg = self.config()
+        cfg = self._request_config()
         lead = worker.stage
         calls, background = team.arguments(raw)
         parts = []
@@ -1110,7 +1143,7 @@ class DesktopSession(app.Session):
             job.finish(False, f"{stage.kind}: {reason}\nThis part was not started. {team.instead(cfg, stage.kind)}")
             return True
 
-        cfg = self.config()
+        cfg = self._request_config()
         if blocked(cfg):
             return
         fallback = team.instead(cfg, stage.kind)
@@ -1161,6 +1194,8 @@ class DesktopSession(app.Session):
             # A reviewer stays read-only even when the main agent may do anything.
             pool.full_access = self.pool.full_access and stage.write
             pool.native_review = call["reviewed"]
+            pool.on_tokens = lambda provider, usage: self.tell_of(job, "tokens", {
+                "provider": provider, "model": stage.model, "role": stage.role, "helper": job.id, "usage": usage})
             pool.on_activity = lambda provider, action: active(action)
             pool.on_step = lambda provider, step: self.show_step(provider, step, job)
 
@@ -1168,14 +1203,20 @@ class DesktopSession(app.Session):
         started = time.monotonic()
         try:
             prompt = team.helper_prompt(stage, call, folder)
-            if getattr(job.crew, "snapshot", None):
+            memory = None
+            if not seat.returning:
+                seat.memory = None  # another job in this same turn gets the full snapshot
+            if getattr(job.crew, "idle", None) and stage.kind in ("code", "docs") and stage.write:
+                memory, prompt = helpers.prepare(seat, stage, folder, job.crew.mode, call["choice"],
+                                                 job.crew.rules, job.crew.snapshot, prompt)
+            elif getattr(job.crew, "snapshot", None):
                 context = job.crew.snapshot()
-                if context is None:  # the turn ended while its shared history was being read
-                    return job.halt()
-                prompt = context + prompt
+                prompt = context + prompt if context is not None else None
+            if prompt is None:
+                return job.halt()
             if stopped():
                 return job.halt()
-            cfg = self.config()
+            cfg = self._request_config()
             if blocked(cfg):
                 return
             fallback = team.instead(cfg, stage.kind)
@@ -1184,7 +1225,14 @@ class DesktopSession(app.Session):
                 stage, folder, seat.journal, status, prompt,
                 progress=lambda text: self.tell_of(job, "progress", {"text": text, "provider": stage.provider}),
                 timeout=self.timeout, take=lambda close: [], checkpoint=lambda: None, cancelled=stopped)
+            if job.crew.idle and (worker := seat.pool.hot.get(stage.provider)):
+                worker.helper_calls += 1
+                worker.helper_tokens += providers.all_tokens(stage.provider, result.usage)
+                if result.ok and not (result.denials or stopped()):
+                    seat.memory = memory
         finally:
+            seat.returning = False
+            seat.journal.borrowed = None
             seat.busy = False
         elapsed = time.monotonic() - started
         job.started = result.started
@@ -1240,7 +1288,7 @@ class DesktopSession(app.Session):
             notes.usage.append(usage_record(answer))
             notes.events.append((len(notes.capture), "helper", {
                 "helper": job.id, "provider": job.stage.provider, "role": job.stage.role, "ok": answer["ok"],
-                "state": answer["state"],
+                "state": answer["state"], "usage": dict(answer.get("usage", {})),
                 "elapsed": answer["elapsed"], "reason": answer.get("reason", ""), "model": answer["model"],
                 "effort": answer["effort"], "files": len(answer["files"]), "changed": answer["files"][:200],
                 "task": one_line(room.public_text(job.call["task"]), 200)}))
@@ -1627,7 +1675,7 @@ class DesktopSession(app.Session):
 
     def prepare(self, text, options, *, retry=None):
         """Resolve the main agent only. What the request needs is the agent's decision."""
-        cfg = self.config()
+        cfg = self._request_config()
         self.planned_mode = self.access.mode(cfg, self.cwd)
         self._prepared_cli = None
         client = None
@@ -1687,7 +1735,7 @@ class DesktopSession(app.Session):
         _, client, direct = prepared if prepared and prepared[0] is plan else (plan, None, False)
         if client and client.changed(app.PreparedClient.current(plan.stages[0].provider)):
             raise ConfigError(app.PREPARED_CHANGED)
-        cfg, access = self._turn_config(self.config(), direct), self.access
+        cfg, access = self._turn_config(self._request_config(), direct), self.access
         mode = access.mode(cfg, self.cwd)
         if mode != approved_mode or (mode != "read") != plan.writes:
             raise ConfigError("현재 권한으로 변경 작업을 실행할 수 없습니다. 설정 → 권한을 확인하세요.")
@@ -1752,9 +1800,11 @@ class DesktopSession(app.Session):
             self.send_event("account", line)
 
         self.pool.on_account = account
+        self.pool.on_tokens = lambda provider, usage: self.send_event("tokens", {
+            "provider": provider, "model": stage.model, "role": stage.role, "helper": None, "usage": usage, "turn": turn})
         self.crew = Crew(self.workdir, self.journal, self.begin_helper, self.run_helper, changed,
                          waiting=lambda idle: self.send_event("waiting", {"idle": idle, "turn": turn}), parallel=team.parallel(cfg),
-                         main=stage.provider, written=self.written, instead=lambda roles: team.instead_of(self.config(), roles))
+                         main=stage.provider, written=self.written, instead=lambda roles: team.instead_of(self._request_config(), roles))
         self.pool.lead = self._lead(cfg, mode, stage, tools, write, self.crew)
 
     def _lead(self, cfg, mode, stage, tools, write, crew):
@@ -1860,10 +1910,26 @@ class DesktopSession(app.Session):
         self.queued_picks = []
         self._staff(cfg, mode, stage, tools, write)
         self.attach_record(self.crew, self.turn)
+        if cfg.get("reuse_helpers") is True and self.preserve and write and mode != "full" and not retry:
+            self.crew.mode = mode
+            self.crew.rules = digest(preferences(cfg)["instructions"])
+            self.idle_helpers.restrict(cfg, mode=mode, rules=self.crew.rules)
+            self.crew.idle = self.idle_helpers
+        else:
+            self.idle_helpers.clear()
+        code = None
         try:
-            return self._run_plan(plan, index, results, client, confirmed)
+            code = self._run_plan(plan, index, results, client, confirmed)
+            return code
         finally:
             self.stop_helpers()
+            if code != app.OK or self.cancelled():
+                self.idle_helpers.clear()
+            elif cfg.get("reuse_helpers") is True:
+                try:
+                    self.evict_helpers(self.config())
+                except ConfigError:
+                    self.idle_helpers.clear()
             if not self.keep_attempt():
                 self.send_event("warning", {"text": UNRECORDED})
 

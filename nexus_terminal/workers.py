@@ -58,6 +58,54 @@ def _sum(usage, added):
         usage[key] = 1 if key == "unmeasured" else usage.get(key, 0) + value
 
 
+class _ClaudeTokens:
+    """Claude repeats one message's counters in stream events and several assistant blocks.
+
+    Show their running sum until the definitive result (including subagents) replaces it.
+    These provisional counts never enter the saved totals or the next session's baseline.
+    """
+    def __init__(self):
+        self.stream = None
+        self.counts = {}
+        self.total = {}
+
+    def observe(self, ev, settled, callback):
+        if ev.get("isReplay") or ev.get("isSidechain") or ev.get("error") or ev.get("parent_tool_use_id"):
+            return
+        if ev.get("type") == "assistant":
+            message = ev.get("message")
+            if not isinstance(message, dict) or message.get("role", "assistant") != "assistant":
+                return
+            key = message.get("id") or self.stream or ""
+        else:
+            part = ev.get("event")
+            if not isinstance(part, dict):
+                return
+            if part.get("type") == "message_start" and isinstance(part.get("message"), dict):
+                message = part["message"]
+                key = self.stream = message.get("id")
+            elif part.get("type") == "message_stop":
+                self.stream = None
+                return
+            elif part.get("type") == "message_delta":
+                key, message = self.stream, part
+            else:
+                return
+        if not isinstance(key, str):
+            return
+        counts = self.counts.setdefault(key, {})
+        changed = False
+        for name, count in providers.token_counts("claude", message).items():
+            if count > counts.get(name, -1):
+                self.total[name] = self.total.get(name, 0) + count - counts.get(name, 0)
+                counts[name] = count
+                changed = True
+        if changed:
+            snapshot = settled.copy()
+            _sum(snapshot, self.total)
+            callback("claude", snapshot)
+
+
 def _host_approval(stage, interactive, full):
     if full:
         # Claude can request explicit approval even in bypassPermissions. Antigravity as the main AI needs its
@@ -97,6 +145,7 @@ def _results(ev):
 
 class Worker:
     fingerprint: tuple = ()  # files this process was started from, never part of the saved conversation
+    helper_calls = helper_tokens = 0  # budget of the live process, including extra jobs in one turn
     early = False  # connected while typing, before the first real request
     identity = None  # verified account, also for helpers that have no journal of their own
     login = None  # identity at launch, or Codex's login file stamp
@@ -315,6 +364,7 @@ class Worker:
         outstanding, echoed = set(), set()
         previous = []
         usage = {}
+        preview = _ClaudeTokens() if col.on_tokens else None
         ack_deadline = None
 
         def send(content, batch=()):
@@ -400,6 +450,8 @@ class Worker:
             if col.fatal:
                 return
             if kind != "result":
+                if preview and kind in ("assistant", "stream_event"):
+                    preview.observe(ev, usage, col.on_tokens)
                 continue
             self.awake = False
             own = bool(ev.get("user_message_uuids") or ev.get("user_message_uuid"))
@@ -411,6 +463,9 @@ class Worker:
                 continue
             _sum(usage, self._whole(ev, col))
             col.usage = usage
+            if preview:
+                col.tokens()
+                preview = _ClaudeTokens()
             if not col.success:
                 return
             if resting and self.stage.kind != "chat":  # a helper's report is only this text
@@ -484,6 +539,7 @@ class Worker:
         if col.success and not seen:
             raise Interrupted("session", "Antigravity 대화 번호가 없습니다.")
         col.usage = {**self.delta(col.usage), **({"unmeasured": 1} if col.delegated else {})}
+        col.tokens()
 
     def turn(self, prompt, clock, col):
         try:
@@ -653,6 +709,7 @@ class Pool:
         self.on_followup = None  # a new prompt within this same turn
         self.on_step = None
         self.on_draft = None
+        self.on_tokens = None  # replaces the previous snapshot in this run, including follow-up prompts
         self.on_activity = None
         self.on_input = None
         self.on_title = None
@@ -727,6 +784,15 @@ class Pool:
         link = journal.links.get(key, {})
         run = _Run(stage, journal, key, clock, checkpoint, worker)
         clock.confirmed, clock.watch = run.noted, run.accepted
+        report, previous = self.on_tokens, {}
+
+        def tokens(provider, current):
+            nonlocal previous
+            total = run.usage.copy()
+            _sum(total, current)
+            if total != previous:
+                previous = total.copy()
+                report(provider, total)
 
         def ask(*args):
             if run.answer:
@@ -756,6 +822,8 @@ class Pool:
                                                    lead=bool(lead), tools=bool(lead and lead.tools))
             if reason:
                 raise Interrupted("permission", reason)
+            borrowed = getattr(journal, "borrowed", None)
+            previous_identity = borrowed.identity if borrowed else None
             login = _codex_login() if name == "codex" else status.identity
             if worker and (worker.login != login or worker.pipe.proc.poll() is not None or worker.key != key or worker.exe != exe
                            or worker.client_version != version
@@ -767,6 +835,11 @@ class Pool:
                            or served and not worker.rpc.switch(stage, clock)):
                 self.close(name)
                 run.worker = worker = None
+            if borrowed and worker is not borrowed:
+                # This helper has no durable resume contract. In particular ACP must not
+                # recover a borrowed conversation after an account or executable change.
+                journal.links.clear()
+                link = {}
 
             def connect(worker, saved):
                 if worker:
@@ -817,6 +890,11 @@ class Pool:
                 raise CannotResume()
             try:
                 worker = connect(worker, link)
+                if borrowed is worker and previous_identity != worker.identity:
+                    # Codex confirms its account over RPC before accepting any work.
+                    self.close(name, force=True)
+                    journal.links.clear()
+                    worker = connect(None, {})
             except CannotResume:
                 if early or compact or not lead or not link or name != "claude" or run.worker.remote != link["id"]:
                     raise
@@ -845,6 +923,7 @@ class Pool:
                 clock.check_cancel()
                 col = providers.Collector(name, stage.model, progress, **({} if compact else dict(
                     on_message=self.on_message, on_activity=self.on_activity, on_step=self.on_step, on_draft=self.on_draft,
+                    on_tokens=tokens if report else None,
                     on_answer=self.on_answer if stage.kind == "chat" else None, on_followup=self.on_followup,
                     on_complete=self.on_complete if stage.kind == "chat" else None,
                     on_touch=crew.touched if crew else None, on_title=self.on_title if stage.kind == "chat" else None,

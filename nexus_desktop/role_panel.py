@@ -27,7 +27,8 @@ class RolePanel(HoverPanel):
         direct = team.direct_choice(*picked)
         enabled = [p for p in PROVIDERS if owner.enabled(p)]
         top = row(margin=(4, 4, 4, 0), spacing=28)
-        top.addWidget(label(ui("역할 분담"), "strong"))
+        upcoming = owner.chat.busy and owner.chat.other_model()
+        top.addWidget(label(ui("다음 작업의 역할 분담") if upcoming else ui("역할 분담"), "strong"))
         top.addStretch()
         top.addWidget(label(ui("Nexus 도우미 꺼짐") if direct else ui("설정 → 메인 AI와 도우미에서 변경"), "small"))
         self.body.addLayout(top)

@@ -1,14 +1,132 @@
 """Read-only stage details for current and saved replies."""
 from __future__ import annotations
 
+from collections import deque
+
 from PySide6.QtCore import Qt, QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import QApplication, QPlainTextEdit
 
-from nexus_desktop.locales.interface import duration, ui
+from nexus_desktop.locales.interface import duration, joined, ui
+from nexus_terminal.planner import CHAT
 from nexus_terminal.providers import LABELS, cache_stats
 from nexus_terminal.textutil import public_text
+from .engine import model_used
+from .usage import reported_tokens
 from .visuals import Dialog, Page, box, button, frame, label, row, scroll, service_label
+
+
+def _counters(answer):
+    usage = answer.get("usage")
+    return {k: v for k, v in usage.items() if type(v) is int and 0 <= v <= 2**63 - 1} if isinstance(usage, dict) else {}
+
+
+def token_pair(answers):
+    """Show only reported counters. Codex includes its cache reads in input."""
+    inputs, outputs = [], []
+    for answer in answers:
+        usage = _counters(answer)
+        if "output" in usage:
+            outputs.append(usage.pop("output"))
+        incoming = reported_tokens(answer.get("provider"), usage)
+        if incoming is not None:
+            inputs.append(incoming)
+    if not inputs and not outputs:
+        return ""
+    return ui("↑ {incoming} · ↓ {outgoing} 토큰", incoming=f"{sum(inputs):,}" if inputs else "—",
+              outgoing=f"{sum(outputs):,}" if outputs else "—")
+
+
+def breakdown(answers):
+    """Weight the cache share by measured input, including cache writes as new input."""
+    total = cached = 0
+    partial = False
+    for answer in answers:
+        usage = _counters(answer)
+        stats = cache_stats(answer.get("provider"), usage)
+        if stats:
+            total += stats["total"]
+            cached += stats["cached"]
+        if not stats or "output" not in usage or usage.get("unmeasured"):
+            partial = True
+    parts = [token_pair(answers) or ui("정보 없음")]
+    if total:
+        parts.append(ui("신규 입력 {fresh:,} · 캐시 읽기 {cached:,} ({percent:.1f}%)",
+                        fresh=total - cached, cached=cached, percent=100 * cached / total))
+    if partial:
+        parts.append(ui("일부 정보 없음"))
+    return joined(parts)
+
+
+class Activity:
+    """One request in one chat. Each step's last preview is replaced by its final report."""
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.answers = []
+        self.live = {}
+        self.notes = deque(maxlen=220)
+        self.summary = ""
+
+    @property
+    def log(self):
+        return "\n".join(self.notes)
+
+    def preview(self, data):
+        self.live[data.get("helper")] = {k: data.get(k) for k in ("provider", "model", "role", "usage")}
+
+    def count(self, answer, helper=None):
+        self.live.pop(helper, None)
+        self.answers.append(answer)
+        if answer.get("provider") in LABELS:
+            # In particular an older Codex can compact only with its previous model and effort.
+            parts = [LABELS[answer["provider"]], ui(answer.get("role") or "답변"),
+                     model_used(answer.get("model"), answer.get("effort"))]
+            if answer.get("elapsed") is not None:
+                parts.append(duration(answer["elapsed"]))
+            self.notes.append(joined(list(filter(None, parts))))
+
+    @property
+    def tokens(self):
+        return token_pair([*self.answers, *self.live.values()])
+
+    def report(self):
+        groups = {}
+        items = [*self.answers, *self.live.values()]
+        for a in items:
+            key = (a.get("role"), a.get("provider"), a.get("model"))
+            groups.setdefault(key, []).append(a)
+        rows = [ui("↑ 전체 입력 (캐시 포함) · ↓ 출력"), breakdown(items)]
+        for (role, provider, model), answers in groups.items():
+            name = ui("메인 AI") if role == CHAT else ui(role or "답변")
+            rows.extend(["", joined([name, LABELS.get(provider, "Nexus"), model or ui("CLI 기본 모델")]),
+                         breakdown(answers)])
+        return "\n".join(rows)
+
+
+class RequestUsage(Dialog):
+    """A read-only snapshot taken when the user opens the latest request's usage."""
+    def __init__(self, parent, activity):
+        super().__init__(parent)
+        self.setWindowTitle(ui("역할별 토큰 사용량"))
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        self.resize(610, min(470, self.screen().availableGeometry().height() - 70))
+        layout = box(self, (22, 18, 22, 18), 12)
+        layout.addWidget(label(activity.summary or ui("진행 중"), "strong"))
+        self.text = QPlainTextEdit()
+        self.text.setObjectName("logs")
+        self.text.setReadOnly(True)
+        self.text.setAccessibleName(self.windowTitle())
+        report = activity.report()
+        if activity.log:
+            report += "\n\n" + ui("실행 기록") + "\n" + activity.log
+        self.text.setPlainText(report)
+        layout.addWidget(self.text, 1)
+        layout.addWidget(label(ui("각 CLI가 보고한 값입니다. 구독 한도 차감률과는 다를 수 있습니다."), "small", True))
+        close = button(ui("닫기"), "primary")
+        close.clicked.connect(self.accept)
+        layout.addWidget(close, 0, Qt.AlignmentFlag.AlignRight)
 
 
 class Details(Dialog):

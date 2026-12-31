@@ -30,7 +30,8 @@ from .visuals import (C, ActivityRing, Elided, box, button, fit_window, frame, i
 from .engine import Archive, effort_label, preferences, same_choice, strings
 from .recent import RecentList
 from .timeline import ACTIONS, FEW, Draft, HelperWork, Notes, PlanView, Work
-from .widgets import Activity, Composer, Request, message, typing_in, update_message
+from .details import Activity
+from .widgets import Composer, Request, message, typing_in, update_message
 from .usage_panel import UsagePanel
 from .role_panel import RolePanel
 
@@ -269,13 +270,8 @@ class ConversationView(QWidget):
     """The transcript, editor, permission prompts and progress belong to one chat."""
 
     def build_chat(self):
-        center = row(self)
-        work = box(margin=(22, 0, 22, 0))
-        center.addLayout(work, 1)
+        work = box(self, (22, 0, 22, 0))
         self.activity = Activity()
-        self.activity.closeRequested.connect(lambda: self.host.panel(False))
-        self.activity.hide()
-        center.addWidget(self.activity)
 
         self.thread_view = Transcript()
         self.thread_body = box(self.thread_view, (0, 16, 8, 16), 26)
@@ -355,12 +351,13 @@ class ConversationView(QWidget):
         self.resume = button(ui("중단된 단계 다시 시도"), "outline", "play", ui("중단된 작업 이어서 실행"), 14)
         self.resume.clicked.connect(self.retry)
         self.resume.hide()
-        self.activity.layout().insertWidget(3, self.resume)
+        work.addWidget(self.resume, 0, CENTER)
         self.progress.hide()
         self.home_slot = self.centered(work, self.progress)
         self.prompt = None
         self.stage_updates = []
         self.kept = self.sent_choice = self.seen_choice = self.waiting = None
+        self.sent_roles = None
         self.repair = ()
         self.retry_target = None
         self.messages = Messages()
@@ -547,9 +544,13 @@ class ConversationView(QWidget):
     def reserves(self):
         return self.routing().route("x") in ("early", "wait")
 
+    def changed_roles(self):
+        return (self.sent_roles is not None and not team.direct_choice(*self.sent_choice[0])
+                and self.session.assignments(self.cfg) != self.sent_roles)
+
     def other_model(self):
         choice = self.model_choice()
-        if self.sent_choice not in (None, choice):
+        if self.sent_choice not in (None, choice) or self.changed_roles():
             return True
         if self.retry_target is None:
             return False
@@ -1186,7 +1187,8 @@ class ConversationView(QWidget):
         elif kind == "approval":
             tip = strings(self.cfg)("pendingTip")
         elif kind == "different":
-            tip = ui("바꾼 모델과 추론은 이 작업이 끝난 뒤 보내는 메시지부터 적용돼요.")
+            tip = (ui("메인 AI와 도우미 설정은 다음 작업부터 적용됩니다.") if self.changed_roles() else
+                   ui("바꾼 모델과 추론은 이 작업이 끝난 뒤 보내는 메시지부터 적용돼요."))
         elif kind == "folder":
             tip = ui("이 폴더의 앞 작업이 끝나면 시작합니다.")
         elif kind == "follow":
@@ -1333,7 +1335,7 @@ class Workspace(QMainWindow):
         self.keys = []
         for key, action in (("Ctrl+N", self.from_chat(self.new)), ("Ctrl+K", self.from_chat(self.focus_search)),
                             ("Ctrl+,", lambda: self.settings or self.open_settings()),
-                            ("Ctrl+O", self.from_chat(self.pick_project)), ("Ctrl+J", self.from_chat(self.panel)),
+                            ("Ctrl+O", self.from_chat(self.pick_project)),
                             ("Ctrl+B", self.from_chat(self.toggle_nav)), ("F1", self.open_guide)):
             sc = QShortcut(key, self)
             sc.activated.connect(action)
@@ -1416,9 +1418,6 @@ class Workspace(QMainWindow):
         h.addWidget(self.usage_button)
         self.roles_button = button(ui(" 메인 AI"), "flat", "branch", ui("역할 분담 보기"), 16)
         h.addWidget(self.roles_button)
-        self.status_button = button(ui(" 작업 현황"), "flat", "panel", ui("작업 현황 열기 / 닫기  Ctrl+J"), 16)
-        self.status_button.clicked.connect(lambda: self.panel())
-        h.addWidget(self.status_button)
         layout.addWidget(header)
 
     def update_project(self):
@@ -1511,15 +1510,6 @@ class Workspace(QMainWindow):
 
     def toggle_nav(self):
         self.want_nav = self.nav.isHidden()
-        if self.want_nav and self.width() < 1170 and not self.activity.isHidden():
-            self.panel(False)
-        self.arrange()
-
-    def panel(self, show=None):
-        if show is None:
-            show = self.activity.isHidden()
-        self.activity.setVisible(show)
-        set_role(self.status_button, "active" if show else "flat")
         self.arrange()
 
     def resizeEvent(self, event):
@@ -1528,10 +1518,9 @@ class Workspace(QMainWindow):
             self.arrange()
 
     def arrange(self):
-        self.nav.setVisible(self.want_nav and (self.activity.isHidden() or self.width() >= 1170))
-        small = self.width() - (self.nav.width() if not self.nav.isHidden() else 0) - (self.activity.width() if not self.activity.isHidden() else 0) < 715
+        self.nav.setVisible(self.want_nav)
+        small = self.width() - (self.nav.width() if not self.nav.isHidden() else 0) < 715
         self.roles_button.setText(ui(" 메인 AI") if not small else "")
-        self.status_button.setText(ui(" 작업 현황"))
         self.chat.fit_header()
 
     def keyPressEvent(self, event):

@@ -14,14 +14,13 @@ from nexus_desktop.details import Details
 from nexus_desktop.engine import edit_preferences, preferences
 from nexus_desktop.library import Library
 from nexus_desktop.permission_ui import ToolPrompt
-from nexus_desktop.settings import ACCESS, GUIDE, PathText, Settings
+from nexus_desktop.settings import ACCESS, AGENTS, GUIDE, PathText, Settings
 from nexus_desktop.tests import test_desktop as td
 from nexus_desktop.tests.test_library import seed
 from nexus_desktop.visuals import C, Elided, MARK, Combo, Switch, apply_style, box, brand_icon, button, tone
 from nexus_desktop.widgets import Request, TextView, typeset
 from nexus_terminal.approvals import ToolRequest
 from nexus_terminal.config import ConfigStore, PROVIDERS
-from nexus_terminal.planner import Stage
 from nexus_terminal.providers import LABELS
 
 ANSWER = """정리했습니다.
@@ -310,7 +309,7 @@ class Interface(td.DesktopFixture):
             self.assertTrue(any(p.alpha() == 255 and p.lightness() > 225 for p in pixels), size)
             self.assertTrue(all(p.saturation() < 4 for p in pixels if p.alpha() > 200), size)
 
-    def test_services_use_plain_names_across_chat_settings_usage_and_activity(self):
+    def test_services_use_plain_names_across_chat_settings_usage_and_helpers(self):
         w = self.launch(*PROVIDERS)
         settings = Settings(w)
         self.addCleanup(settings.deleteLater)
@@ -343,10 +342,10 @@ class Interface(td.DesktopFixture):
                 prompt = ToolPrompt(w, req)
                 check_names(prompt, name)
                 prompt.deleteLater()
-                w.activity.step(Stage("검토", "review", key, None, None))
-                check_names(w.activity, name)
-                check_names(w.activity, "검토")
-                w.activity.finish_step("완료")
+                helper = w.chat.helper_work(key, key, "검토")
+                check_names(helper, name)
+                check_names(helper, "검토")
+                w.chat.end_helper(key, None)
         self.assertFalse(self.turns())
 
     def test_text_only_picker_keeps_client_visible_for_long_qualified_models(self):
@@ -405,13 +404,14 @@ class Interface(td.DesktopFixture):
         w = self.launch("codex", "claude")
         c = w.composer
         for width, height in ((935, 630), (1201, 777), (1920, 1040), (2560, 1400)):
-            for panel in (False, True):
-                with self.subTest(width=width, panel=panel):
+            for sidebar in (False, True):
+                with self.subTest(width=width, sidebar=sidebar):
                     w.resize(width, height)
-                    w.panel(panel)
+                    w.want_nav = sidebar
+                    w.arrange()
                     self.settle()
                     self.assertReachable(c.add, c.provider, c.effort, c.access, c.send, w.usage_button, w.project,
-                                         w.roles_button, w.status_button)
+                                         w.roles_button)
                     if not w.nav.isHidden():
                         self.assertReachable(w.fresh, w.search, w.create_group, w.settings_button)
                     self.assertTrue(w.title.isVisible() and w.emblem.isVisible())
@@ -433,7 +433,6 @@ class Interface(td.DesktopFixture):
         c, editor = w.composer, w.composer.editor
         for chat in (False, True):
             w.show_chat(chat)
-            w.panel(chat)
             w.resize(935, 630)
             editor.setPlainText("한글 입력 🙂")
             editor.moveCursor(QTextCursor.MoveOperation.End)
@@ -466,7 +465,6 @@ class Interface(td.DesktopFixture):
     def test_wrap_threshold_stays_stable_when_buttons_move_to_their_own_row(self):
         w = self.launch()
         w.resize(935, 630)
-        w.panel(True)
         c, editor = w.composer, w.composer.editor
         self.settle()
         advance = editor.fontMetrics().horizontalAdvance("d"*100) / 100
@@ -484,7 +482,6 @@ class Interface(td.DesktopFixture):
         editor.undo()
         self.settle()
         self.assertEqual(editor.toPlainText(), text)
-        w.panel(False)
         w.resize(1340, 790)
         self.settle()
         self.assertFalse(c.expanded)
@@ -515,8 +512,9 @@ class Interface(td.DesktopFixture):
         w.append_message({"text": "요청"}, True)
         w.append_message({"role": "구현", "provider": "codex", "text": ANSWER})
         w.state, w.accept = "running", True
-        for panel in (False, True):
-            w.panel(panel)
+        for sidebar in (False, True):
+            w.want_nav = sidebar
+            w.arrange()
             w.refresh_controls()
             self.settle()
             self.assertReachable(w.composer.add, w.composer.send)
@@ -528,7 +526,8 @@ class Interface(td.DesktopFixture):
             w.chat.stopped_marker("완료 여부가 불확실합니다. 변경된 파일을 확인하세요.")
             self.settle()
             self.assertReachable(w.resume, w.composer.send)
-            self.assertTrue(w.activity.isAncestorOf(w.resume))
+            self.assertTrue(w.chat.isAncestorOf(w.resume))
+            self.assertLess(self.region(w.resume).bottom(), self.region(w.composer).top())
             self.assertTrue(w.composer.send.isEnabled())
             self.assertFalse(w.progress.isVisible())
             self.assertFalse(w.notice.isVisible())
@@ -604,7 +603,6 @@ class Interface(td.DesktopFixture):
 
     def test_answer_actions_follow_the_last_line_without_clipping_or_a_hidden_scroll(self):
         w = self.launch("codex")
-        w.panel(False)
         for text in ("안녕하세요! 😊 무엇을 도와드릴까요?",
                      "The first paragraph.\n\nThe second paragraph. " + "A long line with **bold text**. " * 12,
                      "요약\n\n- 결과 1\n- 결과 2"):
@@ -851,7 +849,7 @@ class Interface(td.DesktopFixture):
             self.assertGreater(pane.stack.currentWidget().verticalScrollBar().maximum(), 0)
             w.close_settings()
 
-    def test_only_the_guide_opens_while_a_task_runs(self):
+    def test_only_the_team_and_guide_open_while_a_task_runs(self):
         self.state(codex={"mode": "ask", "delay": .5})
         w = self.launch("codex")
         w.session.access.select("manual", w.session.cwd)
@@ -859,16 +857,24 @@ class Interface(td.DesktopFixture):
         self.wait(lambda: w.prompt is not None)
         w.open_settings()
         pane = w.settings
-        self.assertEqual(pane.stack.currentIndex(), GUIDE)
-        self.assertEqual([i for i, tab in enumerate(pane.tabs) if tab.isEnabled()], [GUIDE])
+        self.assertEqual(pane.stack.currentIndex(), AGENTS)
+        self.assertEqual([i for i, tab in enumerate(pane.tabs) if tab.isEnabled()], [AGENTS, GUIDE])
+        self.assertTrue(pane.next_task.isVisible())
+        self.assertTrue(pane.main_agent.isEnabled())
+        self.assertTrue(pane.roles["code"][0].isEnabled())
+        self.assertFalse(pane.edit.isEnabled() or pane.limit.isEnabled())
+        self.assertFalse(any(item.isEnabled() for item in pane.access_panels))
         self.assertEqual(pane.notice.text(), "답변이나 승인을 기다리는 대화가 있습니다.")
         QTest.keyClick(pane.back, Qt.Key.Key_Escape)
         self.assertIsNone(w.settings)
         self.assertIsNotNone(w.prompt)  # Leaving the page never answers the request.
         w.open_guide()
+        self.assertEqual(w.settings.stack.currentIndex(), GUIDE)
         w.prompt.accept()
         self.idle()
         self.assertTrue(all(tab.isEnabled() for tab in w.settings.tabs))
+        self.assertFalse(w.settings.next_task.isVisible())
+        self.assertTrue(w.settings.edit.isEnabled() and w.settings.limit.isEnabled())
         self.assertEqual(w.settings.notice.text(), "변경한 설정은 자동으로 저장됩니다.")
 
     def test_menu_arrows_are_drawn_whole(self):

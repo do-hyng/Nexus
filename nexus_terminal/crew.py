@@ -184,12 +184,15 @@ class Crew:
         except PlanError as exc:
             reply(False, str(exc))
 
-    def _recall(self, args, clock, worker):
+    def can_recall(self, clock, worker):
         lead = getattr(worker, "lead", None)
-        if (not callable(self.recall) or self.closed or not lead or lead.crew is not self or clock.crew is not self
-                or not worker.started or not worker.remote or worker.stage.kind != "chat"
-                or worker.stage.provider != self.main or worker.name != self.main
-                or not any(tool["name"] == RECALL for tool in lead.tools)):
+        return bool(callable(self.recall) and not self.closed and lead and lead.crew is self and clock.crew is self
+                    and worker.started and worker.remote and worker.stage.kind == "chat"
+                    and worker.stage.provider == self.main and worker.name == self.main
+                    and any(tool["name"] == RECALL for tool in lead.tools))
+
+    def _recall(self, args, clock, worker):
+        if not self.can_recall(clock, worker):
             return False, "Chat history is unavailable for this request."
         if (not isinstance(args, dict) or set(args) - {"query", "turn", "offset"}
                 or "query" in args and (not isinstance(args["query"], str) or not args["query"].strip() or len(args["query"]) > 200)
@@ -241,6 +244,7 @@ class Crew:
                 # coalescing repeats to one researcher and all duplicate writes.
                 job = next((j for j in self.jobs.values() if j.state != "done" and j.stage.kind == stage.kind
                             and (j.call["task"], j.call["files"]) == (call["task"], call["files"])
+                            and j.call.get("request_turn") == call.get("request_turn")
                             and (stage.kind != "research" or
                                  (j.stage.provider, j.stage.model, j.stage.effort) ==
                                  (stage.provider, stage.model, stage.effort))), None)

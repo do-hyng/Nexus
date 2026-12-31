@@ -63,9 +63,9 @@ class Dispatch(DesktopFixture):
             if jobs and case == "during":
                 snapshot = job.crew.snapshot
 
-                def refresh(*args):
+                def refresh(*args, **kwargs):
                     ConfigStore(self.config).update(change)
-                    return snapshot(*args)
+                    return snapshot(*args, **kwargs)
 
                 job.crew.snapshot = refresh
             elif jobs:

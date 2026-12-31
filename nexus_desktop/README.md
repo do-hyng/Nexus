@@ -1,4 +1,4 @@
-# Nexus v0.5.5
+# Nexus v0.6.0
 
 Use Codex, Claude Code and Antigravity in one workspace. Pick a model to work with it directly, or choose **Nexus** to let your main AI delegate parts of a task to helpers.
 
@@ -62,7 +62,11 @@ Reuse can reduce repeated input, but longer context can also increase token use.
 
 Nexus compares files locally. A scan can cover up to 2,048 entries and 32 MiB in half a second. It can include the `.githooks` folder and skips repository metadata and dependency caches. If the scan exceeds a limit or the comparison is uncertain, Nexus starts a fresh session. It also starts fresh when you reopen a chat, the helper is unavailable or incompatible, you retry, use full access or turn off full history. Stopping a request or encountering a failure ends reuse. Research and review start fresh on each request.
 
-**When you change helpers.** With full history on, Nexus can give a new code or documentation helper short excerpts from the first and latest relevant requests and reports for the same role, plus recorded file changes. For example, if you move coding from Claude to Codex, Codex can see an earlier coding report even after you reopen the chat. The handover uses available records and may omit details. Include any must-keep requirement in your request. Nexus makes no extra AI call and grants no additional permissions for this handover.
+With full history on, the main AI can refer to a specific earlier turn. Nexus attaches your messages from that turn after masking recognized secrets. If the record is missing or too long, Nexus asks the main AI for the essential details before it starts a helper. Only the main AI can search the chat.
+
+A returning helper can skip an earlier request it already received while still getting the new answer or correction. When Nexus detects that the client compressed its context, the next assignment includes the full role instructions and relevant excerpts again.
+
+**When you change helpers.** With full history on, Nexus can give a new code or documentation helper short excerpts from the first and latest relevant requests and reports for the same role, plus recorded file changes. For example, if you move coding from Claude to Codex, Codex can see an earlier coding report even after many unrelated messages or after you reopen the chat. The handover uses available records and may omit details. Include any must-keep requirement in your request. Nexus makes no extra AI call and grants no additional permissions for this handover.
 
 ## Pick a model
 

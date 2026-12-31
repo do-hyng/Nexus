@@ -8,13 +8,13 @@
 
 **Switch between Codex, Claude Code and Antigravity in one chat, or put them to work together.**
 
-<a href="https://github.com/do-hyng/Nexus/releases/download/v0.5.5/Nexus-v0.5.5-Setup.msi"><img src="docs/images/windows.svg" height="50" alt="Windows installer" /></a> &nbsp; <a href="https://github.com/do-hyng/Nexus/releases/download/v0.5.5/Nexus-v0.5.5-portable-x64.zip"><img src="docs/images/portable.svg" height="50" alt="Portable ZIP" /></a>
+<a href="https://github.com/do-hyng/Nexus/releases/download/v0.6.0/Nexus-v0.6.0-Setup.msi"><img src="docs/images/windows.svg" height="50" alt="Windows installer" /></a> &nbsp; <a href="https://github.com/do-hyng/Nexus/releases/download/v0.6.0/Nexus-v0.6.0-portable-x64.zip"><img src="docs/images/portable.svg" height="50" alt="Portable ZIP" /></a>
 
-Windows x64 &nbsp;·&nbsp; English and Korean &nbsp;·&nbsp; Unsigned downloads &nbsp;·&nbsp; [SHA-256](https://github.com/do-hyng/Nexus/releases/download/v0.5.5/SHA256SUMS.txt)
+Windows x64 &nbsp;·&nbsp; English and Korean &nbsp;·&nbsp; Unsigned downloads &nbsp;·&nbsp; [SHA-256](https://github.com/do-hyng/Nexus/releases/download/v0.6.0/SHA256SUMS.txt)
 
-[![Nexus v0.5.5](docs/images/version.svg)](https://github.com/do-hyng/Nexus/releases/latest) [![Windows CI](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml) [![Installation and use only](docs/images/usage.svg)](LICENSE.md)
+[![Nexus v0.6.0](docs/images/version.svg)](https://github.com/do-hyng/Nexus/releases/latest) [![Windows CI](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml) [![Installation and use only](docs/images/usage.svg)](LICENSE.md)
 
-**[Features](#what-you-can-do-in-nexus) · [Quick start](#quick-start) · [How it works](#how-it-works) · [Switching AIs](#switching-ais) · [User guide](nexus_desktop/README.md) · [Release notes](docs/releases/v0.5.5.md)**
+**[Features](#what-you-can-do-in-nexus) · [Quick start](#quick-start) · [How it works](#how-it-works) · [Switching AIs](#switching-ais) · [User guide](nexus_desktop/README.md) · [Release notes](docs/releases/v0.6.0.md)**
 
 </div>
 
@@ -31,7 +31,7 @@ Nexus is a Windows app that runs the official AI coding clients installed on you
 | [Split a task among AIs](#how-it-works) | The main AI can assign code and documentation to helpers and combine their reports. You can also use different models from the same service. |
 | [Continue with another AI](#switching-ais) | Switch from Codex to Claude Code and back. Nexus fills in the turns each one missed, and the main AI can look up an earlier decision in the chat. |
 | [Choose who does what](#roles-and-permissions) | Pick a service, model and reasoning effort for each role, or let the main AI choose. Research and review stay read-only. |
-| [Reuse a helper](nexus_desktop/README.md#reuse-helper-sessions) | By default, code and documentation helpers can continue in the same open chat, even if you switch the main AI. With full history on, a new helper can pick up earlier work from the same role’s reports. |
+| [Reuse a helper](nexus_desktop/README.md#reuse-helper-sessions) | By default, code and documentation helpers can continue in the same open chat, even if you switch the main AI. With full history on, a replacement can pick up work from the same role even after a long gap. |
 | [See who did the work](#everyday-use) | Inspect changed lines, commands, time and reported tokens for the main AI and its helpers. Check how much of each subscription remains. |
 
 ## Quick start
@@ -146,7 +146,7 @@ To try it, tell the main AI “Let’s show weekends in blue.” After the reply
 
 - **History.** Nexus encrypts saved chat content on this PC using your Windows account. With **Settings → Workspace and chats → Save full chat history** off, only recovery summaries of up to four recent exchanges are available for past turns. Existing records stay on disk.
 - **Handover.** Missed turns travel in full up to about 49,500 characters. Beyond that, Nexus sends a summary of about a third of that size. It gives recent turns more space and lists your older requests. The main AI can look up the rest in the history. A lookup uses more tokens.
-- **Helpers.** A helper gets its assignment, your custom instructions and short excerpts from up to two recent exchanges, the current request and completed reports. With full history on, a new code or documentation helper can also receive excerpts from earlier requests, reports for its role and changed paths. Only the main AI can search, and only within this chat.
+- **Helpers.** A helper gets its assignment, your custom instructions and short excerpts from up to two recent exchanges, the current request and completed reports. With full history on, a new code or documentation helper can also receive excerpts from earlier requests, reports for its role and changed paths. The main AI can attach your messages from a specific earlier turn. Only the main AI can search, and only within this chat.
 - **Client subagents.** With full history on, Nexus can pass along the counts of completed and unconfirmed tasks and the changed paths a client confirms. Each client keeps its own subagent sessions and private reasoning.
 - **Main sessions.** Each service normally keeps one main session per chat. Codex fixes its helper tool when a session starts, so enabling another helper role can start a new Codex session with a handover. Nexus says so when that happens.
 

@@ -161,6 +161,7 @@ class Worker:
     client_version = ""  # the payload can change without the launcher changing
     launch = claude_mode = calls = None
     open_tools = bound = brief = False
+    context_epoch = 0  # only valid for this live process
     told_rules = ""
     began = None  # the rules an Antigravity conversation started with; unknown before 0.4.3
     bridge = lead = None  # Antigravity as the main agent takes Nexus's tools from a server
@@ -334,7 +335,8 @@ class Worker:
         """The client no longer waits for one of its own requests."""
 
     def shortened(self):
-        """Claude goes on with a summary of its conversation, because it was full or because the user said so."""
+        """No excerpt sent before a context reduction is certain to remain in the conversation."""
+        self.context_epoch += 1
 
     def stray(self, col):
         return False

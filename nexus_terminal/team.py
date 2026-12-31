@@ -262,16 +262,14 @@ def tools(cfg, enabled, main, write=True) -> tuple:
     hand_off = {
         "name": TOOL,
         "description": (
-            "Hand self-contained parts of the user's request to other AIs on this computer. They work in the same folder, "
-            "cannot see this conversation and return short reports. You stay responsible for the result.\nRoles:\n"
+            "Assign parts to other AIs in this folder. You own the result.\nRoles:\n"
             + "\n".join(lines) + "\n"
-            "Working alone is the normal case. Each helper reads files for itself, so a hand-off must earn its cost: a lookup that would pull many files or "
-            "pages into your context, or an independent part that needs many steps. Do questions, small edits and anything "
-            "that is long to explain yourself" + (", except for a role marked ALWAYS" if any(p == "always" for _, p in roles.values()) else "") + ".\n"
-            "Send all independent parts in one call" + (", they run at the same time" if side else "") + ". Put what you "
-            "already know into each task. A call can take many minutes without any output, also while the user is asked to "
-            "approve something: wait with long timeouts, do not poll, and never look for or end a helper's process. Do not repeat what a helper did or read it all again: check the lines your answer "
-            "depends on. Verify in proportion to the change, once, when every part is in, and do not build extra checking tools." + (_SIDE if side else "")),
+            "Normally do small edits and questions yourself. Delegate independent multi-step work or broad lookups"
+            + (". ALWAYS roles take precedence even for one line" if any(p == "always" for _, p in roles.values()) else "") + ".\n"
+            "Batch independent parts in one call. Nexus supplies excerpts of this request (up to 1600 characters) and recent "
+            "work. Give each part a short scope and any essential facts missing from those excerpts. Do not repeat the request. "
+            "Allow minutes for work and approvals. Never poll, find or stop helper processes. Use reports and checks already "
+            "run. Verify only what still needs checking after all parts finish. Do not build extra checking tools." + (_SIDE if side else "")),
         "inputSchema": {
             "type": "object", "additionalProperties": False, "required": ["parts"],
             "properties": {"parts": {"type": "array", "minItems": 1, "maxItems": MAX_PARTS, "items": {
@@ -279,7 +277,9 @@ def tools(cfg, enabled, main, write=True) -> tuple:
                 "properties": {
                     "role": {"type": "string", "enum": [*roles, *off]},
                     "task": {"type": "string",
-                             "description": "Goal, constraints, known facts and paths, and what done means."},
+                             "description": "Scope, constraints and completion criteria."},
+                    "request_turn": {"type": "integer", "minimum": 1,
+                                     "description": "Optional known earlier turn number for verbatim user context. Never guess."},
                     "files": {"type": "array", "items": {"type": "string"},
                               "description": "Paths to change, to build on or to start from."},
                     **pick,
@@ -576,6 +576,11 @@ def _one_review(calls):
     whole = {**found[0], "files": list(dict.fromkeys(f for c in found for f in c["files"])) if all(c["files"] for c in found) else [],
              "task": "\n\n".join(f"{n}. {c['task']}" + (f"\nFiles: {', '.join(c['files'])}" if c["files"] else "")
                                  for n, c in enumerate(found, 1))}
+    sources = {c["request_turn"] for c in found if "request_turn" in c}
+    if len(sources) > 1:
+        raise PlanError("A combined review can refer to one earlier user request. Include other details in the task.")
+    if sources:
+        whole["request_turn"] = sources.pop()
     for key, order in (("model", tuple(SIZES)), ("effort", EFFORTS)):
         named = [c[key] for c in found if c.get(key)]
         if named:
@@ -593,6 +598,11 @@ def _part(raw) -> dict:
     if not isinstance(files, list) or len(files) > 200 or not all(isinstance(f, str) and len(f) < 1000 for f in files):
         raise PlanError("files must be a list of paths.")
     out = {"role": raw["role"], "task": trim_message(task), "files": files}
+    if "request_turn" in raw:
+        number = raw["request_turn"]
+        if type(number) is not int or number < 1:
+            raise PlanError("request_turn must be a positive turn number.")
+        out["request_turn"] = number
     for key, known in (("service", PROVIDERS), ("model", SIZES), ("effort", EFFORTS), ("level", LEVELS)):
         value = raw.get(key)
         if value and (not isinstance(value, str) or value not in known):
@@ -638,11 +648,17 @@ def _listing(folder) -> str:
             + ("\n(This is only a part. There may be more.)" if more else ""))
 
 
-def helper_prompt(stage, call, folder) -> str:
+def helper_prompt(stage, call, folder, *, continued=False) -> str:
     bound = ("Change only files in the working folder that belong to your part. If related files are listed, another helper may be "
              "changing the others: touch those only if you must, and say so in your report."
              ) if stage.write else "You are read-only. Do not change files."
     files = "\n\n[Related files]\n" + "\n".join(call["files"]) if call["files"] else ""
+    if continued and stage.write and stage.kind in ("code", "docs"):
+        # A previous successful assignment supplied the full role. Repeat essential limits even on a warm client.
+        return (f"You are taking one part as the {stage.kind} helper again. Keep changes to your part in this folder. "
+                "Preserve others' work. Do not commit, push, deploy, bypass permissions or call other AI services. "
+                "Check once. Briefly report changes, files, checks and gaps in the language of the task.\n\n"
+                f"[Your part]\n{call['task']}{files}\n")
     blind = stage.provider == "agy" and not stage.write
     wide = _WIDE if blind and stage.kind == "research" else _OWN if stage.provider != "agy" else ""
     listing = _listing(folder) if blind else ""

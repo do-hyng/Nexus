@@ -306,16 +306,35 @@ class Archive:
         return turns, missing
 
     @staticmethod
-    def saved(journal, since, limit, until=None):
+    def _records(db, sid, high, since, limit, indexing):
+        query = """SELECT round,body FROM desktop_turns WHERE sid=? AND round<=? AND round>?
+                   ORDER BY round DESC LIMIT ?"""
+        if not indexing:
+            yield from db.execute(query, (sid, high, since, limit))
+            return
+        # A first lookup can span the whole chat. Release the read lock before decrypting each small batch
+        # so that the UI can still save a follow-up or a new selection.
+        while high > since and limit:
+            rows = db.execute(query, (sid, high, since, min(8, limit) if limit > 0 else 8)).fetchall()
+            if not rows:
+                break
+            yield from rows
+            high = rows[-1][0] - 1
+            if limit > 0:
+                limit -= len(rows)
+
+    @staticmethod
+    def saved(journal, since, limit, until=None, *, indexing=False):
         """Stream one chat, without decrypting unrelated rows or materializing a search index."""
         high = journal.rounds if until is None else min(until, journal.rounds)
         with journal.connect() as db:
             if Archive.exists(db):
-                for row in db.execute("""SELECT round,body FROM desktop_turns WHERE sid=? AND round<=? AND round>?
-                                      ORDER BY round DESC LIMIT ?""", (journal.sid, high, since, limit)):
+                for row in Archive._records(db, journal.sid, high, since, limit, indexing):
                     try:
                         body = unseal(row[1])
-                    except ConfigError:
+                    except ConfigError as error:
+                        if indexing and not isinstance(error, InvalidRecord):
+                            raise  # A temporary read failure must not leave a lasting hole in the index.
                         # A single damaged transcript must not invalidate unrelated turns.
                         yield row[0], None
                         continue
@@ -399,6 +418,50 @@ class Archive:
                                          "request": questions.original_request(plan), "added": plan.added, "sizes": plan.sizes, "events": events, "helpers": plan.spent,
                                          "answers": [display_answer(r) for r in answers]}
         return [dict(turns[n], number=n) for n in sorted(turns)], missing
+
+
+class RoleTurns:
+    """Numbers only, scoped to an open chat. Look up the bodies again before quoting them."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.through = 0
+        self.numbers = {"code": (), "docs": ()}
+
+    def include(self, session, journal, prior, role, current):
+        """Index older turns once for both writers, then only the gap since the preceding lookup."""
+        until = min(prior, default=1) - 1
+        if not until:
+            return
+        with self.lock:
+            if not current():
+                return
+            if until > self.through:
+                selected = self.numbers.copy()
+                pending = {n: body for owner, sid, n, body in session.unrecorded
+                           if owner is journal and sid == journal.sid and self.through < n <= until and not body.get("open")}
+                with contextlib.closing(Archive.saved(journal, self.through, -1, until, indexing=True)) as rows:
+                    for n, body in itertools.chain(rows, pending.items()):
+                        if not current():
+                            return
+                        body = pending.get(n, body)
+                        if not body or body.get("request") == planner.COMPACT:
+                            continue
+                        for writer, numbers in selected.items():
+                            if room.role_work(body, team.HELPERS[writer]):
+                                found = sorted({*numbers, n})
+                                # The original assignment, the latest one and up to two corrections.
+                                selected[writer] = tuple(found[:1] + found[1:][-3:])
+                self.numbers, self.through = selected, until
+            places = self.numbers[role]
+        for n in places:
+            if not current():
+                return
+            if n not in prior:
+                with contextlib.closing(Archive.searchable(session, n)) as rows:
+                    for _, body in rows:
+                        if body.get("request") != planner.COMPACT and room.role_work(body, team.HELPERS[role]):
+                            prior[n] = body
 
 
 class Ticket:
@@ -766,6 +829,7 @@ class DesktopSession(app.Session):
         self._earlier_turn = None
         self.planned_mode = None
         self._prepared_cli = None
+        self.role_turns = RoleTurns()
         self.choices, self.access_lost = {}, False
         self.choices_unread = self.choices_lost = False  # not now, or never again
         # What the user changed since the last request, before this one, and while this one waited for the folder.
@@ -1027,6 +1091,7 @@ class DesktopSession(app.Session):
     def attach_record(self, crew, turn):
         """Capabilities are per turn. Neither callers nor older workers can choose a different chat."""
         journal, note = self.journal, preferences(self.config())["instructions"]
+        role_turns = self.role_turns
         previous_edits = self.main_edits()
         # With history off, keep this execution's reports out of the transcript a retry or stop can save later.
         crew.room_reports = turn.reports if self.preserve else []
@@ -1054,7 +1119,7 @@ class DesktopSession(app.Session):
                 result = room.recall(args, stream)
             return result if current() else "This chat is no longer available."
 
-        def snapshot(shorten=None, role=None):
+        def snapshot(shorten=None, role=None, *, source=None, assignment=None):
             # A queued helper sees earlier results when it actually starts, even in a later batch.
             if not current():
                 return None
@@ -1063,13 +1128,13 @@ class DesktopSession(app.Session):
             with contextlib.closing(Archive.recent(self)) as rows:
                 said = (row for row in rows if row[1].get("request") not in (None, planner.COMPACT))
                 prior = dict(itertools.islice(said, 16 if role else 2))
-            if role and journal.rounds > 16 and 1 not in prior and current():
-                # Fetch just the first exchange, even in a very long conversation.
-                with contextlib.suppress(ConfigError), contextlib.closing(Archive.searchable(self, 1)) as rows:
-                    for n, body in rows:
-                        if n == 1 and body.get("request") not in (None, planner.COMPACT):
-                            prior[n] = body
-            text = handover.snapshot(note, prior, live(), shorten, role)
+            if role and journal.rounds > 16:
+                with contextlib.suppress(ConfigError):
+                    role_turns.include(self, journal, prior, role, current)
+            if not current():
+                return None
+            text = handover.snapshot(note, prior, live(), shorten, role, number=journal.rounds + 1,
+                                     source=source, assignment=assignment)
             return text if current() else None
 
         crew.recall, crew.snapshot = recall, snapshot
@@ -1102,6 +1167,23 @@ class DesktopSession(app.Session):
             return {**live, **pair[0]}
         return live
 
+    def _request_source(self, number, clock, worker):
+        """Only a main AI that could read the original may send a public request from this same chat."""
+        crew = self.crew
+        if self.preserve and crew and crew.can_recall(clock, worker) and number <= self.journal.rounds:
+            try:
+                with contextlib.closing(Archive.searchable(self, number)) as rows:
+                    turn = next((t for n, t in rows if n == number), {})
+                if not (turn.get("short") or turn.get("unreadable") or turn.get("request") == planner.COMPACT):
+                    words = [s for _, s in room.public_messages(turn, users_only=True, helper=True)]
+                    if (words and len(words) <= 16 and sum(map(len, words)) <= 4_000
+                            and self.crew is crew and not crew.closed and not self.cancelled()):
+                        return number, words
+            except ConfigError:
+                pass
+        raise planner.PlanError("The requested turn is unavailable or too long. No part started. "
+                                "Include the essential context in the task and omit request_turn.")
+
     def begin_helper(self, raw, clock, worker):
         """Check the main agent's tool call. A helper never holds more access than the main agent."""
         if not any(tool["name"] == team.TOOL for tool in worker.lead.tools):
@@ -1120,6 +1202,8 @@ class DesktopSession(app.Session):
         for call in sorted(calls, key=lambda c: c["role"] == "review"):
             if not (lead.write and worker.can_write) and call["role"] not in team.READ_ONLY:
                 raise planner.PlanError(f"{call['role']}: {team.LOOK_ONLY}\nNothing was started. Send any other parts of this call again.")
+            if "request_turn" in call:
+                call["source"] = self._request_source(call["request_turn"], clock, worker)
             try:
                 stage = team.helper_stage(cfg, call, self.enabled(cfg), models, main=lead.provider,
                                           write=lead.write and worker.can_write,
@@ -1182,7 +1266,10 @@ class DesktopSession(app.Session):
                 job.asking = 0
                 active("working")
 
-        allowed = not call["ask"] or approve(ToolRequest(stage.provider, "delegate", folder, call["task"], "", ("tool",),
+        details = call["task"]
+        if "source" in call:
+            details += f"\n\n[#{call['request_turn']}]\n" + "\n".join(call["source"][1])
+        allowed = not call["ask"] or approve(ToolRequest(stage.provider, "delegate", folder, details, "", ("tool",),
                                                         files=tuple(call["files"])))
         if stopped():
             return job.halt()  # an open question was withdrawn, and nobody declined anything
@@ -1218,11 +1305,12 @@ class DesktopSession(app.Session):
                 seat.memory = None  # another job in this same turn gets the full snapshot
 
             def context(shorten=None):
-                return job.crew.snapshot(shorten, stage.kind)
+                return job.crew.snapshot(shorten, stage.kind, source=call.get("source"), assignment=call["task"])
 
             if getattr(job.crew, "idle", None) and stage.kind in ("code", "docs") and stage.write:
                 memory, prompt = helpers.prepare(seat, stage, folder, job.crew.mode, call["choice"],
-                                                 job.crew.rules, context, prompt)
+                                                 job.crew.rules, context, prompt,
+                                                 continued=team.helper_prompt(stage, call, folder, continued=True))
             elif getattr(job.crew, "snapshot", None):
                 excerpt = context()
                 prompt = excerpt + prompt if excerpt is not None else None

@@ -1,10 +1,10 @@
 """A helper can only carry acknowledged work across compatible requests of this one open chat."""
 import os
+import time
 from unittest import mock
 
 from nexus_desktop.engine import DesktopSession, edit_preferences
-from nexus_desktop import helpers
-from nexus_terminal import team
+from nexus_terminal import providers, team
 from nexus_terminal.config import ConfigStore
 from nexus_terminal.tests.test_nexus_terminal import Base
 
@@ -22,12 +22,13 @@ class IdleClients(Base):
         self.source = self.project / "fees.py"
         self.source.write_text("FEE = 38")
 
-    def setup_role(self, main, helper, reuse=True, role="code"):
+    def setup_role(self, main, helper, reuse=None, role="code"):
         def configure(cfg):
             for entry in cfg["providers"].values():
                 entry["enabled"] = True
             edit_preferences(cfg, history=True, instructions="Stand by the green fee table.")
-            cfg["reuse_helpers"] = reuse
+            if reuse is not None:
+                cfg["reuse_helpers"] = reuse
             team.set_main(cfg, provider=main)
             team.set_helper(cfg, role, provider=helper, policy="always")
         self.store.update(configure)
@@ -82,7 +83,7 @@ class IdleClients(Base):
         self.assertIn("Same chat.", more_code["prompt"])
         self.assertNotEqual(review["sid"], new_review["sid"])
 
-    def test_different_main_same_helper_limits_and_seen_rows(self):
+    def test_different_main_keeps_the_assigned_helper_past_three_jobs(self):
         self.setup_role("codex", "claude")
         self.ask("First olive request", "claude")
         self.setup_role("agy", "claude")
@@ -92,17 +93,61 @@ class IdleClients(Base):
         third = self.ask("Third pear request", "claude")
         self.assertNotIn("First olive request", third)
         self.assertIn("Second peach request", third)
-        self.assertFalse(self.session.idle_helpers.available)
+        self.assertIn("code", self.session.idle_helpers.available)
         fourth = self.ask("Fourth request", "claude")
-        self.assertNotIn("Same chat.", fourth)
-        self.assertIn("Stand by the green", fourth)
+        self.assertIn("Same chat.", fourth)
+        self.assertNotIn("Stand by the green", fourth)
+        self.assertEqual(len({x["sid"] for x in self.turns("claude")}), 1)
+
+    def test_after_an_hour_the_same_helper_gets_file_changes_and_a_replacement_starts_fresh(self):
+        self.setup_role("codex", "claude", reuse=True)
+        self.ask("Initial fee", "claude")
+        self.source.write_text("FEE = 132")
+        now = time.monotonic
+        with mock.patch.object(time, "monotonic", lambda: now() + 3600):
+            second = self.ask("New fee", "claude")
+            self.assertIn("Same chat.", second)
+            self.assertIn('incomplete): ["fees.py"]', second)
+            self.setup_role("codex", "agy")
+            self.assertNotIn("Same chat.", self.ask("First with replacement", "agy"))
+            self.assertIn("Same chat.", self.ask("Keep replacement", "agy"))
+        for who in ("claude", "agy"):
+            first, followup = self.turns(who)
+            self.assertEqual(first["sid"], followup["sid"])
+
+    def test_code_and_docs_on_the_same_service_continue_their_own_conversations(self):
+        self.setup_role("codex", "claude", reuse=True)
+        self.store.update(lambda cfg: team.set_helper(cfg, "docs", provider="claude", policy="always"))
+        for roles in (("code", "docs"), ("docs", "code")):
+            self.state(codex={"handoffs": [{"role": role, "task": "Check the fee.", "files": ["fees.py"]}
+                                            for role in roles]})
+            self.session.pool.close()
+            plan = self.session.prepare(" then ".join(roles), {})
+            self.assertEqual(self.session.execute_gui(plan, {}, approved_mode="auto"), 0)
+        code, docs, more_docs, more_code = self.turns("claude")
+        self.assertNotEqual(code["sid"], docs["sid"])
+        self.assertEqual(code["sid"], more_code["sid"])
+        self.assertEqual(docs["sid"], more_docs["sid"])
+
+    def test_automatic_selection_keeps_the_last_assigned_client_for_the_role(self):
+        self.setup_role("codex", None)
+        calls = [{"role": "code", "service": name, "task": f"Check part {index}", "files": ["fees.py"]}
+                 for index, name in enumerate(("claude", "agy", "claude"))]
+        self.state(codex={"handoffs": calls})
+        plan = self.session.prepare("Three checks", {})
+        self.assertEqual(self.session.execute_gui(plan, {}, approved_mode="auto"), 0)
+        self.assertEqual([r["name"] for r in self.turns() if "[Your part]" in r["prompt"]],
+                         ["claude", "agy", "claude"])
+        self.state(codex={"handoffs": [calls[-1]]})
+        self.assertIn("Same chat.", self.ask("Continue the last check", "claude"))
+        self.assertEqual(len({x["sid"] for x in self.turns("claude")}), 1)
 
     def test_dead_client_changed_login_and_unverified_comparison_restore_full_prompt(self):
         self.setup_role("claude", "codex")
         self.ask("Original cost", "codex")
 
         def previous():
-            return self.session.idle_helpers.available["code"][0].pool.hot["codex"]
+            return self.session.idle_helpers.available["code"].pool.hot["codex"]
         previous().pipe.child.kill()
         for action in ("dead", "account", "scan"):
             with self.subTest(action=action):
@@ -117,19 +162,23 @@ class IdleClients(Base):
                 if action == "scan":
                     self.assertFalse(self.session.idle_helpers.available)
 
-    def test_an_extra_job_in_one_turn_also_counts_towards_the_budget(self):
+    def test_large_cumulative_usage_does_not_expire_a_compatible_helper(self):
         self.setup_role("codex", "claude")
+        self.state(codex={"handoffs": [{"role": "code", "files": ["fees.py"], "task": "Check the fee."}]},
+                   claude={"subagents": True, "told": 900})
         self.ask("Original", "claude")
         s = self.session
-        process = s.idle_helpers.available["code"][0].pool.hot["claude"]
+        self.assertGreater(providers.all_tokens("claude", s.helper_usage[0]["usage"]), 96_000)
+        process = s.idle_helpers.available["code"].pool.hot["claude"]
         parts = [{"role": "code", "task": "Check " + name, "files": [name]} for name in ("one.py", "two.py")]
         self.state(codex={"handoffs": [{"parts": parts}]})
         s.pool.close()
         plan = s.prepare("Compare the two files", {})
         self.assertEqual(s.execute_gui(plan, {}, approved_mode="auto"), 0)
         self.assertEqual(len(self.turns("claude")), 3)
-        self.assertEqual(process.helper_calls, 3)
-        self.assertFalse(s.idle_helpers.available)
+        self.assertIs(process, s.idle_helpers.available["code"].pool.hot["claude"])
+        self.setup_role("codex", "claude")
+        self.assertIn("Same chat.", self.ask("One more", "claude"))
 
     def test_changed_effort_or_access_cannot_keep_the_same_session(self):
         self.setup_role("codex", "claude")
@@ -143,23 +192,51 @@ class IdleClients(Base):
         self.session.evict_helpers(self.store.update(lambda cfg: team.set_helper(cfg, "code", effort="high")))
         self.assertFalse(self.session.idle_helpers.available)
 
-    def test_new_rules_disable_and_expiry_end_the_lease(self):
+    def test_new_rules_and_disabling_reuse_release_the_old_session(self):
         self.setup_role("codex", "claude")
         self.ask("First", "claude")
-        seat, stale, _ = self.session.idle_helpers.available["code"]
+        seat = self.session.idle_helpers.available["code"]
         self.ask("Second", "claude")
-        stale.function(*stale.args)  # cancelled expiry cannot take the same process after re-parking it
-        self.assertIs(seat, self.session.idle_helpers.available["code"][0])
+        self.assertIs(seat, self.session.idle_helpers.available["code"])
         self.store.update(lambda data: edit_preferences(data, instructions="The new limit is 99."))
         self.assertIn("The new limit is 99.", self.ask("Next", "claude"))
+        self.assertFalse(seat.pool.hot)
+        replacement = self.session.idle_helpers.available["code"]
         self.session.evict_helpers(self.store.update(lambda data: data.update(reuse_helpers=False)))
         self.assertFalse(self.session.idle_helpers.available)
-        self.assertFalse(seat.pool.hot)
+        self.assertFalse(replacement.pool.hot)
+
+    def test_updates_release_only_the_affected_idle_client_before_updating(self):
         self.setup_role("codex", "claude")
-        with mock.patch.object(helpers, "IDLE_SECONDS", 1):
-            self.ask("Expiring", "claude")
-            seat, timer, _ = self.session.idle_helpers.available["code"]
-            timer.join(8)
-            self.assertFalse(timer.is_alive())
-            self.assertFalse(seat.pool.hot)
-            self.assertFalse(self.session.idle_helpers.available)
+        s = self.session
+        with mock.patch("nexus_terminal.providers.update", return_value=("ok", "")) as update:
+            self.ask("Initial fee", "claude")
+            s.maintain("agy")
+            self.assertIn("code", s.idle_helpers.available)
+            for mode in ("claude", "auto"):
+                seat = s.idle_helpers.available["code"]
+                def check(name, folder):
+                    if name == "claude":
+                        self.assertFalse(seat.pool.hot)
+                    return "ok", ""
+                update.side_effect = check
+                s.maintain(mode)
+                self.assertFalse(s.idle_helpers.available)
+                if mode == "claude":
+                    self.store.update(lambda cfg: cfg.update(updates="auto"))
+                    self.ask("Again", "claude")
+
+    def test_idle_slots_go_to_recent_chats_without_lending_work_across_chats(self):
+        self.setup_role("codex", "claude")
+        seats = []
+        for n in range(3):
+            if n:
+                self.session = DesktopSession(self.store, str(self.project), lambda *_: None)
+                self.addCleanup(self.session.close)
+                self.session.access.select("auto", str(self.project))
+            self.assertNotIn("Same chat.", self.ask(f"Chat {n}", "claude"))
+            seats.append(self.session.idle_helpers.available["code"])
+        self.assertFalse(seats[0].pool.hot)
+        self.assertTrue(seats[1].pool.hot)
+        self.assertTrue(seats[2].pool.hot)
+        self.assertEqual(len({item["sid"] for item in self.turns("claude")}), 3)

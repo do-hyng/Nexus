@@ -1,4 +1,4 @@
-"""Only complete, small workspace comparisons may keep a helper's context."""
+"""Only complete, bounded workspace comparisons may keep a helper's context."""
 import os
 from pathlib import Path
 import stat
@@ -10,6 +10,58 @@ from nexus_terminal.tests.test_nexus_terminal import Base
 
 
 class HelperChanges(Base):
+    def test_larger_tree_and_same_size_late_edit_in_a_multiblock_file(self):
+        for i in range(520):
+            (self.project / f"module{i}.py").touch()
+        asset = self.project / "asset.bin"
+        with asset.open("wb") as stream:
+            stream.truncate(9 << 20)
+        stamp = asset.stat()
+        # Test the size limits independently of filesystem speed on a busy runner.
+        with patch.object(changes, "SECONDS", 60):
+            before = changes.capture(self.project)
+            self.assertIsNotNone(before)
+            with asset.open("r+b") as stream:
+                stream.seek(-1, os.SEEK_END)
+                stream.write(b"x")
+            os.utime(asset, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+            self.assertEqual(changes.since(before, changes.capture(self.project)), ("asset.bin",))
+
+    def test_slow_read_abandons_a_large_file_before_the_last_block(self):
+        asset = self.project / "asset.bin"
+        asset.write_bytes(b"x" * (1 << 20))
+        with asset.open("rb") as stream, patch.object(Path, "open", return_value=stream), \
+                patch.object(changes.time, "monotonic", return_value=0.0) as clock:
+            read = stream.read
+            sizes = []
+
+            def slow(size):
+                clock.return_value += changes.SECONDS
+                data = read(size)
+                sizes.append(len(data))
+                return data
+
+            with patch.object(stream, "read", slow):
+                self.assertIsNone(changes.capture(self.project))
+            self.assertEqual(len(sizes), 1)
+            self.assertLess(sizes[0], asset.stat().st_size)
+
+    def test_repository_hooks_are_compared_and_nested_private_files_still_block_reuse(self):
+        hooks = self.project / ".githooks"
+        hooks.mkdir()
+        before = changes.capture(self.project)
+        (hooks / "pre-commit").write_bytes(b"exit 1")
+        self.assertEqual(changes.since(before, changes.capture(self.project)), (".githooks/pre-commit",))
+        (hooks / "pre-commit").unlink()
+        secret = hooks / ".env"
+        secret.touch()
+        with patch.object(Path, "open", side_effect=AssertionError("private content")):
+            self.assertIsNone(changes.capture(self.project))
+            secret.unlink()
+            hooks.rmdir()
+            hooks.touch()
+            self.assertIsNone(changes.capture(self.project))
+
     def test_manual_and_helper_edits_rename_creation_and_removal(self):
         folder = self.project / "배송 요금"
         folder.mkdir()

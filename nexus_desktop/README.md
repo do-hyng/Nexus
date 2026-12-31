@@ -1,4 +1,4 @@
-# Nexus v0.5.4
+# Nexus v0.5.5
 
 Use Codex, Claude Code and Antigravity in one workspace. Pick a model to work with it directly, or choose **Nexus** to let your main AI delegate parts of a task to helpers.
 
@@ -16,7 +16,9 @@ The timer combines the main AI and its helpers. Open a helper’s block to see i
 
 Live token counts are on by default. Type `/tokens` on its own to hide counts beside the timer and in running helpers. Type it again to show them. This works during a task, and the chat confirms each change. Nexus handles the command locally and remembers the setting for all chats across restarts. Elapsed time, final counts and usage tracking stay available.
 
-Type `/` to choose `/permissions`, `/compact` or `/tokens`. Nexus blocks other slash commands. For a review, type “review the code”.
+Type `/` to choose `/permissions`, `/compact`, `/tokens` or `/model`. Nexus blocks other slash commands. For a review, type “review the code”.
+
+Type `/model` on its own and press **Enter** to open the same menu as the model selector below the message box. Choose **Nexus** to switch straight to your configured team. Choose **Codex**, **Claude** or **Antigravity** to see that service’s models, then pick one to use directly. Close the menu with **Esc** to keep your current choice. A task already in progress keeps its model.
 
 **Language** — Nexus starts in English. Go to **Settings → Display and input → App language** to choose English, 한국어 or **Use system language**. The interface, permission requests and this guide change together. Messages, filenames and the original text supplied by a service stay as written. Press **Ctrl+,** to open settings, **Esc** or **Back to app** to leave them and **F1** to open this guide, the last page in settings.
 
@@ -52,9 +54,15 @@ A broad search handed to a helper keeps those files out of the main AI’s conve
 
 ### Reuse helper sessions
 
-In **Settings → Main AI and helpers**, turn on **Reuse helper sessions** to keep code and documentation helpers ready between requests. This is optional and off by default. A new main AI can use the same helper. The helper needs the same open chat, account, client, role, model, effort, permissions, folder and instructions. Changing assignments affects the next request. The running task keeps its original assignments.
+**Reuse helper sessions** is on by default in **Settings → Main AI and helpers**. If you previously turned it off, it stays off. Code and documentation helpers can continue in the same open chat even if you switch the main AI. The helper needs the same account, client, role, model, effort, permissions, folder and instructions. Changing assignments affects the next request. The running task keeps its original assignments.
 
-Nexus keeps up to two idle clients across chats, each for up to five minutes and three assignments. This takes memory. It can reduce repeated input, but longer context can also increase token use. The helper receives the current assignment, new excerpts and a list of detected file changes, including manual edits. It should check relevant files again. Nexus compares file contents locally and skips dependency caches and repository metadata. It starts fresh for uncertain or large comparisons, including projects above 512 entries or 8 MiB, and for research, reviews, retry, full access or disabled full history. A stopped or failed request ends reuse.
+Nexus keeps up to two idle helpers across all chats. They use memory while waiting. When a third helper needs a place, the one that has waited longest closes. Nexus sets no expiry based on idle time, assignment count or cumulative tokens. Each client’s own context and usage limits still apply.
+
+Reuse can reduce repeated input, but longer context can also increase token use. A returning helper gets the current assignment, new excerpts and paths that changed, including manual edits Nexus detected. Nexus asks the helper to check relevant files again.
+
+Nexus compares files locally. A scan can cover up to 2,048 entries and 32 MiB in half a second. It can include the `.githooks` folder and skips repository metadata and dependency caches. If the scan exceeds a limit or the comparison is uncertain, Nexus starts a fresh session. It also starts fresh when you reopen a chat, the helper is unavailable or incompatible, you retry, use full access or turn off full history. Stopping a request or encountering a failure ends reuse. Research and review start fresh on each request.
+
+**When you change helpers.** With full history on, Nexus can give a new code or documentation helper short excerpts from the first and latest relevant requests and reports for the same role, plus recorded file changes. For example, if you move coding from Claude to Codex, Codex can see an earlier coding report even after you reopen the chat. The handover uses available records and may omit details. Include any must-keep requirement in your request. Nexus makes no extra AI call and grants no additional permissions for this handover.
 
 ## Pick a model
 
@@ -90,7 +98,7 @@ Links in answers are blue, and a dashed underline appears below the pointer. An 
 
 ## Switching AIs in a chat
 
-Pick another main AI at any time. It gets the turns it missed and goes on as if it had been there. When you go back, the earlier AI resumes its own session and hears what happened meanwhile. Changing the model, effort, permission or helpers keeps the session of that AI.
+Pick another main AI at any time. Nexus passes along the turns it missed. When you go back, the earlier AI normally resumes its own session and hears what happened meanwhile. Changing the model, effort, permissions or helpers usually keeps that AI’s session.
 
 When you start typing or choose another AI with a draft open, Nexus can open the selected client and its connectors. The client may connect to its services even if you discard the draft. Nexus waits for Send before passing on your message.
 
@@ -101,6 +109,8 @@ Missed turns travel in full up to about 49,500 characters. A longer gap is summa
 A handover can include passwords or tokens from recorded messages, even when Nexus masked them in the progress view. Nexus masks recognized credentials in progress updates, chat searches, helper excerpts and helper reports.
 
 **Helpers** receive their assignment, your custom instructions and short excerpts from recent exchanges, the current request and completed helper reports. Only the main AI has the search tool. None of this changes file permissions or approvals.
+
+**The client’s own subagents.** With full history on, the main AI can receive or look up counts of completed and unconfirmed subagent tasks and the paths of files the client confirms were changed. Code and documentation helpers can receive these details in a handover. The details depend on what the client reports. An unconfirmed task might already have changed files. Nexus does not transfer a subagent’s process, session or private reasoning to another AI.
 
 If you turn off **Settings → Workspace and chats → Save full chat history**, only recovery summaries of up to four recent exchanges are available for past turns, and helper reports can’t be looked up later. Turning off history leaves existing records in place.
 

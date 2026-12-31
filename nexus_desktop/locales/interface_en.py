@@ -173,11 +173,12 @@ TEXT = {
     "Antigravity는 /compact 뒤의 지시도 실행합니다. 다시 시도를 유지하려면 /compact만 입력하세요.": "Antigravity acts on the instructions after /compact. Use /compact on its own to keep the retry available.",
     "압축이 끝나면 전송 · Ctrl+Enter 지금 시작 · ↑ 되돌리기": "Sends after compacting · Ctrl+Enter to start now · ↑ to take back",
     "현재 세션 권한 변경": "Change permissions for this session",
+    "Nexus 또는 모델 선택": "Choose Nexus or a model",
     "실시간 토큰 표시 켜기 또는 끄기": "Show or hide live token counts",
     "실시간 토큰 표시를 켰습니다.": "Live token counts are on.",
     "실시간 토큰 표시를 껐습니다.": "Live token counts are off.",
-    "Nexus 명령어는 {commands}뿐이에요. /permissions와 /tokens는 단독으로 입력하세요. 글로 보내려면 앞에 다른 말을 넣어 주세요.":
-        "Nexus supports only {commands}. Use /permissions and /tokens on their own. To send this as text, put another word first.",
+    "Nexus 명령어는 {commands}뿐이에요. /permissions, /tokens, /model은 단독으로 입력하세요. 글로 보내려면 앞에 다른 말을 넣어 주세요.":
+        "Nexus supports only {commands}. Use /permissions, /tokens and /model on their own. To send this as text, put another word first.",
     "확인 없이 프로젝트 밖의 파일을 변경하거나 명령을 실행할 수 있어요.": "Agents can run commands and change files outside this project without asking.",
     "공식 CLI 자동 업데이트": "Update CLIs automatically",
     "앱을 시작할 때 하루 한 번, 켜 둔 서비스의 공식 업데이트를 실행합니다.": "Once a day at startup, run the official updater for each service you’ve turned on.",
@@ -652,7 +653,7 @@ TEXT = {
     "여러 파일이나 웹 자료를 읽기 전용으로 찾아 정리": "Read-only lookups across many files or the web",
     "동시에 작업": "Work side by side",
     "도우미 세션 이어쓰기": "Reuse helper sessions",
-    "작은 프로젝트에서 같은 대화의 코드와 문서 도우미를 최대 5분간 대기시킵니다. 메모리를 더 사용합니다.": "In small projects, keep code and document helpers ready in the same chat for up to 5 minutes. This uses extra memory.",
+    "같은 대화에서 코드·문서 담당 도우미가 이전 작업을 이어갑니다. 대기 중에도 메모리를 사용합니다.": "Let your assigned code and documentation helpers continue their work in the same chat. They use memory while idle.",
     "서로 영향을 주지 않는 일은 메인 AI와 도우미가 함께 진행합니다. 같은 파일을 바꾸는 도우미는 차례대로 일합니다.": "The main AI and helpers work on independent parts together. Helpers that change the same files take turns.",
     "{client} · 도우미 결과 대기 중": "{client} · Waiting for helpers",
     "차례 대기 중": "Waiting its turn",

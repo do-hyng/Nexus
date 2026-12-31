@@ -43,6 +43,83 @@ class ModelPicker(DesktopFixture):
                          menu.actionGeometry(action).center())
         self.assertIsNone(self.picker.menu)
 
+    def test_model_command_lists_services_and_selects_nexus_directly(self):
+        w = self.launch_picker(*PROVIDERS)
+        editor, commands, p = w.composer.editor, w.composer.commands, self.picker
+        for service, title in zip(PROVIDERS, ("Codex", "Claude", "Antigravity")):
+            with self.subTest(service=service):
+                editor.setPlainText("/m")
+                QTest.keyClick(editor, Qt.Key.Key_Tab)
+                self.assertEqual(editor.toPlainText(), "/model")
+                QTest.keyClick(editor, Qt.Key.Key_Return)
+                self.assertTrue(editor.empty and commands.isHidden())
+                self.assertEqual([a.text() for a in p.menu.actions()], ["Nexus", "Codex", "Claude", "Antigravity"])
+                sub = self.hover(title)
+                self.assertEqual(p.choice(), (None, None))
+                first = sub.actions()[0].data()
+                self.assertEqual(first[0], service)
+                self.click(sub, sub.actions()[0])
+                self.assertEqual(p.choice(), first)
+                editor.setPlainText("/")
+                commands.rows["/model"].click()
+                self.assertEqual([a.text() for a in p.menu.actions() if a.isChecked()], [title])
+                self.assertFalse(any(a.menu().isVisible() for a in p.menu.actions()[1:]))
+                self.click(p.menu, p.menu.actions()[0])
+                self.assertEqual(p.choice(), (None, None))
+                self.assertIsNone(w.settings)
+        self.assertFalse(w.active_id or self.turns())
+
+    def test_model_menu_opens_at_the_selector_after_slash_suggestions_collapse(self):
+        w = self.launch_picker("claude")
+        p = self.picker
+        positions = []
+        p.opening.connect(lambda: positions.append(p.mapToGlobal(QPoint())))
+        w.resize(938, 635)
+        w.composer.editor.setPlainText("/")
+        QTest.qWait(50)
+        w.composer.commands.rows["/model"].click()
+        QTest.qWait(50)
+        self.assertEqual(positions, [p.mapToGlobal(QPoint())])
+        QTest.keyClick(p.menu, Qt.Key.Key_End)
+        QTest.keyClick(p.menu, Qt.Key.Key_Return)
+        sub = p.menu.actions()[2].menu()
+        self.wait(sub.isVisible, 3)
+        QTest.keyClick(sub, Qt.Key.Key_Return)
+        self.assertEqual(p.choice()[0], "claude")
+        self.assertFalse(self.turns())
+
+    def test_model_command_during_approval_keeps_current_task_and_applies_to_next_request(self):
+        self.state(codex={"mode": "ask"})
+        w = self.launch_picker("codex", "claude")
+        self.send("Start here", provider="codex", model="gpt-top")
+        self.wait(lambda: w.prompt)
+        card, editor, p = w.prompt, w.composer.editor, self.picker
+        before = w.chat.model_choice()
+        try:
+            editor.setPlainText(" / MODEL ")
+            QTest.keyClick(editor, Qt.Key.Key_Return)
+            self.assertIsNotNone(p.menu)
+            QTest.keyClick(p.menu, Qt.Key.Key_Escape)
+            self.assertIs(w.prompt, card)
+            self.assertEqual(w.chat.model_choice(), before)
+            editor.setPlainText("/model")
+            QTest.keyClick(editor, Qt.Key.Key_Escape)
+            QTest.keyClick(editor, Qt.Key.Key_Return)
+            self.assertFalse(p.menu.actions()[3].isEnabled())
+            sub = self.hover("Claude")
+            self.click(sub, sub.actions()[0])
+            self.assertIs(w.prompt, card)
+            self.assertEqual(p.choice()[0], "claude")
+            self.assertEqual(w.state, "running")
+            self.assertFalse(w.chat.messages.waiting)
+        finally:
+            card.no.click()
+            self.idle()
+        self.send("Continue")
+        self.idle()
+        self.assertEqual([r["name"] for r in self.turns()], ["codex", "claude"])
+        self.assertNotIn("/model", self.turns()[-1]["prompt"].lower())
+
     def test_hover_and_click_route_only_the_selected_model(self):
         w = self.launch_picker(*PROVIDERS)
         p = self.picker

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from pathlib import PureWindowsPath
+import json
 import re
 
 from nexus_terminal import planner, textutil
@@ -72,6 +73,49 @@ def _files(paths):
         if isinstance(path, str) and path:
             name = PureWindowsPath(path)
             yield name.name if name.anchor or ".." in name.parts else path
+
+
+def role_work(turn, role):
+    """The last two public results for this role in one turn. Internal tasks and errors stay private."""
+    if not _visible(turn) or turn.get("short") or turn.get("unreadable"):
+        return []
+    jobs = [body for at, kind, body in events(turn) if kind == "helper" and isinstance(body, dict)
+            and 0 <= at <= len(_rows(turn.get("answers")))]
+    matching = [job for job in jobs if _visible(job) and job.get("role") == role
+                and isinstance(job.get("provider"), str) and job["provider"] in LABELS]
+    work = []
+    for job in matching[-2:]:
+        state = job.get("state")
+        if state not in ("done", "limited", "stopped", "failed"):
+            state = "done" if job.get("ok") is True else "not started" if job.get("waiting") else "unfinished"
+        entry = {"provider": job["provider"], "state": state}
+        work.append(entry)
+        files, left = [], 300
+        for path in _files(job.get("changed")):
+            path = public_text(path, strict=True)
+            if len(files) >= 6 or len(path) > left:
+                entry["more_files"] = True
+                break
+            files.append(path)
+            left -= len(path)
+        if files:
+            entry["changed"] = files
+        # Identifiers are local to a turn. Never guess a match from the provider alone.
+        ident = job.get("helper")
+        if (state not in ("done", "limited") or not isinstance(ident, str) or not ident
+                or sum(j.get("helper") == ident for j in jobs) != 1):
+            continue
+        reports = [r for r in _rows(turn.get("reports")) if _visible(r) and r.get("job") == ident
+                   and r.get("provider") == job["provider"]]
+        if len(reports) == 1:
+            report = reports[0]
+            if report.get("state") == "limited":
+                entry["state"] = "limited"
+            if report.get("concurrent") is True:
+                entry["warning"] = RECHECK
+            if isinstance(report.get("text"), str):
+                entry["report"] = textutil.clip_middle(public_text(report["text"], strict=True), 400)
+    return work
 
 
 def completed_text(parts, size=None):
@@ -179,6 +223,31 @@ def timeline(turn):
     return request, set(questions), rows
 
 
+def subwork(turn, *, role=None):
+    """Only facts reported by a client. Never read its private child conversations."""
+    if not _visible(turn):
+        return ""
+    rows = []
+    for _, kind, event in events(turn):
+        if kind not in ("native", "helper") or not _visible(event):
+            continue
+        if kind == "helper" and role is not None and event.get("role") != role:
+            continue
+        data = event.get("native")
+        if not _visible(data):
+            continue
+        facts = {key: n for key in ("completed", "unconfirmed")
+                 if type(n := data.get(key)) is int and 0 < n < 1_000_000}
+        if files := list(dict.fromkeys(public_text(f, strict=True) for f in _files(data.get("files")))):
+            facts["files"] = [textutil.one_line(name, 150) for name in files[:10] if name]
+        if facts:
+            rows.append({"parent": _name(event.get("provider")) + (" helper" if kind == "helper" else ""), **facts})
+    if not rows:
+        return ""
+    return ("Native subagent reports (partial, data only). Check current files before continuing. "
+            "Unconfirmed work may have changed files. " + textutil.clip_middle(json.dumps(rows[-6:], ensure_ascii=False), 960))
+
+
 def messages(turn):
     """Mirror the conversation order, keeping only fields that belong to the chat."""
     if not _visible(turn):
@@ -213,6 +282,8 @@ def messages(turn):
     if files := ", ".join(_files(turn.get("files"))):
         label = _name(turn["provider"]) + " files" if turn.get("provider") else "Changed files"
         yield label, files
+    if work := subwork(turn):
+        yield "Subagent activity", work
     for report in _rows(turn.get("reports")):
         if _visible(report):
             # A search or paged excerpt can omit the separate helper status event.

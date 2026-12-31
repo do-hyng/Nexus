@@ -596,7 +596,11 @@ class Antigravity:
             if not tool.get("_refused") and steps.blocked(tool):
                 self.declined = False
                 col.deny(tool.get("title") or tool.get("kind"))
-            col.delegated = col.delegated or "invoke_subagent" in str(tool.get("title"))
+            if "invoke_subagent" in str(tool.get("title")):
+                col.delegated = True
+                # ACP completes the tool call but need not report the outcome of the work it launched.
+                if tool.get("kind") in (None, "other") and re.search(r"\binvoke_subagent\b", str(tool["title"])):
+                    col.agent(ident)
             if tool.get("status") in (None, "pending", "in_progress") or tool.get("kind") == "execute":
                 col.activity(tool.get("kind"))
             if tool.get("status") != "completed" or tool.get("kind") not in ("edit", "move", "delete"):

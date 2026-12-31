@@ -54,7 +54,7 @@ def _inputs(prompt):
     return [{"type": "text", "text": prompt}]
 
 
-def _messages(event, col):
+def _messages(event, col, *, child=False):
     """App-server reuses exec events with camelCase fields."""
     method = event.get("method", "")
     p = event.get("params") or {}
@@ -71,7 +71,7 @@ def _messages(event, col):
                         "fileChange": "file_change", "webSearch": "web_search"}.get(kind, kind)
         item["exit_code"] = item.get("exitCode")
         item["aggregated_output"] = item.get("aggregatedOutput")
-        col._codex({"type": method.replace("/", "."), "item": item})
+        col._codex({"type": method.replace("/", "."), "item": item}, child=child)
     elif method == "error":
         col._codex({"type": "error", "message": (p.get("error") or {}).get("message")})
     elif method == "model/rerouted":
@@ -142,12 +142,13 @@ class Codex:
                 self.children[ident] = Child(fact.kind == "spawn")
             if kind in ("completed", "interrupted"):
                 child = self.children[ident]
-                child.lifecycle(self._fact("parent-end", ident, child.turn, notice), child.turn)
+                child.lifecycle(self._fact("parent-end", ident, child.turn, notice), child.turn, completed=kind == "completed")
         states = item.get("agentsStates")
         for ident, state in states.items() if isinstance(states, dict) else ():
             if ident in self.children and isinstance(state, dict) and state.get("status") in ENDED:
                 child = self.children[ident]
-                child.lifecycle(self._fact("parent-end", ident, child.turn, notice), child.turn)
+                child.lifecycle(self._fact("parent-end", ident, child.turn, notice), child.turn,
+                                completed=state.get("status") == "completed")
 
     def child_event(self, event, col):
         """Child messages stay private. Only lifecycle, activity and usage affect the main answer."""
@@ -160,8 +161,10 @@ class Codex:
             if isinstance(turn, str) and turn:
                 child.lifecycle(self._fact("turn-start", thread, turn), turn)
         elif method in ("turn/completed", "thread/closed"):
-            turn = (p.get("turn") or {}).get("id") or turn
-            child.lifecycle(self._fact("turn-end", thread, turn), turn)
+            result = p.get("turn") or {}
+            turn = result.get("id") or turn
+            completed = result["status"] == "completed" and not result.get("error") if "status" in result else None
+            child.lifecycle(self._fact("turn-end", thread, turn), turn, completed=completed)
         elif method == "thread/status/changed":
             # A subagent that failed may never report the end of its turn.
             status = (p.get("status") or {}).get("type")
@@ -186,7 +189,7 @@ class Codex:
             if child.item(fact, item):
                 # Steps use a scoped ID. Keep wire IDs for approvals.
                 display = "child-" + digest(repr((thread, turn, key)))
-                _messages({**event, "params": {**p, "item": {**item, "id": display}}}, col)
+                _messages({**event, "params": {**p, "item": {**item, "id": display}}}, col, child=True)
 
     def interrupt(self):
         if not self.active_turn:
@@ -364,8 +367,11 @@ class Codex:
         try:
             self._turn(prompt, clock, col)
         finally:
-            if any(child.worked and (child.busy or not child.told) for child in self.children.values()):
-                col.usage["unmeasured"] = 1  # also when the user stopped it before Codex could say
+            for ident, child in self.children.items():
+                if child.worked:
+                    col.agent(ident, child.completed)
+                    if child.busy or not child.told:
+                        col.usage["unmeasured"] = 1  # also when the user stopped it before Codex could say
 
     def _check_history(self, error):
         # Only the server's final refusal counts, never a transient error or text in an answer.

@@ -35,6 +35,7 @@ class Child:
 
     def begin_main(self):
         self.turn = None
+        self.completed = None  # only an explicit verdict on this child's latest work
         self.busy = self.worked = self.told = self.starting = False
         self.pending = {}  # original wire IDs and details needed for approval, only while active
         self.current = set()
@@ -48,7 +49,7 @@ class Child:
     def active(self, fact):
         return self.busy and self.turn is not None and fact.turn == tag(self.turn)
 
-    def lifecycle(self, fact, turn):
+    def lifecycle(self, fact, turn, *, completed=None):
         if fact.kind == "active":
             # An idle announcement can precede the first turn. Only the new child
             # can resume this wait. No turn ID means no permission to ask yet.
@@ -61,12 +62,15 @@ class Child:
             self.counts[fact.turn] = self.total
             self.current.add(fact.turn)
             self.turn, self.busy, self.worked, self.told = turn, True, True, False
+            self.completed = None
         elif fact.kind == "parent-end":
             if fact.item:
                 if fact.item in self.notices:
                     return  # both halves of one parent item may announce the same end
                 self.notices.add(fact.item)
             self.busy = False
+            if self.completed is None:
+                self.completed = completed
         elif fact.kind in ("idle", "systemError", "notLoaded") and turn not in (None, self.turn):
             return  # a tagged status cannot end the wait before we know the child's turn
         else:
@@ -77,6 +81,8 @@ class Child:
                     self.turn = turn
             if turn and self.turn and turn != self.turn:
                 return
+            if fact.kind == "turn-end" and turn and completed is not None:
+                self.completed = completed  # the child's own verdict takes precedence
             self.busy = False
         if fact.kind != "idle":
             self.starting = False

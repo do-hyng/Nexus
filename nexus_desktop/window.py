@@ -641,7 +641,7 @@ class Conversation(ConversationView):
             self.settle_work()
             if self.session.apply_next_access():
                 self.clear_permissions()
-                self.run_job(self.session.pool.close, lambda _, error: self.tell(error) if error else None)
+                self.run_job(self.session.close_clients, lambda _, error: self.tell(error) if error else None)
             self.refresh_access()
             if self.foreground:
                 self.host.update_project()
@@ -1322,7 +1322,7 @@ class Window(Workspace):
         if self.state in ("planning", "queued"):
             self.chat.permission_changed = True
         self.clear_permissions()
-        self.chat.run_job(self.session.pool.close, lambda value, error: self.tell(error) if error else None)
+        self.chat.run_job(self.session.close_clients, lambda value, error: self.tell(error) if error else None)
 
     def open_settings(self, page=0, provider=None):
         if self.has_work():
@@ -1377,7 +1377,7 @@ class Window(Workspace):
             self.providerChanged.emit(name)
             return
         self.forget_lookup(name)
-        self.chat.run_job(lambda session=self.session: session.pool.close(name), self.show_error)
+        self.chat.run_job(lambda session=self.session: session.close_clients(name), self.show_error)
         self.refresh_provider(name)
 
     def recheck_services(self):
@@ -1499,7 +1499,7 @@ class Window(Workspace):
             QMessageBox.warning(self, ui("로그인 창을 열지 못했습니다"), ui_error(exc))
             return
         self.forget_lookup(name)
-        self.chat.run_job(lambda session=self.session: session.pool.close(name), self.show_error)
+        self.chat.run_job(lambda session=self.session: session.close_clients(name), self.show_error)
         self.login_clock.start()
         self.refresh_services()
         self.providerChanged.emit(name)
@@ -2026,6 +2026,13 @@ class Window(Workspace):
             return
         if name == COMPACT:
             self.compact()
+            return
+        if name == "/model":
+            self.composer.editor.take()
+            # Closing autocomplete moves the selector on the start screen.
+            self.composer.layout().activate()
+            self.chat.layout().activate()
+            self.composer.provider.showPopup()
             return
         if name != "/permissions":
             return

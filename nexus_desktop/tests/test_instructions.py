@@ -328,7 +328,7 @@ class Instructions(ChoiceFixture):
                 w.new()
                 self.idle()
                 w.save(lambda d, p="off" if alone else "auto": [team.set_helper(d, r, policy=p) for r in ("code", "docs", "research", "review")])
-                self.pick((name, model), None, "auto")
+                self.pick_main((name, model), None, "auto")
                 self.chat("One")
                 self.assertEqual("Your own subagents stay" in self.heard(name), not alone)
                 w.save(lambda d, n=name: team.set_helper(d, "code", provider=next(p for p in PROVIDERS if p != n), policy="always"))
@@ -675,7 +675,7 @@ class Instructions(ChoiceFixture):
                                       for role, policy in zip(("code", "docs", "review"), policies)])
                     w.new()
                     self.idle()
-                    self.pick((name, model), None, "auto")
+                    self.pick_main((name, model), None, "auto")
                     self.chat("Go")
                     self.assertEqual("for the review once the work is done" in self.heard(name), policies[-1] == "always")
 

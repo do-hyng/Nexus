@@ -23,11 +23,13 @@ class RolePanel(HoverPanel):
     def prepare(self):
         wipe(self.body)
         owner, cfg = self.owner, self.owner.cfg
+        picked = owner.composer.provider.choice()
+        direct = team.direct_choice(*picked)
         enabled = [p for p in PROVIDERS if owner.enabled(p)]
         top = row(margin=(4, 4, 4, 0), spacing=28)
         top.addWidget(label(ui("역할 분담"), "strong"))
         top.addStretch()
-        top.addWidget(label(ui("설정 → 메인 AI와 도우미에서 변경"), "small"))
+        top.addWidget(label(ui("Nexus 도우미 꺼짐") if direct else ui("설정 → 메인 AI와 도우미에서 변경"), "small"))
         self.body.addLayout(top)
         card = frame("usageCard")
         self.grid = QGridLayout(card)
@@ -37,13 +39,16 @@ class RolePanel(HoverPanel):
         self.grid.setColumnStretch(4, 1)
         self.body.addWidget(card)
         try:
-            who, model, effort = team.selection(cfg, enabled, *owner.composer.provider.choice())
+            who, model, effort = team.selection(cfg, enabled, *picked)
         except planner.PlanError as exc:
             self.grid.addWidget(label(notice(str(exc)), "bad"), 0, 0)
             return
         for column, title in ((2, ui("모델")), (3, ui("추론"))):
             self.grid.addWidget(label(title, "small"), 0, column, MIDDLE)
         self.fill(1, ui("메인 AI"), who, model, owner.composer.effort.currentData() or effort)
+        if direct:
+            self.body.addWidget(label(ui("선택한 CLI의 자체 도구와 하위 에이전트는 계속 쓸 수 있습니다."), "small"))
+            return
         self.grid.addWidget(line(), 2, 0, 1, 5)
         mode = owner.session.access.mode(cfg, owner.session.cwd)
         helpers, policies = team.available(cfg, enabled, who), dict(POLICIES)

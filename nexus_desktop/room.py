@@ -108,9 +108,9 @@ def progress_text(text):
 def _summary(text, author, stopped=False):
     """Short recovery records combine clarification pairs with the last answer."""
     replies, result = planner.split_answer(text)
-    for _, question, words in replies:
+    for later, question, words in replies:
         if question:
-            yield author, planner.as_typed(question)
+            yield author + _FINISHED if later is None else author, planner.as_typed(question)
         if words:
             yield "User", planner.as_typed(words)
     if not stopped:
@@ -153,20 +153,28 @@ def timeline(turn):
     questions = [i for i, answer in enumerate(answers, 1) if isinstance(answer, dict)
                  and (answer.get("asked") or any(who == "" for who, _ in rows[i]))]
     # A retry folds additions into the request. Their positions can follow complete answers.
-    placed = set()
-    for row in rows:
+    placed, replies = {}, {}
+    for at, row in enumerate(rows):
         for i, (who, n) in enumerate(row):
-            if who == "added" and type(n) is int and 0 <= n < len(added) and n not in placed:
+            if who == "":
+                replies.setdefault(at, i + 1)
+            elif who == "added" and type(n) is int and 0 <= n < len(added) and n not in placed:
                 row[i] = ("", added[n])
-                placed.add(n)
-    # Older records tell us only which question came before the addition.
+                placed[n] = (at, i + 1)
+    # Inbox messages recovered after a crash may be missing positions. Keep
+    # each one behind the last known addition or question reply.
     known = [p for p in _rows(turn.get("added")) if type(p) is int and p >= 0]
     insert = defaultdict(list)
+    at, after = 0, 0
     for i, place in enumerate(planner.placed(len(added), known, len(questions))):
-        if i not in placed:
-            insert[questions[place - 1] if place else 0].append(("", added[i]))
-    for i, additions in insert.items():
-        after = next((n for n, (who, _) in enumerate(rows[i], 1) if not who), 0) if i else 0
+        if i in placed:
+            at, after = placed[i]
+            continue
+        if place and questions[place - 1] > at:
+            at = questions[place - 1]
+            after = replies.get(at, 0)
+        insert[at, after].append(("", added[i]))
+    for (i, after), additions in reversed(insert.items()):
         rows[i][after:after] = additions
     return request, set(questions), rows
 

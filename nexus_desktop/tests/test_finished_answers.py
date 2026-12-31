@@ -15,7 +15,7 @@ from nexus_desktop.tests.test_delivery import CODE, Chat
 from nexus_desktop.widgets import TextView
 from nexus_terminal import team, workers
 from nexus_terminal.config import ConfigError
-from nexus_terminal.sessions import Journal, Superseded
+from nexus_terminal.sessions import Journal, Superseded, writing
 from nexus_terminal.transport import Clock, Interrupted
 
 MAINS = ("codex", "claude", "agy")
@@ -67,6 +67,104 @@ class Answers(Chat):
         until = time.monotonic() + .4
         self.wait(lambda: time.monotonic() > until)
         return w
+
+
+class RecoveryBoundaries(Answers):
+    def test_a_correction_keeps_its_place_through_a_failed_followup_and_restart(self):
+        w = self.waiting("codex", history=False, delay=None, then={"mode": "quota", "text": ""})
+        self.send(SECOND)
+        self.wait(lambda: not w.adding)
+        (self.bin / "release").touch()
+        self.idle()
+        (self.bin / "release").unlink()
+        self.assertTrue(w.session.retryable)
+        self.state(codex={"text": NEWER})
+        w = self.reopen()
+        row = Archive.read(w.session)[0][-1]
+        words = [body for _, body in room.messages(row) if body in (ANSWER, SECOND)]
+        self.assertEqual(words, [ANSWER, SECOND])
+        w.chat.retry()
+        self.wait(lambda: w.prompt is not None or w.state == "idle")
+        if w.prompt:
+            w.prompt.yes.click()
+        self.idle()
+        text = self.ask("claude")
+        self.assertEqual([text.count(t) for t in (ANSWER, SECOND, NEWER)], [1, 1, 1])
+        self.assertLess(text.index(ANSWER), text.index(SECOND))
+        self.assertLess(text.index(SECOND), text.index(NEWER))
+
+    def test_a_long_answer_before_a_stopped_correction_is_not_repeated_as_progress(self):
+        first = "password=ExampleOnly812\n" + "A" * 2600 + " END-984"
+        w = self.waiting("claude", history=False, text=first, delay=None,
+                         then={"update": DRAFT, "text": "never", "delay": 12})
+        self.send(SECOND)
+        self.wait(lambda: not w.adding)
+        (self.bin / "release").touch()
+        self.wait(lambda: self.shown(DRAFT))
+        w.stop()
+        self.idle()
+        self.state()
+        self.reopen()
+        self.assertEqual(self.shown("ExampleOnly812"), 0)
+        text = self.ask("codex")
+        self.assertEqual(text.count("END-984"), 1)
+        self.assertLess(text.index("END-984"), text.index(SECOND))
+        self.assertEqual(text.count(DRAFT), 1)
+
+    def test_a_full_answer_before_a_correction_is_not_capped_by_the_short_recovery_note(self):
+        for main in MAINS:
+            for length in (2400, 2401, 5000):
+                with self.subTest(main=main, length=length):
+                    marker = "Already applied. Do not repeat."
+                    first = ("A" * 1211 + marker).ljust(length, "B")
+                    events = [(0, main, first), (0, room.COMPLETE, {"messages": 1}), (0, "", SECOND), (0, main, DRAFT)]
+                    turn = dict(request=FIRST, provider=main, stopped=True, events=events, by_user=True)
+                    turn["progress"] = handover.progress(turn, 2400)
+                    text = handover.recap([turn], 1, numbers=[1], search=True, request="Was this applied?")
+                    self.assertEqual(text.count(first), 1, len(text))
+                    self.assertLess(text.index(marker), text.index(SECOND))
+
+    def test_short_history_places_the_completed_answer_before_the_correction(self):
+        for main in MAINS:
+            with self.subTest(main=main):
+                w = self.waiting(main, history=False, delay=None, then={"text": NEWER})
+                self.send(SECOND)
+                self.wait(lambda: not w.adding)
+                (self.bin / "release").touch()
+                self.idle()
+                (self.bin / "release").unlink()
+                self.state()
+                w = self.reopen()
+                row = Archive.read(w.session)[0][-1]
+                self.assertTrue(row["short"])
+                for text in ("\n".join(body for _, body in room.messages(row) if body), self.ask(self.other(main))):
+                    for value in (ANSWER, SECOND, NEWER):
+                        self.assertEqual(text.count(value), 1, text)
+                    self.assertLess(text.index(ANSWER), text.index(SECOND))
+                    self.assertLess(text.index(SECOND), text.index(NEWER))
+                w.close()
+
+    def test_a_refused_writer_keeps_the_previous_retry_and_returns_the_new_draft(self):
+        for main in MAINS:
+            with self.subTest(main=main):
+                self.state(**{main: {"mode": "quota"}})
+                w = self.begin()
+                self.ask(main, FIRST)
+                self.assertTrue(w.session.retryable)
+                before = len(self.turns(main))
+                self.state()
+                with writing(w.session.cwd):
+                    self.send(SECOND, provider=main)
+                    self.idle()
+                self.assertEqual(w.composer.editor.toPlainText(), SECOND)
+                self.assertEqual(len(self.turns(main)), before)
+                self.assertTrue(w.session.retryable)
+                w.composer.editor.clear()
+                w = self.reopen()
+                self.assertTrue(w.session.retryable)
+                self.assertEqual(w.session.pending[0].request, FIRST)
+                self.assertEqual(w.session.journal.rounds, 0)
+                w.close()
 
 
 class InterruptedAnswer(Answers):

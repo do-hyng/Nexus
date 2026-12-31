@@ -206,7 +206,7 @@ class Desktop(DesktopFixture):
         self.assertFalse(w.hint.isVisible())
         self.assertTrue(w.usage_button.isVisible())
         self.assertEqual(w.usage.heading.text(), "No services connected")
-        self.assertEqual(w.composer.provider.currentText(), "Model · Auto")
+        self.assertEqual(w.composer.provider.currentText(), "Nexus")
         self.assertEqual(w.composer.effort.currentText(), "Effort · Auto")
         self.assertFalse(w.thread_area.isVisible())
         self.assertFalse(w.resume.isVisible())

@@ -17,7 +17,7 @@ from PySide6.QtWidgets import QFrame, QPlainTextEdit, QSizePolicy, QTextEdit, QW
 from nexus_terminal.providers import LABELS
 from nexus_terminal.textutil import trim_message
 from nexus_terminal.steps import COMMAND, DENIED, EDIT, FAILED, OK, PLAN, READ, RUNNING, SEARCH, STOPPED, THINK, TOOL, UNKNOWN, WEB
-from .locales.interface import bind, count_ui, joined, ui
+from .locales.interface import bind, count_ui, duration, joined, ui
 from .locales.notifications import notice
 from .theme import C
 from .visuals import ActivityRing, Elided, box, button, label, pic, recolor, row, service_label, set_role, wipe
@@ -34,12 +34,6 @@ PEEK = 3  # lines of a running command's output shown without opening it
 OPEN_LINES = 40  # an edit up to this size opens by itself
 FEW = 3  # more updates than this in a row become one line in a stored conversation
 MANY = 8  # a finished piece of work with more lines than this folds into one
-
-
-def duration(seconds):
-    minutes, seconds = divmod(max(0, int(seconds)), 60)
-    return (ui("{minutes}분 {seconds}초", minutes=minutes, seconds=seconds) if minutes else
-            ui("{seconds}초", seconds=seconds))
 
 
 def verb(step):
@@ -77,7 +71,7 @@ def remark(step):
     if step["kind"] == READ and step["state"] == OK and step["count"]:
         parts.append(count_ui(step["count"], "1줄", "{num}줄"))
     if step.get("seconds", 0) >= 1:
-        parts.append(ui("{seconds:.0f}초", seconds=step["seconds"]))
+        parts.append(duration(step["seconds"]))
     return joined(parts)
 
 

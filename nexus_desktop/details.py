@@ -5,7 +5,7 @@ from PySide6.QtCore import Qt, QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import QApplication, QPlainTextEdit
 
-from nexus_desktop.locales.interface import ui
+from nexus_desktop.locales.interface import duration, ui
 from nexus_terminal.providers import LABELS, cache_stats
 from nexus_terminal.textutil import public_text
 from .visuals import Dialog, Page, box, button, frame, label, row, scroll, service_label
@@ -25,7 +25,7 @@ class Details(Dialog):
         head.addWidget(label(ui(answer["role"]), "medium"))
         head.addStretch()
         if answer.get("elapsed") is not None:
-            head.addWidget(label(ui("{seconds:.1f}초", seconds=answer["elapsed"]), "tag"))
+            head.addWidget(label(duration(answer["elapsed"]), "tag"))
         layout.addLayout(head)
         body = Page()
         content = box(body, (0, 2, 9, 4), 14)
@@ -89,7 +89,7 @@ class Details(Dialog):
         def copy():
             info = [LABELS[name] + " · " + ui(answer["role"])]
             if answer.get("elapsed") is not None:
-                info.append(ui("소요 시간  {seconds:.1f}초", seconds=answer["elapsed"]))
+                info.append(ui("소요 시간  {elapsed}", elapsed=duration(answer["elapsed"])))
             info.extend(f"{key}  {v}" for key, v in self.values.items())
             QApplication.clipboard().setText("\n".join(info))
             share.setText(ui(" 복사됨"))

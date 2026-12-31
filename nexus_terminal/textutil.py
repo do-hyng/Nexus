@@ -32,12 +32,16 @@ _QUOTED = "|".join(q + body.pattern + q for q, body in _INSIDE.items())
 _GROUP = r"\{\{[^{}\n]*\}\}|\{(?:[^{}\n]|\}\})*\}"
 _LOGIN = rf'''(?:{_GROUP}|[^:/?#@\s'"])*+:'''
 _SETTING = rf'''(?:\b|(?<=_))(?P<key>(?i:{_KEYS}|pwd|pgpassword|passwd))["']?[ \t]*[:=](?![=>])[ \t]*'''
+_OPTION = rf'''(?<!\S)--(?i:{_KEYS}|pwd|passwd)[ \t]++(?!--)'''
 _AUTH = (r'''(?:(?P<header>(?i:\bauthorization["']?[ \t]*[:=][ \t]*))|(?<!\S)(?:-u[ \t]+|--user[ =]))'''
-         rf'''(?P<quote>["'])?(?(header)(?i:basic[ \t]+)|{_LOGIN})''')
+         rf'''(?P<quote>["'])?(?(header)(?i:(?:basic|bearer)[ \t]+)|{_LOGIN})''')
 _PART = rf'''{_QUOTED}|{_GROUP}|\\.'''
 _SHELL_WORD = re.compile(rf'''{_QUOTED}|(?:{_PART}|\S)++''')
 _URL_WORD = rf'''(?:(?:{_PART}|[^@/\s])++|[^@/\s]++){_HOST}'''
-_CREDENTIAL = re.compile(rf'''{_SETTING}|://{_LOGIN}(?=(?P<url>{_URL_WORD}))|{_AUTH}''')
+_CREDENTIAL = re.compile(rf'''{_SETTING}|{_OPTION}|://{_LOGIN}(?=(?P<url>{_URL_WORD}))|{_AUTH}''')
+_BLOCK = re.compile(r"[|>](?:[+-]?[1-9]?|[1-9][+-])[ \t]*(?:#.*)?(?=\n)")
+_YAML_INDENT = re.compile(r" *(?:- +)*+")
+_YAML_LINE = re.compile(r"\n( *)(.*)")
 _CONDITIONAL = re.compile(r"[ \t]+if[ \t]+[\w.]+[ \t]+else\b")
 _WORD = string.ascii_letters + string.digits + string.punctuation
 _UUID = re.compile(r"\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b", re.I)
@@ -108,6 +112,20 @@ def _literal(match):
     return prefix + "<secret>" + ("." if value.endswith(".") else "")
 
 
+def _yaml_value(text, setting, block):
+    """Keep reading past blanks until the next key at the same or lower indentation."""
+    start = text.rfind("\n", 0, setting.start()) + 1
+    indent = _YAML_INDENT.match(text, start).end() - start
+    end = block.end()
+    for line in _YAML_LINE.finditer(text, end):
+        if not line[2]:
+            continue
+        if len(line[1]) <= indent:
+            break
+        end = line.end()
+    return text[block.start():end]
+
+
 def _excerpt(text):
     # Start with all the display filter's redactions. Keep their coordinates until
     # the end: one redaction may cover the opening quote or name of the next value.
@@ -123,6 +141,8 @@ def _excerpt(text):
             continue  # already inside a compact word
         if m["url"]:
             value = m["url"]
+        elif m["key"] and m[0].rstrip().endswith(":") and (block := _BLOCK.match(text, start)):
+            value = _yaml_value(text, m, block)
         else:
             rule = _INSIDE.get(m["quote"], _SHELL_WORD)
             word = rule.match(text, start)

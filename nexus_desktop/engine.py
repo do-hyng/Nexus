@@ -736,6 +736,13 @@ class DesktopSession(app.Session):
         """Some turns end with a progress update instead of an answer."""
         return "\n".join([e[2] for e in self.chat_events[self.turn.attempt:] if e[1] in PROVIDERS][-3:])
 
+    def earlier_answers(self, plan):
+        if not plan.added and not plan.dialog:
+            return ()
+        events = self.lasting_events()
+        return handover.before_correction({"request": plan.request, "added": plan.added, "sizes": plan.sizes,
+                                           "events": events, "answers": self.capture})
+
     def stop_helpers(self):
         if self.crew:
             self.crew.finish()
@@ -988,6 +995,13 @@ class DesktopSession(app.Session):
         return title
 
     # --- helpers ------------------------------------------------------------
+    @staticmethod
+    def _turn_config(cfg, direct):
+        """Limit just this request. The user's role choices still apply on return to Nexus."""
+        if not direct:
+            return cfg
+        return {**cfg, "helpers": {role: {"provider": None, "policy": "off"} for role in team.HELPERS}}
+
     def toolbox(self, cfg, stage, enabled, write, *, retry=False):
         """(the tools of the main AI for this turn, what its conversation would need a new start for)"""
         link = self.journal.links.get(main_key(stage.provider), {})
@@ -1047,6 +1061,8 @@ class DesktopSession(app.Session):
 
     def begin_helper(self, raw, clock, worker):
         """Check the main agent's tool call. A helper never holds more access than the main agent."""
+        if not any(tool["name"] == team.TOOL for tool in worker.lead.tools):
+            raise planner.PlanError("No Nexus helpers are available for this request.")
         cfg = self.config()
         lead = worker.stage
         calls, background = team.arguments(raw)
@@ -1305,7 +1321,10 @@ class DesktopSession(app.Session):
         self.send_event("titled", {"sid": self.journal.sid, "title": title})
 
     def remember_attempt(self, plan):
-        plan.completed = handover.completed(self.chat_events)
+        earlier = self.earlier_answers(plan)
+        parts = planner.cut([text for _, text in earlier], 2400)
+        plan.completed_at = [[at, len(part)] for (at, _), part in zip(earlier, parts)]
+        plan.completed = "\n\n".join(parts) if earlier else handover.completed(self.chat_events)
         plan.progress = self.left_behind(plan)
 
     def left_behind(self, plan):
@@ -1488,7 +1507,11 @@ class DesktopSession(app.Session):
     def _finish_stop(self, plan, index):
         journal = self.journal
         self._leave_unread(plan, index)
-        self.history = planner.remember_stopped(self.history, plan, app.STOPPED_TURN, plan.progress)
+        earlier = self.earlier_answers(plan)
+        progress = room.answer_block(plan.progress)[1] if earlier else plan.progress
+        if earlier and progress.startswith("…["):
+            progress = handover.progress_notes(self.chat_events, self.turn_files)
+        self.history = planner.remember_stopped(self.history, plan, app.STOPPED_TURN, progress, earlier)
         self.last_request = plan.request
         self.pending = None
         journal.rounds += 1
@@ -1513,6 +1536,8 @@ class DesktopSession(app.Session):
                 saved.chat_events.insert(at, (len(saved.capture), provider, trim_message(clean(text))))
             plan, index, _ = pending
             plan = copy.deepcopy(plan)
+            if saved.crew:
+                saved.crew.note_stop(plan.stages[index].owed)
             saved.by_user = True
             saved.remember_attempt(plan)
             saved._finish_stop(plan, index)
@@ -1644,7 +1669,10 @@ class DesktopSession(app.Session):
             if not available or not providers.model_allowed(name, stage.model, allowed):
                 raise planner.PlanError("처음 사용한 모델이나 추론 강도를 확인할 수 없습니다. 서비스 연결과 모델 설정을 확인한 뒤 다시 시도하세요.")
             stage.write = self.planned_mode != "read"
-        self._prepared_cli = (plan, client)
+        # The configured Nexus main can resolve to exactly the same model as a
+        # direct pick. Keep the original picker choice, also for retry and /compact.
+        direct = team.direct_choice(options.get("provider"), options.get("model"))
+        self._prepared_cli = (plan, client, direct)
         return plan
 
     def reauthorize(self, plan):
@@ -1656,10 +1684,10 @@ class DesktopSession(app.Session):
     def _approved(self, plan, approved_mode):
         """The client this was prepared with, the settings and the permission. Any of them may have changed in between."""
         prepared, self._prepared_cli = self._prepared_cli, None
-        client = prepared[1] if prepared and prepared[0] is plan else None
+        _, client, direct = prepared if prepared and prepared[0] is plan else (plan, None, False)
         if client and client.changed(app.PreparedClient.current(plan.stages[0].provider)):
             raise ConfigError(app.PREPARED_CHANGED)
-        cfg, access = self.config(), self.access
+        cfg, access = self._turn_config(self.config(), direct), self.access
         mode = access.mode(cfg, self.cwd)
         if mode != approved_mode or (mode != "read") != plan.writes:
             raise ConfigError("현재 권한으로 변경 작업을 실행할 수 없습니다. 설정 → 권한을 확인하세요.")
@@ -1681,9 +1709,9 @@ class DesktopSession(app.Session):
         if (self.pending or name in self.pool.hot or self.checking is not checking or not status or not status.fingerprint
                 or folder != str(workspace.check(Path(self.cwd), self.journal.output))):
             return
-        cfg = self.config()
-        enabled, mode = self.enabled(cfg), self.access.mode(cfg, self.cwd)
         (provider, model), effort = choice
+        cfg = self._turn_config(self.config(), team.direct_choice(provider, model))
+        enabled, mode = self.enabled(cfg), self.access.mode(cfg, self.cwd)
         # Do not wait on another CLI lookup. Sending still resolves and verifies the actual selection.
         models = getattr(self._catalogs.get(name) or catalog, "models", ())
         stage = team.main_stage(cfg, enabled, lambda _: models, mode, provider, model, effort)
@@ -1786,6 +1814,9 @@ class DesktopSession(app.Session):
     def execute_gui(self, plan, options, retry=False, confirmed=False, approved_mode="auto", *, picks=()):
         self.unclaimed = None if retry else plan
         client, cfg, mode = self._approved(plan, approved_mode)
+        return self.with_writer(plan, lambda: self._run_gui(plan, options, retry, confirmed, client, cfg, mode, picks))
+
+    def _run_gui(self, plan, options, retry, confirmed, client, cfg, mode, picks):
         # Planning, waiting for a writer and the local approval checks can still return the draft.
         if not retry and self.pending:
             self.finish_paused(silent=True)
@@ -1830,7 +1861,7 @@ class DesktopSession(app.Session):
         self._staff(cfg, mode, stage, tools, write)
         self.attach_record(self.crew, self.turn)
         try:
-            return self.execute(plan, index, results, confirm_unknown=confirmed, client=client)
+            return self._run_plan(plan, index, results, client, confirmed)
         finally:
             self.stop_helpers()
             if not self.keep_attempt():

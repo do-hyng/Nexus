@@ -86,7 +86,6 @@ TEXT = {
     "model": "Select model",
     "autoModel": "Model · Auto",
     "autoEffortLabel": "Effort · Auto",
-    "automatic": "Auto",
     "unavailable": "Unavailable",
     "selectModel": "This model is unavailable. Choose a different model.",
     "effort": "Reasoning effort",

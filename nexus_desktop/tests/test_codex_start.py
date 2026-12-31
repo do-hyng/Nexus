@@ -67,7 +67,7 @@ class CodexStart(ChoiceFixture):
 
     def test_tools_wait_behind_what_every_conversation_begins_with(self):
         w = self.ready()
-        self.pick(("codex", "gpt-top"), "high", "auto")
+        self.pick_main(("codex", "gpt-top"), "high", "auto")
         self.chat("First")
         start, = self.begun()
         self.assertTrue(start["hidden"])
@@ -77,14 +77,14 @@ class CodexStart(ChoiceFixture):
         for name in ("delegate", "collect", "recall"):  # all that its model reads until it opens them
             self.assertIn(name, start["tools"][0]["summary"])
         # The model, its effort, the permission, a helper's settings and a restart: the same conversation can still use them.
-        self.pick(("codex", "gpt-mini"), "low", "manual")
+        self.pick_main(("codex", "gpt-mini"), "low", "manual")
         self.send("Second")
         self.wait(lambda: w.prompt is not None or w.state == "idle")
         if w.prompt is not None:
             w.prompt.yes.click()
         self.idle()
         w.save(lambda d: team.set_helper(d, "code", provider="agy", policy="always"))
-        self.pick(("codex", "gpt-mid"), "high", "auto")
+        self.pick_main(("codex", "gpt-mid"), "high", "auto")
         self.chat("Third")
         w = self.again()
         self.chat("Fourth")
@@ -139,13 +139,13 @@ class CodexStart(ChoiceFixture):
     def test_hidden_choice_and_a_new_model_after_restart_need_full_tools(self):
         neither = {"supports_search_tool": False, "tool_mode": None}
         w = self.ready(listed={"gpt-mini": {**neither, "visibility": "hide"}})
-        self.pick(("codex", "gpt-top"), "high", "auto")
+        self.pick_main(("codex", "gpt-top"), "high", "auto")
         self.chat("Keep the blue header")
         self.assertEqual(self.spaces(self.begun()[0]), {"nexus"})
         self.assertFalse(providers.open_tools(w.session.catalog("codex"), "gpt-mini"))
         self.state(codex={"listed": {"gpt-mini": neither}, "handoffs": [CODE, RECALL]})
         self.again()
-        self.pick(("codex", "gpt-mini"), "low", "auto")
+        self.pick_main(("codex", "gpt-mini"), "low", "auto")
         self.chat("Next page")
         self.chat("Once more")
         first, second = self.begun()
@@ -201,7 +201,7 @@ class CodexStart(ChoiceFixture):
         self.state(codex={"listed": {"gpt-mini": {"supports_search_tool": False, "tool_mode": None}},
                           "handoffs": [CODE, RECALL]})
         self.again()
-        self.pick(("codex", "gpt-mini"), "low", "auto")
+        self.pick_main(("codex", "gpt-mini"), "low", "auto")
         self.chat("Second")
         start, = self.begun()
         self.assertTrue(start["hidden"])
@@ -278,16 +278,16 @@ class CodexStart(ChoiceFixture):
         """It would do so behind the first message, after each resume and after each change. A small model then only claims the work:
         it took over a stopped task correctly in 5 of 15 runs, and in 7 of 7 without."""
         w = self.ready()
-        self.pick(("codex", "gpt-mini"), "low", "auto")
+        self.pick_main(("codex", "gpt-mini"), "low", "auto")
         self.chat("First")
-        self.pick(("codex", "gpt-top"), "xhigh", "read")
+        self.pick_main(("codex", "gpt-top"), "xhigh", "read")
         self.chat("Second")
         w.save(lambda d: team.set_helper(d, "code", provider="codex", model="gpt-mini", effort="low"))
         self.state(claude={"handoffs": [CODE]}, codex={"text": "Parser added."})
         w = self.again()
-        self.pick(("codex", "gpt-mini"), "medium", "auto")
+        self.pick_main(("codex", "gpt-mini"), "medium", "auto")
         self.chat("Third")
-        self.pick(("claude", "claude-sonnet-9-9"), "high", "auto")
+        self.pick_main(("claude", "claude-sonnet-9-9"), "high", "auto")
         self.chat("Fourth")
         rows = self.connections("codex")
         self.assertEqual({c["connect"] for c in rows}, {"thread/start", "thread/resume"})

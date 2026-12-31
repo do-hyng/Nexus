@@ -71,6 +71,12 @@ def joined(parts, separator=" · "):
     return ui(separator.join("{" + key + "}" for key in values), **values)
 
 
+def duration(seconds):
+    minutes, seconds = divmod(max(0, int(seconds)), 60)
+    return (ui("{minutes}분 {seconds}초", minutes=minutes, seconds=seconds) if minutes else
+            ui("{seconds}초", seconds=seconds))
+
+
 def count_ui(num, one, many):
     return ui(one if num == 1 else many, num=num)
 

@@ -86,7 +86,6 @@ TEXT = {
     "model": "모델 선택",
     "autoModel": "모델 · 자동",
     "autoEffortLabel": "추론 · 자동",
-    "automatic": "자동",
     "unavailable": "사용 불가",
     "selectModel": "선택한 모델을 사용할 수 없습니다. 다른 모델을 선택하세요.",
     "effort": "추론 강도",

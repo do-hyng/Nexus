@@ -591,6 +591,20 @@ class Crew:
         with self.lock:
             return [j for j in self.jobs.values() if j.state != "done"]
 
+    def note_stop(self, owed):
+        """Complete the app's emergency copy only. The live crew still owns its reports.
+
+        The saver holds the session's write lock. Never wait for a helper or take the
+        crew lock here. A thread can have its answer before it marks itself done.
+        """
+        for job in self.jobs.copy().values():
+            if job.delivered:
+                continue
+            text = job.text
+            ident = job.report_id if text else job.id + outbox.HALTED
+            body = text or halted(job.started, job.stage.write)
+            outbox.add(owed, outbox.REPORT, f"## {job.title}\n{body}", ident, outbox.KEPT)
+
     def finish(self, force=False):
         """End with the turn. A helper that is still working is stopped and never sent again."""
         with self.lock:

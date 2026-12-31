@@ -72,6 +72,7 @@ class FinishedInbox:
     plan: Plan | None = None
     index: int = 0
     answer: str = ""
+    earlier: tuple = ()
 
 
 @dataclass
@@ -275,7 +276,7 @@ class Session:
                 planner.add_requests(plan, i, texts, turn=journal.rounds)
                 rows = plan.stages[i].owed[-len(texts):]
                 # The next client receives the originals. Clients joining later read the short record.
-                self.history = planner.remember_turn(self.history[:-1], plan, previous.answer)
+                self.history = planner.remember_turn(self.history[:-1], plan, previous.answer, previous.earlier)
             else:
                 for text in texts:
                     outbox.add(rows, outbox.MESSAGE, text)
@@ -324,46 +325,54 @@ class Session:
     def execute(self, plan: Plan, start: int = 0, results: list[dict] | None = None, *, confirm_unknown=False,
                 client: PreparedClient | None = None) -> int:
         self.capture_request(plan)
+        return self.with_writer(plan, lambda: self._run_plan(plan, start, results, client, confirm_unknown))
+
+    def with_writer(self, plan, run):
+        """Keep the writer from the first change to the previous task through the end of the new one."""
+        try:
+            exclusive = plan.writes or self.pool.full_access
+            with self.writer_guard() if exclusive else nullcontext():
+                return run()
+        except TimeoutError:
+            return FAILED
+
+    def _run_plan(self, plan, start, results, client, confirm_unknown):
         if plan.waiting or self.journal.state == "uncertain" and not confirm_unknown:
             return DECLINED
         attempt = Attempt(plan, start, list(results or []), client=client)
-        try:
-            exclusive = plan.writes or self.pool.full_access
-            with self.writer_guard() if exclusive else nullcontext(), self.journal.own(), self.workplace(exclusive):
-                journal = self.journal
-                retry = self.pending is not None
-                if not retry and journal.rev and not self.unclosed:
-                    self._input.previous = FinishedInbox()
-                self.pending = (plan, start, attempt.results)
-                self.unclaimed = None
-                try:
-                    self.collect_due(plan.stages[start])
-                    # The user may retry before a failed pause has been saved at all.
-                    if retry and self.take_over(plan, start, journal.incoming(close=True)):
-                        self.last_request = plan.request
-                    self._save_job("ready")
-                except ConfigError as error:
-                    code = self.ready_failed(error)
-                    if code is None:
-                        raise
-                    return code
-                try:
-                    code = self._execute(attempt)
-                except KeyboardInterrupt:
-                    self.pool.close(force=True)
-                    self._pause_job(self.journal.state == "running")
+        with self.journal.own(), self.workplace(plan.writes or self.pool.full_access):
+            journal = self.journal
+            retry = self.pending is not None
+            if not retry and journal.rev and not self.unclosed:
+                self._input.previous = FinishedInbox()
+            self.pending = (plan, start, attempt.results)
+            self.unclaimed = None
+            try:
+                self.collect_due(plan.stages[start])
+                # The user may retry before a failed pause has been saved at all.
+                if retry and self.take_over(plan, start, journal.incoming(close=True)):
+                    self.last_request = plan.request
+                self._save_job("ready")
+            except ConfigError as error:
+                code = self.ready_failed(error)
+                if code is None:
                     raise
-                except ConfigError as error:
-                    self.pool.close(force=True)
-                    code = self.hold(error)
-                    if code is None:
-                        raise
-                if code == OK:
-                    self.journal.rounds += 1
-                    self._save_job("done")
                 return code
-        except TimeoutError:
-            return FAILED
+            try:
+                code = self._execute(attempt)
+            except KeyboardInterrupt:
+                self.pool.close(force=True)
+                self._pause_job(self.journal.state == "running")
+                raise
+            except ConfigError as error:
+                self.pool.close(force=True)
+                code = self.hold(error)
+                if code is None:
+                    raise
+            if code == OK:
+                self.journal.rounds += 1
+                self._save_job("done")
+            return code
 
     def compact(self, stage, client: PreparedClient | None = None, *, focus="", on_sent=None) -> tuple[providers.Result, str]:
         """The client shortens its own conversation. That is no turn: an open task, the exchanges so far and what
@@ -522,12 +531,17 @@ class Session:
                                        or res.kind in ("timeout", "cancel", "unfinished", "session"))
             code = self._stopped(plan, i, self._reason(res), unknown)
             return CANCELLED if res.kind == "cancel" else code
+        earlier = self.earlier_answers(plan) if res.earlier else ()
         self.pending = None
         answer = "\n\n".join(filter(None, (*res.earlier, res.text))) or self.last_words()
         if attempt.defer_inbox:
-            self._input.previous = FinishedInbox(plan, i, answer)
-        self.history = planner.remember_turn(self.history, plan, answer)
+            self._input.previous = FinishedInbox(plan, i, answer, earlier)
+        self.history = planner.remember_turn(self.history, plan, answer, earlier)
         return OK
+
+    def earlier_answers(self, plan):
+        """A desktop transcript can also tell where an answer came before a correction."""
+        return ()
 
     @staticmethod
     def _reason(res):

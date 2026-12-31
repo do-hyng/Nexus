@@ -10,6 +10,30 @@ from nexus_terminal import providers, team
 
 
 class Excerpts(TestCase):
+    def test_helper_excerpts_hide_cli_arguments_and_bearer_headers(self):
+        for form in ("cli --password VALUE --verbose", "cli --api-key 'VALUE' --quiet",
+                     "Authorization: BEARER VALUE", '{"Authorization": "bEaReR VALUE"}'):
+            with self.subTest(form=form):
+                original = form.replace("VALUE", "ExampleOnly")
+                self.assertEqual(room.public_text(original, strict=True), form.replace("VALUE", "<secret>"))
+                ref = form.replace("VALUE", "${TOKEN}")
+                self.assertEqual(room.public_text(ref, strict=True), ref)
+        self.assertEqual(room.public_text('cli --password "one two" -v', strict=True),
+                         'cli --password "<secret>" -v')
+        readable = "Use `--password` to log in.\nparser.add_argument('--password')\ncli --password --help"
+        self.assertEqual(room.public_text(readable, strict=True), readable)
+
+    def test_helper_excerpts_stop_at_the_end_of_a_yaml_secret(self):
+        for style in ("|-", "|", ">+", ">- # folded", "|2-"):
+            with self.subTest(style=style):
+                text = f"credentials:\n  password: {style}\n\n    ExampleOnly\n\n    SecondLine\n  database: test"
+                expected = "credentials:\n  password: <secret>\n  database: test"
+                self.assertEqual(room.public_text(text, strict=True), expected)
+                row = {"request": text, "reports": [{"provider": "claude", "text": text}]}
+                self.assertEqual(handover.snapshot("", {1: row}, row).count(json.dumps(expected)), 3)
+        text = "- password: |2-\n      FirstLine\n    SecondLine\n  database: test"
+        self.assertEqual(room.public_text(text, strict=True), "- password: <secret>\n  database: test")
+
     def test_helper_excerpts_hide_a_whole_word_even_when_screen_masked_only_the_start(self):
         for line in (
             'Authorization=Basic abc123,api_key="Orange561!"',
@@ -198,7 +222,9 @@ class HelperCredentials(DesktopFixture):
                 w.save(lambda data: team.set_helper(data, "code", provider=helper))
                 instruction = "In examples, use password = getpass()"
                 w.save(lambda data: edit_preferences(data, history=main != "agy", instructions=instruction))
-                old = "Check the settings.\nspring.datasource.password = ExampleOnly"
+                old = ("Check the settings.\nspring.datasource.password = ExampleOnly\n"
+                       "cli --password CliOnly\nAuthorization: BEARER HeaderOnly\n"
+                       "credentials:\n  password: |-\n    YamlOnly\n  database: test")
                 self.send(old, provider=earlier)
                 self.idle()
                 task = {"role": "code", "task": "Change `password: str = Form(...)`.", "files": ["sample.py"]}
@@ -213,7 +239,8 @@ class HelperCredentials(DesktopFixture):
                 prompt = self.turns(helper)[-1]["prompt"]
                 self.assertIn("Check the settings.", prompt)
                 self.assertIn("Now change the border.", prompt)
-                for word in ("ExampleOnly", "postgres"):
+                self.assertIn("database: test", prompt)
+                for word in ("ExampleOnly", "CliOnly", "HeaderOnly", "YamlOnly", "postgres"):
                     self.assertNotIn(word, prompt)
                 result = [c["report"] for c in self.calls(main) if "handoff" in c][-1]
                 with self.subTest(part="instructions"):

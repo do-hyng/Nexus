@@ -254,9 +254,23 @@ class Interface(td.DesktopFixture):
                      "메인 AI가 직접 처리", "동시에 작업 · 켜짐"):
             self.assertIn(text, shown)
         self.assertEqual(shown.count("자동 · 메인 AI가 선택"), 1)  # the review, which was never set
-        w.composer.provider.populate(w.cfg, w.catalogs, ("agy", "gemini-9-pro"))
-        w.duties.prepare()
-        self.assertIn("코드 작성", texts())
+        picker = w.composer.provider
+        for language, status, native in (("en", "Nexus helpers off", "subagents"),
+                                         ("ko", "Nexus 도우미 꺼짐", "하위 에이전트")):
+            w.save(lambda data: edit_preferences(data, language=language))
+            for service, model in (("agy", "gemini-9-pro"), ("codex", "gpt-top"), ("claude", "claude-opus-9-9")):
+                with self.subTest(language=language, service=service):
+                    picker.select_choice((service, model))
+                    self.assertEqual(picker.choice(), (service, model))
+                    w.duties.prepare()
+                    shown = texts()
+                    self.assertIn(status, shown)
+                    self.assertTrue(any(native in line for line in shown))
+                    self.assertIn(LABELS[service], shown)
+                    self.assertIn(picker.currentText().partition(" · ")[2], shown)
+                    self.assertNotIn("항상 맡기기", shown)
+                    self.assertNotIn("동시에 작업 · 켜짐", shown)
+        picker.select_choice((None, None))
         for mode, closed in (("full", 0), ("read", 2)):  # code and documents; research and reviews stay
             with mock.patch.object(w.session.access, "mode", return_value=mode):
                 w.duties.prepare()

@@ -44,10 +44,41 @@ def transcript(plan, results, kept=()):
             events.append((len(answers), "", item["answer"]))
     answers.extend(results[at:])
     if len(plan.stages) == 1 and not any(kind == room.COMPLETE for _, kind, _ in room.events({"events": events})):
+        if plan.completed_at and (ordered := _recovery_events(plan)):
+            # The saved request owns the additions. Insert references to them, never a second copy.
+            return answers, [e for e in events if e[1] != "added"] + ordered
         # Older records kept earlier answers only in the recovery note when full history was off.
         if earlier := plan.completed or room.answer_block(plan.progress)[0]:
             events.extend([(len(answers), plan.stages[0].provider, earlier), (len(answers), room.COMPLETE, {"messages": 1})])
     return answers, events
+
+
+def _recovery_events(plan):
+    """Interleave the bounded excerpts and additions without keeping a full transcript."""
+    _, early, later = planner.in_order(plan, include_unanswered=True)
+    exchanges = [None] * len(early) + [item for item, _ in later]
+    completed = {}
+    cursor = previous = 0
+    for before, size in plan.completed_at:
+        if not previous <= before <= len(exchanges) or not size or cursor + size > len(plan.completed):
+            return []
+        completed.setdefault(before, []).append(plan.completed[cursor:cursor + size])
+        previous, cursor = before, cursor + size + 2
+    if cursor != len(plan.completed) + 2:
+        return []
+    events = []
+    at = addition = 0
+    for n in range(len(exchanges) + 1):
+        for text in completed.get(n, ()):
+            events.extend([(at, plan.stages[0].provider, text), (at, room.COMPLETE, {"messages": 1})])
+        if n == len(exchanges):
+            break
+        if exchanges[n] is None:
+            events.append((at, "added", addition))
+            addition += 1
+        else:
+            at += 1
+    return events
 
 
 def readable(text, *, request=False, sizes=None, short=False):

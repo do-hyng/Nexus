@@ -4,14 +4,16 @@ from __future__ import annotations
 from unittest import mock
 
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QLabel
+from PySide6.QtWidgets import QApplication, QLabel, QPushButton
 
 from nexus_desktop import window
+from nexus_desktop.details import Details
 from nexus_desktop.engine import Archive, edit_preferences
-from nexus_desktop.locales.interface import activate, retranslate
+from nexus_desktop.locales.interface import activate, duration, language, retranslate
+from nexus_desktop.locales.notifications import notice
 from nexus_desktop.tests.test_desktop import DesktopFixture
 from nexus_desktop.theme import C
-from nexus_desktop.timeline import Bundle, CodeView, HelperWork, Notes, StepLine, Work
+from nexus_desktop.timeline import Bundle, CodeView, HelperWork, Notes, StepLine, Work, remark
 from nexus_desktop.widgets import TextView
 from nexus_terminal import providers, steps
 
@@ -42,6 +44,31 @@ PLAN = [{"method": "turn/plan/updated", "params": {"plan": [
 
 
 class Timeline(DesktopFixture):
+    def test_duration_in_replies_steps_and_copied_details(self):
+        w = self.launch("codex")
+        self.addCleanup(activate, language())
+        answer = {"provider": "codex", "role": "답변", "text": "Ready", "elapsed": 155.8}
+        w.append_message(answer)
+        for lang, expected, copy, heading in (
+            ("ko", ["0초", "59초", "1분 0초", "2분 35초", "60분 1초"], "정보 복사", "소요 시간"),
+            ("en", ["0s", "59s", "1m 0s", "2m 35s", "60m 1s"], "Copy details", "Time"),
+        ):
+            with self.subTest(lang=lang):
+                activate(lang)
+                retranslate(w)
+                self.assertEqual([duration(n) for n in (0, 59.9, 60, 155.8, 3601)], expected)
+                self.assertEqual(notice("작업 중… 155초"), ("작업 중… " if lang == "ko" else "Working… ") + expected[3])
+                self.assertEqual(remark({"kind": steps.COMMAND, "state": steps.OK, "seconds": 155.8}), expected[3])
+                labels = [str(t.full) for t in w.thread_view.findChildren(QLabel) if hasattr(t, "full")]
+                self.assertIn(expected[3], labels)
+                dialog = Details(w, answer, str(self.project))
+                self.assertIn(expected[3], [t.text() for t in dialog.findChildren(QLabel)])
+                with mock.patch.object(QApplication, "clipboard") as board:
+                    next(b for b in dialog.findChildren(QPushButton) if b.text().strip() == copy).click()
+                    self.assertIn(heading + "  " + expected[3], board.return_value.setText.call_args.args[0])
+                dialog.deleteLater()
+        self.assertEqual(answer["elapsed"], 155.8)
+
     def test_a_failed_read_of_several_files_keeps_no_mixed_output(self):
         events = []
         for ident, paths, output in (("both", ["a.txt", "b.txt"], "Private file text\nMissing file"),

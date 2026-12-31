@@ -20,14 +20,15 @@ from nexus_terminal.planner import COMPACT
 from nexus_terminal.config import EFFORT_NAME, PROVIDERS, ConfigError, ConfigStore
 from nexus_terminal.providers import LABELS
 from nexus_terminal.sessions import InboxClosed, Journal
-from nexus_terminal.steps import restored
+from nexus_terminal.steps import READ, RUNNING, SEARCH, THINK, WEB, restored
 from nexus_terminal.textutil import one_line, public_text, redact, trim_message
 from .engine import (
     ROLE_LOCK,
-    UNRECORDED, UNSAVED, Archive, DesktopSession, Dispatch, available_models, model_used, preferences, save_folder,
+    UNRECORDED, UNSAVED, Archive, DesktopSession, Dispatch, available_models, edit_preferences, model_used, preferences, save_folder,
     starting_folder, strings, ui_error,
 )
 from .commands import PermissionPicker, command_notice, command_word, compact_args, unsupported
+from .details import CountUp
 from .settings import ACCESS, AGENTS, GUIDE, Settings, change_access_mode
 from . import modes, questions, room
 from .permission_ui import ToolPrompt, RetryPrompt
@@ -98,6 +99,9 @@ class Conversation(ConversationView):
         self.clock = QTimer(self)
         self.clock.setInterval(1000)
         self.clock.timeout.connect(self.tick)
+        self.input_preview = None
+        self.token_timer = QTimer(self, singleShot=True, interval=65)
+        self.token_timer.timeout.connect(self.paint_stream_counts)
         self.build_chat()
         self.composer.editor.key = preferences(self.cfg)["send_key"]
         self.typing = False
@@ -204,6 +208,7 @@ class Conversation(ConversationView):
         self.retired = True
         self.session.checking = None
         self.clock.stop()
+        self.token_timer.stop()
         self.prepare_choice.stop()
         self.saver.stop()
         self.clear_permissions()
@@ -366,6 +371,8 @@ class Conversation(ConversationView):
             self.retry_target = stage.provider, stage.model, stage.effort
             self.task_service = stage.provider
         picks, self.session.picks = self.session.picks, []
+        # Only the new typed message is known here. A retry can send a different prompt.
+        self.input_preview = CountUp((len(text.encode("utf-8", "replace")) + 3) // 4) if text and not retry else None
         self.set_state("planning", ui("작업 준비 중"))
         unknown = retry and self.session.journal.state == "uncertain"
         if not retry:
@@ -624,6 +631,11 @@ class Conversation(ConversationView):
             self.seen_choice = self.model_choice()
         if state != "running":
             self.live_step = None
+        if state in ("idle", "stopping"):
+            self.token_timer.stop()
+            self.input_preview = None
+            self.elapsed.setToolTip("")
+            self.elapsed.setAccessibleDescription("")
         if state == "idle":
             self.accept = False
             self.settle_work()
@@ -635,29 +647,88 @@ class Conversation(ConversationView):
                 self.host.update_project()
             self.clock.stop()
             self.elapsed.clear()
-            self.elapsed.setToolTip("")
-            self.elapsed.setAccessibleDescription("")
             self.end_inquiry()
-        elif state != "stopping":
+        elif state == "stopping":
+            self.display_elapsed(time.monotonic())
+        else:
             self.launch_time = time.monotonic()
             self.tick()
             self.clock.start()
+            if self.host.live_tokens and self.input_preview and state in ("planning", "running"):
+                self.update_tokens()
+                if not self.token_timer.isActive():
+                    self.token_timer.start()
         self.set_phase(description)
         self.refresh_controls()
         self.host.page_changed(self)
         if opening and state == "idle" and not self.closing:
             self.check_login(selected=True)
 
+    def refresh_live_tokens(self):
+        """Toggle only the live display, leaving the current request and completed reports intact."""
+        self.token_timer.stop()
+        if self.input_preview:
+            self.input_preview.shown = self.input_preview.target
+        for key, preview in self.activity.live.items():
+            if counter := preview.get("counter"):
+                counter.shown = counter.target
+            if key in self.helpers:
+                self.helpers[key].show_tokens(preview if self.host.live_tokens else {})
+        if self.state in ("planning", "running", "stopping"):
+            self.elapsed.setToolTip("")
+            self.elapsed.setAccessibleDescription("")
+            if self.host.live_tokens and (self.input_preview or self.state == "running"):
+                self.update_tokens()
+            else:
+                self.display_elapsed(time.monotonic())
+
+    def paint_stream_counts(self):
+        # A single timer follows the latest known target of each participant. A completed
+        # stream drops its cursor immediately, even with a timer callback still queued.
+        if self.bus.closed or not self.host.live_tokens or self.state not in ("planning", "running"):
+            return
+        more = self.input_preview and self.input_preview.advance()
+        if self.state != "planning":
+            for key, preview in self.activity.live.items():
+                if counter := preview.get("counter"):
+                    more = counter.advance() or more
+                    if key in self.helpers:
+                        self.helpers[key].show_tokens(preview)
+        self.update_tokens()
+        if more:
+            self.token_timer.start()
+
     def update_tokens(self):
-        report = self.activity.report()
+        if not self.host.live_tokens:
+            return
+        report = (ui("≈ 표시는 입력한 메시지 길이로 추정한 값입니다. CLI가 사용량을 보내면 교체됩니다.")
+                  if self.input_preview else self.activity.report(self.activity.direction))
         self.elapsed.setToolTip(report)
         self.elapsed.setAccessibleDescription(report)
         self.display_elapsed(time.monotonic())
 
+    def token_direction(self, direction, helper=None):
+        """A file read can begin before the CLI reports its cost. Never invent a count."""
+        if self.state != "running" or (helper and helper not in self.helpers):
+            return
+        if direction == "output":
+            self.input_preview = None
+        preview = self.activity.live.get(helper or None)
+        if preview and preview["direction"] != direction:
+            preview["direction"] = direction
+            if helper and self.host.live_tokens:
+                self.helpers[helper].show_tokens(preview)
+        if self.activity.direction != direction:
+            self.activity.direction = direction
+            self.update_tokens()
+
     def display_elapsed(self, now):
         parts = [duration(now - self.launch_time)]
-        if self.state in ("running", "stopping") and (tokens := self.activity.tokens):
-            parts.append(tokens)
+        if self.host.live_tokens:
+            if self.input_preview and self.state in ("planning", "running"):
+                parts.append(ui("↑ {incoming} 토큰", incoming=f"≈{self.input_preview.shown:,}"))
+            elif self.state in ("running", "stopping") and not self.ignore_plan and (tokens := self.activity.running_tokens):
+                parts.append(tokens)
         bind(self.elapsed, "text", joined(parts))
 
     def tick(self):
@@ -737,6 +808,7 @@ class Conversation(ConversationView):
             step = data["stage"]
             if self.state == "running":
                 self.running_step(step)
+                self.token_direction("input")
         elif event == "helper":
             self.show_helper(data)
         elif event == "tokens":
@@ -744,17 +816,38 @@ class Conversation(ConversationView):
                 key = data.get("helper")
                 if key is not None and key not in self.helpers:
                     return  # a late preview must never be added to the helper's final usage
+                self.input_preview = None
+                streaming = ("counter" in pane.live.get(key, {}) and pane.direction == "output"
+                             and pane.live[key]["direction"] == "output")
                 pane.preview(data)
+                if not self.host.live_tokens:
+                    return  # keep the latest snapshot ready for /tokens, without repainting
+                if "counter" in pane.live[key] and self.state == "running":
+                    if not self.token_timer.isActive():
+                        self.token_timer.start()
+                    if streaming and pane.direction == "output":
+                        return
                 if key is not None:
-                    self.helpers[key].show_tokens(data)
+                    self.helpers[key].show_tokens(pane.live[key])
                 self.update_tokens()
         elif event == "activity":
+            if data["action"] in ("read", "web"):
+                self.token_direction("input", data.get("helper"))
+            elif data["action"] in ("compose_command", "compose_file"):
+                self.token_direction("output", data.get("helper"))
             self.show_live_activity(data["provider"], data["action"], data.get("helper"))
         elif event == "waiting":
             self.wait_for_helpers(data["idle"])
         elif event == "step":
+            step = data["step"]
+            if step["kind"] in (READ, SEARCH, WEB):
+                self.token_direction("input", data.get("helper"))
+            elif step["kind"] == THINK and step.get("state") == RUNNING:
+                self.token_direction("output", data.get("helper"))
             self.show_step(data)
         elif event == "draft":
+            if data["text"]:
+                self.token_direction("output")
             self.show_draft(data["provider"], data["text"])
         elif event == "message":
             text = data["text"]
@@ -764,6 +857,7 @@ class Conversation(ConversationView):
             for band in self.stage_updates[-data["messages"]:]:
                 self.complete_update(band)
         elif event == "result":
+            self.input_preview = None
             self.accept = False
             self.refresh_controls()
             answer = data["answer"]
@@ -777,6 +871,7 @@ class Conversation(ConversationView):
             self.host.usage.record(answer, data["result"].limits, self.session.journal.accounts.get(answer["provider"]))
             self.host.usage.sync()
         elif event == "accepted":
+            self.token_direction("input")
             for number, msg in zip(data["numbers"], data["messages"]):
                 self.followup(number, msg, received=True)
             pane.notes.append(count_ui(len(data["messages"]), "추가 요청 1건 반영 시작", "추가 요청 {num}건 반영 시작"))
@@ -973,6 +1068,7 @@ class Window(Workspace):
         self.store = ConfigStore(path)
         self.cfg = self.store.load()
         pref = preferences(self.cfg)
+        self.live_tokens = pref["live_tokens"]
         activate(pref["language"])
         folder = starting_folder(self.cfg, project)
         self.bus = Dispatch(self)
@@ -1178,6 +1274,10 @@ class Window(Workspace):
             QMessageBox.warning(self, ui("설정을 저장하지 못했습니다"), ui_error(exc))
             return False
         old, current = preferences(previous), preferences(self.cfg)
+        if self.live_tokens != current["live_tokens"]:
+            self.live_tokens = current["live_tokens"]
+            for chat in self.conversations():
+                chat.refresh_live_tokens()
         providers_changed = previous["providers"] != self.cfg["providers"]
         if old["language"] != current["language"]:
             activate(current["language"])
@@ -1910,6 +2010,13 @@ class Window(Workspace):
 
     def run_command(self, name):
         if self.composer.editor.composing or self.chat.routing().route("", command=True) != "command":
+            return
+        if name == "/tokens":
+            enabled = not self.live_tokens
+            if self.save(lambda cfg: edit_preferences(cfg, live_tokens=enabled)):
+                self.composer.editor.take()
+                self.chat.app_line(ui("실시간 토큰 표시를 켰습니다.") if enabled else ui("실시간 토큰 표시를 껐습니다."))
+                self.chat.bottom()
             return
         if name == COMPACT and self.state in ("running", "planning", "queued"):
             self.tell(ui("진행 중인 작업이 끝나면 대화를 압축할 수 있습니다."))

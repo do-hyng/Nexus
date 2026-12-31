@@ -871,6 +871,8 @@ class Collector:
     on_title: Callable[[str], None] | None = field(default=None, repr=False)  # only for the main agent
     opening: str | None = field(default=None, repr=False)  # None before the first message, then its legacy title or ""
     on_tokens: Callable[[str, dict], None] | None = field(default=None, repr=False)
+    _reported: dict = field(default_factory=dict, init=False, repr=False)
+    _stream_bytes: int = field(default=0, init=False, repr=False)
     _responses: dict[int, str] = field(default_factory=dict, init=False, repr=False)
     _activity: str = field(default="", init=False, repr=False)
     _drafts: str = field(default="", init=False, repr=False)
@@ -880,10 +882,30 @@ class Collector:
     def __post_init__(self):
         self.steps = Steps(self.provider, self._step)
 
-    def tokens(self):
-        """Publish a snapshot, never a reference to the counters being saved."""
-        if self.on_tokens and self.usage:
-            self.on_tokens(self.provider, self.usage.copy())
+    def _preview(self):
+        counts = self._reported.copy()
+        if self._stream_bytes:
+            counts["estimate"] = (self._stream_bytes + 3) // 4
+        self.on_tokens(self.provider, counts)
+
+    def output_chunk(self, text):
+        """Estimate only from new stream data. Count bytes across chunks without keeping the text."""
+        if not self.on_tokens or self.fatal or self.done or not isinstance(text, str) or not text:
+            return
+        before = self._stream_bytes
+        self._stream_bytes += len(text.encode("utf-8", "replace"))
+        if (before + 3) // 4 != (self._stream_bytes + 3) // 4:
+            self._preview()
+
+    def tokens(self, snapshot=None, *, child=False):
+        """Only an updated output count for this stream settles its outstanding estimate."""
+        counts = self.usage if snapshot is None else snapshot
+        if not self.on_tokens or not counts:
+            return
+        if not child and "output" in counts and (self.done or counts["output"] != self._reported.get("output")):
+            self._stream_bytes = 0
+        self._reported.update(counts)
+        self._preview()
 
     def _step(self, provider, step):
         if self.on_step and not self.fatal:
@@ -1184,6 +1206,9 @@ class Collector:
             self.check_model(body.get("model"))
         elif kind == "step_update":
             self.delegated = self.delegated or bool(body.get("subagent_info"))
+            if (body.get("step_type") in ("thinking", "agent_response") and not body.get("subagent_info")
+                    and not body.get("tool_info") and not body.get("tool_name")):
+                self.output_chunk(body.get("text_delta"))
             if (self.on_message and body.get("step_type") == "agent_response"
                     and not body.get("subagent_info") and not body.get("tool_info")):
                 index = body.get("step_index")

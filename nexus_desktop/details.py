@@ -21,23 +21,63 @@ def _counters(answer):
     return {k: v for k, v in usage.items() if type(v) is int and 0 <= v <= 2**63 - 1} if isinstance(usage, dict) else {}
 
 
-def token_pair(answers):
-    """Show only reported counters. Codex includes its cache reads in input."""
+def _amounts(answer):
+    usage = _counters(answer)
+    estimate = usage.pop("estimate", 0)
+    output = usage.pop("output", None)
+    return reported_tokens(answer.get("provider"), usage), output, estimate
+
+
+def _direction(answer, previous, fallback):
+    """Compare one participant with itself, never with a concurrent helper."""
+    incoming, output, estimate = _amounts(answer)
+    old_input, old_output, old_estimate = _amounts(previous)
+    if estimate != old_estimate or (output and output != old_output):
+        return "output"
+    if incoming is not None and incoming != old_input:
+        return "input"
+    if output is not None and output != old_output:
+        return "output"
+    return previous.get("direction", fallback)
+
+
+class CountUp:
+    """A display cursor. Its target only changes when text arrives."""
+    def __init__(self, target):
+        self.target = target
+        self.shown = min(1, target)
+
+    def advance(self):
+        gap = self.target - self.shown
+        if gap > 0:
+            # Make the first few values readable even when a whole paragraph arrives at once.
+            self.shown += 1 if self.shown < 4 or gap <= 5 else (gap * 2 + 2) // 3
+        return self.shown < self.target
+
+
+def token_pair(answers, direction=None):
+    """One counter while working, both on the finished reply and in usage details."""
     inputs, outputs = [], []
+    estimate = 0
     for answer in answers:
-        usage = _counters(answer)
-        if "output" in usage:
-            outputs.append(usage.pop("output"))
-        incoming = reported_tokens(answer.get("provider"), usage)
+        incoming, output, extra = _amounts(answer)
+        estimate += answer["counter"].shown if direction and "counter" in answer else extra
+        if output is not None:
+            outputs.append(output)
         if incoming is not None:
             inputs.append(incoming)
-    if not inputs and not outputs:
+    if not direction and not inputs and not outputs and not estimate:
         return ""
-    return ui("↑ {incoming} · ↓ {outgoing} 토큰", incoming=f"{sum(inputs):,}" if inputs else "—",
-              outgoing=f"{sum(outputs):,}" if outputs else "—")
+    incoming = f"{sum(inputs):,}" if inputs else "—"
+    output = f"≈{sum(outputs) + estimate:,}" if estimate else f"{sum(outputs):,}" if outputs else "—"
+    if direction == "input":
+        return ui("↑ {incoming} 토큰", incoming=incoming)
+    if direction == "output":
+        return ui("↓ {outgoing} 토큰", outgoing=output)
+    return ui("↑ {incoming} · ↓ {outgoing} 토큰", incoming=incoming, outgoing=output)
 
 
-def breakdown(answers):
+def breakdown(answers, direction=None):
     """Weight the cache share by measured input, including cache writes as new input."""
     total = cached = 0
     partial = False
@@ -49,7 +89,7 @@ def breakdown(answers):
             cached += stats["cached"]
         if not stats or "output" not in usage or usage.get("unmeasured"):
             partial = True
-    parts = [token_pair(answers) or ui("정보 없음")]
+    parts = [token_pair(answers, direction) or ui("정보 없음")]
     if total:
         parts.append(ui("신규 입력 {fresh:,} · 캐시 읽기 {cached:,} ({percent:.1f}%)",
                         fresh=total - cached, cached=cached, percent=100 * cached / total))
@@ -66,6 +106,7 @@ class Activity:
     def reset(self):
         self.answers = []
         self.live = {}
+        self.direction = None
         self.notes = deque(maxlen=220)
         self.summary = ""
 
@@ -74,10 +115,23 @@ class Activity:
         return "\n".join(self.notes)
 
     def preview(self, data):
-        self.live[data.get("helper")] = {k: data.get(k) for k in ("provider", "model", "role", "usage")}
+        key = data.get("helper")
+        previous = self.live.get(key, {})
+        current = {k: data.get(k) for k in ("provider", "model", "role", "usage")}
+        current["direction"] = self.direction = _direction(current, previous, self.direction)
+        estimate = _counters(current).get("estimate")
+        counter = previous.get("counter")
+        if estimate:
+            if counter is None or estimate < counter.target:
+                counter = CountUp(estimate)
+            else:
+                counter.target = estimate
+            current["counter"] = counter
+        self.live[key] = current
 
     def count(self, answer, helper=None):
-        self.live.pop(helper, None)
+        previous = self.live.pop(helper, {})
+        self.direction = _direction(answer, previous, self.direction)
         self.answers.append(answer)
         if answer.get("provider") in LABELS:
             # In particular an older Codex can compact only with its previous model and effort.
@@ -91,17 +145,26 @@ class Activity:
     def tokens(self):
         return token_pair([*self.answers, *self.live.values()])
 
-    def report(self):
+    @property
+    def running_tokens(self):
+        return token_pair([*self.answers, *self.live.values()], self.direction) if self.direction else ""
+
+    def report(self, direction=None):
         groups = {}
         items = [*self.answers, *self.live.values()]
         for a in items:
             key = (a.get("role"), a.get("provider"), a.get("model"))
             groups.setdefault(key, []).append(a)
-        rows = [ui("↑ 전체 입력 (캐시 포함) · ↓ 출력"), breakdown(items)]
+        title = ui("↑ 전체 입력 (캐시 포함) · ↓ 출력")
+        if direction:
+            title = ui("전체 입력") if direction == "input" else ui("출력")
+        rows = [title, breakdown(items, direction)]
+        if direction != "input" and any(_counters(a).get("estimate") for a in self.live.values()):
+            rows.append(ui("≈ 표시는 지금까지 받은 내용으로 추정한 출력량입니다. CLI가 사용량을 보내면 교체됩니다."))
         for (role, provider, model), answers in groups.items():
             name = ui("메인 AI") if role == CHAT else ui(role or "답변")
             rows.extend(["", joined([name, LABELS.get(provider, "Nexus"), model or ui("CLI 기본 모델")]),
-                         breakdown(answers)])
+                         breakdown(answers, direction)])
         return "\n".join(rows)
 
 

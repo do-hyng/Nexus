@@ -26,6 +26,7 @@ class Command:
 COMMANDS = (
     Command("/permissions", "현재 세션 권한 변경", ("/permissioins",)),
     Command(COMPACT, "지금까지의 대화를 요약해 압축"),
+    Command("/tokens", "실시간 토큰 표시 켜기 또는 끄기"),
 )
 _LEADING = re.compile(r"^[\s\ufeff]+")  # A pasted BOM counts as whitespace at the start.
 
@@ -53,7 +54,7 @@ def unsupported(text):
 
 
 def command_notice():
-    return ui("Nexus 명령어는 {commands}뿐이에요. /permissions는 단독으로 입력하세요. 글로 보내려면 앞에 다른 말을 넣어 주세요.",
+    return ui("Nexus 명령어는 {commands}뿐이에요. /permissions와 /tokens는 단독으로 입력하세요. 글로 보내려면 앞에 다른 말을 넣어 주세요.",
               commands=", ".join(cmd.name for cmd in COMMANDS))
 
 

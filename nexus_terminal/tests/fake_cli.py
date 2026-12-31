@@ -156,10 +156,10 @@ def claude_id(model):
 
 
 def next_turn(count):
-    """``then``: how it behaves from its second prompt on."""
+    """Each nested then changes the response for the next prompt and stays in effect until changed."""
     global MODE
-    if count == 2:
-        STATE.update(STATE.pop("then", {}))
+    if count >= 2 and "then" in STATE:
+        STATE.update(STATE.pop("then"))
         MODE = STATE.get("mode", "ok")
 
 

@@ -125,23 +125,33 @@ class RecoveryBoundaries(Answers):
                     self.assertLess(text.index(marker), text.index(SECOND))
 
     def test_short_history_places_the_completed_answer_before_the_correction(self):
+        after_report = "Checked the report REPORT-827"
+        expected = (ANSWER, SECOND, NEWER, after_report)
         for main in MAINS:
             with self.subTest(main=main):
-                w = self.waiting(main, history=False, delay=None, then={"text": NEWER})
+                before = len(self.turns(main))
+                w = self.waiting(main, history=False, delay=None,
+                                 then={"text": NEWER, "then": {"text": after_report}})
                 self.send(SECOND)
-                self.wait(lambda: not w.adding)
+                # The correction and report can travel together. Make them separate prompts
+                # here so each real answer has its own marker, regardless of machine speed.
+                self.wait(lambda: any(SECOND in t["prompt"] for t in self.turns(main)[before:]))
                 (self.bin / "release").touch()
                 self.idle()
                 (self.bin / "release").unlink()
+                prompts = [t["prompt"] for t in self.turns(main)[before:]]
+                self.assertEqual(len(prompts), 3)
+                self.assertIn(SECOND, prompts[1])
+                self.assertIn(REPORT, prompts[2])
                 self.state()
                 w = self.reopen()
                 row = Archive.read(w.session)[0][-1]
                 self.assertTrue(row["short"])
                 for text in ("\n".join(body for _, body in room.messages(row) if body), self.ask(self.other(main))):
-                    for value in (ANSWER, SECOND, NEWER):
+                    for value in expected:
                         self.assertEqual(text.count(value), 1, text)
-                    self.assertLess(text.index(ANSWER), text.index(SECOND))
-                    self.assertLess(text.index(SECOND), text.index(NEWER))
+                    positions = [text.index(value) for value in expected]
+                    self.assertEqual(positions, sorted(positions), text)
                 w.close()
 
     def test_a_refused_writer_keeps_the_previous_retry_and_returns_the_new_draft(self):

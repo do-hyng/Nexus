@@ -587,7 +587,7 @@ class Settings(QFrame):
 
     def role_page(self, layout):
         layout.addWidget(section(ui("메인 AI")))
-        layout.addWidget(label(ui("모든 요청을 직접 받아 처리합니다. 입력창 아래에서 대화마다 바꿀 수 있어요."), "desc", True))
+        layout.addWidget(label(ui("입력창 아래에서 Nexus를 고르면 이 AI가 요청을 처리합니다."), "desc", True))
         layout.addSpacing(10)
         self.main_agent = AgentPicker(ui("메인 AI"))
         self.main_agent.changed.connect(self.change_main)
@@ -600,8 +600,8 @@ class Settings(QFrame):
         self.edit.clicked.connect(self.edit_instructions)
         layout.addWidget(detail_row(ui("사용자 지정 지침"), ui(INSTRUCTIONS), self.edit))
         layout.addWidget(section(ui("도우미")))
-        layout.addWidget(label(ui("메인 AI가 일을 나눌 때 부르는 AI입니다. 자동으로 둔 서비스, 모델, 추론 강도는 메인 AI가 일마다 정합니다. "
-                                  "짧은 일은 메인 AI가 직접 하는 편이 빠르고 사용량도 적습니다."),
+        layout.addWidget(label(ui("Nexus 모드에서만 도우미를 씁니다. 모델을 직접 고르면 ‘항상 맡기기’도 적용되지 않습니다. "
+                                  "자동으로 둔 서비스, 모델, 추론 강도는 메인 AI가 일마다 정합니다."),
                                "desc", True))
         for role, title in team.HELPERS.items():
             card = frame("row")
@@ -656,7 +656,7 @@ class Settings(QFrame):
         self.main_agent.populate(cfg, catalogs, main)
         try:
             who = team.main_provider(cfg, enabled)
-            text, role = ui("지금 메인 AI는 {client}입니다.", client=LABELS[who]), "small"
+            text, role = ui("Nexus 모드의 메인 AI는 {client}입니다.", client=LABELS[who]), "small"
         except planner.PlanError as exc:
             who, text, role = None, notice(str(exc)), "bad"
         self.main_note.setText(text)

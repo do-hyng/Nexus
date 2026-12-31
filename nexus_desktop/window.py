@@ -12,7 +12,7 @@ import time
 from PySide6.QtCore import QEvent, Qt, QTimer, Signal, Slot
 from PySide6.QtWidgets import QApplication, QDialog, QMessageBox
 
-from nexus_desktop.locales.interface import activate, bind, count_ui, retranslate, ui
+from nexus_desktop.locales.interface import activate, bind, count_ui, duration, joined, retranslate, ui
 from nexus_desktop.locales.notifications import notice
 from nexus_terminal import app, leftovers, planner, providers, scratch
 from nexus_terminal.lead import key_for as main_key
@@ -34,7 +34,7 @@ from .library import Library, SidebarState
 from .organize import DeleteDialog, GroupDialog, RenameDialog
 from .outputs import Removal, recycle
 from .visuals import apply_style, icon, set_role
-from .timeline import CodeView, HelperWork, duration
+from .timeline import CodeView, HelperWork
 from .widgets import TextView
 from .workspace import SAVE_AGAIN, About, ChoiceWriter, ConversationView, Workspace
 from .writers import Writers
@@ -348,9 +348,9 @@ class Conversation(ConversationView):
             else:
                 desc = ui("대화를 압축했습니다")
                 self.compacted_marker()
-                pane.finish_step(ui("{seconds:.1f}초", seconds=seconds))
+                pane.finish_step(duration(seconds))
                 pane.bar.setValue(pane.bar.maximum())
-            summary = ui("{desc}   ·   {seconds:.1f}초", desc=desc, seconds=seconds)
+            summary = joined((desc, duration(seconds)), "   ·   ")
             bind(pane.phase, "text", summary)
             pane.logs.appendPlainText(summary)
             goes_on = over(waiting, compacted=not reason)
@@ -758,7 +758,7 @@ class Conversation(ConversationView):
             answer = data["answer"]
             self.settle_updates(echo=data.get("echo", 0))
             ok = answer["ok"]
-            pane.finish_step(ui("{seconds:.1f}초", seconds=answer["elapsed"]) if ok else ui("중단"), "ok" if ok else "warning")
+            pane.finish_step(duration(answer["elapsed"]) if ok else ui("중단"), "ok" if ok else "warning")
             if answer["text"] or answer["denials"]:
                 self.append_message(answer)
             if answer["files"]:
@@ -808,7 +808,7 @@ class Conversation(ConversationView):
         if not answer:
             pane.finish_step(ui("실행 안 함"), "muted", key)
             return
-        pane.finish_step(ui("{seconds:.1f}초", seconds=answer["elapsed"]) if answer["ok"] else ui("중단"),
+        pane.finish_step(duration(answer["elapsed"]) if answer["ok"] else ui("중단"),
                          "ok" if answer["ok"] else "warning", key)
         if answer["files"]:
             pane.logs.appendPlainText(ui("변경 파일\n") + "\n".join(public_text(f) for f in answer["files"][:40]))
@@ -920,7 +920,7 @@ class Conversation(ConversationView):
             desc = ui("작업 완료")
         if code == app.OK:
             pane.bar.setValue(pane.bar.maximum())
-        summary = ui("{desc}   ·   {seconds:.1f}초", desc=desc, seconds=seconds)
+        summary = joined((desc, duration(seconds)), "   ·   ")
         bind(pane.phase, "text", summary)
         pane.logs.appendPlainText(summary)
         self.set_state("idle")
@@ -1852,9 +1852,10 @@ class Window(Workspace):
                 if turn.get("short"):
                     # Only the structured exchange belongs here. The rest is a note for the next AI.
                     replies, progress = planner.split_answer(turn.get("progress", ""))
-                    for _, question, words in replies:
+                    for later, question, words in replies:
                         if question:
-                            self.append_message({"role": ui("저장된 요약"), "text": saved_words(question, short=True)})
+                            text = public_text(planner.as_typed(question)) if later is None else saved_words(question, short=True)
+                            self.append_message({"role": ui("저장된 요약"), "text": text})
                         if words:
                             followup(saved_words(words, short=True))
                     if answer := room.answer_block(progress)[0]:

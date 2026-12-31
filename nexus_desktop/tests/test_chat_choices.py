@@ -17,6 +17,7 @@ from nexus_desktop.tests.test_desktop import DesktopFixture
 from nexus_desktop.tests.test_failed_lookup import PICKED
 from nexus_desktop.tests.test_model_access import choose
 from nexus_desktop.tests.test_recent import intercept
+from nexus_terminal import team
 from nexus_terminal.config import ConfigError
 from nexus_terminal.sessions import seal, unseal
 
@@ -35,6 +36,12 @@ class ChoiceFixture(DesktopFixture):
         w.composer.access.activated.emit(w.composer.access.currentIndex())
         self.idle()
         self.assertEqual(self.look(), (model, effort, mode, mode))
+
+    def pick_main(self, choice, effort, mode):
+        """Change the model while continuing to exercise the configured Nexus team."""
+        provider, model = choice
+        self.win.save(lambda cfg: team.set_main(cfg, provider=provider, model=model, effort=None))
+        self.pick((None, None), effort, mode)
 
     def restart(self):
         w = self.win
@@ -170,7 +177,7 @@ class ChatChoices(ChoiceFixture):
         self.pick(("codex", "gpt-top"), "high", "read")
         self.assertEqual(self.lines(), [])  # the same again is no change
         self.pick((None, None), "low", "manual")
-        expected = ["자동 모델로 전환됨", "Low 추론으로 전환됨", "직접 승인 권한으로 전환됨"]
+        expected = ["Nexus 모드로 전환됨", "Low 추론으로 전환됨", "직접 승인 권한으로 전환됨"]
         self.assertEqual(self.lines(), expected)
         self.state(codex={"text": "Done", "delay": 1.5})
         self.send("둘")

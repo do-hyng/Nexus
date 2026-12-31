@@ -393,10 +393,10 @@ class ChatProgress(DesktopFixture):
         self.assertTrue(Archive.read(w.session)[0][-2]["stopped"])
         self.assertEqual(w.active_id, sid)
 
-    def test_automatic_labels_change_together_without_changing_settings(self):
+    def test_nexus_label_survives_language_changes_and_effort_stays_localized(self):
         w = self.launch("codex", language=None)
         saved = w.cfg["providers"].copy()
-        for locale, names in (("ko", ("모델 · 자동 · Codex", "추론 · 자동")), ("en", ("Model · Auto · Codex", "Effort · Auto"))):
+        for locale, names in (("ko", ("Nexus · Codex", "추론 · 자동")), ("en", ("Nexus · Codex", "Effort · Auto"))):
             w.save(lambda cfg: edit_preferences(cfg, language=locale))
             QTest.qWait(20)
             c = w.composer

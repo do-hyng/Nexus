@@ -503,9 +503,10 @@ class ConversationView(QWidget):
         kind, value = picked.get("kind"), picked.get("value")
         if kind == "access" and value in modes.ACCESS_NAMES:
             text = ui("{value} 권한으로 전환됨", value=ui(modes.ACCESS_NAMES[value]))
-        elif kind in ("model", "effort") and (value is None or isinstance(value, str)):
-            name = ui("자동") if value is None else value if kind == "model" else effort_label(value)
-            text = ui("{value} 모델로 전환됨", value=name) if kind == "model" else ui("{value} 추론으로 전환됨", value=name)
+        elif kind == "model" and (value is None or isinstance(value, str)):
+            text = ui("Nexus 모드로 전환됨") if value is None else ui("{value} 모델로 전환됨", value=value)
+        elif kind == "effort" and (value is None or isinstance(value, str)):
+            text = ui("{value} 추론으로 전환됨", value=ui("자동") if value is None else effort_label(value))
         elif kind == "account":
             text = ui("로그인한 계정이 바뀌어 지금 계정으로 이어 갑니다.")
         elif kind == "compact":

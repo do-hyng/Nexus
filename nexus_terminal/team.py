@@ -97,6 +97,11 @@ def main_provider(cfg, enabled, chosen=None) -> str:
     return next(p for p in PROVIDERS if p in enabled)
 
 
+def direct_choice(provider, model):
+    """A specific picker model runs alone. Legacy service-only choices still use the Nexus team."""
+    return bool(provider and model)
+
+
 def selection(cfg, enabled, provider=None, model=None):
     """The client, fixed model and fixed effort behind a choice that leaves some of them open."""
     who = main_provider(cfg, enabled, provider)

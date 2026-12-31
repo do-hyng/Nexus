@@ -648,11 +648,14 @@ class Delegation(DesktopFixture):
 class Pages(DesktopFixture):
     def test_main_and_helper_settings_are_saved(self):
         w = self.launch("codex", "claude")
+        w.composer.provider.select_choice(("codex", "gpt-top"))
         pane = Settings(w, AGENTS)
         pane.main_agent.boxes["provider"].pick("claude")
         pane.main_agent.pick("provider")
         self.assertEqual(team.main_choice(w.store.load())["provider"], "claude")
+        self.assertIn("Nexus", pane.main_note.text())
         self.assertIn("Claude", pane.main_note.text())
+        self.assertEqual(w.composer.provider.choice(), ("codex", "gpt-top"))
         policy, picker, _ = pane.roles["code"]
         policy.pick("off")
         policy.activated.emit(policy.currentIndex())

@@ -49,7 +49,7 @@ class ModelPicker(DesktopFixture):
         before = self.calls()
         QTest.mouseClick(p, Qt.MouseButton.LeftButton)
         root = p.menu
-        self.assertEqual([a.text() for a in root.actions()], ["자동", "Codex", "Claude", "Antigravity"])
+        self.assertEqual([a.text() for a in root.actions()], ["Nexus", "Codex", "Claude", "Antigravity"])
         self.assertTrue(all(a.icon().isNull() for a in root.actions()))
         for name in ("Claude", "Antigravity", "Codex"):
             sub = self.hover(name)
@@ -66,7 +66,7 @@ class ModelPicker(DesktopFixture):
         self.assertEqual(w.activity.answers[-1]["provider"], "codex")
         self.assertEqual(w.activity.answers[-1]["model"], "gpt-mini")
 
-    def test_keyboard_open_cancel_default_and_auto(self):
+    def test_keyboard_open_cancel_default_and_nexus(self):
         w = self.launch_picker("claude")
         w.composer.editor.setPlainText("초안 유지")
         p = self.picker
@@ -87,15 +87,17 @@ class ModelPicker(DesktopFixture):
         p.showPopup()
         self.click(p.menu, p.menu.actions()[0])
         self.assertEqual(p.choice(), (None, None))
+        self.assertEqual(p.currentText(), "Nexus · Claude")
         self.assertEqual(w.composer.editor.toPlainText(), "초안 유지")
         self.assertFalse(self.turns())
 
-    def test_auto_follows_the_main_agent_saved_in_settings(self):
+    def test_nexus_follows_the_main_agent_saved_in_settings(self):
         w = self.launch_picker("codex", "claude")
         for name, model, effort in (("codex", "gpt-top", "high"), ("claude", "claude-opus-9-9", "low")):
             w.save(lambda d: team.set_main(d, provider=name, model=model, effort=effort))
             self.assertEqual(self.picker.choice(), (None, None))
             self.assertEqual(self.picker.service(), name)
+            self.assertEqual(self.picker.currentText(), f"Nexus · {providers.LABELS[name]}")
             self.send("간단한 질문")
             self.idle()
             answer = w.activity.answers[-1]
@@ -105,7 +107,7 @@ class ModelPicker(DesktopFixture):
         w = self.launch_picker("codex", "claude")
         p = self.picker
         p.populate(w.cfg, w.catalogs, ("claude", None))
-        self.assertEqual((p.choice(), p.currentText()), (("claude", None), "Claude"))
+        self.assertEqual((p.choice(), p.currentText()), (("claude", None), "Nexus · Claude"))
         p.showPopup()
         parent = p.menu.actions()[2]
         self.assertTrue(parent.isChecked())
@@ -126,6 +128,8 @@ class ModelPicker(DesktopFixture):
                 with self.subTest(code=code, at_right=at_right):
                     self.picker.showPopup()
                     root = self.picker.menu
+                    self.assertEqual(root.actions()[0].text(), "Nexus")
+                    self.assertTrue(root.actions()[0].isChecked())
                     bounds = root.screen().availableGeometry()
                     x = bounds.right() - root.width() - 8 if at_right else bounds.left() + 8
                     root.move(x, bounds.top() + 8)

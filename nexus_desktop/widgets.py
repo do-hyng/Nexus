@@ -9,7 +9,7 @@ from PySide6.QtGui import (QColor, QCursor, QDesktopServices, QFont, QFontMetric
                            QTextDocument, QTextFormat, QTextFrameFormat, QTextOption)
 from PySide6.QtWidgets import (QApplication, QFrame, QGraphicsDropShadowEffect, QGridLayout, QLineEdit, QMenu,
                                QPlainTextEdit, QSizePolicy, QTextBrowser, QTextEdit, QMessageBox, QProgressBar)
-from nexus_desktop.locales.interface import bind, joined, ui
+from nexus_desktop.locales.interface import bind, duration, joined, ui
 from nexus_terminal import providers
 from .engine import effort_label, effort_routes, main_choice, model_options, model_title, model_used, strings
 from . import links, modes
@@ -201,7 +201,7 @@ class Editor(QPlainTextEdit):
 
 
 class ChatModel(Combo):
-    """Follow the main AI in settings, or select a specific allowed model for this chat."""
+    """Use Nexus with the configured team or run a specific model directly."""
 
     opening = Signal()
     refreshed = Signal()
@@ -212,7 +212,6 @@ class ChatModel(Combo):
         super().__init__([], None, True)
         self.menu = None
         self.main = None
-        self.t = strings({})
         self.currentIndexChanged.connect(self.describe)
 
     def choice(self):
@@ -234,18 +233,18 @@ class ChatModel(Combo):
                 self.currentText(), Qt.TextElideMode.ElideMiddle, max(0, self.width() - 40))
 
     def populate(self, cfg, catalogs, selected=None):
-        self.t = t = strings(cfg)
+        t = strings(cfg)
         self.setAccessibleName(t("model"))
         wanted = selected if selected is not None else self.choice()
         self.main = main = main_choice(cfg)[0]
-        items = [(None, None, " · ".join(filter(None, (t("autoModel"), LABELS.get(main)))))]
+        items = [(None, None, f"Nexus · {LABELS[main]}" if main else "Nexus")]
         for provider in PROVIDERS:
             settings = cfg["providers"][provider]
             if not settings["enabled"]:
                 continue
             if wanted == (provider, None):
                 # Chats from before 0.2.0 can hold a service without a model. Keep it, but don't offer it.
-                items.append((provider, None, LABELS[provider]))
+                items.append((provider, None, f"Nexus · {LABELS[provider]}"))
             models = providers.permitted_models(provider, catalogs.get(provider, []), settings.get("allowed_models"))
             for key in model_options(provider, models):
                 items.append((provider, key, model_title(provider, models, key)))
@@ -288,8 +287,8 @@ class ChatModel(Combo):
 
     def update_menu(self):
         """Populate submenus from the same filtered catalog used for execution."""
-        auto, *groups = self.menu.actions()
-        auto.setChecked(self.choice() == (None, None))
+        nexus, *groups = self.menu.actions()
+        nexus.setChecked(self.choice() == (None, None))
         for service, parent in zip(PROVIDERS, groups):
             sub = parent.menu()
             choices = {}
@@ -320,7 +319,7 @@ class ChatModel(Combo):
         self.menu = menu = popup(QMenu(self))
         menu.setObjectName("modelPicker")
         menu.setMinimumWidth(179)
-        self.option(menu, self.t("automatic"), (None, None))
+        self.option(menu, "Nexus", (None, None))
         for service in PROVIDERS:
             sub = popup(SubMenu(LABELS[service], menu))
             sub.setObjectName("modelPicker")
@@ -480,6 +479,8 @@ class Composer(QFrame):
         self.send = button("", "send", "arrow", ui("요청 보내기"), 19)
         self.send.setFixedSize(36, 36)
         self.send.setFocusPolicy(Qt.FocusPolicy.TabFocus)  # Mouse clicks leave the caret in the editor.
+        self._send_held = False
+        self.send.installEventFilter(self)
         self.send.clicked.connect(self.activate_action)
         self.grid.addWidget(self.send, 1, 2)
         shadow = QGraphicsDropShadowEffect(self.surface)
@@ -538,6 +539,17 @@ class Composer(QFrame):
         self.surface.setProperty("active", focused)
         restyle(self.surface)
 
+    def eventFilter(self, watched, event):
+        if watched is self.send:
+            kind = event.type()
+            if kind in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonRelease):
+                if event.button() == Qt.MouseButton.LeftButton:
+                    self._send_held = kind == QEvent.Type.MouseButtonPress and self.send.isEnabled()
+            elif kind == QEvent.Type.MouseMove and not self._send_held and event.buttons() & Qt.MouseButton.LeftButton:
+                # Qt re-arms a held button on movement, even after setDown(False).
+                return True
+        return super().eventFilter(watched, event)
+
     def activate_action(self):
         self.editor.setFocus()
         # Enter in the editor always submits. Only an explicit Stop click cancels.
@@ -552,9 +564,11 @@ class Composer(QFrame):
         self.editor.setPlaceholderText(ui("작업 중 반영할 내용을 입력하세요") if state == "running" else ui("원하는 작업을 입력하세요"))
         stop = routing.button() == "stop"
         symbol = "stop" if stop else "arrow"
-        if self.send.property("symbol") != symbol:
-            # A state transition between mouse-down and mouse-up cancels the click.
+        changed = self.send.property("symbol") != symbol
+        if changed or not routing.button_enabled:
+            self._send_held = False
             self.send.setDown(False)
+        if changed:
             self.send.setProperty("symbol", symbol)
             self.send.setIcon(symbol_icon(self.send))
         self.send.setEnabled(routing.button_enabled)
@@ -978,7 +992,7 @@ def message(answer, size, user=False, folder=None, *, display=None):
     details = [str(v) for v in (answer.get("model"), answer.get("effort")) if v]
     elapsed = answer.get("elapsed")
     if elapsed is not None:
-        details.append(ui("{seconds:.1f}초", seconds=elapsed))
+        details.append(duration(elapsed))
     stats = providers.cache_stats(p, answer.get("usage", {}))
     if stats:
         details.append(ui("캐시 {percent:.1f}%", percent=stats["percent"]))

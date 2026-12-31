@@ -536,6 +536,24 @@ class Sequences(Base):
         """Storing the answer failed, so the task stays open. The next AI gets the summary, as after any other task."""
         self.assertIsNone(self.fails([["agy", "long", [["hears", "silent"], ["sick"]]], ["codex", "new", []]], True))
 
+    def test_recovered_inbox_follows_the_addition_already_in_the_transcript(self):
+        """A crash leaves the next correction in the inbox. The summary must omit that one, not the previous one."""
+        for history in (True, False):
+            for main, other in (("codex", "claude"), ("claude", "agy"), ("agy", "codex")):
+                with self.subTest(main=main, history=history, retry=True):
+                    self.run_order([[main, "new", [["early", False], ["sick"]]],
+                                    [main, "retry", [["early", True], ["kill"]]],
+                                    [other, "new", []]], history)
+            with self.subTest(main="agy", history=history, retry=False):
+                self.run_order([["agy", "new", [["early", True], ["end"], ["add", False, ""], ["kill"]]],
+                                ["claude", "new", []]], history)
+
+    def test_a_later_addition_is_not_an_answer_to_an_unanswered_question(self):
+        turn = {"request": f"First\n\n{planner.ADDED}\nRecovered\n\n{planner.ADDED}\nNewer",
+                "added": [1, 1], "answers": [{"asked": True, "unanswered": True, "text": "Which?"}],
+                "events": [(1, "added", 1)]}
+        self.assertEqual(room.recent_user(turn), ["First", "Recovered", "Newer"])
+
     def test_a_reply_after_a_saved_partial_turn_survives_a_crash_and_a_handoff(self):
         """The first answer was archived before the helper's report prompted another question."""
         self.run_order([["codex", "new", [["report", False, False], ["end"], ["ask", [True], True], ["kill"]]],

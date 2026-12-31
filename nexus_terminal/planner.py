@@ -58,6 +58,7 @@ class Plan:
     added: list[int] = field(default_factory=list)  # for each added message, how many questions came before it
     sizes: list[int] | None = None  # and how long it is, so that a mark the user typed stays part of their text
     completed: str = ""  # public answers from an interrupted attempt, also when full history is off
+    completed_at: list[list[int]] = field(default_factory=list)  # exchanges before each answer and its saved length
 
     @property
     def waiting(self):
@@ -75,7 +76,7 @@ class Plan:
             stage["owed"] = outbox.lasting(stage["owed"])
             if not stage["owed"]:
                 stage.pop("owed")
-        for optional in ("dialog", "stop_reason", "spent", "progress", "added", "completed"):
+        for optional in ("dialog", "stop_reason", "spent", "progress", "added", "completed", "completed_at"):
             if not data[optional]:
                 data.pop(optional)
         if self.sizes is None:
@@ -86,11 +87,13 @@ class Plan:
 # Marks inside a saved request or summary. The window shows them in the user's language.
 ADDED, REPLIED, RESULT = "[Added during the task]", "[The user's answers]", "[Result]"
 ASKED = "[Unanswered question]"
+EARLIER = "[Earlier answer]"
 # Versions before 0.2.5 saved the Korean ones.
-OLD_MARKS = {ADDED: "[작업 중 추가 요청]", REPLIED: "[사용자 답변]", RESULT: "[결과]", ASKED: "[답하지 않은 질문]"}
+OLD_MARKS = {ADDED: "[작업 중 추가 요청]", REPLIED: "[사용자 답변]", RESULT: "[결과]", ASKED: "[답하지 않은 질문]",
+             EARLIER: "[앞서 완료한 답변]"}
 _MARKS = {new: f"(?:{re.escape(new)}|{re.escape(old)})" for new, old in OLD_MARKS.items()}
 _ADDED = re.compile(rf"\n\n{_MARKS[ADDED]}\n")
-_EXCHANGE = "|".join(_MARKS[k] for k in (REPLIED, ADDED, ASKED))
+_EXCHANGE = "|".join(_MARKS[k] for k in (REPLIED, ADDED, ASKED, EARLIER))
 _DURING = re.compile(rf"((?:{_EXCHANGE})\n.*?)\n{_MARKS[RESULT]}(?:\n(.*))?", re.S)
 _SAID = re.compile(rf"\n({_EXCHANGE})\n")
 _LOOKALIKE = re.compile(rf"(?m)^(?= *(?:{'|'.join(_MARKS.values())})$)")
@@ -197,10 +200,11 @@ def told(plan: Plan) -> tuple[str, list[tuple[dict | None, str]]]:
     return _short_request(first, early), [(item, text) for (item, _), text in zip(later, texts)]
 
 
-def split_answer(text: str) -> tuple[list[tuple[bool, str, str]], str]:
+def split_answer(text: str) -> tuple[list[tuple[bool | None, str, str]], str]:
     """What the user said during the task, in order, and what the AI answered in the end.
 
-    Each entry: whether it is a message they added, the question they replied to, and their words.
+    Each entry: whether it is a message they added, the AI's words and theirs.
+    None marks a completed answer before another user message.
     """
     found = _DURING.fullmatch(text)
     if not found:
@@ -208,6 +212,9 @@ def split_answer(text: str) -> tuple[list[tuple[bool, str, str]], str]:
     parts = _SAID.split("\n" + found[1])[1:]
     said = []
     for mark, words in zip(parts[::2], parts[1::2]):
+        if mark in (EARLIER, OLD_MARKS[EARLIER]):
+            said.append((None, words, ""))
+            continue
         if mark in (ASKED, OLD_MARKS[ASKED]):
             said.append((False, words, ""))
             continue
@@ -227,7 +234,7 @@ def as_typed(text):
     return _SET_APART.sub("", text)
 
 
-def _during(later, result):
+def _during(later, result, earlier=()):
     """What the user said stays apart from the AI's text. Each is cut on its own, so neither pushes the other out."""
     titles = []
     for item, text in later:
@@ -236,11 +243,18 @@ def _during(later, result):
         titles.append(one_line(question.strip().partition("\n")[0], 200) if text else question)
     each = max(40, fair_limit(titles, 800))
     lines = []
-    for (item, text), title in zip(later, titles):
+    before = {}
+    for at, answer in earlier:
+        before.setdefault(at, []).append(answer)
+    for n, ((item, text), title) in enumerate(zip(later, titles)):
+        if n in before:
+            lines += [EARLIER, "\n\n".join(before[n])]
         if item and not text:
             lines += [ASKED, _plain(clip_middle(title, each))]
             continue
         lines += [REPLIED if item else ADDED, (f"{_plain(one_line(title, each))}\n→ " if title else "") + _plain(text)]
+    if len(later) in before:
+        lines += [EARLIER, "\n\n".join(before[len(later)])]
     return "\n".join((*lines, RESULT, result))
 
 
@@ -252,13 +266,33 @@ def remember(history: list[tuple[str, str]], request: str, answer: str) -> list[
     return _keep(history, short_request(request), clip_middle(_plain(answer), 2500))
 
 
-def remember_turn(history, plan, answer):
+def _ordered(plan, earlier, result):
+    """Keep completed messages on their side of a correction within the usual summary budgets."""
+    first, early, later = in_order(plan, include_unanswered=True)
+    exchanges = [(None, text) for text in early] + later
+    users = cut((text for _, text in exchanges), 1500)
+    answers = cut([*(_plain(text) for _, text in earlier), _plain(result)], 2000)
+    positions = [(at, text) for (at, _), text in zip(earlier, answers)]
+    return _short_request(first, []), _during([(item, text) for (item, _), text in zip(exchanges, users)], answers[-1], positions)
+
+
+def remember_turn(history, plan, answer, earlier=()):
+    if earlier:
+        # On retry the earlier attempt can already be a recovery excerpt.
+        texts = [text for _, text in earlier]
+        for parts in (texts, cut(texts, 2400)):
+            prefix = "\n\n".join(parts)
+            if answer == prefix or answer.startswith(prefix + "\n\n"):
+                return _keep(history, *_ordered(plan, earlier, answer[len(prefix):].removeprefix("\n\n")))
     request, later = told(plan)
     return _keep(history, request, _during(later, clip_middle(_plain(answer), 2000)) if later else clip_middle(_plain(answer), 2500))
 
 
-def remember_stopped(history, plan, mark, progress):
+def remember_stopped(history, plan, mark, progress, earlier=()):
     """The same for a turn the user ended."""
+    if earlier:
+        request, summary = _ordered(plan, earlier, progress)
+        return _keep(history, request, mark + "\n" + summary)
     request, later = told(plan)
     progress = clip_middle(_plain(progress), 2000)
     return _keep(history, request, "\n".join(filter(None, (mark, _during(later, progress) if later else progress))))

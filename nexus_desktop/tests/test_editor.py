@@ -3,7 +3,7 @@ from itertools import product
 from unittest import TestCase
 from unittest.mock import patch
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QPoint, Qt
 from PySide6.QtGui import QInputMethodEvent, QTextCursor
 from PySide6.QtTest import QTest
 
@@ -76,6 +76,41 @@ class Editing(TestCase):
 
 
 class FocusAndDraft(DesktopFixture):
+    def test_holding_stop_until_completion_never_sends_the_draft(self):
+        for name in ("codex", "claude", "agy"):
+            with self.subTest(name=name):
+                w = self.launch(name)
+                gate = test_typing.Typing.pause(self, w.session, "execute_gui")
+                self.send("First task", provider=name)
+                self.wait(lambda: w.state == "running")
+                editor, button = w.composer.editor, w.composer.send
+                QTest.keyClicks(editor, "Unsent draft")
+                handle, left = w.windowHandle(), Qt.MouseButton.LeftButton
+                center = button.mapTo(w, button.rect().center())
+                QTest.mousePress(handle, left, pos=center)
+                try:
+                    gate.set()
+                    self.assertTrue(button.isDown())
+                    self.assertEqual(button.property("symbol"), "stop")
+                    self.idle()
+                    self.assertEqual(button.property("symbol"), "arrow")
+                    # Qt normally allows dragging a held button back into its hit area.
+                    center = button.mapTo(w, button.rect().center()) + QPoint(1, 0)
+                    QTest.mouseMove(handle, center)
+                finally:
+                    QTest.mouseRelease(handle, left, pos=center)
+                self.idle()
+                self.assertEqual(editor.toPlainText(), "Unsent draft")
+                self.assertEqual(len(self.turns(name)), 1)
+                QTest.mousePress(handle, left, pos=center)
+                QTest.mouseMove(handle, center + QPoint(40, 0))
+                QTest.mouseMove(handle, center)
+                QTest.mouseRelease(handle, left, pos=center)
+                self.idle()
+                self.assertEqual(len(self.turns(name)), 2)
+                self.assertFalse(editor.toPlainText())
+                w.close()
+
     def test_selection_and_undo_survive_two_questions(self):
         self.state(claude={"mode": "native_question"})
         w = self.launch("claude")

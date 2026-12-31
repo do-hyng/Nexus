@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import re
 
-from .interface import language
+from .interface import duration, language, ui
 from .interface_en import TEXT
 
 # Engine notices are written in Korean and may be saved. Only complete, recognized
@@ -105,6 +105,8 @@ def english(value):
 
 
 def notice(value):
+    if value and (match := re.fullmatch(r"작업 중… ([0-9]{1,10})초", value)):
+        return ui("작업 중… {elapsed}", elapsed=duration(match[1]))
     if language() != "en" or not value or value.isascii():
         return value
     return english(value)

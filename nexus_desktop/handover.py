@@ -121,6 +121,24 @@ def completed(events):
     return "\n\n".join(cut(whole.values(), 2_400))
 
 
+def before_correction(turn):
+    """The same completed answers as in full history, indexed by preceding user exchanges."""
+    _, questions, timeline = room.timeline(turn)
+    whole, _ = _messages(timeline)
+    if not whole:
+        return ()
+    count, placed = 0, []
+    for at, rows in enumerate(timeline):
+        if at in questions and turn["answers"][at - 1].get("unanswered"):
+            count += 1
+        for i, (kind, _) in enumerate(rows):
+            if (at, i) in whole:
+                placed.append((count, whole[at, i]))
+            elif kind == "":
+                count += 1
+    return tuple(placed) if placed[0][0] < count else ()
+
+
 def _bounded(text, size):
     """Leave room for the next excerpt. A middle gap inside a public excerpt is not a recovery boundary."""
     if len(text) <= size:
@@ -150,6 +168,12 @@ def progress(turn, size=1_800, *, earlier=""):
     return "\n".join(filter(None, lines))
 
 
+def progress_notes(events, files):
+    """Rebuild the private tail when a gap cuts through the public block in the recovery note."""
+    whole, said = _messages([[(who, text) for _, who, text in events]])
+    return _details({"stopped": True, "events": events, "files": files}, 2000, whole, said)
+
+
 def _details(turn, size, whole, said):
     """Progress and file and helper notes. Complete answers have their own place in the conversation."""
     helpers = [h for h in _events(turn, "helper") if isinstance(h, dict)]
@@ -174,7 +198,7 @@ def _details(turn, size, whole, said):
     return "\n".join(lines)
 
 
-def _replies(text, ask, held, first):
+def _replies(text, ask, held, first, *, stopped=False):
     """What the user said during a task that only a short record is left of, and the rest of that record. ``first``: the number of the first."""
     entries, rest = split_answer(text)
     said = []
@@ -187,7 +211,9 @@ def _replies(text, ask, held, first):
     said = said[-FOLLOW_UPS:]
     each = max(SHORT, fair_limit([words for *_, words in said], ask * 2))
     for later, question, words in said:
-        if question:
+        if later is None:
+            lines.append((room.WHOLE if stopped else "AI answered: ") + clip_middle(question, ask))
+        elif question:
             lines.append("AI asked: " + (one_line(question, min(120, ask // 4)) if words else clip_middle(question, ask)))
         if words:
             lines.append(("Added during the task: " if later else "The user answered: ") + clip_middle(words, each))
@@ -234,9 +260,9 @@ def _turn(turn, sizes, held):
     if whole and min(whole) < max([*words, (len(answers) - 1, -1)]):
         size = reply // 2
         if left:
-            saved, left = room.answer_block(left)
-            if saved:
-                size = min(size, len(saved))
+            # The recovery note can stop in the middle of a clipped answer.
+            # Use the original messages and the handover budget for this copy.
+            _, left = room.answer_block(left)
             if left.startswith("…["):  # a clipped tail may repeat part of the answer
                 left = _details(turn, size, whole, updates)
         for (at, i), part in zip(whole, cut(whole.values(), size)):
@@ -266,7 +292,7 @@ def _turn(turn, sizes, held):
             else:
                 lines.append(f"Status: {who or 'the AI'} finished without an answer")
     if turn.get("stopped") and not answers:  # a short record holds the replies as well
-        replies, left = _replies(left, ask, held, after)
+        replies, left = _replies(left, ask, held, after, stopped=True)
         lines += replies
     if turn.get("stopped"):
         reason = "stopped by the user" if turn.get("by_user") else one_line(english(str(turn.get("stop_reason") or "")), 200)

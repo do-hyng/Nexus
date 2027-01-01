@@ -29,6 +29,7 @@ READ_ONLY = ("This chat is read-only. Answer in the chat itself, also when you a
 OURS = {"matcher": f"mcp__{SERVER}__.*", "hookCallbackIds": ["nexus-tools"]}
 WRITABLE = "This chat is not read-only any more. Anything said about answering only in the chat no longer applies."
 RULES = {"hookCallbackIds": ["nexus-rules"]}
+POST = {"matcher": f"mcp__{SERVER}__{team.TOOL}", "hookCallbackIds": ["nexus-whole"]}
 MAYBE = "Any of these may apply:\n\n"  # in front of rules that Claude may have been told or not
 EDITS = {"matcher": "Edit|MultiEdit|Write|NotebookEdit", "hookCallbackIds": ["nexus-files"]}
 ACCESS = ("auto", "manual", "read", "full")
@@ -52,6 +53,7 @@ class Lead:
     crew: object = None
     always: tuple = ()  # roles the user never leaves to the main agent
     later: bool = False  # every model of this client can open tools that a new conversation only names
+    instructions: str = ""  # custom instructions also belong to the client's durable startup prompt
 
     def changed_rules(self, before):
         return team.changed_rules(self.rules, before, delegate=any(t["name"] == team.TOOL for t in self.tools))
@@ -74,23 +76,103 @@ def join(links, spent=()):
                 row["source"] = key
 
 
-def launch_key(lead):
+def launch_key(lead, provider=None):
     # Codex takes model and effort with every turn. Claude can change them before it.
+    if provider == "codex":
+        # The thread keeps its original tool descriptions even on resume. A change of
+        # assignment only needs the new rules, not another copy of the startup context.
+        schemas = [{k: v for k, v in t.items() if k != "description"} for t in lead.tools]
+        # A draft may not have the catalogue yet. Whether a new thread can defer a
+        # tool is decided at thread/start, never at process creation or on a hot turn.
+        return digest(json.dumps([lead.access, schemas, team.ONE_BY_ONE in lead.rules, lead.instructions], sort_keys=True))
     return digest(json.dumps([lead.access, lead.tools, lead.rules], sort_keys=True))
 
 
-def _serve(worker, name, args, clock, reply, ref):
+@dataclass
+class Whole:
+    """Own a single reply until both the tool and the caller's turn have ended."""
+    job: object
+    ref: str
+    thread: str
+    turn: str
+    received: bool = False
+    stopped: bool = False
+    confirmed: bool = False
+
+    def complete(self, col):
+        self.confirmed = True
+        self.job.crew.author = self.job
+        col.writer = self.job.stage.provider
+        col.success, col.error, col.kind, col.text = True, "", "", self.job.reply_text
+
+
+def _offer(worker, clock, ref, use):
+    crew = clock.crew
+    if not ref or clock.direct or len(crew.jobs) != 1 or crew.waiters:
+        return False
+    if clock.collector is None or clock.collector.fatal or clock.collector.denials:
+        return False
+    job, = crew.jobs.values()
+    if not (job.ok and job.reply_text and job.state == "done" and not job.background
+            and job.call["answer"]["state"] == "done" and crew.whole() and not crew.concurrent_files(job)):
+        return False
+    if worker.name == "codex":
+        if not worker.rpc.active_turn or worker.rpc.children_busy():
+            return False
+        turn = worker.rpc.active_turn
+    elif worker.name == "claude" and use and not worker.agents and not worker.owed:
+        turn = use
+    elif worker.name == "agy" and worker.bridge and not ref.done.is_set():
+        turn = worker.rpc.counter
+    else:
+        return False
+    clock.fetch()
+    clock.check_cancel()
+    if clock.added or not crew.whole() or len(clock.owed) != 1 or clock.owed[0]["id"] != job.report_id:
+        return False
+    # _keep has saved the report. Also checkpoint the intent before the first irreversible
+    # step. A crash after sending but before acknowledgement must never replay the task.
+    row = clock.owed[0]
+    row["state"] = outbox.SENT
+    row["text"] = outbox.FINISHED + row["text"]
+    clock.store()
+    clock.check_cancel()
+    clock.direct = Whole(job, ref, worker.remote, turn)
+    if worker.name == "codex":
+        worker.rpc.send("turn/interrupt", {"threadId": worker.remote, "turnId": turn})
+        return True
+    return False  # Claude and ACP both need the actual tool result first.
+
+
+def _serve(worker, name, args, clock, reply, ref, use=None, patience=0):
     """Pass a tool call to the crew. The answer may follow while the main agent keeps working."""
     lead = worker.lead
     if not lead.crew or not any(t["name"] == name for t in lead.tools):
         reply(False, "Chat history is unavailable for this request." if name == team.RECALL else
               "No helper is available. " + team.unaided(lead.always))
     else:
-        lead.crew.call(name, args, clock, worker, reply, ref)
+        def respond(ok, text):
+            if ok and name == team.TOOL and isinstance(args, dict) and args.get("final") is True:
+                if _offer(worker, clock, ref, use):
+                    return True
+            return reply(ok, text)
+        lead.crew.call(name, args, clock, worker, respond, ref, patience)
 
 
 class NativeCodex(codex_rpc.Codex):
     prepared = None
+    refresh_due = False
+
+    def _refresh_rules(self, clock):
+        w = self.worker
+        if not w.early:
+            self.refresh_due = False
+        if not w.early and w.lead.rules != w.told_rules:
+            # Keep the last confirmed revision on refusal, so a later send can try again.
+            with suppress(Refused):
+                self.call(clock, "thread/inject_items", {"threadId": w.remote, "items": [{"type": "message", "role": "developer",
+                          "content": [{"type": "input_text", "text": w.lead.changed_rules(w.told_rules)}]}]})
+                w.told_rules = w.lead.rules
 
     def _received(self, clock, turn=None, pending=None):
         msg = clock.receive(self.worker.pipe)
@@ -126,7 +208,7 @@ class NativeCodex(codex_rpc.Codex):
             (identity, cfg), self.prepared = self.prepared, None
             w.check_account(journal, identity)
             if w.initialized:
-                return
+                return self._refresh_rules(clock)
         else:
             if not w.initialized:
                 self.call(clock, "initialize", {"clientInfo": {"name": "nexus_desktop", "version": __version__},
@@ -136,7 +218,7 @@ class NativeCodex(codex_rpc.Codex):
             # thread's skill list before Codex loads remote plugins, losing them for the whole chat.
             self.identify(clock, journal)
             if w.initialized:
-                return
+                return self._refresh_rules(clock)
             cfg = self.call(clock, "config/read", {"includeLayers": False, "cwd": w.cwd})["config"]
             self.check_endpoint(cfg)
             if w.early:
@@ -147,6 +229,7 @@ class NativeCodex(codex_rpc.Codex):
         opts = {"modelProvider": "openai", "cwd": w.cwd, "config": overrides}
         if st.model:
             opts["model"] = st.model
+        self.start_rules = lead.rules
         opts["developerInstructions"] = "\n\n".join(filter(None, (TITLE, lead.rules)))
         chosen = CODEX_ACCESS[lead.access]
         opts.update(zip(("sandbox", "approvalPolicy", "approvalsReviewer"), chosen))
@@ -186,17 +269,14 @@ class NativeCodex(codex_rpc.Codex):
             w.has_tools = team.offered(lead.tools)
             w.untitled = True
             w.told_rules = lead.rules
-        elif lead.rules != w.told_rules:
-            # Codex reads developerInstructions when a conversation starts and ignores new ones when it continues.
-            # What a conversation from before 0.2.3 was told is unknown, so it hears the current rules once.
-            with suppress(Refused):  # the conversation still goes on, and the next connection tries again
-                self.call(clock, "thread/inject_items", {"threadId": w.remote, "items": [{"type": "message", "role": "developer",
-                          "content": [{"type": "input_text", "text": lead.changed_rules(w.told_rules)}]}]})
-                w.told_rules = lead.rules
+        else:
+            self._refresh_rules(clock)
         w.initialized = True
 
     def turn(self, prompt, clock, col):
         w = self.worker
+        if self.refresh_due:  # a follow-up in this same run skips connect()
+            self._refresh_rules(clock)
         model = w.stage.model or w.model
         if prompt == planner.COMPACT:
             # Unlike turn/start, thread/compact/start only takes a thread id.
@@ -208,7 +288,17 @@ class NativeCodex(codex_rpc.Codex):
                 model = w.stage.model = col.model = w.model
                 w.stage.effort = self.effort
         w.model, self.effort = model, w.stage.effort
-        return super().turn(prompt, clock, col)
+        super().turn(prompt, clock, col)
+        end = clock.direct
+        if end and end.stopped and end.thread == w.remote and not col.fatal and not self.children_busy():
+            clock.check_cancel()
+            # No tool reply on this path. Record the result as the helper's, with a stable receipt.
+            note = (f"Nexus ended this turn after {end.job.stage.provider} finished the entire request "
+                    f"({end.job.report_id}). The following answer is that helper's report. Do not repeat its work.")
+            self.call(clock, "thread/inject_items", {"threadId": w.remote, "items": [
+                {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": note}]},
+                {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": end.job.reply_text}]}]})
+            end.complete(col)
 
 
 class LeadWorker(Worker):
@@ -220,7 +310,7 @@ class LeadWorker(Worker):
         self.lead = lead
         self.stage, self.cwd, self.exe = stage, cwd, exe
         self.key = key_for(stage.provider)
-        self.launch = launch_key(lead)
+        self.launch = launch_key(lead, stage.provider)
         self.name = stage.provider
         self.full = lead.access == "full"
         self.interactive = True
@@ -348,7 +438,8 @@ class LeadWorker(Worker):
         rid = str(uuid.uuid4())
         self.pipe.send({"type": "control_request", "request_id": rid, "request": {
             "subtype": "initialize", "hooks": {"UserPromptSubmit": [RULES],
-                                               **({"PreToolUse": [EDITS, OURS]} if self.lead.tools else {})},
+                                               **({"PreToolUse": [EDITS, OURS]} if self.lead.tools else {}),
+                                               **({"PostToolUse": [POST]} if any(t["name"] == team.TOOL for t in self.lead.tools) else {})},
             "sdkMcpServers": [SERVER] if self.lead.tools else []}})
         ready, limit = False, time.monotonic() + 45
         while not (ready and self.listed):
@@ -380,6 +471,20 @@ class LeadWorker(Worker):
         if isinstance(data, dict) and data.get("subtype") == "hook_callback":
             if data.get("callback_id") in RULES["hookCallbackIds"]:
                 return self._success(ev, self._news())
+            if data.get("callback_id") in POST["hookCallbackIds"]:
+                info, end = data.get("input") or {}, clock.direct
+                if (end and isinstance(info, dict) and not end.stopped and not self.agents and not self.owed
+                        and info.get("hook_event_name") == "PostToolUse" and info.get("tool_name") == POST["matcher"]
+                        and info.get("session_id", self.remote) == end.thread == self.remote
+                        and ev.get("session_id", self.remote) == self.remote and not info.get("agent_id")
+                        and (info.get("tool_use_id") or data.get("tool_use_id")) == end.turn):
+                    clock.fetch()
+                    clock.check_cancel()
+                    if (not clock.added and clock.crew.whole() and not clock.collector.denials
+                            and not clock.collector.fatal):
+                        end.stopped = True
+                        return self._success(ev, {"continue": False, "stopReason": "The helper answered this request."})
+                return self._success(ev, {})
             return self._success(ev, self._tool_check(data, ev))
         if (isinstance(data, dict) and data.get("subtype") == "can_use_tool"
                 and data.get("tool_name") == f"mcp__{SERVER}__{team.RECALL}"
@@ -419,7 +524,8 @@ class LeadWorker(Worker):
                     self.calls[use] = (team.RECALL, use)
             else:
                 self.calls[meta.get("claudecode/toolUseId")] = ev.get("request_id")
-            _serve(self, params["name"], params.get("arguments", {}), clock, reply, ev.get("request_id"))
+            _serve(self, params["name"], params.get("arguments", {}), clock, reply, ev.get("request_id"),
+                   meta.get("claudecode/toolUseId"))
             return None
         elif "id" in msg and method != "ping":
             out.pop("result")
@@ -484,6 +590,13 @@ class LeadWorker(Worker):
 
     def shortened(self):
         """From now on it goes by the system prompt of this start. Its summary may still repeat rules from before."""
+        if self.name == "codex":
+            # The summary can include the most recent assignment even when the
+            # client restores its startup prompt. Preserve the last known revision.
+            if self.told_rules is not None and self.told_rules != self.rpc.start_rules:
+                self.told_rules = MAYBE + self.told_rules.removeprefix(MAYBE)
+                self.rpc.refresh_due = True
+            return
         if self.told_rules != self.standing:
             self._unsure()
 

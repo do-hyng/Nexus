@@ -1,6 +1,7 @@
 """A helper can only carry acknowledged work across compatible requests of this one open chat."""
 import os
 import time
+import unittest
 from unittest import mock
 
 from nexus_desktop.engine import DesktopSession, edit_preferences
@@ -43,6 +44,83 @@ class IdleClients(Base):
         prompts = [item["prompt"] for item in self.turns(helper)[before:] if "[Your part]" in item["prompt"]]
         self.assertEqual(len(prompts), 1, [d.get("text") for name,d in self.events if name=="helper"])
         return prompts[0]
+
+    def several(self, main, helper, after=None, second=None, **state):
+        """One request hands over three parts, one after the other. ``after`` runs as soon as the first one is done."""
+        s = self.session
+        tasks = [{"role": "code", "files": [name], "task": f"Check the fee in {name}."} for name in ("one.py", "two.py", "three.py")]
+        tasks[1].update(second or {})
+        self.state(**{main: {"handoffs": tasks}, helper: state})
+        s.pool.close()
+        before, jobs, work = len(self.turns(helper)), [], s.run_helper
+
+        def run(job):
+            work(job)
+            jobs.append(job)
+            if after and len(jobs) == 1:
+                after(job)
+
+        with mock.patch.object(s, "run_helper", run):
+            self.assertEqual(s.execute_gui(s.prepare("Compare all three.", {}), {}, approved_mode="auto"), 0)
+        rows = self.turns(helper)[before:]
+        self.assertEqual(len(rows), 3, [job.text for job in jobs])
+        for row, task in zip(rows, tasks):  # whatever is left out, the request and the whole assignment are there
+            self.assertIn("Compare all three.", row["prompt"])
+            self.assertIn(f"[Your part]\n{task['task']}\n\n[Related files]\n{task['files'][0]}\n", row["prompt"])
+        return rows, jobs
+
+    def test_a_later_part_of_one_request_is_not_sent_what_its_client_already_has(self):
+        s = self.session
+        for main, helper in (("codex", "claude"), ("claude", "agy"), ("agy", "codex")):
+            with self.subTest(main=main, helper=helper):
+                s.reset()
+                s.access.select("auto", str(self.project))
+                self.setup_role(main, helper)
+                self.state()
+                self.assertEqual(s.execute_gui(s.prepare("Keep the amber column.", {}), {}, approved_mode="auto"), 0)
+                one, two = "fee | 41.50 | OK", "fee | 42.00 | OK"
+                (first, *later), jobs = self.several(main, helper, text=one, then={"text": two})
+                for text in ("Stand by the green", "Keep the amber column.", "Implement your part"):
+                    self.assertIn(text, first["prompt"])
+                    for row in later:
+                        self.assertNotIn(text, row["prompt"])
+                for row in later:
+                    self.assertEqual((row["sid"], row["pid"]), (first["sid"], first["pid"]))
+                    self.assertIn("Same chat.", row["prompt"])
+                    self.assertIn("Do not commit", row["prompt"])
+                    self.assertIn(one, row["prompt"])  # the report of an earlier part is news
+                self.assertIn(two, later[1]["prompt"])
+                reports = [c["report"] for c in self.calls(main) if c.get("handoff")][-3:]
+                self.assertEqual([[line for line in text.splitlines() if "|" in line] for text in reports], [[one], [two], [two]])
+                # A finished part ends the wait of the main client that is connected now.
+                client = s.pool.hot[main]
+                self.assertEqual(jobs[0].crew.wake, client.pipe.wake)
+                self.assertEqual(client.bridge and client.bridge.wake, client.pipe.wake if main == "agy" else None)
+
+    def test_a_later_part_gets_everything_again_after_any_doubt(self):
+        def kill(job):
+            pipe = job.crew.seats[0].pool.hot["claude"].pipe
+            pipe.child.kill()
+            pipe.proc.wait(10)
+
+        cases = {"process": {"after": kill}, "effort": {"second": {"effort": "high"}},
+                 "scan": {"after": lambda job: (self.project / ".env").touch()},
+                 "rules": {"after": lambda job: (self.project / "AGENTS.md").write_text("New rules")},
+                 "limited": {"mode": "denied"}, "compacted": {"events": [{"type": "system", "subtype": "compact_boundary"}]}}
+        self.setup_role("codex", "claude")
+        for case, how in cases.items():
+            with self.subTest(case):
+                for name in (".env", "AGENTS.md"):
+                    (self.project / name).unlink(missing_ok=True)
+                self.session.reset()
+                self.session.access.select("auto", str(self.project))
+                (first, second, third), _ = self.several("codex", "claude", **how)
+                for text in ("Stand by the green", "Implement your part"):
+                    self.assertIn(text, second["prompt"])
+                    if case in ("process", "rules"):  # the doubt was about the second part only
+                        self.assertNotIn(text, third["prompt"])
+                # Only a client that is gone or no longer fits loses the conversation of this request.
+                self.assertEqual(second["sid"] == first["sid"], case not in ("process", "effort"))
 
     def test_changed_files_and_excerpts_across_all_clients(self):
         for main, helper in (("codex", "claude"), ("claude", "agy"), ("agy", "codex")):
@@ -165,6 +243,20 @@ class IdleClients(Base):
                 if action == "scan":
                     self.assertFalse(self.session.idle_helpers.available)
 
+    @unittest.skipUnless(os.name == "nt", "NTFS only")
+    def test_unchanged_environment_file_allows_reuse_but_edits_reset(self):
+        env = self.project / ".env"
+        env.write_text("VALUE=1")
+        self.setup_role("claude", "codex")
+        self.ask("Original cost", "codex")
+        same = self.ask("Check the cost", "codex")
+        self.assertIn("Same chat.", same)
+        self.assertNotIn(".env", same)
+        env.write_text("VALUE=2")
+        new = self.ask("Check again", "codex")
+        self.assertNotIn("Same chat.", new)
+        self.assertNotIn("VALUE=", new)
+
     def test_large_cumulative_usage_does_not_expire_a_compatible_helper(self):
         self.setup_role("codex", "claude")
         self.state(codex={"handoffs": [{"role": "code", "files": ["fees.py"], "task": "Check the fee."}]},
@@ -243,3 +335,61 @@ class IdleClients(Base):
         self.assertTrue(seats[1].pool.hot)
         self.assertTrue(seats[2].pool.hot)
         self.assertEqual(len({item["sid"] for item in self.turns("claude")}), 3)
+
+    def test_another_login_between_parts_of_one_request_starts_a_new_conversation(self):
+        s, probe, logins = self.session, providers.probe, {}
+
+        def named(name, *args, **kwargs):
+            status = probe(name, *args, **kwargs)
+            status.identity = logins.get(name, status.identity)
+            return status
+
+        def switch(job):
+            logins[job.stage.provider] = "B"
+
+        for helper in ("agy", "claude"):  # only Antigravity could still open what the first account saved
+            with self.subTest(helper=helper), mock.patch.object(providers, "probe", named):
+                logins[helper] = "A"
+                self.setup_role("codex", helper)
+                s.reset()
+                s.access.select("auto", str(self.project))
+                (first, second, third), _ = self.several("codex", helper, after=switch)
+                for name in ("pid", "sid"):
+                    self.assertNotEqual(second[name], first[name], name)
+                    self.assertEqual(third[name], second[name], name)
+                for text in ("Stand by the green", "Implement your part"):
+                    self.assertIn(text, second["prompt"])
+                    self.assertNotIn(text, third["prompt"])
+
+    def test_another_login_after_a_limit_does_not_resume_what_the_first_account_saved(self):
+        """The limit closes the client. Only the saved conversation is left when the third part starts."""
+        s, probe, work, done = self.session, providers.probe, self.session.run_helper, []
+
+        def named(name, *args, **kwargs):
+            status = probe(name, *args, **kwargs)
+            if name == "agy":
+                status.identity = "A" if len(done) < 2 else later
+            return status
+
+        def run(job):
+            work(job)
+            done.append(job)
+
+        self.setup_role("codex", "agy")
+        for later in ("B", "A"):  # the same account continues its conversation in a new process
+            with (self.subTest(later=later), mock.patch.object(providers, "probe", named),
+                  mock.patch.object(s, "run_helper", run)):
+                s.reset()
+                s.access.select("auto", str(self.project))
+                done.clear()
+                before, same = len(self.calls("agy")), later == "A"
+                (first, second, third), jobs = self.several("codex", "agy", quota_at=2)
+                self.assertEqual([job.ok for job in jobs], [True, False, True])
+                self.assertEqual((second["sid"], second["pid"]), (first["sid"], first["pid"]))
+                self.assertNotEqual(third["pid"], first["pid"])
+                self.assertEqual(third["sid"] == first["sid"], same)
+                opened = [call["connect"] for call in self.calls("agy")[before:] if "connect" in call]
+                self.assertEqual(opened, ["session/new", "session/resume" if same else "session/new"])
+                for text in ("Stand by the green", "Implement your part"):
+                    self.assertIn(text, third["prompt"])
+                self.assertNotIn("agy", s.journal.accounts)

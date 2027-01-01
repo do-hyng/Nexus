@@ -61,39 +61,48 @@ class Memory:
         return _reminder(paths), {**data, "previous": previous}
 
 
-def prepare(seat, stage, folder, mode, choice, rules, context, task, *, continued=None):
-    """Fall back to the full prompt if the file comparison, client or account changes."""
+def prepare(seat, stage, folder, mode, choice, rules, context, task, *, continued=None, returning=True):
+    """Fall back to the full prompt if the file comparison, client or account changes.
+
+    ``returning``: the client comes from an earlier request, so any doubt also ends its conversation.
+    A later part of the same request keeps the conversation and only gets everything again.
+    """
     earlier, seat.memory = seat.memory, None
     worker = seat.pool.hot.get(stage.provider)
-    before = changes.capture(folder)
+    before = changes.capture(folder, guarded=True)
     key = seat.pool.link_key(stage)
     paths = changes.since(earlier.files, before) if earlier else None
+    if earlier and earlier.files and before and paths is None and earlier.files.guarded != before.guarded:
+        before = None  # do not park a process that might have observed two environments
     if earlier and (paths is None or earlier.key != key or earlier.choice != choice or earlier.mode != mode
                     or earlier.rules != rules or not worker or not worker.identity or not worker.login):
-        seat.pool.close()
-        seat.journal.links.clear()
+        if returning:
+            seat.pool.close()
+            seat.journal.links.clear()
         earlier = None
     if not before:
         full = context()
         return None, full + task if full is not None else None
-    memory = Memory(stage.kind, key, choice, mode, rules, before, epoch=getattr(worker, "context_epoch", 0))
+    memory = Memory(stage.kind, key, choice, mode, rules, before)
     excerpts = context(lambda data, *args: memory.update(data, earlier, paths, *args))
     if excerpts is None:
         return None, None
     full, short = excerpts
-    if not earlier:
-        return memory, full + task
-    seat.journal.borrowed = worker
+    # Only a connected Codex client can name its account. This mark has the pool compare it there and replace the client.
+    # The others are compared before that. Within one request their replacement may still resume the conversation.
+    if earlier and (returning or stage.provider == "codex"):
+        seat.journal.borrowed = worker
 
     def prompt():
+        # Count compactions of the client that really gets this. The pool may have replaced a dead one.
         active = seat.pool.hot.get(stage.provider)
         memory.epoch = getattr(active, "context_epoch", 0)
-        if active is worker:
-            if earlier.epoch == memory.epoch:
-                return short + (continued or task)
-            # After automatic compaction restore the full excerpts and duties, including any file warning.
-            return _reminder(paths) + "\n\n" + full + task
-        return full + task
+        if not earlier or active is not worker:
+            return full + task
+        if earlier.epoch == memory.epoch:
+            return short + (continued or task)
+        # After automatic compaction restore the full excerpts and duties, including any file warning.
+        return _reminder(paths) + "\n\n" + full + task
 
     return memory, prompt
 

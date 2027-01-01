@@ -450,7 +450,7 @@ class Delegation(DesktopFixture):
         w.save(lambda d: team.set_helper(d, "code", provider="claude", policy="always"))
         self.send("다시 계속해줘")
         self.idle()
-        self.assertEqual(self.connections()[-1]["connect"], "thread/resume")
+        self.assertEqual([c["connect"] for c in self.connections()], ["thread/start"])
         (role, text), = told()[0]
         self.assertEqual(role, "developer")
         self.assertIn("assign this work to a helper: code (", text)
@@ -463,6 +463,33 @@ class Delegation(DesktopFixture):
         self.assertEqual(len(told()), 2)
         self.assertIn("No work is assigned", told()[1][0][1])
         self.assertEqual(len({t["sid"] for t in self.turns("codex")}), 1)
+        self.assertEqual(len({t["pid"] for t in self.turns("codex")}), 1)
+
+    def test_switching_helper_service_updates_hot_codex_once_per_change(self):
+        w = self.launch("codex", "claude", "agy")
+        for who in ("claude", "agy", "agy", "claude"):
+            w.save(lambda d: team.set_helper(d, "code", provider=who, policy="always"))
+            self.send("Continue")
+            self.idle()
+        self.assertEqual(len({t["pid"] for t in self.turns("codex")}), 1)
+        told = [c["injected"][0][1] for c in self.calls("codex") if "injected" in c]
+        self.assertEqual(len(told), 2)
+        self.assertIn("code: agy", told[0])
+        self.assertIn("code: claude", told[1])
+
+    def test_codex_restates_a_changed_assignment_after_compaction(self):
+        w = self.launch("codex", "claude", "agy")
+        w.save(lambda d: team.set_helper(d, "code", provider="claude", policy="always"))
+        self.send("Begin")
+        self.idle()
+        w.save(lambda d: team.set_helper(d, "code", provider="agy", policy="always"))
+        for request in ("Continue", "/compact", "After compression", "One more"):
+            self.send(request)
+            self.idle()
+        told = [c["injected"][0][1] for c in self.calls("codex") if "injected" in c]
+        self.assertEqual(len(told), 2)
+        for rules in told:
+            self.assertIn("code: agy", rules)
 
     def test_a_conversation_from_an_earlier_version_learns_the_assignment(self):
         w = self.launch("codex", "claude")

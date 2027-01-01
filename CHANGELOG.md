@@ -2,6 +2,35 @@
 
 [Releases and downloads](https://github.com/do-hyng/Nexus/releases) · [Release procedure](docs/RELEASING.md)
 
+## [v0.6.1](docs/releases/v0.6.1.md) · 2027-01-01
+
+- When you switch back to an AI and ask about a file or setting by name, Nexus can shorten older answers that do not mention it. With full history and search available, a long handover can also include matching lines from up to 200 missed turns. This uses local records without an extra model call.
+- With **Reuse helper sessions** and full history on, a code or documentation helper that takes several parts of one request gets shorter follow-up assignments. Nexus leaves out the instructions and chat excerpts the helper already received and repeats the essential rules.
+- Each part still includes the complete assignment, excerpts from your current request, new corrections, finished helper reports and any changed paths Nexus found. After a failed part, an uncertain file check, a change of model or settings, or detected context compression, the helper gets the full instructions and excerpts again.
+- When a task asks for an exact answer and nothing changed, failed or stayed unclear, a code or documentation helper can report that answer alone. Research and review reports still include their evidence.
+- Nexus asks the main AI to give helpers the scope, any missing facts and the answer format without retyping your request. Codex conversations started before this update keep their earlier tool description.
+- A single code or documentation helper can answer the whole request directly when the main AI delegates it that way. The chat and handover identify the writer. Required reviews still go through the main AI.
+- For other assignments Nexus can include a short, masked excerpt of local edits in the report. A switch of helper service no longer requires restarting a compatible Codex main process.
+- A stable local NTFS environment file can now be checked by metadata alone for helper reuse. If it changes, Nexus starts a new session on the next request.
+- Nexus handles a finished helper, or a Nexus tool call from Antigravity, as soon as it arrives. Before, it could wait briefly for the next check.
+- Your main AI, role settings, permissions and independent read-only reviews stay in effect. Speed and token use still depend on the work and the clients.
+
+<details>
+<summary>한국어</summary>
+
+- 이전에 쓰던 AI로 돌아와 파일명이나 설정명을 지정하면, 해당 이름이 없는 오래된 답변 일부를 줄여 전달합니다. 전체 대화 보관과 검색을 사용할 수 있으면 긴 인계문에 최근 놓친 200턴 안에서 찾은 관련 구절도 담을 수 있습니다. 이 과정은 PC에 저장된 기록을 사용하며 AI를 추가로 호출하지 않습니다.
+- **도우미 세션 이어쓰기**와 전체 대화 보관이 켜져 있으면, 같은 코드·문서 도우미가 한 요청에서 여러 일을 차례로 맡을 때 두 번째부터 더 짧은 지시를 받습니다. 이미 받은 지침과 대화 발췌는 생략하고 꼭 필요한 규칙은 다시 알립니다.
+- 맡은 일 전체와 현재 요청의 발췌, 새로 보낸 정정, 완료된 도우미 보고, Nexus가 찾은 변경 파일 경로는 매번 함께 전달합니다. 앞선 작업이 실패했거나 파일 비교가 불확실할 때, 모델이나 설정이 바뀌었을 때, 대화 압축을 감지했을 때는 전체 지침과 발췌를 다시 보냅니다.
+- 정확한 답만 요청한 작업에서 바뀌거나 실패하거나 불분명한 점이 없으면 코드·문서 도우미가 그 답만 보고할 수 있습니다. 조사와 검토 보고에는 계속 근거를 담습니다.
+- Nexus는 메인 AI가 도우미에게 일을 맡길 때 사용자의 요청을 다시 옮겨 적지 않고 작업 범위와 빠진 정보, 답변 형식을 적도록 안내합니다. 업데이트 전에 시작한 Codex 대화는 이전 도구 설명을 그대로 씁니다.
+- 코드나 문서 도우미 하나가 요청 전체를 맡으면 메인 AI의 선택에 따라 보고서가 바로 답변이 됩니다. 대화와 인계 기록에는 답변을 쓴 도우미를 표시합니다. 검토가 필요하면 메인 AI가 계속 진행합니다.
+- 그 밖의 보고에는 인식한 비밀값을 가린 짧은 변경 내역을 붙일 수 있습니다. 도우미 서비스를 바꿔도 호환되는 Codex 메인 연결은 유지합니다.
+- 로컬 NTFS에 있는 환경 파일은 내용을 읽지 않고 파일 정보로 변경 여부를 확인합니다. 파일이 바뀌면 다음 요청에서 도우미가 새 세션을 엽니다.
+- 도우미가 일을 마치거나 Antigravity가 Nexus 도구를 호출하면 바로 처리합니다. 이전에는 다음 확인 때까지 잠시 기다릴 수 있었습니다.
+- 메인 AI와 역할 설정, 권한, 독립적인 읽기 전용 검토는 그대로입니다. 속도와 토큰 사용량은 작업과 CLI에 따라 달라집니다.
+
+</details>
+
 ## [v0.6.0](docs/releases/v0.6.0.md) · 2027-01-01
 
 - The main AI can attach your messages from one earlier turn when it assigns work. This needs full history. The reference applies to that assignment only. Helpers still cannot search the chat.

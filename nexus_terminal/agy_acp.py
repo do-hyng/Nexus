@@ -295,7 +295,8 @@ class Antigravity:
 
         while True:
             if collector is not None and w.bridge:
-                w.bridge.pump(lambda call: w.lead.crew.call(call.name, call.args, clock, w, call.reply, call, bridge.PATIENCE),
+                from .lead import _serve
+                w.bridge.pump(lambda call: _serve(w, call.name, call.args, clock, call.reply, call, patience=bridge.PATIENCE),
                               w.lead.crew.drop)
             if collector is not None:
                 clock.poll()
@@ -337,6 +338,7 @@ class Antigravity:
                             if counters:
                                 collector.tokens(counters)
                         used = update.get("used")
+                        collector.context_size(update.get("size"), used)
                         if type(used) is int and used >= 0:
                             if getattr(w, "lead", None):
                                 # Only the first count can predate a note in this prompt.
@@ -356,7 +358,20 @@ class Antigravity:
                                 # warning. Only an increase shows that the model actually wrote those words.
                                 self.counted = self.notice if self.notice is not None else len(collector.text)
                             self.context_used = used
-                    self.confirm(pending.get(str(update.get("toolCallId"))), clock)
+                    tool = pending.get(str(update.get("toolCallId")))
+                    self.confirm(tool, clock)
+                    end = getattr(clock, "direct", None)
+                    if (end and end.turn == self.counter and end.thread == w.remote and end.received and not end.stopped
+                            and not collector.delegated and not collector.denials and not collector.fatal
+                            and self.notice is None and tool and tool.get("status") == "completed"
+                            and all(t.get("status") in ("completed", "failed") for t in pending.values())):
+                        clock.fetch()
+                        clock.check_cancel()
+                        if not clock.added and clock.crew.whole():
+                            # Both random receipt marks came back in this ACP prompt. Do not
+                            # cancel during MCP, or an unconfirmed report could be lost.
+                            end.stopped = True
+                            w.pipe.send({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": w.remote}})
                 continue
             if type(rid) is not int or rid != self.counter:
                 continue
@@ -390,7 +405,12 @@ class Antigravity:
             return  # quoted history is never a delivery receipt for another tool
         for said in steps.outputs(tool):
             for call in list(clock.crew.handed):
-                clock.arrived(call, call.came_back(said))
+                seen = call.came_back(said)
+                end = getattr(clock, "direct", None)
+                if end and call is end.ref and end.job.report_id in seen:
+                    end.received = True
+                else:
+                    clock.arrived(call, seen)
 
     def reply(self, rid, name, body, collector, pending, answered, clock):
         w = self.worker
@@ -648,6 +668,16 @@ class Antigravity:
         usage = _usage(result)
         quota = _QUOTA_NOTICE.search(col.text)
         failed = self.notice is not None and _NOTICE.fullmatch(col.text, self.notice) is not None
+        end = getattr(clock, "direct", None)
+        if (end and end.stopped and end.received and end.turn == self.counter and end.thread == w.remote
+                and result.get("stopReason") == "cancelled" and not result.get("error") and not col.fatal
+                and not quota and not failed and not col.delegated and not col.denials):
+            clock.check_cancel()
+            col.discard_draft()
+            end.complete(col)
+            col.usage = usage or {"unmeasured": 1}
+            col.tokens()
+            return
         # A warning sign can also be part of the model's advice, including after a tool call.
         if failed and usage.get("output") and not _notice_text(col.text[self.notice:]).startswith(_CLIENT_NOTICES):
             failed = False

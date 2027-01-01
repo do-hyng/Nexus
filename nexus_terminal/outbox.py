@@ -16,6 +16,7 @@ import uuid
 from .textutil import cut
 
 MESSAGE, ANSWER, REPORT, NOTE = KINDS = ("message", "answer", "report", "note")
+FINISHED = "[Nexus] This helper finished the request. Preserve the result. Do not run the work again.\n"
 # waiting: goes out next. sent: on its way, and nobody knows yet whether it arrived. kept: a report that its helper's caller fetches.
 WAITING, SENT, KEPT = STATES = ("waiting", "sent", "kept")
 
@@ -128,7 +129,9 @@ def words(rows, wrap=lambda text: text):
     """One message for the client. A report is never presented as something the user said."""
     said = "\n\n".join(row["text"] for row in rows if row["kind"] != REPORT)
     late = reports(rows)
-    return "\n\n".join(filter(None, (said and wrap(said), late and f"{LATE}\n\n{late}")))
+    if late and not all(row["text"].startswith(FINISHED) for row in rows if row["kind"] == REPORT):
+        late = f"{LATE}\n\n{late}"
+    return "\n\n".join(filter(None, (said and wrap(said), late)))
 
 
 def again(rows):

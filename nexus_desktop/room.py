@@ -107,6 +107,17 @@ def role_work(turn, role):
             continue
         reports = [r for r in _rows(turn.get("reports")) if _visible(r) and r.get("job") == ident
                    and r.get("provider") == job["provider"]]
+        if not reports:
+            # A direct reply has only one stored body. Recover it for the same
+            # role even if it has fallen outside the two most recent exchanges.
+            for answer in _rows(turn.get("answers")):
+                author = answer.get("author") if _visible(answer) else None
+                if _visible(author) and author.get("id") == ident and author.get("provider") == job["provider"]:
+                    reports.append(answer)
+            for rows in timeline(turn)[2]:
+                for i, helper in writers(rows).items():
+                    if helper == ident and rows[i][0] == job["provider"]:
+                        reports.append({"text": rows[i][1]})
         if len(reports) == 1:
             report = reports[0]
             if report.get("state") == "limited":
@@ -179,6 +190,17 @@ def completed(rows):
             finished.update(dict.fromkeys(pending[-count:], index))
             pending.clear()
     return finished
+
+
+def writers(rows):
+    """Only an explicit, single-message completion links an earlier answer to a helper."""
+    result = {}
+    for i, end in completed(rows).items():
+        marker = rows[end][1]
+        if (_visible(marker) and marker.get("messages") == 1 and isinstance(marker.get("helper"), str)
+                and marker["helper"]):
+            result[i] = marker["helper"]
+    return result
 
 
 def timeline(turn):
@@ -270,13 +292,15 @@ def messages(turn):
                 yield _name(body.get("provider")) + " helper", state + ("\n" + files if files else "")
         if i < len(answers) and _visible(answers[i]):
             answer = answers[i]
-            author = _name(answer.get("provider") or turn.get("provider"))
+            main = _name(answer.get("provider") or turn.get("provider"))
+            writer = answer.get("author")
+            author = _name(writer["provider"]) if _visible(writer) and isinstance(writer.get("provider"), str) else main
             text = answer.get("text")
             if (turn.get("short") or answer.get("role") == "저장된 요약") and isinstance(text, str):
                 yield from _summary(text, author)
             else:
                 yield author, text
-            yield author + " files", ", ".join(_files(answer.get("files")))
+            yield main + " files", ", ".join(_files(answer.get("files")))
     if turn.get("short") and turn.get("stopped") and isinstance(turn.get("progress"), str):
         yield from _summary(turn["progress"], _name(turn.get("provider")), stopped=True)
     if files := ", ".join(_files(turn.get("files"))):

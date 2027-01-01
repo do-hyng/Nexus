@@ -266,10 +266,10 @@ def tools(cfg, enabled, main, write=True) -> tuple:
             + "\n".join(lines) + "\n"
             "Normally do small edits and questions yourself. Delegate independent multi-step work or broad lookups"
             + (". ALWAYS roles take precedence even for one line" if any(p == "always" for _, p in roles.values()) else "") + ".\n"
-            "Batch independent parts in one call. Nexus supplies excerpts of this request (up to 1600 characters) and recent "
-            "work. Give each part a short scope and any essential facts missing from those excerpts. Do not repeat the request. "
-            "Allow minutes for work and approvals. Never poll, find or stop helper processes. Use reports and checks already "
-            "run. Verify only what still needs checking after all parts finish. Do not build extra checking tools." + (_SIDE if side else "")),
+            "Batch independent parts in one call. Each helper gets excerpts of this request (up to 1600 characters), the last two "
+            "turns and finished reports when available. Do not retype them. Allow minutes for work and approvals. Never poll, "
+            "find or stop helper processes. Use reports and checks already run. Verify only what still needs checking after all "
+            "parts finish. Do not build extra checking tools." + (_SIDE if side else "")),
         "inputSchema": {
             "type": "object", "additionalProperties": False, "required": ["parts"],
             "properties": {"parts": {"type": "array", "minItems": 1, "maxItems": MAX_PARTS, "items": {
@@ -277,13 +277,19 @@ def tools(cfg, enabled, main, write=True) -> tuple:
                 "properties": {
                     "role": {"type": "string", "enum": [*roles, *off]},
                     "task": {"type": "string",
-                             "description": "Scope, constraints and completion criteria."},
+                             "description": "Scope, constraints, completion criteria, any required answer format and essential facts "
+                                            "missing from the excerpts."},
                     "request_turn": {"type": "integer", "minimum": 1,
                                      "description": "Optional known earlier turn number for verbatim user context. Never guess."},
                     "files": {"type": "array", "items": {"type": "string"},
                               "description": "Paths to change, to build on or to start from."},
                     **pick,
                 }}}}}}
+    if main in PROVIDERS:
+        hand_off["inputSchema"]["properties"]["final"] = {
+            "type": "boolean", "description": "One code or docs part is the entire request. Its answer can go straight to the user."}
+    if main == "claude":
+        hand_off["_meta"] = {"anthropic/alwaysLoad": True}
     collect = {
         "name": COLLECT,
         "description": f"Wait for parts started with {TOOL}" + (" in the background" if side else "") + " and read their reports. "
@@ -476,6 +482,14 @@ def rules(cfg, enabled, main, write=True) -> str:
                      f"`{TOOL}`, not to a subagent of your own. Use your own subagents for everything else, such as exploring this "
                      f"codebase, or when `{TOOL}` refuses or its helpers are busy"
                      + (f" (never for {', '.join(fixed + gone)})" if fixed or gone else "") + ".")
+        sample = '{"parts":[{"role":"' + next(iter(here)) + '","task":"..."}]}'
+        call = (f"text(await tools.nexus__delegate({sample}))" if main == "codex" else
+                f"mcp__nexus__delegate with {sample}" if main == "claude" else f"Nexus delegate with {sample}")
+        lines.append(f"Delegate directly without a lookup: {call}. Use the configured role.")
+        if "code" in here or "docs" in here:
+            lines.append("If one code or docs part covers the entire request and needs no further work or review, "
+                         "set final=true alongside parts to let its report answer the user. Otherwise use reported "
+                         "changes and checks, inspecting only what still needs verification.")
     return "\n\n".join(lines)
 
 
@@ -550,7 +564,7 @@ def changed_rules(text, before=None, *, delegate=True) -> str:
     if _ASSIGNED not in text:
         helpers = (f"No work is assigned to a helper in advance any more. Decide yourself when to use the {TOOL} tool."
                    if delegate else "No Nexus helpers are available for this request.")
-    return ("The user changed the Nexus settings. This replaces what they said before and also covers unfinished work. "
+    return ("Current Nexus settings. This replaces what they said before and also covers unfinished work. "
             + " ".join(filter(None, (own, text, helpers))))
 
 
@@ -558,6 +572,8 @@ def arguments(raw) -> tuple[list, bool]:
     """Validate a model-supplied call: its parts, and whether to answer at once. Nothing is guessed."""
     if not isinstance(raw, dict):
         raise PlanError("parts must be a list of hand-offs.")
+    if "final" in raw and type(raw["final"]) is not bool:
+        raise PlanError("final must be true or false.")
     background = raw.get("background", False)
     if not isinstance(background, bool):
         raise PlanError("background must be true or false.")
@@ -625,8 +641,9 @@ _DUTY = {"code": "Implement your part so that it really works, and check it with
          "review": "Read the result yourself and find the problems that matter, with evidence. Do not change files."}
 
 
-_REPORT = {"code": "When done, briefly report only what you did, the files you changed, how you checked it with what result, and what "
-                   "you could not confirm.",
+# Research and review always give their evidence. Nexus itself adds changed files and refused steps to a report.
+_REPORT = {"code": "If the requested exact answer suffices and nothing changed, failed or remains uncertain, give it alone. "
+                   "Otherwise briefly report only changes, files, checks, results and gaps.",
            "research": "Briefly report only the conclusion, where the evidence is, constraints and what you could not confirm. "
                        "Call a guess a guess.",
            "review": "Briefly report only problems you actually confirmed, the most important first, each with file path, line number "
@@ -649,16 +666,18 @@ def _listing(folder) -> str:
 
 
 def helper_prompt(stage, call, folder, *, continued=False) -> str:
+    direct = ("Your report may go directly to the user. Answer the full request in the user's language and format. "
+              "State any incomplete work or checks. " if call.get("final") else "")
     bound = ("Change only files in the working folder that belong to your part. If related files are listed, another helper may be "
              "changing the others: touch those only if you must, and say so in your report."
              ) if stage.write else "You are read-only. Do not change files."
     files = "\n\n[Related files]\n" + "\n".join(call["files"]) if call["files"] else ""
     if continued and stage.write and stage.kind in ("code", "docs"):
-        # A previous successful assignment supplied the full role. Repeat essential limits even on a warm client.
+        # A previous successful assignment supplied the full role and report rules. Repeat essential limits even on a warm client.
         return (f"You are taking one part as the {stage.kind} helper again. Keep changes to your part in this folder. "
                 "Preserve others' work. Do not commit, push, deploy, bypass permissions or call other AI services. "
-                "Check once. Briefly report changes, files, checks and gaps in the language of the task.\n\n"
-                f"[Your part]\n{call['task']}{files}\n")
+                "Check once. Report in the task language. Same reporting and exact-answer rules.\n\n"
+                f"{direct}[Your part]\n{call['task']}{files}\n")
     blind = stage.provider == "agy" and not stage.write
     wide = _WIDE if blind and stage.kind == "research" else _OWN if stage.provider != "agy" else ""
     listing = _listing(folder) if blind else ""
@@ -670,7 +689,7 @@ def helper_prompt(stage, call, folder, *, continued=False) -> str:
             "repeat the same check. "
             f"{_REPORT.get(stage.kind, _REPORT['code'])} Do not copy long file contents or describe every step. "
             "Write the report in the language of the task below.\n\n"
-            f"[Your part]\n{call['task']}{files}{listing}\n")
+            f"{direct}[Your part]\n{call['task']}{files}{listing}\n")
 
 
 def report(stage, result, elapsed) -> str:

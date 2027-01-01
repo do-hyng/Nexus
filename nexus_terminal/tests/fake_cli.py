@@ -802,6 +802,8 @@ def run_live():
             # Anything a client can report while it works, as recorded from the real ones.
             if "pause" in event:
                 time.sleep(event["pause"])
+            elif event.get("wait_for_release"):
+                wait_for_release()
             elif NAME == "codex":
                 emit({**event, "params": {**context, **event["params"]}})
                 if event["method"] in ("item/commandExecution/requestApproval", "item/fileChange/requestApproval") and "id" in event:

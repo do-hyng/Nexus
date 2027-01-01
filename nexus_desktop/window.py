@@ -14,7 +14,7 @@ from PySide6.QtWidgets import QApplication, QDialog, QMessageBox
 
 from nexus_desktop.locales.interface import activate, bind, count_ui, duration, joined, retranslate, ui
 from nexus_desktop.locales.notifications import notice
-from nexus_terminal import app, leftovers, planner, providers, scratch
+from nexus_terminal import app, leftovers, planner, providers, scratch, team
 from nexus_terminal.lead import key_for as main_key
 from nexus_terminal.planner import COMPACT
 from nexus_terminal.config import EFFORT_NAME, PROVIDERS, ConfigError, ConfigStore
@@ -166,6 +166,8 @@ class Conversation(ConversationView):
                 or self.composer.provider.service() != checking[0] or not self.host.enabled(checking[0])):
             return
         choice, catalog = self.model_choice(), self.host.shared.get(checking[0])
+        if choice[0] == team.MEETING:
+            return
         self.run_job(lambda: session.start_early(checking, choice, catalog), lambda *_: None)
 
     @property
@@ -884,6 +886,8 @@ class Conversation(ConversationView):
             self.host.reload_list()
         elif event == "warning":
             self.tell(notice(data["text"]))
+        elif event == "verification":
+            self.app_line(ui(data["text"]))
         elif event == "ended" and data["sid"] == self.active_id:
             self.stopped_marker()
         elif event == "stopped":
@@ -1291,13 +1295,13 @@ class Window(Workspace):
             self.refresh_efforts()
         if was != modes.mode_for(self):
             self.access_changed()
-        elif any(previous.get(k) != self.cfg.get(k) for k in ("providers", "main", "helpers")):
+        elif any(previous.get(k) != self.cfg.get(k) for k in ("providers", "main", "helpers", "meeting")):
             for chat in self.conversations():
                 chat.clear_permissions()
         self.refresh_access()
         for chat in self.conversations():
             chat.composer.editor.key = current["send_key"]
-            if changed or providers_changed:
+            if changed or providers_changed or previous.get("meeting") != self.cfg.get("meeting"):
                 chat.session.evict_helpers(self.cfg)
                 if not chat.foreground:
                     chat.composer.provider.populate(self.cfg, self.catalogs)
@@ -1894,8 +1898,8 @@ class Window(Workspace):
                 {"model": turns[-1].get("chat_model"), "effort": turns[-1].get("chat_effort")} if turns else {})
             if last:
                 chosen = last.get("model")
-                if (isinstance(chosen, list) and len(chosen) == 2 and chosen[0] in PROVIDERS
-                        and (chosen[1] is None or isinstance(chosen[1], str))):
+                if chosen == list(team.MEETING) or (isinstance(chosen, list) and len(chosen) == 2
+                        and chosen[0] in PROVIDERS and (chosen[1] is None or isinstance(chosen[1], str))):
                     self.composer.provider.populate(self.cfg, self.catalogs, tuple(chosen))
                 effort = last.get("effort")
                 if isinstance(effort, str) and EFFORT_NAME.fullmatch(effort) and effort != "auto":
@@ -1992,7 +1996,9 @@ class Window(Workspace):
             yield
 
     def draw_event(self, provider, text):
-        if provider == "picked" and isinstance(text, dict):
+        if provider == "verification" and isinstance(text, str):
+            self.chat.app_line(ui(text))
+        elif provider == "picked" and isinstance(text, dict):
             self.chat.show_choice(text)
         elif (provider == "step" and isinstance(text, dict) and text.get("provider") in PROVIDERS
               and (step := restored(text.get("step")))):
@@ -2029,10 +2035,7 @@ class Window(Workspace):
             return
         if name == "/model":
             self.composer.editor.take()
-            # Closing autocomplete moves the selector on the start screen.
-            self.composer.layout().activate()
-            self.chat.layout().activate()
-            self.composer.provider.showPopup()
+            self.composer.model_list.open()
             return
         if name != "/permissions":
             return
@@ -2114,6 +2117,11 @@ class Window(Workspace):
         picker, effort = page.composer.provider, page.composer.effort
         provider, model = picker.choice()
         name = picker.service()
+        if (provider, model) == team.MEETING:
+            if not all(self.enabled(p) for p in PROVIDERS):
+                page.tell(ui("회의에는 세 서비스가 모두 필요합니다. 설정 → 서비스 연결을 확인하세요."))
+                return None
+            return {"model": model}
         # Without a list nothing speaks against the choice. The planner reads one and checks it.
         known = not name or not self.enabled(name) or self.listed(name)
         if known and picker.currentData(picker.UNAVAILABLE):

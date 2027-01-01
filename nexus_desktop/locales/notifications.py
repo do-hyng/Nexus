@@ -22,7 +22,7 @@ _FORMATS = (
     (r"(.+) CLI를 실행할 수 없습니다: (.+)", "Couldn’t start {0} CLI. {1}"),
     (r"(.+)에서 지정한 강도 (\S+) 지원을 확인할 수 없습니다\.", "Couldn’t verify that {0} supports {1} reasoning effort."),
     (r"(.+)에서 사용을 허용한 모델을 찾지 못했습니다\. 모델 목록과 허용 설정을 확인하세요\.",
-     "{0} has no available models on your list. Check Settings → Main AI and helpers."),
+     "{0} has no available models on your list. Check Settings → Nexus → Default."),
     (r"(.+)에서 허용하지 않았거나 사용할 수 없는 모델입니다: (.+)", "{1} is unavailable or isn’t allowed for {0}."),
     (r"(.+)의 허용 목록에서 모델을 선택할 수 없습니다\.", "No allowed model is available for {0}."),
     (r"Claude 모델 이름이 올바르지 않습니다: (.+)", "Invalid Claude model ID · {0}"),

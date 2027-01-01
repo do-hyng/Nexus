@@ -31,7 +31,7 @@ from .locales.interface import ui
 from .locales.notifications import english, notice
 from .outputs import Capture, Ineligible
 from . import handover, modes, questions, room
-from . import helpers
+from . import helpers, meeting
 
 ROLE_LOCK = threading.RLock()
 STEPS_KEPT = 200  # per request, so that a stored conversation stays small
@@ -532,6 +532,7 @@ class TurnRecord:
     tracker: Capture | None = None
     running: object | None = None
     finished: set = field(default_factory=set)
+    discussion: str = ""
     lock: threading.Lock = field(default_factory=threading.Lock)
 
     def finish_helper(self, job_id):
@@ -583,6 +584,8 @@ class DesktopSession(app.Session):
         self.unrecorded = []  # full records whose write failed
         self.unsaved = None  # the state the last turn ended in, while that is not stored yet
         self._gui_roles = None
+        self._meeting = None
+        self._meeting_clients = {}
         self.idle_helpers = helpers.IdleHelpers()
         self.read_choices = Archive.choices
         self._asking = threading.Lock()
@@ -1142,7 +1145,7 @@ class DesktopSession(app.Session):
         crew.recall, crew.snapshot = recall, snapshot
 
         def whole():
-            return (current() and self.preserve and not turn.recovering and not turn.capture and not self.original_added
+            return (current() and not turn.discussion and self.preserve and not turn.recovering and not turn.capture and not self.original_added
                     and not self.original_sizes and 0 < len(self.original_request) <= 1600
                     and room.public_text(self.original_request, strict=True) == self.original_request
                     and not any(kind == "" for _, kind, _ in turn.events))
@@ -1157,6 +1160,7 @@ class DesktopSession(app.Session):
 
     def pin_roles(self, cfg):
         # One immutable snapshot per send. Only a known edit from this window can be deferred.
+        self._meeting = team.meeting_choice(cfg)
         saved = self.assignments(cfg)
         self._gui_roles = saved, saved
         return saved
@@ -1431,6 +1435,28 @@ class DesktopSession(app.Session):
             self.send_event(event, {**data, "crew": job.crew, "turn": job.records})
 
     # --- one turn -----------------------------------------------------------
+    def consult(self, attempt, folder, status):
+        return meeting.Conference(self, attempt.plan, folder, status, self._meeting_clients).discuss()
+
+    def meeting_history(self):
+        with contextlib.closing(Archive.recent(self, max(0, self.journal.rounds - 12))) as recent:
+            return meeting.history(recent)
+
+    def _finish_attempt(self, attempt, res, elapsed):
+        code = super()._finish_attempt(attempt, res, elapsed)
+        if code == app.OK and attempt.plan.meeting is not None:
+            # The writer already completed its action. A review failure must not
+            # turn that action into a pending task or erase the completed answer.
+            try:
+                review = meeting.Conference(self, attempt.plan, self.workdir, None, self._meeting_clients)
+                outcome = review.verify(res)
+            except (KeyboardInterrupt, ConfigError, OSError, RuntimeError, ValueError):
+                outcome = meeting.INCOMPLETE
+            if outcome:
+                self.chat_events.append((len(self.capture), "verification", outcome))
+                self.send_event("verification", {"text": outcome})
+        return code
+
     def _retry_context(self, plan, i, continuing):
         """Only bridge work the target conversation may not have seen."""
         if not self.turn.recovering:
@@ -1462,6 +1488,8 @@ class DesktopSession(app.Session):
         continuing = self.continues(plan, i)
         context, since = self._retry_context(plan, i, continuing)
         text = context + super()._prompt(plan, i, results, since=since)
+        if plan.meeting is not None:
+            text = self.turn.discussion + text
         if continuing:
             return text
         if plan.stages[i].provider == "agy" and not self.journal.rounds:
@@ -1838,6 +1866,8 @@ class DesktopSession(app.Session):
             return self.catalog(name)
 
         if retry is None:
+            if (options.get("provider"), options.get("model")) == team.MEETING:
+                cfg = meeting.settings(cfg, self._meeting)
             plan = team.make_plan(text, cfg, self.enabled(cfg), models, access=self.planned_mode, **options)
         else:
             # The pickers can say "automatic". The saved stage holds the choice that actually ran.
@@ -1872,6 +1902,10 @@ class DesktopSession(app.Session):
         # The configured Nexus main can resolve to exactly the same model as a
         # direct pick. Keep the original picker choice, also for retry and /compact.
         direct = team.direct_choice(options.get("provider"), options.get("model"))
+        if (options.get("provider"), options.get("model")) == team.MEETING and text != planner.COMPACT:
+            self._meeting_clients = meeting.prepare(self, plan, cfg, client, retry is not None)
+        elif plan.meeting is not None:
+            raise planner.PlanError(meeting.INVALID)
         self._prepared_cli = (plan, client, direct)
         return plan
 
@@ -2062,6 +2096,8 @@ class DesktopSession(app.Session):
         self.queued_picks = []
         self._staff(cfg, mode, stage, tools, write)
         self.attach_record(self.crew, self.turn)
+        if plan.meeting is not None:
+            self.meeting_instructions = preferences(cfg)["instructions"]
         if cfg.get("reuse_helpers") is True and self.preserve and write and mode != "full" and not retry:
             self.crew.mode = mode
             self.crew.rules = digest(preferences(cfg)["instructions"])

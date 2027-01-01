@@ -6,7 +6,7 @@ import re
 import string
 from unicodedata import category
 
-from PySide6.QtCore import QEvent, Qt, Signal
+from PySide6.QtCore import QEvent, Qt, QTimer, Signal
 from PySide6.QtWidgets import QFrame, QSizePolicy
 
 from nexus_terminal.planner import COMPACT
@@ -154,6 +154,175 @@ class CommandMenu(QFrame):
             # A command runs with Enter, whichever key sends a message.
             if not event.isAutoRepeat():
                 self.editor.submitted.emit()
+        else:
+            return False
+        return True
+
+
+class ModelList(QFrame):
+    """Two levels in the command area. The editor keeps the keyboard throughout."""
+
+    ROOT = object()  # None is the Nexus group, just as it is in the bottom selector.
+
+    def __init__(self, editor, provider):
+        super().__init__()
+        self.setObjectName("card")
+        self.editor, self.provider = editor, provider
+        self.service, self.selected = self.ROOT, None
+        self.rows = {}
+        layout = box(self, 5, 2)
+        self.back = button("", "command")
+        self.back.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.back.clicked.connect(self.go_back)
+        heading = row(self.back, (12, 9, 12, 9), 12)
+        self.caption = label("", "strong")
+        heading.addWidget(self.caption)
+        heading.addStretch()
+        heading.addWidget(label("←", "muted"))
+        layout.addWidget(self.back)
+        self.area = scroll(QFrame())
+        self.area.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        # The first selection can precede the layout of a newly opened list.
+        self.area.verticalScrollBar().rangeChanged.connect(self.reveal)
+        layout.addWidget(self.area)
+        self.hide()
+        editor.installEventFilter(self)
+        editor.content_changed.connect(self.hide)
+        provider.installEventFilter(self)
+        provider.opening.connect(self.hide)
+        provider.refreshed.connect(self.refresh)
+
+    def open(self):
+        if self.provider.isEnabled():
+            self.provider.opening.emit()
+            self.editor.setFocus()
+            self.show_page(self.ROOT, self.provider.currentData())
+
+    def go_back(self):
+        self.show_page(self.ROOT, self.service)
+
+    def show_page(self, service, selected):
+        self.service = service
+        self.rows = {}
+        self.area.takeWidget().deleteLater()
+        page = QFrame()
+        self.items = box(page, spacing=2)
+        self.area.setWidget(page)
+        self.back.setVisible(service is not self.ROOT)
+        self.show()
+        self.refresh()
+        if selected not in self.rows or not self.rows[selected].isEnabled():
+            selected = next((k for k, item in self.rows.items() if item.isEnabled()), None)
+        self.select(selected)
+
+    def add_choice(self, key, title):
+        item = self.rows[key] = button("", "command")
+        item.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        item.setCheckable(True)
+        line = row(item, (12, 9, 12, 9), 12)
+        if self.service is not self.ROOT:
+            item.title = Elided(title, "strong", item)
+            line.addWidget(item.title, 1)
+        else:
+            line.addWidget(label(title, "strong"))
+            item.detail = label("", "muted")
+            line.addWidget(item.detail)
+            line.addStretch()
+        item.mark = label("", "muted")
+        line.addWidget(item.mark)
+        line.addWidget(label("›" if self.service is self.ROOT else "↵", "muted"))
+        item.clicked.connect(lambda checked=False: self.choose(key))
+        self.items.addWidget(item)
+        return item
+
+    def refresh(self):
+        if self.isHidden():
+            return
+        p = self.provider
+        root = self.service is self.ROOT
+        choices = p.GROUPS if root else p.available(self.service)
+        current = p.currentData() if root else p.choice()
+        if not root:
+            title = p.GROUPS[self.service] + "   ·" + ui("  뒤로")
+            self.caption.setText(title)
+            self.back.setAccessibleName(title)
+        # Never put a different model under a pending click during a catalog refresh.
+        for key, item in self.rows.items():
+            if key not in choices:
+                item.setEnabled(False)
+        for key, title in choices.items():
+            item = self.rows.get(key) or self.add_choice(key, title)
+            detail = ""
+            if root:
+                available = p.available(key)
+                if key is None:
+                    detail = " / ".join(available.values())
+                else:
+                    count = len(available)
+                    detail = ui("모델 1개") if count == 1 else ui("모델 {total}개", total=count)
+                item.detail.setText(detail)
+                item.setEnabled(bool(available))
+            else:
+                item.title.set_full(title)
+                item.setEnabled(True)
+            item.mark.setText("✓" if current == key else "")
+            item.setAccessibleName(" · ".join(filter(None, (title, detail, item.mark.text()))))
+        if self.rows:
+            height = next(iter(self.rows.values())).minimumSizeHint().height()
+            visible = min(len(self.rows), 4 if root else 3)
+            self.area.setFixedHeight(height * visible + self.items.spacing() * (visible - 1))
+
+    def select(self, key):
+        self.selected = key
+        for name, item in self.rows.items():
+            item.setChecked(name == key)
+        if key in self.rows:
+            QTimer.singleShot(0, self, self.reveal)
+
+    def reveal(self):
+        if not self.isHidden() and self.selected in self.rows:
+            self.area.ensureWidgetVisible(self.rows[self.selected], 0, 0)
+
+    def choose(self, key):
+        if self.isHidden() or key not in self.rows or not self.rows[key].isEnabled():
+            return
+        if self.service is self.ROOT:
+            self.show_page(key, self.provider.choice())
+        else:
+            self.hide()
+            self.provider.select_choice(key)
+
+    def eventFilter(self, watched, event):
+        if self.isHidden():
+            return False
+        if watched is self.provider:
+            if event.type() == QEvent.Type.EnabledChange and not self.provider.isEnabled():
+                self.hide()
+            return False
+        if event.type() in (QEvent.Type.FocusOut, QEvent.Type.Hide):
+            self.hide()
+        if event.type() != QEvent.Type.KeyPress or self.editor.composing:
+            return False
+        key = event.key()
+        enter = key in (Qt.Key.Key_Return, Qt.Key.Key_Enter)
+        modifiers = event.modifiers() & ~Qt.KeyboardModifier.KeypadModifier
+        if modifiers and not (enter and modifiers == Qt.KeyboardModifier.ControlModifier):
+            return False
+        if key == Qt.Key.Key_Escape:
+            self.hide()
+        elif key in (Qt.Key.Key_Left, Qt.Key.Key_Backspace) and self.service is not self.ROOT:
+            self.go_back()
+        elif key in (Qt.Key.Key_Up, Qt.Key.Key_Down, Qt.Key.Key_Home, Qt.Key.Key_End):
+            keys = [k for k, item in self.rows.items() if item.isEnabled()]
+            if keys:
+                if key in (Qt.Key.Key_Home, Qt.Key.Key_End) or self.selected not in keys:
+                    self.select(keys[-1 if key in (Qt.Key.Key_End, Qt.Key.Key_Up) else 0])
+                else:
+                    delta = 1 if key == Qt.Key.Key_Down else -1
+                    self.select(keys[(keys.index(self.selected) + delta) % len(keys)])
+        elif enter or (key == Qt.Key.Key_Right and self.service is self.ROOT):
+            if not event.isAutoRepeat():
+                self.choose(self.selected)
         else:
             return False
         return True

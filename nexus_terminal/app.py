@@ -488,6 +488,10 @@ class Session:
             self.pool.close(stage.provider)
         return folder, status, reason
 
+    def consult(self, attempt, folder, status):
+        """Only a desktop meeting can dispatch to more than one client."""
+        raise ConfigError(PREPARED_CHANGED)
+
     def _execute(self, attempt: Attempt) -> int:
         """Run the turn's only step. Nothing is retried or moved to another service."""
         plan, i = attempt.plan, attempt.index
@@ -501,6 +505,14 @@ class Session:
             actual, status, reason = self._ready(stage, attempt.client)
             if reason is not None:
                 return self._stopped(plan, i, reason, False)
+            if plan.meeting is not None:
+                problem = self.consult(attempt, actual, status)
+                if problem:
+                    return self._stopped(plan, i, problem, False)
+                # A discussion can outlast permission changes and even a CLI upgrade.
+                actual, status, reason = self._ready(stage, attempt.client)
+                if reason is not None:
+                    return self._stopped(plan, i, reason, False)
             res = self.pool.run(
                 stage, actual, self.journal, status, lambda: self._prompt(plan, i, attempt.results),
                 progress=self.progress, timeout=self.timeout, cancelled=self.cancelled,

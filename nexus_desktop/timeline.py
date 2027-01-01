@@ -524,6 +524,25 @@ class Notes(QFrame):
         return body
 
 
+def meeting_text(outcome):
+    """Show the participant’s public words and translate the final control line."""
+    speech = outcome["speech"]
+    body, _, last = speech.rstrip().rpartition("\n")
+    key, _, value = last.partition(":")
+    value = value.strip().lower()
+    if outcome.get("role") == "회의 · 상호 검토" and key.upper() == "REPLY":
+        if value == "none":
+            return body.rstrip() or ui("추가 답변 요청 없음")
+        peers = [p.strip() for p in value.split(",")]
+        if all(p in LABELS for p in peers):
+            last = ui("추가 답변 요청 · {names}", names=", ".join(LABELS[p] for p in peers))
+    elif outcome.get("role") == "회의 · 결과 검증" and key.upper() == "VERDICT":
+        result = {"pass": "검증 통과", "issue": "문제 발견", "unknown": "검증 불확실"}.get(value)
+        if result:
+            last = ui(result)
+    return "\n".join(filter(None, (body, last)))
+
+
 class HelperWork(Work):
     """A helper beside the main agent: one line that follows it, and its own steps inside."""
 
@@ -601,6 +620,13 @@ class HelperWork(Work):
     def finish(self, outcome):
         """``outcome`` is what the conversation keeps: ok, elapsed, reason and the number of files."""
         self.outcome = outcome
+        if isinstance(outcome.get("speech"), str) and outcome["speech"]:
+            speech = label(meeting_text(outcome), "normal", True)
+            speech.setTextFormat(Qt.TextFormat.PlainText)
+            speech.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            speech.setContentsMargins(6, 4, 8, 8)
+            self.inner.addWidget(speech)
+            self.head.can_open = lambda: True
         self.show_tokens(outcome)
         self.ring.set_state(False, False)
         self.ring.hide()

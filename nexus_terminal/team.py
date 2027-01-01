@@ -16,6 +16,7 @@ from .textutil import clip_middle, trim_message
 HELPERS = {"code": "코드 작성", "docs": "문서 작성", "research": "조사", "review": "검토"}
 READ_ONLY = ("research", "review")
 POLICIES = ("auto", "always", "off")
+MEETING = (None, "meeting")  # a Nexus picker choice, never a CLI model id
 FIRST = {"code": "claude", "docs": "agy", "research": "agy", "review": None}
 # Tried in this order when a role has no service of its own. Only enabled ones count.
 PREFERENCE = {"code": ("claude", "codex", "agy"), "docs": ("agy", "claude", "codex"),
@@ -80,6 +81,34 @@ def set_main(cfg, **values):
     cfg["main"] = {**main_choice(cfg), **values}
 
 
+def meeting_choice(cfg):
+    """Materialize independent meeting defaults on the first explicit edit."""
+    saved = cfg.get("meeting")
+    saved = saved if isinstance(saved, dict) else {}
+    main = main_choice(cfg)
+    lead = saved.get("lead")
+    if lead not in PROVIDERS:
+        lead = main["provider"] or next((p for p in PROVIDERS if cfg["providers"][p]["enabled"]), PROVIDERS[0])
+    members = saved.get("members")
+    members = members if isinstance(members, dict) else {}
+    choices = {}
+    for name in PROVIDERS:
+        default = main if main["provider"] == name else cfg["providers"][name]
+        choices[name] = {**_choice(members.get(name, default)), "provider": name}
+    return {"lead": lead, "members": choices}
+
+
+def set_meeting(cfg, *, lead=None, member=None):
+    value = meeting_choice(cfg)
+    if lead in PROVIDERS:
+        value["lead"] = lead
+    if member:
+        choice = _choice(member)
+        if choice["provider"]:
+            value["members"][choice["provider"]] = choice
+    cfg["meeting"] = value
+
+
 def set_helper(cfg, role, **values):
     if not isinstance(cfg.get("helpers"), dict):
         cfg["helpers"] = {}
@@ -104,6 +133,11 @@ def direct_choice(provider, model):
 
 def selection(cfg, enabled, provider=None, model=None):
     """The client, fixed model and fixed effort behind a choice that leaves some of them open."""
+    if (provider, model) == MEETING:
+        meeting = meeting_choice(cfg)
+        name = main_provider(cfg, enabled, meeting["lead"])
+        member = meeting["members"][name]
+        return name, member["model"], member["effort"]
     who = main_provider(cfg, enabled, provider)
     saved = main_choice(cfg)
     if model or saved["provider"] not in (None, who):

@@ -6,6 +6,7 @@ from unittest.mock import patch
 from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
 from PySide6.QtGui import QMouseEvent
 from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QLabel
 
 from nexus_desktop.engine import edit_preferences
 from nexus_desktop.tests.test_desktop import DesktopFixture, QT
@@ -43,49 +44,246 @@ class ModelPicker(DesktopFixture):
                          menu.actionGeometry(action).center())
         self.assertIsNone(self.picker.menu)
 
-    def test_model_command_lists_services_and_selects_nexus_directly(self):
+    def test_model_command_lists_services_and_selects_default_from_nexus(self):
         w = self.launch_picker(*PROVIDERS)
         editor, commands, p = w.composer.editor, w.composer.commands, self.picker
-        for service, title in zip(PROVIDERS, ("Codex", "Claude", "Antigravity")):
+        for service in PROVIDERS:
             with self.subTest(service=service):
                 editor.setPlainText("/m")
                 QTest.keyClick(editor, Qt.Key.Key_Tab)
                 self.assertEqual(editor.toPlainText(), "/model")
                 QTest.keyClick(editor, Qt.Key.Key_Return)
                 self.assertTrue(editor.empty and commands.isHidden())
-                self.assertEqual([a.text() for a in p.menu.actions()], ["Nexus", "Codex", "Claude", "Antigravity"])
-                sub = self.hover(title)
+                self.assertIsNone(p.menu)
+                panel = w.composer.model_list
+                self.assertTrue(panel.isVisible())
+                self.assertEqual(list(panel.rows), [None, *PROVIDERS])
+                QTest.mouseClick(panel.rows[service], Qt.MouseButton.LeftButton)
                 self.assertEqual(p.choice(), (None, None))
-                first = sub.actions()[0].data()
+                first = next(iter(panel.rows))
                 self.assertEqual(first[0], service)
-                self.click(sub, sub.actions()[0])
+                QTest.mouseClick(panel.rows[first], Qt.MouseButton.LeftButton)
                 self.assertEqual(p.choice(), first)
+                self.assertTrue(panel.isHidden())
                 editor.setPlainText("/")
                 commands.rows["/model"].click()
-                self.assertEqual([a.text() for a in p.menu.actions() if a.isChecked()], [title])
-                self.assertFalse(any(a.menu().isVisible() for a in p.menu.actions()[1:]))
-                self.click(p.menu, p.menu.actions()[0])
+                self.assertEqual(panel.selected, service)
+                panel.rows[None].click()
+                self.assertEqual(p.choice(), first)
+                self.assertEqual(list(panel.rows), [(None, None), team.MEETING])
+                self.assertEqual([item.title.full for item in panel.rows.values()], ["기본", "회의"])
+                panel.rows[None, None].click()
                 self.assertEqual(p.choice(), (None, None))
+                self.assertTrue(panel.isHidden())
                 self.assertIsNone(w.settings)
         self.assertFalse(w.active_id or self.turns())
 
-    def test_model_menu_opens_at_the_selector_after_slash_suggestions_collapse(self):
+    def test_model_list_replaces_slash_suggestions_above_the_editor(self):
         w = self.launch_picker("claude")
-        p = self.picker
-        positions = []
-        p.opening.connect(lambda: positions.append(p.mapToGlobal(QPoint())))
+        c, p = w.composer, self.picker
         w.resize(938, 635)
-        w.composer.editor.setPlainText("/")
+        c.editor.setPlainText("/")
         QTest.qWait(50)
-        w.composer.commands.rows["/model"].click()
+        original = c.commands.geometry()
+        c.commands.rows["/model"].click()
         QTest.qWait(50)
-        self.assertEqual(positions, [p.mapToGlobal(QPoint())])
-        QTest.keyClick(p.menu, Qt.Key.Key_End)
-        QTest.keyClick(p.menu, Qt.Key.Key_Return)
-        sub = p.menu.actions()[2].menu()
-        self.wait(sub.isVisible, 3)
-        QTest.keyClick(sub, Qt.Key.Key_Return)
+        panel = c.model_list
+        self.assertEqual(panel.width(), original.width())
+        self.assertLess(panel.geometry().bottom(), c.surface.y())
+        self.assertIsNone(p.menu)
+        QTest.keyClick(c.editor, Qt.Key.Key_Down)
+        self.assertEqual(panel.selected, "claude")
+        QTest.keyClick(c.editor, Qt.Key.Key_Return)
+        self.assertEqual(panel.service, "claude")
+        QTest.keyClick(c.editor, Qt.Key.Key_Left)
+        self.assertIs(panel.service, panel.ROOT)
+        self.assertEqual(panel.selected, "claude")
+        QTest.keyClick(c.editor, Qt.Key.Key_Right)
+        QTest.keyClick(c.editor, Qt.Key.Key_Return)
         self.assertEqual(p.choice()[0], "claude")
+        self.assertTrue(panel.isHidden())
+        self.assertFalse(self.turns())
+
+    def test_inline_picker_scrolls_refreshes_and_keeps_a_revoked_choice_inert(self):
+        w = self.launch_picker("codex")
+        c, p = w.composer, self.picker
+        w.resize(938, 635)
+        w.catalogs["codex"] = [providers.Model(f"gpt-new-{i}") for i in range(130)]
+        w.refresh_services()
+        c.editor.setPlainText("/model")
+        QTest.keyClick(c.editor, Qt.Key.Key_Return)
+        panel = c.model_list
+        panel.rows["codex"].click()
+        QTest.keyClick(c.editor, Qt.Key.Key_End)
+        last = ("codex", "gpt-new-129")
+        self.assertEqual(panel.selected, last)
+        self.wait(lambda: not panel.rows[last].visibleRegion().isEmpty())
+        self.assertLess(panel.geometry().bottom(), c.surface.y())
+        w.catalogs["codex"] = [providers.Model("gpt-mini")]
+        w.refresh_services()
+        self.assertFalse(panel.rows[last].isEnabled())
+        QTest.keyClick(c.editor, Qt.Key.Key_Return)
+        self.assertEqual(p.choice(), (None, None))
+        self.assertTrue(panel.isVisible())
+        QTest.keyClick(c.editor, Qt.Key.Key_Down)
+        QTest.keyClick(c.editor, Qt.Key.Key_Return)
+        self.assertEqual(p.choice(), ("codex", "gpt-mini"))
+        self.assertFalse(self.turns())
+
+    def test_inline_picker_in_english_honors_ctrl_enter_and_dismissal(self):
+        w = self.launch_picker("codex")
+        w.save(lambda cfg: edit_preferences(cfg, language="en"))
+        c = w.composer
+        c.editor.setPlainText("/model")
+        c.send.click()
+        panel = c.model_list
+        self.assertIn("Default / Meeting", panel.rows[None].accessibleName())
+        QTest.keyClick(c.editor, Qt.Key.Key_Down)
+        QTest.keyClick(c.editor, Qt.Key.Key_Return, Qt.KeyboardModifier.ControlModifier)
+        self.assertEqual(panel.service, "codex")
+        QTest.keyClick(c.editor, Qt.Key.Key_Left)
+        hurried = []
+        c.editor.hurried.connect(lambda: hurried.append(True))
+        QTest.keyClick(c.editor, Qt.Key.Key_Enter,
+                       Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.KeypadModifier)
+        self.assertEqual(hurried, [])
+        self.assertEqual(panel.service, "codex")
+        QTest.keyClick(c.editor, Qt.Key.Key_Escape)
+        self.assertTrue(panel.isHidden())
+        self.assertEqual(c.provider.choice(), (None, None))
+        c.editor.setPlainText("/model")
+        QTest.keyClick(c.editor, Qt.Key.Key_Return)
+        c.provider.setEnabled(False)
+        self.assertTrue(panel.isHidden())
+        self.assertFalse(self.turns())
+
+    def test_inline_meeting_tracks_the_lead_and_uses_each_members_own_effort(self):
+        w = self.launch_picker(*PROVIDERS)
+        w.save(lambda d: team.set_meeting(d, lead="claude", member={
+            "provider": "claude", "model": "claude-opus-9-9", "effort": "low"}))
+        c, p = w.composer, self.picker
+        c.effort.pick("high")
+        picked = []
+        c.service_change.connect(lambda: picked.append(w.chat.model_choice()))
+        c.editor.setPlainText("/model")
+        QTest.keyClick(c.editor, Qt.Key.Key_Return)
+        panel = c.model_list
+        QTest.keyClick(c.editor, Qt.Key.Key_Right)
+        self.assertIn("Nexus", panel.caption.text())
+        self.assertEqual(panel.selected, (None, None))
+        QTest.keyClick(c.editor, Qt.Key.Key_Backspace)
+        self.assertIsNone(panel.selected)
+        QTest.keyClick(c.editor, Qt.Key.Key_Return)
+        QTest.keyClick(c.editor, Qt.Key.Key_Down)
+        w.refresh_services()
+        self.assertEqual(panel.selected, team.MEETING)
+        QTest.keyClick(c.editor, Qt.Key.Key_Enter,
+                       Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.KeypadModifier)
+        self.assertTrue(panel.isHidden())
+        self.assertEqual(w.chat.model_choice(), (team.MEETING, None))
+        self.assertEqual(picked, [(team.MEETING, None)])
+        self.assertEqual(w.shown_choice(w.chat), {"model": "meeting"})
+        self.assertTrue(c.effort.isHidden())
+        self.assertEqual((p.currentText(), p.service()), ("Nexus · 회의", "claude"))
+        w.duties.prepare()
+        shown = [x.text() for x in w.duties.findChildren(QLabel) if x.isVisibleTo(w.duties)]
+        for name in ("회의 메인", "Codex", "Claude", "Antigravity", "Low"):
+            self.assertEqual(shown.count(name), 1)
+        self.assertEqual(shown.count("참여 AI"), 2)
+        self.assertNotIn("High", shown)
+        self.assertNotIn("코드 작성", shown)
+        w.save(lambda d: team.set_meeting(d, lead="agy"))
+        self.assertEqual((p.choice(), p.service()), (team.MEETING, "agy"))
+        self.assertIsNone(c.effort.currentData())
+        c.editor.setPlainText("/model")
+        QTest.keyClick(c.editor, Qt.Key.Key_Return)
+        QTest.keyClick(c.editor, Qt.Key.Key_Right)
+        self.assertEqual(panel.selected, team.MEETING)
+        self.assertEqual(panel.rows[team.MEETING].mark.text(), "✓")
+        QTest.keyClick(c.editor, Qt.Key.Key_Home)
+        QTest.keyClick(c.editor, Qt.Key.Key_Return)
+        self.assertEqual(w.chat.model_choice(), ((None, None), "high"))
+        self.assertEqual(picked[-1], ((None, None), "high"))
+        self.assertTrue(c.effort.isVisible())
+        self.assertFalse(self.turns())
+
+    def test_meeting_is_restored_without_the_previous_effort_or_a_new_request(self):
+        w = self.launch_picker(*PROVIDERS)
+        w.composer.effort.pick("high")
+        self.send("First question")
+        self.idle()
+        sid = w.active_id
+        self.picker.select_choice(team.MEETING)
+        self.idle()
+        w.new()
+        self.idle()
+        self.assertEqual(w.chat.model_choice(), ((None, None), None))
+        self.assertTrue(w.composer.effort.isVisible())
+        w.restore(sid)
+        self.idle()
+        self.assertEqual(w.chat.model_choice(), (team.MEETING, None))
+        self.assertTrue(w.composer.effort.isHidden())
+        self.assertEqual(len(self.turns()), 1)
+
+    def test_compacting_in_meeting_only_addresses_the_lead_and_restores_chat_effort_on_return(self):
+        w = self.launch_picker(*PROVIDERS)
+        w.save(lambda d: team.set_meeting(d, lead="claude", member={
+            "provider": "claude", "model": "claude-opus-9-9", "effort": "low"}))
+        self.picker.select_choice(("claude", "claude-opus-9-9"))
+        self.send("First question")
+        self.idle()
+        self.picker.select_choice((None, None))
+        w.composer.effort.pick("high")
+        self.picker.select_choice(team.MEETING)
+        self.send("/compact")
+        self.idle()
+        self.assertEqual([t["name"] for t in self.turns()], ["claude", "claude"])
+        compact = self.turns()[-1]
+        self.assertEqual(compact["prompt"], "/compact")
+        self.assertEqual(compact["args"][compact["args"].index("--effort") + 1], "low")
+        self.assertEqual(w.chat.model_choice(), (team.MEETING, None))
+        self.picker.select_choice((None, None))
+        self.assertEqual(w.chat.model_choice(), ((None, None), "high"))
+
+    def test_bottom_nexus_submenu_retranslates_and_keeps_disabled_services_visible_in_roles(self):
+        w = self.launch_picker("codex")
+        p = self.picker
+        p.showPopup()
+        sub = self.hover("Nexus")
+        default, meeting = sub.actions()
+        self.assertEqual([default.text(), meeting.text()], ["기본", "회의"])
+        self.assertTrue(default.isChecked())
+        w.save(lambda cfg: edit_preferences(cfg, language="en"))
+        self.assertEqual([default.text(), meeting.text()], ["Default", "Meeting"])
+        self.click(sub, meeting)
+        self.assertEqual((p.choice(), p.currentText()), (team.MEETING, "Nexus · Meeting"))
+        w.duties.prepare()
+        shown = [x.text() for x in w.duties.findChildren(QLabel) if x.isVisibleTo(w.duties)]
+        self.assertEqual(shown.count("Off"), 2)
+        self.assertIn("Change in Settings → Nexus → Meeting", shown)
+        self.send("Keep this draft")
+        self.assertEqual(w.composer.editor.toPlainText(), "Keep this draft")
+        self.assertTrue(w.notice.isVisible())
+        p.showPopup()
+        self.assertTrue(p.menu.actions()[0].isChecked())
+        sub = self.hover("Nexus")
+        self.assertEqual([a.isChecked() for a in sub.actions()], [False, True])
+        self.click(sub, sub.actions()[0])
+        self.assertEqual(p.choice(), (None, None))
+        self.assertFalse(self.turns())
+
+    def test_inline_picker_returns_or_closes_without_overwriting_a_new_draft(self):
+        w = self.launch_picker("codex")
+        c = w.composer
+        c.editor.setPlainText("/model")
+        QTest.keyClick(c.editor, Qt.Key.Key_Return)
+        panel = c.model_list
+        panel.rows["codex"].click()
+        panel.back.click()
+        self.assertEqual(panel.selected, "codex")
+        c.editor.insertPlainText("keep this draft")
+        self.assertTrue(panel.isHidden())
+        self.assertEqual(c.editor.toPlainText(), "keep this draft")
         self.assertFalse(self.turns())
 
     def test_model_command_during_approval_keeps_current_task_and_applies_to_next_request(self):
@@ -98,16 +296,18 @@ class ModelPicker(DesktopFixture):
         try:
             editor.setPlainText(" / MODEL ")
             QTest.keyClick(editor, Qt.Key.Key_Return)
-            self.assertIsNotNone(p.menu)
-            QTest.keyClick(p.menu, Qt.Key.Key_Escape)
+            panel = w.composer.model_list
+            self.assertTrue(panel.isVisible())
+            QTest.keyClick(editor, Qt.Key.Key_Escape)
+            self.assertTrue(panel.isHidden())
             self.assertIs(w.prompt, card)
             self.assertEqual(w.chat.model_choice(), before)
             editor.setPlainText("/model")
             QTest.keyClick(editor, Qt.Key.Key_Escape)
             QTest.keyClick(editor, Qt.Key.Key_Return)
-            self.assertFalse(p.menu.actions()[3].isEnabled())
-            sub = self.hover("Claude")
-            self.click(sub, sub.actions()[0])
+            self.assertFalse(panel.rows["agy"].isEnabled())
+            panel.rows["claude"].click()
+            panel.rows[panel.selected].click()
             self.assertIs(w.prompt, card)
             self.assertEqual(p.choice()[0], "claude")
             self.assertEqual(w.state, "running")
@@ -162,7 +362,8 @@ class ModelPicker(DesktopFixture):
         QTest.keyClick(p.menu, Qt.Key.Key_Escape)
         self.assertEqual(p.choice(), first)
         p.showPopup()
-        self.click(p.menu, p.menu.actions()[0])
+        sub = self.hover("Nexus")
+        self.click(sub, sub.actions()[0])
         self.assertEqual(p.choice(), (None, None))
         self.assertEqual(p.currentText(), "Nexus · Claude")
         self.assertEqual(w.composer.editor.toPlainText(), "초안 유지")

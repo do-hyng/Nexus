@@ -2,6 +2,25 @@
 
 [Releases and downloads](https://github.com/do-hyng/Nexus/releases) · [Release procedure](docs/RELEASING.md)
 
+## [v0.6.2](docs/releases/v0.6.2.md) · 2027-01-01
+
+- Open `/model` above the message box. Choose **Nexus → Default** for your usual team or **Nexus → Meeting** for a three-way discussion. Choose **Codex**, **Claude** or **Antigravity** to work directly with a model.
+- In **Settings → Nexus → Meeting**, select a lead and a model for each service. All three receive your request and recent chat excerpts. They propose solutions independently, review the other proposals and respond to objections. The lead gives the final answer. Meetings use all three subscriptions.
+- When Nexus detects file changes, participants who did not make the changes review the result. If verification stops or fails, the completed action stays in the chat.
+- Use **↑** and **↓** to move, **Enter** to select, **←** to go back and **Esc** to cancel. Long lists scroll with the selection. Both pickers use the same allowed models.
+- Switching while a task runs applies to the next request. The current task keeps its model. The selector below the message box still opens its usual menu.
+
+<details>
+<summary>한국어</summary>
+
+- 입력창 위 `/model` 목록에서 **Nexus → 기본**을 고르면 기존 팀으로, **Nexus → 회의**를 고르면 세 AI의 토론으로 진행합니다. **Codex**, **Claude**, **Antigravity**를 선택하면 해당 모델을 단독으로 씁니다.
+- **설정 → Nexus → 회의**에서 회의 메인과 세 서비스의 모델을 지정합니다. 세 AI가 요청과 최근 대화 일부를 받아 각자 해결책을 제안하고 서로 검토합니다. 반론이 있으면 해당 참여자가 답하고 메인이 최종 답변을 정리합니다. 회의는 세 서비스의 구독 한도를 모두 사용합니다.
+- Nexus가 파일 변경을 감지하면 작성에 참여하지 않은 AI가 검증합니다. 검증이 중단되거나 실패해도 이미 끝난 작업은 대화에 남습니다.
+- **↑**, **↓** 키로 이동하고 **Enter**로 선택합니다. **←** 키로 돌아가거나 **Esc**로 취소할 수 있습니다. 긴 목록은 선택한 항목을 따라 스크롤됩니다. 두 메뉴 모두 같은 모델 허용 설정을 따릅니다.
+- 작업 중에 선택한 모델은 다음 요청부터 적용됩니다. 진행 중인 작업은 원래 모델을 유지합니다. 입력창 아래 모델 선택 버튼은 이전과 같이 동작합니다.
+
+</details>
+
 ## [v0.6.1](docs/releases/v0.6.1.md) · 2027-01-01
 
 - When you switch back to an AI and ask about a file or setting by name, Nexus can shorten older answers that do not mention it. With full history and search available, a long handover can also include matching lines from up to 200 missed turns. This uses local records without an extra model call.

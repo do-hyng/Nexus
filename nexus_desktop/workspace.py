@@ -478,7 +478,7 @@ class ConversationView(QWidget):
         before, self.seen_choice = self.seen_choice, self.model_choice()
         (service, model), effort = self.seen_choice
         if before and before[0] != (service, model):
-            self.note_choice("model", self.composer.provider.currentText() if service else None)
+            self.note_choice("model", self.composer.provider.currentText() if service or model else None)
         elif before and before[1] != effort:
             self.note_choice("effort", effort)
         self.keep_choices()
@@ -521,7 +521,9 @@ class ConversationView(QWidget):
         # Before launch a changed permission reauthorizes this very task. Afterwards it is for the next turn.
         access = self.session.next_access or self.session.access
         planned = self.session.planned_mode
-        m.same = not self.other_model() and (self.state in ("planning", "queued") or planned is None
+        # A new message cannot reach three independent participants at the same instant.
+        meeting = self.sent_choice and self.sent_choice[0] == team.MEETING
+        m.same = not meeting and not self.other_model() and (self.state in ("planning", "queued") or planned is None
                                              or access.mode(self.cfg, self.session.cwd) == planned)
         return m
 

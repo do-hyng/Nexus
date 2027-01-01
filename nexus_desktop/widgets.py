@@ -10,10 +10,10 @@ from PySide6.QtGui import (QColor, QCursor, QDesktopServices, QFont, QFontMetric
 from PySide6.QtWidgets import (QApplication, QFrame, QGraphicsDropShadowEffect, QGridLayout, QLineEdit, QMenu,
                                QPlainTextEdit, QSizePolicy, QTextBrowser, QTextEdit, QMessageBox)
 from nexus_desktop.locales.interface import bind, duration, joined, ui
-from nexus_terminal import providers
+from nexus_terminal import providers, team
 from .engine import effort_label, effort_routes, main_choice, model_options, model_title, strings
 from . import links, modes
-from .commands import CommandMenu, permission_description
+from .commands import CommandMenu, ModelList, permission_description
 from .details import Details, token_pair
 from nexus_terminal.providers import LABELS
 from nexus_terminal.config import PROVIDERS
@@ -207,17 +207,20 @@ class ChatModel(Combo):
     refreshed = Signal()
     MODEL = Qt.ItemDataRole.UserRole + 1
     UNAVAILABLE = Qt.ItemDataRole.UserRole + 2
+    GROUPS = {None: "Nexus", **{name: LABELS[name] for name in PROVIDERS}}
 
     def __init__(self):
         super().__init__([], None, True)
         self.menu = None
-        self.main = None
+        self.main = self.meeting_lead = None
         self.currentIndexChanged.connect(self.describe)
 
     def choice(self):
         return (self.currentData(), self.currentData(self.MODEL))
 
     def service(self):
+        if self.choice() == team.MEETING:
+            return self.meeting_lead
         return self.currentData() or self.main
 
     def describe(self):
@@ -237,7 +240,9 @@ class ChatModel(Combo):
         self.setAccessibleName(t("model"))
         wanted = selected if selected is not None else self.choice()
         self.main = main = main_choice(cfg)[0]
-        items = [(None, None, f"Nexus · {LABELS[main]}" if main else "Nexus")]
+        self.meeting_lead = team.meeting_choice(cfg)["lead"]
+        items = [(None, None, f"Nexus · {LABELS[main]}" if main else "Nexus"),
+                 (*team.MEETING, "Nexus · " + ui("회의"))]
         for provider in PROVIDERS:
             settings = cfg["providers"][provider]
             if not settings["enabled"]:
@@ -285,19 +290,24 @@ class ChatModel(Combo):
         action.setChecked(self.choice() == choice)
         action.triggered.connect(lambda _checked=False: self.select_choice(choice))
 
+    def available(self, service):
+        """The same filtered choices for the bottom selector and /model."""
+        if service is None:
+            return {(None, None): ui("기본"), team.MEETING: ui("회의")}
+        choices = {}
+        for i in range(self.count()):
+            if self.itemData(i) != service or self.itemData(i, self.UNAVAILABLE):
+                continue
+            model = self.itemData(i, self.MODEL)
+            if model:
+                choices[service, model] = self.itemText(i).partition(" · ")[2] or model
+        return choices
+
     def update_menu(self):
         """Populate submenus from the same filtered catalog used for execution."""
-        nexus, *groups = self.menu.actions()
-        nexus.setChecked(self.choice() == (None, None))
-        for service, parent in zip(PROVIDERS, groups):
+        for service, parent in zip(self.GROUPS, self.menu.actions()):
             sub = parent.menu()
-            choices = {}
-            for i in range(self.count()):
-                if self.itemData(i) != service or self.itemData(i, self.UNAVAILABLE):
-                    continue
-                model = self.itemData(i, self.MODEL)
-                if model:
-                    choices[service, model] = self.itemText(i).partition(" · ")[2] or model
+            choices = self.available(service)
             parent.setEnabled(bool(choices))
             parent.setChecked(self.currentData() == service)
             # An in-flight lookup may finish during a hover. Keep old rows in
@@ -319,9 +329,8 @@ class ChatModel(Combo):
         self.menu = menu = popup(QMenu(self))
         menu.setObjectName("modelPicker")
         menu.setMinimumWidth(179)
-        self.option(menu, "Nexus", (None, None))
-        for service in PROVIDERS:
-            sub = popup(SubMenu(LABELS[service], menu))
+        for title in self.GROUPS.values():
+            sub = popup(SubMenu(title, menu))
             sub.setObjectName("modelPicker")
             sub.setMinimumWidth(205)
             menu.addMenu(sub).setCheckable(True)
@@ -369,14 +378,25 @@ class ChatEffort(Combo):
         self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.t = strings({})
         self.routes = {}
+        self.before_meeting = None
         self.currentIndexChanged.connect(self.describe)
         self.describe()
 
     def populate(self, cfg, catalogs, choice, *, switched=False, restore=None):
         self.t = strings(cfg)
         self.setAccessibleName(self.t("effort"))
-        self.routes = effort_routes(cfg, catalogs, main_choice(cfg, choice))
-        selected = restore or self.currentData()
+        meeting = choice == team.MEETING
+        self.setVisible(not meeting)
+        if meeting:
+            # The three members each have their own effort. Keep the chat override
+            # only for a switch back in this composer, never for a new chat.
+            if switched:
+                self.before_meeting = self.currentData()
+            self.routes, selected = {}, None
+        else:
+            self.routes = effort_routes(cfg, catalogs, main_choice(cfg, choice))
+            selected = restore or (self.before_meeting if switched else None) or self.currentData()
+            self.before_meeting = None
         rows = [(None, self.t("autoEffortLabel")), *((key, effort_label(key)) for key in self.routes)]
         if selected and selected not in self.routes:
             # Changing to another model clears incompatible settings. A background
@@ -494,6 +514,8 @@ class Composer(QFrame):
         tools = row(self.controls, (5, 0, 5, 0), 4)
         tools.addStretch()
         self.provider = ChatModel()
+        self.model_list = ModelList(self.editor, self.provider)
+        layout.insertWidget(0, self.model_list)
         self.provider.activated.connect(self.service_change)
         tools.addWidget(self.provider)
         self.effort = ChatEffort()

@@ -44,7 +44,8 @@ def tone(color, default="sub"):
 
 def service_rules():
     return "".join(f"""
-    QLabel[service="{name}"],QLabel#desc[service="{name}"],QLabel#muted[service="{name}"] {{color:{getattr(C, name + "_text")};}}
+    QLabel[service="{name}"],QLabel#desc[service="{name}"],QLabel#muted[service="{name}"],
+    QRadioButton#meetingLead[service="{name}"]:enabled {{color:{getattr(C, name + "_text")};}}
     QProgressBar#limit[service="{name}"]::chunk {{background:{getattr(C, name)};border-radius:2px;}}"""
                    for name in C.SERVICES)
 
@@ -107,6 +108,13 @@ def sheet():
 
     QCheckBox,QRadioButton {{background:transparent;spacing:8px;}}
     QRadioButton:disabled {{color:{C.muted};}}
+    QRadioButton#meetingLead {{font-weight:600;min-height:32px;}}
+    QRadioButton#meetingLead::indicator {{width:14px;height:14px;border:1px solid {C.focus};border-radius:8px;}}
+    QRadioButton#meetingLead::indicator:checked {{width:6px;height:6px;border:5px solid {C.primary};background:{C.page};}}
+    QRadioButton#meetingLead::indicator:disabled {{border-color:{C.muted};}}
+    QTabBar#nexusTabs::tab {{color:{C.muted};padding:8px 18px;min-width:68px;border-bottom:2px solid {C.line};}}
+    QTabBar#nexusTabs::tab:hover {{background:{C.alt};color:{C.text};}}
+    QTabBar#nexusTabs::tab:selected {{color:{C.text};font-weight:600;border-color:{C.primary};}}
     QPushButton {{background:transparent;color:{C.sub};border:1px solid transparent;padding:6px 10px;border-radius:9px;}}
     QPushButton:hover,QPushButton#soft:hover {{background:{C.alt};color:{C.text};}}
     QPushButton:pressed {{background:{C.pick};}}

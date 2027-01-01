@@ -4,8 +4,8 @@ from __future__ import annotations
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer, Signal, Slot
-from PySide6.QtWidgets import (QButtonGroup, QDialog, QFileDialog, QFrame, QLabel, QMessageBox, QPlainTextEdit,
-                               QStackedWidget, QWidget)
+from PySide6.QtWidgets import (QButtonGroup, QDialog, QFileDialog, QFrame, QGridLayout, QLabel, QMessageBox, QPlainTextEdit,
+                               QRadioButton, QStackedWidget, QTabBar, QWidget)
 
 from nexus_desktop.locales.interface import choices, language, ui
 from nexus_terminal import planner, providers, team
@@ -14,7 +14,7 @@ from nexus_terminal.providers import LABELS
 from .engine import (INSTRUCTIONS_LIMIT, client_name, effort_label, effort_routes, preferences, edit_preferences, model_options, model_title,
                      selected_key, strings)
 from .model_access import ModelAccess
-from .visuals import Page, PathText, Spin, label, button, box, frame, row, scroll, Switch, Combo, service_label, set_role
+from .visuals import Page, PathText, Spin, label, button, box, frame, line, row, scroll, Switch, Combo, service_label, set_role
 from .locales.notifications import notice
 from . import modes
 from .commands import permission_description
@@ -23,7 +23,7 @@ from .permission_ui import FullWarning
 
 PAGES = [
     ("plug", "서비스 연결", "사용할 서비스를 켜고 공식 CLI의 구독 계정으로 연결하세요."),
-    ("branch", "메인 AI와 도우미", "대화를 맡을 메인 AI와 일을 나눠 맡을 도우미, 사용할 모델을 정하세요."),
+    ("branch", "Nexus", "모드별로 AI와 모델을 정하세요. 대화 모드는 입력창 아래에서 바꿀 수 있습니다."),
     ("shield", "권한", "AI가 묻지 않고 할 수 있는 일의 범위를 정하세요."),
     ("monitor", "화면과 입력", "화면 언어, 테마, 글자 크기와 전송 키를 바꾸세요."),
     ("database", "작업 폴더와 대화", "앱을 켤 때 열 폴더와 대화 보관 방식을 정하세요."),
@@ -104,39 +104,58 @@ class AgentPicker(QWidget):
     """A client, then its model and strength. Anything left on automatic stays Nexus's choice."""
     changed = Signal(dict)
 
-    def __init__(self, name):
+    def __init__(self, name, *, provider=None):
         super().__init__()
         bar = row(self, spacing=8)
+        self.provider = provider
         self.boxes = {}
         for key, title in (("provider", ui("서비스")), ("model", ui("모델")), ("effort", ui("추론 강도"))):
+            if provider and key == "provider":
+                continue
             combo = (ServiceCombo if key == "provider" else Combo)([], None)
             combo.setAccessibleName(f"{name} · {title}")
             combo.activated.connect(lambda _, k=key: self.pick(k))
             self.boxes[key] = combo
-            bar.addWidget(combo, 1)
+            bar.addWidget(combo, 2 if provider and key == "model" else 1)
 
     def value(self):
-        return {key: combo.currentData() for key, combo in self.boxes.items()}
+        value = {key: combo.currentData() for key, combo in self.boxes.items()}
+        if self.provider:
+            value["provider"] = self.provider
+        return value
 
     def populate(self, cfg, catalogs, value):
         self.cfg, self.catalogs = cfg, catalogs
         who, model, effort = (value[k] for k in ("provider", "model", "effort"))
-        services = [(p, LABELS[p]) for p in PROVIDERS if cfg["providers"][p]["enabled"] or p == who]
-        self.boxes["provider"].set_items([(None, ui("자동")), *services], who)
+        if not self.provider:
+            services = [(p, LABELS[p]) for p in PROVIDERS if cfg["providers"][p]["enabled"] or p == who]
+            self.boxes["provider"].set_items([(None, ui("자동")), *services], who)
         models = (providers.permitted_models(who, catalogs.get(who, []), cfg["providers"][who].get("allowed_models"))
                   if who else [])
-        rows = [(None, strings(cfg)("autoModel")), *((key, model_title(who, models, key)) for key in model_options(who, models))]
+        rows = [(None, ui("자동") if self.provider else strings(cfg)("autoModel"))]
+        for key in model_options(who, models):
+            title = model_title(who, models, key)
+            rows.append((key, title.partition(" · ")[2] if self.provider else title))
         chosen = selected_key(who, models, model) if who and model else None
-        if model and chosen not in dict(rows):
+        missing_model = bool(model and chosen not in dict(rows))
+        if missing_model:
             chosen = model
             rows.append((model, model + ui(" (목록에 없음)")))
         self.boxes["model"].set_items(rows, chosen)
         self.boxes["model"].setEnabled(bool(who))
         levels = [(k, effort_label(k)) for k in effort_routes(cfg, catalogs, (who, chosen))] if who else []
-        if effort and effort not in dict(levels):
+        missing_effort = bool(effort and effort not in dict(levels))
+        if missing_effort:
             levels.append((effort, effort + ui(" (미지원)")))
-        self.boxes["effort"].set_items([(None, strings(cfg)("autoEffortLabel")), *levels], effort)
+        automatic = ui("자동") if self.provider else strings(cfg)("autoEffortLabel")
+        self.boxes["effort"].set_items([(None, automatic), *levels], effort)
         self.boxes["effort"].setEnabled(bool(who and levels))
+        if self.provider:
+            for key, missing in (("model", missing_model), ("effort", missing_effort)):
+                if missing:
+                    combo = self.boxes[key]
+                    combo.model().item(combo.currentIndex()).setEnabled(False)
+        self.missing = missing_model or missing_effort
 
     def pick(self, key):
         value = self.value()
@@ -280,7 +299,7 @@ class Settings(QFrame):
         left.addWidget(self.notice)
         self.stack = QStackedWidget()
         outer.addWidget(self.stack, 1)
-        for (_, name, about), make in zip(PAGES, (self.service_page, self.role_page, self.permission_page,
+        for (_, name, about), make in zip(PAGES, (self.service_page, self.nexus_page, self.permission_page,
                                                   self.display_page, self.history_page, self.update_page, self.guide_page)):
             layout, add = self.sheet()
             title = label(ui(name), "title")
@@ -524,13 +543,21 @@ class Settings(QFrame):
             return
         support = model_options(name, providers.permitted_models(name, models, allowed))
 
-        def outside(choice):
-            """This main or helper choice names a model or strength that the new list leaves out."""
+        def outside(choice, options=support):
+            """The choice names a model or strength the list leaves out."""
             if choice["provider"] != name or allowed is None:
                 return False
             fixed, effort = selected_key(name, models, choice["model"]), choice["effort"]
-            levels = support.get(fixed, ()) if fixed else [v for row in support.values() for v in row]
-            return bool(fixed and fixed not in support or effort and effort not in levels)
+            levels = options.get(fixed, ()) if fixed else [v for row in options.values() for v in row]
+            return bool(fixed and fixed not in options or effort and effort not in levels)
+
+        def meeting_conflict(data):
+            if "meeting" not in data:
+                return None
+            member = team.meeting_choice(data)["members"][name]
+            # A missing or stale catalogue entry is not a deliberate exclusion.
+            if outside(member) and not outside(member, model_options(name, models)):
+                return member
 
         cfg = self.owner.cfg
         if ((outside(team.main_choice(cfg)) or any(outside(team.helper_choice(cfg, role)) for role in team.HELPERS))
@@ -539,10 +566,18 @@ class Settings(QFrame):
                         QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                         QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes):
             return
+        conflict = meeting_conflict(cfg)
+        if conflict and QMessageBox.question(
+                self, ui("지정한 모델 변경"),
+                ui("새 목록에서는 회의에 지정한 {client} 모델이나 추론 강도를 쓸 수 없습니다. 이 AI의 회의 모델과 강도를 자동으로 바꿀까요?",
+                   client=LABELS[name]),
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+            return
 
         def change(data):
             entry = data["providers"][name]
-            if entry != pref:
+            if entry != pref or meeting_conflict(data) != conflict:
                 raise ConfigError(ui("다른 창에서 모델 설정을 변경했습니다. 설정을 다시 열어 주세요."))
             if allowed is None:
                 entry.pop("allowed_models", None)
@@ -553,6 +588,8 @@ class Settings(QFrame):
             for role in team.HELPERS:
                 if outside(team.helper_choice(data, role)):
                     team.set_helper(data, role, model=None, effort=None)
+            if conflict:
+                team.set_meeting(data, member={"provider": name, "model": None, "effort": None})
 
         if self.save(change):
             if self.owner.composer.provider.currentData() == name:
@@ -591,11 +628,96 @@ class Settings(QFrame):
         reload_btn.setEnabled(enabled and not busy)
         self.update_rows[name].setEnabled(enabled and not busy and not self.owner.updating)
 
-    def role_page(self, layout):
-        self.next_task = label(ui("메인 AI와 도우미 설정은 다음 작업부터 적용됩니다."), "accent", True)
+    def nexus_page(self, layout):
+        self.nexus_tabs = QTabBar()
+        self.nexus_tabs.setObjectName("nexusTabs")
+        self.nexus_tabs.setAccessibleName(ui("모드별 설정"))
+        self.nexus_tabs.setDrawBase(False)
+        self.nexus_tabs.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.nexus_tabs.addTab(ui("기본"))
+        self.nexus_tabs.addTab(ui("회의"))
+        layout.addWidget(self.nexus_tabs, 0, Qt.AlignmentFlag.AlignLeft)
+        layout.addSpacing(12)
+        self.next_task = label(ui("AI와 모델 변경은 다음 요청부터 적용됩니다."), "accent", True)
         layout.addWidget(self.next_task)
+        default, meeting = QWidget(), QWidget()
+        self.role_page(box(default))
+        self.meeting_page(box(meeting))
+        layout.addWidget(default)
+        layout.addWidget(meeting)
+        meeting.hide()
+        # Only the active form contributes to the scroll area's height.
+        def show_tab(index):
+            default.setVisible(index == 0)
+            meeting.setVisible(index == 1)
+        self.nexus_tabs.currentChanged.connect(show_tab)
+
+    def meeting_page(self, layout):
+        layout.addWidget(section(ui("회의 참여 AI")))
+        layout.addWidget(label(ui("세 AI가 서로의 답을 검토하고 회의 메인이 최종 답변을 정리합니다."), "desc", True))
+        layout.addSpacing(20)
+        grid = QGridLayout()
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setHorizontalSpacing(18)
+        grid.setVerticalSpacing(12)
+        grid.setColumnMinimumWidth(0, 140)
+        grid.setColumnStretch(1, 1)
+        grid.addWidget(label(ui("회의 메인"), "muted"), 0, 0)
+        headers = row(spacing=8)
+        headers.addWidget(label(ui("모델"), "muted"), 2)
+        headers.addWidget(label(ui("추론 강도"), "muted"), 1)
+        grid.addLayout(headers, 0, 1)
+        self.meeting_group = QButtonGroup(layout.parentWidget())
+        self.members = {}
+        for i, name in enumerate(PROVIDERS):
+            at = 1 + 3 * i
+            lead = QRadioButton(LABELS[name])
+            lead.setObjectName("meetingLead")
+            lead.setProperty("service", name)
+            lead.setAccessibleName(f"{ui('회의 메인')} · {LABELS[name]}")
+            lead.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.meeting_group.addButton(lead)
+            lead.clicked.connect(lambda _, p=name: self.change_meeting(lead=p))
+            picker = AgentPicker(LABELS[name], provider=name)
+            picker.changed.connect(self.change_meeting)
+            note = label("", "bad", True)
+            grid.addWidget(lead, at, 0)
+            grid.addWidget(picker, at, 1)
+            grid.addWidget(note, at + 1, 0, 1, 2)
+            grid.addWidget(line(), at + 2, 0, 1, 2)
+            self.members[name] = lead, picker, note
+        layout.addLayout(grid)
+        layout.addWidget(caption(ui("회의에서는 메시지와 관련 대화 내용이 세 서비스에 모두 전송됩니다.")))
+
+    def change_meeting(self, member=None, *, lead=None):
+        self.save(lambda data: team.set_meeting(data, lead=lead, member=member))
+        self.refresh_roles()
+
+    def refresh_meeting(self):
+        owner = self.owner
+        meeting = team.meeting_choice(owner.cfg)
+        for name, (lead, picker, note) in self.members.items():
+            lead.setChecked(name == meeting["lead"])
+            picker.populate(owner.cfg, owner.catalogs, meeting["members"][name])
+            enabled = owner.enabled(name)
+            lead.setEnabled(enabled)
+            picker.setEnabled(enabled)
+            text = ""
+            if not enabled:
+                text = ui("서비스 꺼짐")
+            elif name in owner.fetching:
+                text = ui("확인 중…")
+            elif name in owner.outdated or not owner.listed(name):
+                text = ui("목록 확인 필요")
+            elif picker.missing or picker.boxes["model"].count() == 1:
+                text = ui("선택한 모델이나 강도를 쓸 수 없습니다. 허용 목록과 회의 설정을 확인하세요.")
+            note.setText(text)
+            note.setVisible(bool(text))
+            set_role(note, "muted" if name in owner.fetching else "bad")
+
+    def role_page(self, layout):
         layout.addWidget(section(ui("메인 AI")))
-        layout.addWidget(label(ui("입력창 아래에서 Nexus를 고르면 이 AI가 요청을 처리합니다."), "desc", True))
+        layout.addWidget(label(ui("Nexus 기본 모드에서 요청을 처리할 AI와 모델을 고르세요."), "desc", True))
         layout.addSpacing(10)
         self.main_agent = AgentPicker(ui("메인 AI"))
         self.main_agent.changed.connect(self.change_main)
@@ -671,7 +793,7 @@ class Settings(QFrame):
         self.main_agent.populate(cfg, catalogs, main)
         try:
             who = team.main_provider(cfg, enabled)
-            text, role = ui("Nexus 모드의 메인 AI는 {client}입니다.", client=LABELS[who]), "small"
+            text, role = ui("Nexus 기본 모드의 메인 AI는 {client}입니다.", client=LABELS[who]), "small"
         except planner.PlanError as exc:
             who, text, role = None, notice(str(exc)), "bad"
         self.main_note.setText(text)
@@ -686,6 +808,7 @@ class Settings(QFrame):
                          ui("지정한 서비스가 꺼져 있어 메인 AI가 먼저 물어보고 처리합니다.") if entry["policy"] == "always" else
                          ui("지정한 서비스가 꺼져 있어 메인 AI가 직접 처리합니다."))
             set_role(note, "bad" if missing else "muted")
+        self.refresh_meeting()
 
     def change_main(self, value):
         self.save(lambda data: team.set_main(data, **value))
@@ -839,4 +962,4 @@ class Settings(QFrame):
             btn.clicked.connect(lambda _=False, p=name: self.owner.update_provider(p))
             self.update_rows[name] = btn
             layout.addWidget(detail_row(service_label(name, role="normal", wrap=True), ui("공식 CLI의 업데이트 기능을 사용합니다."), btn))
-        layout.addWidget(caption(ui("앱을 시작할 때 모델과 강도를 가져오며, 사용 중에는 약 10분마다 갱신합니다. 작업 중인 경우 작업이 끝난 뒤 갱신합니다. ‘메인 AI와 도우미’에서도 새로고침할 수 있습니다."), "desc"))
+        layout.addWidget(caption(ui("앱을 시작할 때 모델과 강도를 가져오며, 사용 중에는 약 10분마다 갱신합니다. 작업 중인 경우 작업이 끝난 뒤 갱신합니다. ‘Nexus → 기본’에서도 새로고침할 수 있습니다."), "desc"))

@@ -8,13 +8,13 @@
 
 **한 대화에서 Codex, Claude Code, Antigravity를 바꿔 쓰고 일을 나눠 맡기세요.**
 
-<a href="https://github.com/do-hyng/Nexus/releases/download/v0.6.1/Nexus-v0.6.1-Setup.msi"><img src="docs/images/windows.ko.svg" height="50" alt="Windows 설치판" /></a> &nbsp; <a href="https://github.com/do-hyng/Nexus/releases/download/v0.6.1/Nexus-v0.6.1-portable-x64.zip"><img src="docs/images/portable.ko.svg" height="50" alt="무설치 ZIP" /></a>
+<a href="https://github.com/do-hyng/Nexus/releases/download/v0.6.2/Nexus-v0.6.2-Setup.msi"><img src="docs/images/windows.ko.svg" height="50" alt="Windows 설치판" /></a> &nbsp; <a href="https://github.com/do-hyng/Nexus/releases/download/v0.6.2/Nexus-v0.6.2-portable-x64.zip"><img src="docs/images/portable.ko.svg" height="50" alt="무설치 ZIP" /></a>
 
-Windows x64 · 영어·한국어 지원 · 코드 서명 없음 · [SHA-256](https://github.com/do-hyng/Nexus/releases/download/v0.6.1/SHA256SUMS.txt)
+Windows x64 · 영어·한국어 지원 · 코드 서명 없음 · [SHA-256](https://github.com/do-hyng/Nexus/releases/download/v0.6.2/SHA256SUMS.txt)
 
-[![Nexus v0.6.1](docs/images/version.svg)](https://github.com/do-hyng/Nexus/releases/latest) [![Windows CI](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml) [![설치와 사용만 허용](docs/images/usage.svg)](LICENSE.md)
+[![Nexus v0.6.2](docs/images/version.svg)](https://github.com/do-hyng/Nexus/releases/latest) [![Windows CI](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml) [![설치와 사용만 허용](docs/images/usage.svg)](LICENSE.md)
 
-**[주요 기능](#nexus에서-할-수-있는-일) · [처음 시작하기](#처음-시작하기) · [작동 원리](#작동-원리) · [AI 바꿔 쓰기](#ai-바꿔-쓰기) · [사용 가이드](nexus_desktop/README.ko.md) · [출시 안내](docs/releases/v0.6.1.md)**
+**[주요 기능](#nexus에서-할-수-있는-일) · [처음 시작하기](#처음-시작하기) · [작동 원리](#작동-원리) · [AI 바꿔 쓰기](#ai-바꿔-쓰기) · [사용 가이드](nexus_desktop/README.ko.md) · [출시 안내](docs/releases/v0.6.2.md)**
 
 </div>
 
@@ -28,6 +28,7 @@ Nexus는 PC에 설치한 공식 AI 코딩 도구를 한 창에서 쓰는 Windows
 
 | 하고 싶은 일 | Nexus에서는 |
 | --- | --- |
+| [회의 열기](nexus_desktop/README.ko.md#회의-열기) | Codex, Claude Code, Antigravity가 각자 해결책을 제안하고 서로 검토합니다. 회의를 이끌 메인 AI는 직접 고릅니다. |
 | [한 번에 여러 AI에게 맡기기](#작동-원리) | 메인 AI가 코드와 문서 작업을 나눠 맡기고 결과를 모아 답합니다. 같은 서비스에서 서로 다른 모델로 일할 수도 있습니다. |
 | [다른 AI와 이어서 작업하기](#ai-바꿔-쓰기) | Codex에서 Claude Code로 갔다가 돌아오면 그사이의 대화를 Nexus가 전달합니다. 메인 AI는 이 대화에서 이전에 내린 결정도 찾아볼 수 있습니다. |
 | [역할별로 담당 정하기](#역할과-권한) | 역할마다 서비스, 모델, 추론 강도를 직접 고르거나 메인 AI에게 선택을 맡기세요. 조사와 검토는 읽기 전용으로 진행합니다. |
@@ -54,7 +55,7 @@ Nexus는 이 로그인을 그대로 쓰며 API 키는 받지 않습니다. 작�
 <details>
 <summary>세 서비스를 모두 켰을 때 초기 설정으로 캘린더를 만드는 예시</summary>
 
-입력창 아래에서 **Nexus**를 고르세요. 설정에서 메인 AI를 **자동**으로 두면 켜져 있는 서비스 중 Codex, Claude Code, Antigravity 순으로 선택합니다. 아래는 메인 AI가 코드와 문서를 각각 맡기는 경우입니다.
+입력창 아래에서 **Nexus → 기본**를 고르세요. 설정에서 메인 AI를 **자동**으로 두면 켜져 있는 서비스 중 Codex, Claude Code, Antigravity 순으로 선택합니다. 아래는 메인 AI가 코드와 문서를 각각 맡기는 경우입니다.
 
 ```mermaid
 flowchart TD
@@ -71,10 +72,11 @@ flowchart TD
 
 **Codex, Claude Code, Antigravity 모두 메인 AI가 될 수 있습니다.** 입력창 아래 메뉴에서 작업 방식을 고르세요.
 
-- **Nexus**를 고르면 설정에서 정한 메인 AI와 도우미 역할을 씁니다. 예를 들어 **Nexus · Codex**는 Codex가 메인 AI라는 뜻입니다.
+- **Nexus → 기본**은 **설정 → Nexus → 기본**에서 정한 메인 AI와 도우미 역할을 씁니다. 예를 들어 **Nexus · Codex**는 Codex가 메인 AI라는 뜻입니다.
+- **Nexus → 회의**를 쓰려면 세 서비스를 모두 연결하세요. 세 AI가 같은 요청과 관련 대화 내용을 받아 각자 해결책을 제안하고, 서로의 제안을 검토한 뒤 반론에 답합니다. 토론은 읽기 전용으로 진행하며 각 서비스의 구독 한도를 더 많이 사용합니다. **설정 → Nexus → 회의**에서 **회의 메인**을 고르고 서비스별 모델과 추론 강도를 정하세요.
 - **Codex, Claude, Antigravity에서 모델을 직접 고르면** 해당 모델로 작업합니다. **항상 맡기기**로 정한 역할도 Nexus 도우미를 부르지 않습니다. 각 CLI의 자체 도구와 하위 에이전트는 계속 쓸 수 있습니다.
 
-어느 쪽을 골라도 대화 기록과 검색, 권한 설정은 유지됩니다. **Nexus**로 돌아오면 저장한 역할을 다시 씁니다.
+작업 방식을 바꿔도 대화 기록과 검색, 권한 설정은 유지됩니다. 회의에서는 메인 AI가 논의를 정리하고, 수정을 요청하면 현재 대화의 권한과 기존 도우미 설정에 따라 작업할 수 있습니다.
 
 **같은 서비스에서 모델만 다르게 지정할 수도 있습니다.** 예를 들어 메인과 조사 담당을 모두 Claude Code로 정하고 서로 다른 모델을 선택할 수 있습니다. 같은 모델을 골라도 도우미는 메인과 별도 세션에서 일합니다. 구현은 아래 [파일별 구조](#내부-구조)에서 확인할 수 있습니다.
 
@@ -159,7 +161,7 @@ flowchart TD
 
 ## 역할과 권한
 
-**설정 → 메인 AI와 도우미**에서 Nexus 모드의 **코드 작성**, **문서 작성**, **조사**, **검토** 담당을 정하세요. 역할마다 서비스를 고른 뒤 지원하는 모델과 추론 강도를 지정하세요. 모델이나 강도를 **자동**으로 두면 메인 AI가 허용된 범위에서 선택할 수 있습니다. 작업 중에 바꾼 역할 설정은 다음 요청부터 적용합니다.
+**설정 → Nexus → 기본**에서 Nexus 모드의 **코드 작성**, **문서 작성**, **조사**, **검토** 담당을 정하세요. 역할마다 서비스를 고른 뒤 지원하는 모델과 추론 강도를 지정하세요. 모델이나 강도를 **자동**으로 두면 메인 AI가 허용된 범위에서 선택할 수 있습니다. 작업 중에 바꾼 역할 설정은 다음 요청부터 적용합니다.
 
 - **서비스 직접 지정** — 메인과 같은 서비스도 고를 수 있습니다. 메인 AI를 나중에 바꿔도 역할별로 지정한 서비스는 유지됩니다.
 - **서비스 자동 선택** — 코드, 문서, 조사는 메인과 다른 서비스 중에서 고릅니다. 검토는 해당 파일을 수정하지 않은 서비스를 우선하고, 조건에 따라 메인과 같은 서비스가 별도 세션에서 맡을 수 있습니다.
@@ -194,14 +196,14 @@ Nexus 도우미는 Codex 1개, Claude Code 1개, Antigravity 2개까지 동시�
 | --- | --- |
 | 한도에 도달했을 때 | 입력창 아래에서 다른 서비스의 모델을 고른 뒤 남은 작업을 요청하세요. Nexus가 중단 상태와 그때까지의 진행 내용을 정리해 전달합니다. |
 | 작업 중 모델 변경 | 입력창 아래에서 AI, 모델, 추론 강도나 권한을 바꿉니다. 현재 작업은 기존 설정을 유지하고, 설정을 바꾼 뒤 보낸 메시지는 다음 차례를 기다립니다. |
-| 추가 지시 | 설정을 그대로 두고 **Enter**를 누릅니다. Codex와 Claude Code는 작업 도중에, Antigravity는 현재 응답이 끝난 뒤에 처리할 수 있습니다. 그 전에 중단하면 전달하지 못한 추가 요청은 다음 메시지와 함께 보냅니다. |
+| 추가 지시 | 회의 중에 보낸 메시지는 다음 회의를 기다립니다. 다른 모드에서는 설정을 그대로 두고 **Enter**를 누릅니다. Codex와 Claude Code는 작업 도중에, Antigravity는 현재 응답이 끝난 뒤에 처리할 수 있습니다. 그 전에 중단하면 전달하지 못한 추가 요청은 다음 메시지와 함께 보냅니다. |
 | 질문에 답하기 | 메시지 입력창 위에서 쓰던 글을 그대로 둔 채 질문에 답할 수 있습니다. 숫자로 답을 시작하려면 **↓** 키로 답변 칸까지 내려가거나 답변 칸을 클릭하세요. |
 | 명령어 쓰기 | `/`를 입력하면 `/permissions`, `/compact`, `/tokens`, `/model` 중 하나를 고를 수 있습니다. 다른 슬래시 명령은 차단됩니다. 검토를 원하면 “코드를 검토해 줘”처럼 요청하세요. |
-| 모델 선택 | `/model`을 입력하고 **Enter**를 누르세요. **Nexus**를 고르면 설정한 메인 AI와 도우미를 쓰는 모드로 바로 전환합니다. **Codex**, **Claude**, **Antigravity**를 고르면 직접 사용할 모델 목록이 열립니다. |
+| 모델 선택 | `/model`을 입력하고 **Enter**를 누릅니다. **Nexus**에서 **기본** 또는 **회의**를 고르세요. 모델을 직접 쓰려면 **Codex**, **Claude**, **Antigravity**에서 원하는 모델을 고르세요. |
 | 실시간 토큰 표시 | 작업 중에도 `/tokens`만 입력하면 표시가 켜지거나 꺼지고 대화에 새 상태가 표시됩니다. 모든 대화에 적용되고 앱을 다시 열어도 유지됩니다. 작업 시간과 완료 후 토큰 수는 계속 보입니다. |
 | 중단 후 이어가기 | **중단**을 누르면 도우미도 함께 멈추고 바뀐 파일은 남습니다. **Esc**도 작업을 멈추지만, 권한 요청이 열려 있으면 그 요청만 거부합니다. |
-| [중단된 단계 다시 시도](nexus_desktop/README.ko.md#중단된-대화-복구) | 변경된 파일을 확인한 뒤 입력창 위 **중단된 단계 다시 시도**를 선택합니다. 원래 작업 방식과 메인 모델, 추론 강도를 유지합니다. 권한은 현재 설정을 따르고 Nexus 모드에서는 현재 도우미 설정을 씁니다. 저장이 실패해도 AI를 다시 실행하지 않고 저장만 재시도합니다. |
-| 모든 대화에 적용할 지침 쓰기 | **설정 → 메인 AI와 도우미 → 사용자 지정 지침**에 적으세요. 모든 메인 AI와 도우미가 따르며, 바꾸면 이미 열린 대화에도 적용됩니다. |
+| [중단된 단계 다시 시도](nexus_desktop/README.ko.md#중단된-대화-복구) | 변경된 파일을 확인한 뒤 입력창 위 **중단된 단계 다시 시도**를 선택합니다. 원래 작업 방식과 메인 모델, 추론 강도를 유지합니다. 권한은 현재 설정을 따르고 Nexus 모드에서는 현재 도우미 설정을 씁니다. 회의 기록이 남아 있으면 이미 끝난 발언을 다시 활용합니다. 저장이 실패해도 AI를 다시 실행하지 않고 저장만 재시도합니다. |
+| 모든 대화에 적용할 지침 쓰기 | **설정 → Nexus → 기본 → 사용자 지정 지침**에 적으세요. 모든 메인 AI와 도우미가 따르며, 바꾸면 이미 열린 대화에도 적용됩니다. |
 | 긴 대화 줄이기 | `/compact`만 보내면 선택한 AI가 자기 대화를 요약합니다. 중단된 작업은 다시 시도할 수 있습니다. [명령 뒤에 쓴 글은 AI마다 다르게 처리합니다](nexus_desktop/README.ko.md#긴-대화-줄이기). |
 | 여러 대화 실행 | 다른 폴더의 대화는 동시에 실행합니다. 같은 폴더의 파일을 바꾸는 대화는 차례대로 실행합니다. |
 | 사용량 확인 | 작업 시간 옆에는 토큰 수가 하나씩 표시됩니다. 메시지를 보낼 때는 ↑ ≈1부터, 출력이 도착하면 ↓ ≈1부터 올라갑니다. 추정치는 CLI가 보고한 값으로 바뀌고, 완료되면 입력과 출력이 함께 표시됩니다. **사용량**에 마우스를 올리면 남은 한도와 초기화 시각, 최근 요청의 역할별 내역을 볼 수 있습니다. |

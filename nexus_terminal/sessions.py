@@ -16,9 +16,9 @@ import time
 import uuid
 from pathlib import Path
 
-from . import outbox, workspace
+from . import outbox, team, workspace
 from .config import ConfigError, EFFORT_NAME, MODEL_NAME, PROVIDERS, base_dir, file_lock
-from .planner import ADDED, CHAT, KINDS, LEVELS, MAX_REQUEST, STRATEGIES, Plan, Stage, add_requests
+from .planner import ADDED, CHAT, COMPACT, KINDS, LEVELS, MAX_REQUEST, STRATEGIES, Plan, Stage, add_requests
 
 LIMIT = 24
 NAMES = {"ready": "대기", "running": "진행 중", "waiting": "답변 대기 중", "paused": "중단", "done": "완료",
@@ -118,6 +118,46 @@ def unseal(blob: bytes):
     raise InvalidRecord("세션 기록을 읽을 수 없습니다. 기존 기록은 그대로 두었습니다.")
 
 
+def _check_meeting(plan, options):
+    """A retry must keep the original participants and never count an empty reply as finished."""
+    chosen = (options.get("provider"), options.get("model")) == team.MEETING and plan.request != COMPACT
+    meeting = plan.meeting
+    if chosen != (meeting is not None):
+        raise ValueError
+    if not chosen:
+        return
+    stage, = plan.stages
+    if (stage.kind != "chat" or not isinstance(meeting, dict) or meeting["lead"] != stage.provider
+            or not meeting.keys() <= {"lead", "members", "topic", "rounds"}):
+        raise ValueError
+    members = meeting["members"]
+    if not isinstance(members, dict) or members.keys() != set(PROVIDERS):
+        raise ValueError
+    for name, member in members.items():
+        if (not isinstance(member, dict) or member.keys() != {"provider", "model", "effort"}
+                or member["provider"] != name
+                or member["model"] is not None and not MODEL_NAME.fullmatch(member["model"])
+                or member["effort"] is not None and not EFFORT_NAME.fullmatch(member["effort"])):
+            raise ValueError
+    lead = members[stage.provider]
+    if (stage.model, stage.effort) != (lead["model"], lead["effort"]):
+        raise ValueError
+    if "topic" in meeting or "rounds" in meeting:
+        if not re.fullmatch(r"[0-9a-f]{64}", meeting["topic"]):
+            raise ValueError
+    rounds = meeting.get("rounds", {})
+    if not isinstance(rounds, dict) or not rounds.keys() <= {"proposal", "review", "response"}:
+        raise ValueError
+    for replies in rounds.values():
+        if (not isinstance(replies, dict) or not replies.keys() <= members.keys()
+                or any(not isinstance(text, str) or not text.strip() for text in replies.values())):
+            raise ValueError
+    # A failed phase may have any subset of replies. No later phase can have started yet.
+    for earlier, later in (("proposal", "review"), ("review", "response")):
+        if later in rounds and rounds[earlier].keys() != members.keys():
+            raise ValueError
+
+
 def unpack(data: dict):
     """Decode data, never a command line, executable, or Python object."""
     try:
@@ -166,6 +206,7 @@ def unpack(data: dict):
                     or (s.model is not None and not MODEL_NAME.fullmatch(s.model))
                     or (s.effort is not None and not EFFORT_NAME.fullmatch(s.effort))):
                 raise ValueError
+        _check_meeting(plan, data["options"])
         for r in job["results"]:
             if (r["provider"] not in PROVIDERS or not isinstance(r["text"], str) or not isinstance(r["role"], str)
                     or not all(isinstance(r[k], list) and all(isinstance(x, str) for x in r[k])

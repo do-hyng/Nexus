@@ -762,6 +762,17 @@ class Pool:
         # reuse their sessions for a stricter run, a review or the terminal.
         return bool(self.native_review and self.approval and stage.write and not self.full_access)
 
+    def interactive(self, stage):
+        # A read-only Antigravity main still needs ACP to receive tools and rules.
+        return bool(self.lead_for(stage) or _host_approval(stage, self.approval, self.full_access)
+                    or self.lead and stage.provider == "agy" and stage.kind == "chat" and not stage.write)
+
+    def incompatibility(self, status, stage):
+        lead = self.lead_for(stage)
+        return providers.compatibility_error(
+            status, stage, full=planner.uses_full(stage, self.full_access), native=self.uses_native_review(stage),
+            interactive=self.interactive(stage), lead=bool(lead), tools=bool(lead and lead.tools))
+
     def run(self, stage, cwd, journal, status, prompt, progress, timeout, take, checkpoint, cancelled=None,
             context=lambda rows: rows, *, compact_focus="", early=False):
         """``context`` adds what the user said after an entry that goes out late.
@@ -777,15 +788,12 @@ class Pool:
         full = planner.uses_full(stage, self.full_access)
         native = self.uses_native_review(stage)
         name, key = stage.provider, self.link_key(stage)
-        # Read-only, Antigravity has nothing to ask the user, but takes helpers and rules only through this interface.
-        interactive = (_host_approval(stage, self.approval, self.full_access)
-                       or bool(self.lead and name == "agy" and stage.kind == "chat" and not stage.write))
+        interactive = self.interactive(stage)
         lead = self.lead_for(stage)
         launch = served = None
         if lead:
             from . import lead as main
             launch = main.launch_key(lead, name)
-            interactive = True
         elif name == "agy" and stage.kind == "chat":
             served = self.lead if interactive else None
             # The main AI takes model and effort through ACP. Permissions and tools belong to the process.
@@ -847,8 +855,7 @@ class Pool:
 
             if checked and changed(current):
                 raise Interrupted("session", compatibility.CHANGED)
-            reason = providers.compatibility_error(status, stage, full=full, native=native, interactive=interactive,
-                                                   lead=bool(lead), tools=bool(lead and lead.tools))
+            reason = self.incompatibility(status, stage)
             if reason:
                 raise Interrupted("permission", reason)
             borrowed = getattr(journal, "borrowed", None)

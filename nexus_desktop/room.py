@@ -285,6 +285,9 @@ def messages(turn):
             elif who in LABELS:
                 yield LABELS[who] + (_FINISHED if index in finished else " progress"), body
             elif who == "helper" and _visible(body):
+                if isinstance(body.get("speech"), str) and body["speech"]:
+                    yield _name(body.get("provider")) + " meeting contribution", body["speech"]
+                    continue
                 state = body.get("state")
                 if state not in ("limited", "stopped", "failed"):
                     state = "done" if body.get("ok") else "not started" if body.get("waiting") else "unfinished"

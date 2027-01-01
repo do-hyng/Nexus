@@ -1,12 +1,13 @@
 """What another AI did in this chat, for the main AI that takes over.
 
 Each client only knows its own conversation. When the user picks another main AI,
-the new one gets the turns it missed: all of them word for word if they fit, otherwise the
-newest in more detail than older ones. The files themselves are in the folder, so only their names travel.
+the new one gets the turns it missed, with more detail for recent and explicitly named work.
+The files themselves are in the folder, so only their names travel.
 """
 from __future__ import annotations
 
 from collections import Counter
+from itertools import chain, islice
 import json
 import re
 
@@ -14,7 +15,7 @@ from nexus_terminal import outbox
 from nexus_terminal.agy_acp import NOTICES
 from nexus_terminal.config import PROVIDERS
 from nexus_terminal.providers import LABELS
-from nexus_terminal.steps import PLAN, restored
+from nexus_terminal.steps import PLAN, THINK, restored
 from nexus_terminal.team import HELPERS, OWN_WORK, standing
 from nexus_terminal.planner import COMPACT, as_typed, split_answer
 from nexus_terminal.textutil import clip_middle, cut, fair_limit, one_line, trim_message
@@ -22,7 +23,7 @@ from .locales.notifications import english
 from .questions import unanswered
 from . import room
 
-WIDE = 49_500  # characters. Up to this size the missed turns are passed on whole, like in the conversation of one AI
+WIDE = 49_500  # character ceiling before summarizing even the latest turns
 BUDGET = WIDE // 3  # for a summary that has to leave something out, if the AI can look up the rest
 SHARES = (1, .4, .3, .3)  # how much of the largest size a turn may take, newest first
 OLDER = .1
@@ -32,17 +33,17 @@ LATEST = 4_000  # the last request is what the next one builds on, so it is the 
 LISTED, LINE = 40, 400  # older turns, and characters of each user message
 TARGET = 9_000  # detail and older messages together, when recall is available
 EXCERPTS = 2_100  # literal matches from older answers including headings, or 0 to omit
+LOOK_BACK = 200  # named references only, including turns already loaded
 FOLLOW_UPS = 30  # the newest messages sent during one task
 FILES = 40
 SHORT = 80  # a message up to this length keeps all of its words
-HEAD = ("[Summary of the conversation so far, for reference]\nOther AIs did this work in the same conversation. Take it over as if you "
-        "had been there from the start. This request may continue the remaining work, correct or redirect it, ask a question or be "
-        "about something else entirely: judge what it means in this light. Do not repeat what is done, and read the files you need "
-        "again as they are now. Answer in the language of this request, or of the user's earlier messages if it has none.")
-LOOK_UP = ("Not everything fits in here. When this request depends on omitted details, use the recall tool by turn number "
-           "or by a word from the turn instead of guessing. Unreadable records cannot be recovered this way.")
+HEAD = ("[Summary of the conversation so far, for reference]\nOther AIs worked in this chat. Follow the latest request. "
+        "Resume only if asked, check current files as needed and do not repeat finished work. Use the user's language.")
+LOOK_UP = ("For missing details use the recall tool by turn number or keyword. Unreadable records remain unavailable.")
 LEFT_OUT = "Older turns, what the user said. Apart from excerpts, what was answered and decided there, and why, is left out."
 READ_TURN = " Before this request changes or builds on something from one of them, read that turn with the recall tool."
+FOCUSED = ("Some older answers are excerpted. Turns matching the identified names are included in full. "
+           "Answer from the conversation when sufficient. Use recall only for a missing detail.")
 COMPLETE = room.COMPLETE  # an event: the last messages before it were a whole answer, although the turn went on after it
 HELD = "(in full outside this summary)"  # words the client has not received yet travel on their own, uncut
 _STATES = {"done": "done", "active": "in progress", "failed": "failed"}
@@ -252,12 +253,12 @@ def _turn(turn, sizes, held):
     short = max(1, reply // 3 // max(1, len(answers) - 1))
     left = trim_message(str(turn.get("progress") or ""))
     whole, updates = _messages(timeline)
-    # A correction or a question can follow an already complete answer in the same turn.
-    # Only then split the block. Otherwise even its headings and spacing stay as they were.
+    # Preserve the writer even if the last user message arrived just before the answer.
+    helpers = {(at, i) for at, rows in enumerate(timeline) for i in room.writers(rows)}
     notes = "" if left else _details(turn, reply // 2, whole, updates)
     inline = {}
     limit = reply
-    if whole and min(whole) < max([*words, (len(answers) - 1, -1)]):
+    if whole and (helpers or min(whole) < max([*words, (len(answers) - 1, -1)])):
         size = reply // 2
         if left:
             # The recovery note can stop in the middle of a clipped answer.
@@ -266,7 +267,8 @@ def _turn(turn, sizes, held):
             if left.startswith("…["):  # a clipped tail may repeat part of the answer
                 left = _details(turn, size, whole, updates)
         for (at, i), part in zip(whole, cut(whole.values(), size)):
-            inline[at, i] = LABELS[timeline[at][i][0]] + " answered: " + part
+            role = " helper" if (at, i) in helpers else ""
+            inline[at, i] = LABELS[timeline[at][i][0]] + role + " answered: " + part
         limit = max(0, reply - sum(len(text) + 1 for text in inline.values()))
     elif whole and not left:
         notes = (room.WHOLE + "\n\n".join(cut(whole.values(), reply // 2)) + "\n" + notes).rstrip("\n")
@@ -287,6 +289,9 @@ def _turn(turn, sizes, held):
             lines += replies
             if text:
                 author = LABELS.get(answers[at].get("provider"), who or "AI")
+                writer = answers[at].get("author")
+                if isinstance(writer, dict) and isinstance(writer.get("provider"), str) and writer["provider"] in LABELS:
+                    author = LABELS[writer["provider"]] + " helper"
                 lines.append(f"{author} {'asked' if at + 1 in questions else 'answered'}: "
                              + clip_middle(text, max(1, reply - short * (len(answers) - 1)) if at == len(answers) - 1 else short))
             else:
@@ -392,8 +397,15 @@ def _excerpts(rows, request, space, shown):
         return {m[1] or m[0] for m in words.finditer(text.casefold())}
 
     query, turns, counts, pieces = grams(request), Counter(), Counter(), []
+    # Repeated identifiers score poorly as search terms. Preserve literal revisions of
+    # explicitly named settings, without deciding which AI's suggestion the user accepted.
+    names = set(re.findall(r"\b[^\W\d]\w{3,79}\b", request.casefold()))
+    assignment = re.compile(r"^\s*([^\W\d]\w{3,79})[ \t]*[:=][ \t]*([+-]?\d[\d,.]*%?)[ \t]*$", re.M)
+    revisions = {}
     for n, turn in rows:
         found, covered = set(), set()  # a question before a short reply may already be quoted
+        # The selected main gets the same record in excerpts as in the detailed turns.
+        # Only recall and helper snapshots cross the separate public-text boundary.
         for author, answer in room.messages(turn):
             if room.is_reply(author) and isinstance(answer, str):
                 for part in re.split(r"\n(?:\r?\n|(?=(?:```|~~~)\w))", answer):
@@ -405,6 +417,14 @@ def _excerpts(rows, request, space, shown):
                             if text in shown:
                                 covered.update(hits)
                             else:
+                                for match in assignment.finditer(text):
+                                    key, value = match[1].casefold(), match[2]
+                                    if key in names:
+                                        pair = revisions.setdefault(key, [])
+                                        if pair and pair[-1][0] == value:
+                                            pair.pop()
+                                        pair.append((value, len(pieces)))
+                                        del pair[:-2]
                                 pieces.append((n, text, keys, hits, covered))
         turns.update(found)
     ranked = []
@@ -414,6 +434,9 @@ def _excerpts(rows, request, space, shown):
             score = weight * sum(1 / counts[k] for k in sorted(keys)) / len(keys)
             if score >= .25:
                 ranked.append((score, i))
+    for pair in revisions.values():
+        if len(pair) == 2:
+            ranked.extend(((float("inf"), pair[-1][1]), (.26, pair[0][1])))
     chosen = {}
     for _, i in sorted(ranked, reverse=True):
         n, text, _, hits, covered = pieces[i]
@@ -426,7 +449,125 @@ def _excerpts(rows, request, space, shown):
     return "".join(chosen[i] for i in sorted(chosen))
 
 
-def recap(turns, missed, held=(), *, numbers=(), search=False, request=""):
+def remaining(link, model):
+    """The last measurement belongs to this client conversation and this exact model."""
+    pair = link.get("window")
+    if model and link.get("model") == model and isinstance(pair, list) and len(pair) == 2:
+        size, used = pair
+        if type(size) is int and type(used) is int and 0 < used <= size <= 1_000_000_000:
+            return size - used
+    return None
+
+
+def _subjects(request):
+    """Only concrete references. Ordinary words like 'continue' do not narrow a handover."""
+    if len(request) > 4000:
+        return set()
+    terms = set()
+    for match in re.finditer(r"`([^`\n]{3,90})`|\b(\w+(?:[./-]\w+)*)", request):
+        word = match[1] or match[2]
+        if match[1] or re.search(r"\w_\w|[a-z][A-Z]|\w{2}[./][^\W\d]\w", word):
+            word = re.sub(r"(\.[a-zA-Z0-9]+)[가-힣]+$", r"\1", word)
+            terms.add(word.casefold())
+    return terms if len(terms) <= 16 else set()
+
+
+def _plain_answer(turn):
+    """Never shorten evidence of work, questions, corrections or recovery."""
+    answers = turn.get("answers") or ()
+    if len(answers) != 1 or not isinstance(answers[0], dict):
+        return None
+    if any(turn.get(k) for k in ("stopped", "unreadable", "short", "open", "reports", "files",
+                                 "helpers", "progress", "added", "attempt")):
+        return None
+    for _, kind, value in room.events(turn):
+        step = value.get("step") if kind == "step" and isinstance(value, dict) else None
+        if not isinstance(step, dict) or step.get("kind") != THINK or value.get("helper"):
+            return None
+    answer = answers[0]
+    if (answer.get("ok") is False or answer.get("role") == "저장된 요약"
+            or any(answer.get(k) for k in ("author", "files", "private", "asked", "unanswered", "denials"))):
+        return None
+    text = answer.get("text")
+    # A later request may refer to a dependent setting without naming it.
+    # Keep the entire answer, including any explanation or correction of the value.
+    if isinstance(text, str) and re.search(r"(?m)^[ \t]*(?:[-*] )?`?[^\W\d][\w.-]{0,79}`?[ \t]*(?:=(?!=)|:)[ \t]*\S", text):
+        return None
+    return text
+
+
+def _focused(parts, turns, numbers, request, free):
+    """Work from the full handover. Only shorten plain older answers, never their requests."""
+    # Three UTF-8 bytes per token is a sizing heuristic. Reserve most of the
+    # remaining window for tools, output and client instructions. This is a
+    # soft target: preserving evidence takes priority over reaching it.
+    if len(parts) < 4:
+        return
+    budget = min(8192 * 3, max(0, free * 3 - len(request.encode("utf8", "replace"))) // 4)
+    excess = sum(len(p.encode("utf8", "replace")) + 2 for p in parts) - budget
+    if excess <= 0:
+        return
+    subjects = _subjects(request)
+    if not subjects:
+        return
+    matched = [{key for key in subjects if key in text} for text in (p.casefold() for p in parts)]
+    if subjects != set().union(*matched):
+        return
+    changed = False
+    # Newest first. Keep the opening constraints and the last two exchanges intact.
+    for i in range(len(parts) - 2, 1, -1):
+        if excess <= 0:
+            break
+        # A short next request can select an option from this answer without
+        # restating it, even when the client did not open a question dialog.
+        if matched[i] or len(turns[-i].get("request", "").strip()) <= SHORT:
+            continue
+        body = _plain_answer(turns[-1 - i])
+        if not isinstance(body, str) or len(body) < 768 or not parts[i].endswith(body):
+            continue
+        excerpt = clip_middle(body, 512)
+        prefix = f"[Turn {numbers[-1 - i]}]\n"
+        parts[i] = prefix + parts[i][:-len(body)] + excerpt
+        excess -= len(body.encode("utf8", "replace")) - len(excerpt.encode("utf8", "replace")) - len(prefix)
+        changed = True
+    return changed
+
+
+def _references(rows, subjects, space, shown):
+    """Locate missing literal references without loading the whole archive or calling another AI."""
+    missing = subjects.copy()
+    hits = []
+    for number, turn in islice(rows, LOOK_BACK):
+        if not missing or space < 120:
+            break
+        if turn.get("unreadable") or turn.get("short") or turn.get("request") == COMPACT:
+            continue
+        # Mask before slicing. Skip tool output, drafts and unrelated helper reports.
+        messages = [(author, text) for author, text in room.public_messages(turn)
+                    if author == "User" or room.is_reply(author)]
+        for author, text in reversed(messages):
+            if not missing:
+                break
+            for line in reversed(text.splitlines()):
+                if not missing:
+                    break
+                folded = line.casefold()
+                found = {key for key in missing if key in folded}
+                if not found:
+                    continue
+                # Never replace an unquotable latest mention with an older value.
+                missing.difference_update(found)
+                if len(line) > 320 or line in shown:
+                    continue
+                status = " · interrupted" if turn.get("stopped") else ""
+                quote = f"\n[Turn {number}, {author} excerpt{status}]\n{line}"
+                if len(quote) <= space:
+                    hits.append((number, quote))
+                    space -= len(quote)
+    return reversed(hits)
+
+
+def recap(turns, missed, held=(), *, numbers=(), search=False, request="", free_tokens=None, tail=()):
     """The turns that were missed, oldest first, within a fixed size. Not all of them may still be on record.
 
     ``held``: for each turn, the entries that the client gets in full beside this summary.
@@ -438,11 +579,17 @@ def recap(turns, missed, held=(), *, numbers=(), search=False, request=""):
     # Numbers only help where something is missing.
     parts = _sized(turns, held, None, WIDE - len(head), numbers if missing or any(t.get("unreadable") for t in turns) else ())
     if len(parts) == len(turns):
+        if (search and free_tokens is not None and not missing and len(numbers) == len(turns) and not any(held)
+                and not any(t.get("unreadable") or t.get("short") for t in turns)
+                and _focused(parts, turns, numbers, request, free_tokens)):
+            head += "\n" + FOCUSED
         return "\n\n".join([head, *reversed(parts)])
 
     if search:
         head += "\n" + LOOK_UP
-    most = (BUDGET if search else WIDE) - len(head) - 64  # room for the count of older turns
+    # Keep room for the lookup guidance, identifiers and missed-turn count. A shorter
+    # introduction must not crowd out matching passages with clipped, unrelated replies.
+    most = (BUDGET - max(768, len(head)) if search else WIDE - len(head)) - 64
     parts = _sized(turns, held, LEAST, most, numbers)
     low, high = LEAST, most
     while len(parts) == len(turns) and high - low > 100:  # a few long messages share the rest
@@ -453,7 +600,7 @@ def recap(turns, missed, held=(), *, numbers=(), search=False, request=""):
         else:
             high = size
 
-    older, rows = [], []
+    older, rows, quoted = [], [], 0
     if numbers and len(parts) < len(turns):
         start = max(0, len(turns) - len(parts) - LISTED)
         rows = list(_older(turns[start:], numbers[start:], held[start:]))
@@ -471,17 +618,32 @@ def recap(turns, missed, held=(), *, numbers=(), search=False, request=""):
             rows.pop(0)
         if rows:
             if first and first[0][1]:  # the first detailed turn may itself be a short reply
-                tail = f'\n[The AI ended turn {rows[-1][0]} with "…{first[0][1]}"]'
-                if len(listing) + len(tail) <= space:
-                    listing += tail
+                ending = f'\n[The AI ended turn {rows[-1][0]} with "…{first[0][1]}"]'
+                if len(listing) + len(ending) <= space:
+                    listing += ending
             if EXCERPTS and request and space > len(listing):
                 sources = list(zip(numbers, turns))[:-len(parts)][-len(rows):]
-                listing += _excerpts(sources, request, min(EXCERPTS, space - len(listing)), listing)
+                matches = _excerpts(sources, request, min(EXCERPTS, space - len(listing)), listing)
+                listing += matches
+                quoted = len(matches)
             older.append(title + "\n" + listing)
     gone = len(turns) - len(parts) - len(rows)
     if gone:
         older.insert(0, f"({gone} older turns left out)")
-    return "\n\n".join([head, *older, *reversed(parts)])
+    summary = "\n\n".join([head, *older, *reversed(parts)])
+    # A clipped answer or a turn beyond the list may be the only reference.
+    # Keep excerpts before the current decisions, within the same shared budget.
+    space = min(EXCERPTS - quoted, BUDGET - len(summary))
+    if search and numbers and space >= 120 and not any(held) and (subjects := _subjects(request)):
+        sources = chain(zip(reversed(numbers), reversed(turns)), tail)
+        positions = {n: i for i, n in enumerate(reversed(numbers)) if i < len(parts)}
+        for n, quote in _references(sources, subjects, space, summary):
+            if n in positions:
+                parts[positions[n]] += quote
+            else:
+                head += quote
+        summary = "\n\n".join([head, *older, *reversed(parts)])
+    return summary
 
 
 def _role_history(prior, recent, role):
@@ -501,6 +663,8 @@ def _role_history(prior, recent, role):
         messages = [text for _, text in room.public_messages(prior[n], users_only=True, helper=True)]
         row = rows.setdefault(n, {"turn": n})
         row["same_role"] = work
+        if row.get("answer") and any(item.get("report") == row["answer"] for item in work):
+            del row["answer"]  # the attributed copy above includes this exact excerpt
         if messages:
             row["user"] = _bounded(messages[0], 1_600)
         if len(messages) > 1:
@@ -560,7 +724,9 @@ def snapshot(note, prior, live, shorten=None, role=None, number=None, source=Non
                 report["warning"] = room.RECHECK
             reports.append(report)
     parts = words[:1] + words[1:][-3:]
-    context = {"previous": recent, "current_user": cut(parts, 1_600), "completed_helpers": reports[-4:]}
+    context = {"previous": recent, "current_user": cut(parts, 1_600)}
+    if reports:
+        context["completed_helpers"] = reports[-4:]
     same = words == [assignment] == context["current_user"]
 
     def render(prefix, data):

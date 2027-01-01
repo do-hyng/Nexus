@@ -969,9 +969,12 @@ def message(answer, size, user=False, folder=None, *, display=None):
     panel = frame("message")
     lay = box(panel, 0, 4)
     head = row(spacing=8)
-    p = answer.get("provider")
+    writer = answer.get("author")
+    if not isinstance(writer, dict) or not isinstance(writer.get("provider"), str) or writer["provider"] not in PROVIDERS:
+        writer = answer
+    p = writer.get("provider")
     head.addWidget(service_label(p))
-    head.addWidget(label(ui(answer.get("role", "답변")), "desc"))
+    head.addWidget(label(ui(writer.get("role", "답변")), "desc"))
     head.addStretch()
     lay.addLayout(head)
     panel.body = TextView(answer.get("text", "") if display is None else display, size)
@@ -989,7 +992,7 @@ def message(answer, size, user=False, folder=None, *, display=None):
             dialog.deleteLater()
         show.clicked.connect(open_stage)
         foot.addWidget(show)
-    details = [str(v) for v in (answer.get("model"), answer.get("effort")) if v]
+    details = [str(v) for v in (writer.get("model"), writer.get("effort")) if v]
     elapsed = answer.get("elapsed")
     if elapsed is not None:
         details.append(duration(elapsed))

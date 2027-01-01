@@ -856,6 +856,7 @@ class Collector:
     on_followup: Callable[[], None] | None = field(default=None, repr=False)
     earlier: list[str] = field(default_factory=list, init=False, repr=False)
     kept: bool = field(default=False, init=False, repr=False)  # the last answer was already marked complete
+    writer: str = field(default="", init=False, repr=False)  # a helper can supply the answer while this client owns the usage
     writing: str = field(default="", init=False, repr=False)  # the message Codex is writing
     final: bool = field(default=False, init=False, repr=False)  # Codex may continue after a final answer
     denied_at: int = field(default=0, init=False, repr=False)  # how much text there was when a request was declined last
@@ -881,6 +882,13 @@ class Collector:
     _agents: dict = field(default_factory=dict, init=False, repr=False)
     _native_files: list[str] = field(default_factory=list, init=False, repr=False)
     _tasks: dict = field(default_factory=dict, init=False, repr=False)
+    # An estimate of occupied context for the next handover. Never add this to billable usage.
+    window: tuple[int, int] | None = field(default=None, init=False, repr=False)
+    _last_input: tuple[str, int] | None = field(default=None, init=False, repr=False)
+
+    def context_size(self, size, used):
+        self.window = ((size, used) if type(size) is int and type(used) is int
+                       and 0 < used <= size <= 1_000_000_000 else None)
 
     def __post_init__(self):
         self.steps = Steps(self.provider, self._step)
@@ -1170,6 +1178,8 @@ class Collector:
                 return
             self.check_model(ev.get("model"))
         elif kind == "system":
+            if ev.get("subtype") == "compact_boundary":
+                self.window = self._last_input = None
             self.steps.claude_compaction(ev)
         elif kind == "stream_event":
             part = ev.get("event") if isinstance(ev.get("event"), dict) else {}
@@ -1193,6 +1203,15 @@ class Collector:
                 self.check_model(msg.get("model"))
                 if (not ev.get("isReplay") and not ev.get("error") and not ev.get("isSidechain")
                         and msg.get("role", "assistant") == "assistant"):
+                    # modelUsage aggregates calls and subagents. Only the last parent message
+                    # measures a single input, including both kinds of cache tokens.
+                    self._last_input = None
+                    counts = msg.get("usage")
+                    if isinstance(counts, dict) and isinstance(msg.get("model"), str):
+                        values = [counts.get(k) for k in ("input_tokens", "cache_read_input_tokens",
+                                                         "cache_creation_input_tokens", "output_tokens")]
+                        if all(type(v) is int and v >= 0 for v in values):
+                            self._last_input = msg["model"], sum(values)
                     self.message("\n\n".join(
                         b["text"] for b in msg.get("content") or []
                         if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str)))
@@ -1251,6 +1270,14 @@ class Collector:
                     # result that follows at once says what would.
                     self.kind = "model"
         elif kind == "result":
+            self.window = None
+            models = ev.get("modelUsage")
+            if self._last_input and isinstance(models, dict):
+                name, used = self._last_input
+                info = models.get(name)
+                if isinstance(info, dict):
+                    self.context_size(info.get("contextWindow"), used)
+            self._last_input = None
             self.usage = token_counts("claude", ev)
             self.done = True
             self.success = ev.get("subtype") == "success" and ev.get("is_error") is not True

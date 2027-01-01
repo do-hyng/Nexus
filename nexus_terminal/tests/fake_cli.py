@@ -164,6 +164,8 @@ def next_turn(count):
 
 
 def response(prompt):
+    if STATE.get("helper_answer") and "[Your part]" in prompt:
+        return STATE["helper_answer"]
     if NAME == "claude" and (name := STATE.get("command_file")):
         command, _, args = prompt.partition(" ")
         if command == "/" + name:
@@ -212,8 +214,9 @@ def codex_ends(context, compact=None):
 
 
 def codex_tokens(context, spent):
+    window = {"modelContextWindow": STATE["window"], "last": {"totalTokens": 129}} if "window" in STATE else {}
     emit({"method": "thread/tokenUsage/updated", "params": {**context, "tokenUsage": {
-          "total": {"inputTokens": 120 * spent, "cachedInputTokens": 90 * spent, "outputTokens": 9 * spent}}}})
+          **window, "total": {"inputTokens": 120 * spent, "cachedInputTokens": 90 * spent, "outputTokens": 9 * spent}}}})
 
 
 def number(params):
@@ -521,6 +524,9 @@ def run_live():
                 emit({"id": msg["id"], "error": {"code": -32600, "message": "unknown history mode"}})
                 continue
             if method == "thread/inject_items":
+                if STATE.get("refuse_answer") and any(i["role"] == "assistant" for i in params["items"]):
+                    emit({"id": msg["id"], "error": {"code": -32601, "message": "unsupported injection"}})
+                    continue
                 if params["threadId"] == sid:
                     log(injected=[(i["role"], i["content"][0]["text"]) for i in params["items"]], sid=sid)
                 emit({"id": msg["id"], "result": {}})
@@ -796,6 +802,8 @@ def run_live():
             # Anything a client can report while it works, as recorded from the real ones.
             if "pause" in event:
                 time.sleep(event["pause"])
+            elif event.get("wait_for_release"):
+                wait_for_release()
             elif NAME == "codex":
                 emit({**event, "params": {**context, **event["params"]}})
                 if event["method"] in ("item/commandExecution/requestApproval", "item/fileChange/requestApproval") and "id" in event:
@@ -883,6 +891,9 @@ def run_live():
                     emit({"id": packet["id"], "result": {}} if NAME == "codex" else
                          {"type": "control_response", "response": {"subtype": "success", "request_id": packet["request_id"]}})
                     stopped = True
+                    if NAME == "codex" and packet["params"] == context:
+                        emit({"method": "turn/completed", "params": {**context, "turn": {
+                            "id": turn, "status": STATE.get("interrupt_status", "interrupted")}}})
                     break
                 if packet.get("method") == "turn/steer":
                     log(addition=packet["params"]["input"][0]["text"])
@@ -910,6 +921,19 @@ def run_live():
                 elif not STATE.get("silent_receipts"):
                     emit({"type": "user", "session_id": sid, "message": {"role": "user", "content": [
                         {"type": "tool_result", "tool_use_id": f"use-{rid}", "is_error": not ok, "content": text}]}})
+                if NAME == "claude" and part.get("final") and hooks.get("PostToolUse"):
+                    use = "other" if STATE.get("foreign_post") else f"use-{rid}"
+                    emit({"type": "control_request", "request_id": "after", "session_id": sid, "request": {
+                        "subtype": "hook_callback", "callback_id": hooks["PostToolUse"][0]["hookCallbackIds"][0],
+                        "tool_use_id": use, "input": {"hook_event_name": "PostToolUse", "session_id": sid,
+                        "tool_name": "mcp__nexus__delegate", "tool_use_id": use}}})
+                    response_packet = incoming.get(timeout=10)["response"]["response"]
+                    if response_packet.get("continue") is False:
+                        emit({"type": "result", "session_id": sid, "is_error": False, "subtype": "success",
+                              "result": "", "terminal_reason": "hook_stopped", "user_message_uuids": ids,
+                              "usage": {"input_tokens": 10, "output_tokens": 6}})
+                        stopped = True
+                        break
             if stopped:
                 break
         if stopped:
@@ -1059,7 +1083,10 @@ def run_live():
         elif NAME == "claude":
             # The real client sends its last words as a message, and then once more with the result.
             if STATE.get("update") or text and MODE != "quota" and not STATE.get("plain_end"):
+                usage = {"input_tokens": 10, "cache_creation_input_tokens": 20,
+                         "cache_read_input_tokens": 90, "output_tokens": 9}
                 emit({"type": "assistant", "session_id": sid, "message": {"model": claude_id(model),
+                      **({"usage": usage} if "window" in STATE else {}),
                       "content": [{"type": "text", "text": text}]}})
             for info in STATE.get("limit_events", []):
                 emit({"type": "rate_limit_event", "rate_limit_info": info})
@@ -1074,6 +1101,9 @@ def run_live():
                                      "small": {"inputTokens": 5 * told, "cacheCreationInputTokens": 0,
                                                "cacheReadInputTokens": 200 * told, "outputTokens": 7 * told}}
                       } if STATE.get("subagents") else {}
+            if "window" in STATE:
+                totals["modelUsage"] = {claude_id(model): {"contextWindow": STATE["window"], "inputTokens": 10 * told,
+                    "cacheCreationInputTokens": 20 * told, "cacheReadInputTokens": 90 * told, "outputTokens": 9 * told}}
             running = [{"task_id": f"task-{n}", "task_type": "local_agent"} for n in range(STATE.get("background", 0))]
             if running or STATE.get("server"):
                 emit({"type": "system", "subtype": "background_tasks_changed", "session_id": sid,
@@ -1150,7 +1180,7 @@ def run_acp():
         """It reports the size of its context after everything the model writes, and first of all when it was just started."""
         nonlocal used
         used += more
-        update("usage_update", used=used, size=1048576)
+        update("usage_update", used=used, size=STATE.get("window", 1048576))
         with open(os.path.join(HERE, f"used-{sid}.txt"), "w") as fh:
             fh.write(str(used))
 
@@ -1262,9 +1292,10 @@ def run_acp():
             if servers and asked == 1 and STATE.get("handoffs"):  # the real client thinks before it calls a tool
                 emit({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {
                     "sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "…"}}}})
+            ended_helper = False
             for part in STATE.get("handoffs", []) if servers and asked == 1 else []:
                 counted(150)
-                name, given = ("collect", part["collect"]) if "collect" in part else ("delegate", {
+                name, given = ("collect", part["collect"]) if "collect" in part else ("delegate", part if "parts" in part else {
                     "parts": [{k: v for k, v in part.items() if k != "background"}], "background": part.get("background", False)})
                 if "recall" in part:
                     name, given = "recall", part["recall"]
@@ -1278,9 +1309,18 @@ def run_acp():
                     log(**{"recall" if name == "recall" else "handoff": not done["isError"]}, report=text, call=part)
                     if not STATE.get("silent_receipts"):
                         update("tool_call_update", status="failed" if done["isError"] else "completed", rawOutput=text, **shown)
+                        if STATE.get("finish_after_tool") and given.get("final") and not done["isError"]:
+                            stop = incoming.get(timeout=5)
+                            assert stop["method"] == "session/cancel" and stop["params"]["sessionId"] == sid
+                            emit({"jsonrpc": "2.0", "id": msg["id"], "result": {"stopReason": "cancelled",
+                                  "sessionId": sid, "usage": {"inputTokens": 50, "outputTokens": 9}}})
+                            ended_helper = True
+                            break
                     if name == "recall" or "Call collect now" not in text:
                         break
                     name, given = "collect", {}
+            if ended_helper:
+                continue
             if MODE in ("ask", "foreign", "always"):
                 ident = str(uuid.uuid4())
                 counted(150)

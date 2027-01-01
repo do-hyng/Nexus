@@ -2,7 +2,7 @@
 import json
 from types import SimpleNamespace
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from nexus_desktop import handover, helpers
 
@@ -85,3 +85,51 @@ class HelperDelta(TestCase):
         self.assertNotIn("Brief duty", get())
         pool.hot.clear()  # forced close during dispatch
         self.assertIn("Full duty", get())
+
+    def test_a_later_part_of_one_request_hears_a_correction_and_reports_but_no_known_turn(self):
+        prior = {1: {"request": "Old task", "answers": [{"text": "Old answer"}]}}
+        live = {"request": "Do both parts"}
+        seen, data = excerpt(2, prior, live)
+        self.assertEqual([row["turn"] for row in data["previous"]], [1])
+        self.assertNotIn("completed_helpers", data)
+        live.update(events=[(0, "", "Use EUR")], reports=[{"provider": "claude", "text": "Part one is done."}])
+        _, data = excerpt(2, prior, live, seen)
+        self.assertEqual(data, {"previous": [], "current_user": ["Do both parts", "Use EUR"],
+                                "completed_helpers": [{"provider": "claude", "report": "Part one is done."}]})
+
+    def prepared(self, seat, paths=(), **more):
+        def context(shorten):
+            return handover.snapshot("Keep original wording.", {1: {"request": "Old task"}}, {"request": "Continue"},
+                                     shorten, role="code", number=2)
+        with (patch.object(helpers.changes, "capture", return_value=object()),
+              patch.object(helpers.changes, "since", return_value=paths)):
+            return helpers.prepare(seat, SimpleNamespace(provider="claude", kind="code"), "", "auto", {}, "", context, "Full duty",
+                                   continued="Brief duty", **more)
+
+    def test_doubt_ends_the_conversation_only_of_a_client_from_an_earlier_request(self):
+        for returning in (True, False):
+            for paths in ((), None):
+                with self.subTest(returning=returning, paths=paths):
+                    worker = SimpleNamespace(identity="verified", login="one", context_epoch=0)
+                    pool = Mock(hot={"claude": worker})
+                    pool.link_key.return_value = "role-key"
+                    seat = SimpleNamespace(memory=memory(), pool=pool, journal=SimpleNamespace(links={"role-key": {}}, borrowed=None))
+                    _, get = self.prepared(seat, paths, returning=returning)
+                    ended = returning and paths is None
+                    self.assertEqual((pool.close.called, seat.journal.links), (ended, {} if ended else {"role-key": {}}))
+                    # Without this mark a replaced client may resume its conversation, as it could within one request before.
+                    self.assertIs(seat.journal.borrowed, worker if returning and not ended else None)
+                    self.assertEqual("Brief duty" in get(), paths is not None)
+                    self.assertEqual("Keep original wording." in get(), paths is None)
+
+    def test_a_replaced_client_counts_its_own_compactions(self):
+        """The first client shortened its conversation once and died. The next one did so as well, during this part."""
+        pool = SimpleNamespace(hot={"claude": SimpleNamespace(context_epoch=1)}, link_key=lambda _: "role-key")
+        seat = SimpleNamespace(memory=None, pool=pool, journal=SimpleNamespace(borrowed=None))
+        current, get = self.prepared(seat, returning=False)
+        pool.hot["claude"] = client = SimpleNamespace(identity="verified", login="one", context_epoch=0)
+        self.assertIn("Full duty", get())
+        seat.memory, client.context_epoch = current, 1
+        _, get = self.prepared(seat, returning=False)
+        for word in ("Keep original wording.", "Full duty"):
+            self.assertIn(word, get())

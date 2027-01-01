@@ -114,6 +114,26 @@ class Overflow(TestCase):
         self.assertNotIn("37초", recap("go on"))
         self.assertLessEqual(len(text), handover.BUDGET)
 
+    def test_named_revisions_are_quoted_in_order_only_for_that_setting(self):
+        for key in ("shipping_free_minimum", "무료배송기준"):
+            rows = [turn("item", "filler " * 200 + "\n\n" + key + ": " + v + "\n\n" + "later " * 200)
+                    for v in ("58003", "43187", "37841")]
+            rows[-1]["answers"].append({"private": True, "text": key + " = 98709"})
+            rows += [turn("next page " + str(i), "later " * 450) for i in range(35)]
+            rows[-2]["request"] = "Correction: use 36917"
+
+            def recap(q):
+                return handover.recap(rows, len(rows), numbers=range(1, len(rows) + 1), search=True, request=q)
+            text = recap("What is " + key + "?")
+            self.assertIn("[Turn 3, AI excerpt]", text)
+            self.assertLess(text.index("43187"), text.index("37841"))
+            self.assertLess(text.index("37841"), text.index("36917"))
+            self.assertNotIn("98709", text)
+            self.assertNotIn("37841", recap("go on"))
+            self.assertLessEqual(len(text), handover.BUDGET)
+            fixed = [(n, rows[0]) for n in range(3)]
+            self.assertEqual(handover._excerpts(fixed, key, 2000, ""), "")
+
     def test_six_subjects_keep_sentences_lines_and_tables_under_one_limit(self):
         facts = ["동기화는 37초.", "帳簿設定を保存します。", "- lease_renewal = 19", "| shard_fanout | 13 |",
                  "~~~toml\nmanifest_codec = 'utf-16le'\n~~~", "Archive integrity requires a checksum."]

@@ -2,6 +2,7 @@
 import os
 from pathlib import Path
 import stat
+import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -10,6 +11,36 @@ from nexus_terminal.tests.test_nexus_terminal import Base
 
 
 class HelperChanges(Base):
+    @unittest.skipUnless(os.name == "nt", "NTFS metadata is specific to Windows")
+    def test_metadata_only_guard_rejects_same_size_edit_even_with_old_timestamp(self):
+        from time import sleep
+        private = self.project / ".env"
+        private.write_text("old")
+        stamp = private.stat()
+        with patch.object(Path, "open", side_effect=AssertionError("private content")):
+            before = changes.capture(self.project, guarded=True)
+            self.assertIsNotNone(before)
+            self.assertEqual(before.files, {})
+            self.assertEqual(changes.since(before, changes.capture(self.project, guarded=True)), ())
+        sleep(.02)
+        private.write_text("new")
+        os.utime(private, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        self.assertIsNone(changes.since(before, changes.capture(self.project, guarded=True)))
+        with patch.object(changes, "_version", side_effect=PermissionError):
+            self.assertIsNone(changes.capture(self.project, guarded=True))
+        private.unlink()
+        self.assertIsNone(changes.since(before, changes.capture(self.project, guarded=True)))
+
+    def test_expanded_tree_still_has_a_hard_limit(self):
+        (self.project / "a.txt").touch()
+        (self.project / "b.txt").touch()
+        with patch.object(changes, "MAX_ENTRIES", 1):
+            self.assertIsNone(changes.capture(self.project))
+            self.assertIsNotNone(changes.capture(self.project, guarded=True))
+            for name in ("c", "d", "e"):
+                (self.project / name).touch()
+            self.assertIsNone(changes.capture(self.project, guarded=True))
+
     def test_larger_tree_and_same_size_late_edit_in_a_multiblock_file(self):
         for i in range(520):
             (self.project / f"module{i}.py").touch()

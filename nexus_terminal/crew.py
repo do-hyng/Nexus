@@ -41,6 +41,7 @@ ANSWERING = 20  # seconds the user has for a question before the main agent hear
 class Links:
     """Give a helper its own short-lived conversations. They never touch the main one."""
     brief = True  # these conversations never resume from disk
+    login = None  # whose they are, as in ``Worker.login``. Set here, or the main journal would be asked
 
     def __init__(self, journal):
         self._journal, self.links = journal, {}
@@ -69,6 +70,8 @@ class Job:
     started: bool = False  # its client got the task, so files may have changed
     ok: bool = False
     text: str = ""
+    reply_text: str = ""  # filtered, unabridged candidate for a whole-request answer
+    evidence: str = ""  # optional, sent only with the live tool reply
     files: list = field(default_factory=list)
     delivered: bool = False
     claims: tuple = ()
@@ -128,7 +131,9 @@ class Crew:
         self.idle = None  # optional desktop cache, scoped to one open chat
         self.stop_by = float("inf")  # the window can shorten an Esc already in progress
         self.recall = None  # current chat only, installed by the desktop for a main turn that may search it
+        self.wake = lambda: None  # ends the main agent's current wait for its client, see ``Pool.run``
         self.batches = 0
+        self.author = None
         self.owed, self._store = [], lambda: None
         self.handed = {}  # open call -> reports in our reply to it, until the client shows that it has them
         self.replies = {}  # call -> how our reply to it begins
@@ -398,7 +403,10 @@ class Crew:
         parts, wrap = [], getattr(ref, "wrap", lambda report, text: text)
         for job in jobs:
             job.delivered = True
-            parts.append(wrap(job.id, self._report(job, len(jobs) > 1 or job.background)))
+            text = self._report(job, len(jobs) > 1 or job.background)
+            if job.evidence and not self.concurrent_files(job):
+                text += job.evidence
+            parts.append(wrap(job.id, text))
         return "\n\n".join(parts)
 
     def _report(self, job, named=True):
@@ -577,6 +585,8 @@ class Crew:
                     self._moved(job.files, by=job)
             self._changed(job)
             self._dispatch()
+            if not self.closed:
+                self.wake()  # the turn's own loop still delivers the report
 
     def seat(self, stage, prepare) -> Seat:
         """Reuse an idle client of the same service, first the one that knows this kind of work."""

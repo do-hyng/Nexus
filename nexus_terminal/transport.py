@@ -140,6 +140,10 @@ class Pipe:
             pass
         return {}  # vendor banner or progress outside the JSON channel
 
+    def wake(self):
+        """End the current wait in ``receive``. To the reader it is one more quiet moment."""
+        self.lines.put(b"{}")
+
     def close(self, force=False):
         if self.closed:
             return
@@ -173,6 +177,9 @@ class Clock:
         self.cancelled = cancelled
         self.approval = None
         self.crew = None  # helpers working beside the main agent
+        self.direct = None  # whole-request reply for this run only
+        self.collector = None
+        self.added = False
         self.nudged = False
         self.owed = [] if owed is None else owed  # what the client has not confirmed yet, saved with the request
         # What went out as a reply or into a running turn, by the number it was sent with. The client shows that number again
@@ -194,6 +201,9 @@ class Clock:
         """The client is done with this call. ``error``: what it says instead of a result.
 
         A helper that failed is reported as an error as well, so it depends on whether the error is our own reply."""
+        if self.direct and self.direct.ref == call:
+            self.direct.received = error is None
+            return  # the report stays durable until the answer is committed
         if error is None or self.crew and self.crew.echoed(call, error):
             self.arrived(call)
 
@@ -247,6 +257,7 @@ class Clock:
     def fetch(self, close=False):
         """Take what the user has sent so far. It goes out before anything that follows. ``take`` notes it in ``owed``."""
         new = self.take(close)
+        self.added |= bool(new)
         self.nudged = self.nudged or bool(new) and not close
 
     def poll(self):
@@ -270,4 +281,8 @@ class Clock:
 
     def additions(self):
         self.poll()
+        # Never steer a turn that we are ending. The next prompt drains this same
+        # queue after the completed answer is recorded, with each receipt intact.
+        if self.direct:
+            return []
         return self.outgoing()

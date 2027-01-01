@@ -502,6 +502,11 @@ class Worker:
             outstanding.difference_update(matched)
             echoed.difference_update(matched)
             if not outstanding:
+                end = clock.direct
+                if (end and end.stopped and ev.get("terminal_reason") == "hook_stopped"
+                        and ev.get("session_id") == end.thread and ev.get("is_error") is False
+                        and not ev.get("result") and not self.agents and not self.owed and not col.denials):
+                    end.complete(col)
                 if previous and self.stage.kind != "review":
                     col.text = "\n\n".join([*previous, col.text])
                 if self.agents or self.owed:
@@ -598,7 +603,7 @@ class _Answer:
         result = self.assess(False)
         if result.ok:
             self.kept = True  # the callback can itself be interrupted after adding the answer
-            self.shown = bool(on_answer(self.col.provider, result.text))
+            self.shown = bool(on_answer(self.col.writer or self.col.provider, result.text))
 
 
 @dataclass
@@ -685,6 +690,9 @@ class _Run:
                 result.files, result.usage, result.native = self.files, self.usage, self.native
                 if not result.ok and answer and self.stage.kind == "chat":
                     answer.keep(pool.on_answer)
+                    end = self.clock.direct
+                    if end and end.confirmed and answer.shown:
+                        outbox.drop(self.clock.owed, self.clock.crew.arrived(end.ref))
                     if not answer.complete and result.kind not in ("session", "switched", "paid"):
                         answer.col.keep_draft()
                         self.named(answer.col)
@@ -776,7 +784,7 @@ class Pool:
         launch = served = None
         if lead:
             from . import lead as main
-            launch = main.launch_key(lead)
+            launch = main.launch_key(lead, name)
             interactive = True
         elif name == "agy" and stage.kind == "chat":
             served = self.lead if interactive else None
@@ -846,6 +854,10 @@ class Pool:
             borrowed = getattr(journal, "borrowed", None)
             previous_identity = borrowed.identity if borrowed else None
             login = _codex_login() if name == "codex" else status.identity
+            if getattr(journal, "brief", False) and journal.login != login:
+                # Another account must not resume what this helper saved, also once the client that knew it is gone.
+                journal.links.clear()
+                journal.login, link = login, {}
             if worker and (worker.login != login or worker.pipe.proc.poll() is not None or worker.key != key or worker.exe != exe
                            or worker.client_version != version
                            or worker.fingerprint != current or worker.cwd != cwd or worker.remote != link.get("id")
@@ -861,6 +873,10 @@ class Pool:
                 # recover a borrowed conversation after an account or executable change.
                 journal.links.clear()
                 link = {}
+            if worker and name == "codex" and getattr(journal, "brief", False):
+                # ``borrowed`` can be missing or name a client replaced since. A Codex helper that still runs must have
+                # kept its account in any case. ``connect`` asks it again before any prompt.
+                borrowed, previous_identity = worker, worker.identity
 
             def connect(worker, saved):
                 if worker:
@@ -885,6 +901,11 @@ class Pool:
                     run.worker = self.hot[name] = worker
                     attach(worker)
                 worker.early = early
+                if crew:
+                    # A finished helper and a tool call beside the pipe need not wait for the client's next line.
+                    crew.wake = getattr(worker.pipe, "wake", crew.wake)
+                    if worker.bridge:
+                        worker.bridge.wake = crew.wake
                 # Both a compact and an early connection must leave a missing session for the next message.
                 worker.kept = dict(saved) if compact or early else None
                 before = journal.accounts.get(name)
@@ -950,6 +971,7 @@ class Pool:
                     on_touch=crew.touched if crew else None, on_title=self.on_title if stage.kind == "chat" else None,
                     opening=None if worker.untitled else "")))
                 run.answer = answer = _Answer(col, kept=compact)  # why a client could not do it is no answer in the chat
+                clock.collector = col
                 worker.bound = False
                 if name == "codex":
                     worker.rpc.recoverable = recover
@@ -1007,9 +1029,18 @@ class Pool:
                     raise Interrupted("session", "공식 CLI 응답에 대화 번호가 없습니다.")
                 worker.model = result.model or worker.model
                 journal.links[key] = worker.link(journal)
+                if stage.kind == "chat" and col.window and not compact and not clock.direct:
+                    # Only a completed prompt can supply the next turn's estimate. Replacing
+                    # the link without a measurement (including /compact) expires it.
+                    journal.links[key]["window"] = list(col.window)
                 run.denials.extend(p for p in result.denials if p not in run.denials)
                 run.earlier.extend(col.earlier)
                 run.parts.append(result.text)
+                end, clock.direct = clock.direct, None
+                if end and (end.confirmed or end.received and not end.stopped):
+                    # The durable row goes away with the completed answer, never in
+                    # an earlier receipt-only checkpoint. A failed run keeps its copy.
+                    outbox.drop(clock.owed, crew.arrived(end.ref))
                 clock.doubt()
                 if crew and crew.undelivered():
                     answer.keep(self.on_answer)  # the wait for the helpers may take long

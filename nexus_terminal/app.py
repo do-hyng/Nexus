@@ -410,7 +410,7 @@ class Session:
         gap = rounds - link.get("round", 0)
         # What it missed in its own turns is older than the turns it was not part of.
         old = [row for row in earlier if outbox.holds(link, row)]
-        recap = self.recap(gap, earlier) if gap > 0 else ""
+        recap = self.recap(gap, earlier, stage=plan.stages[i]) if gap > 0 else ""
         parts = (outbox.unread(old), recap, outbox.unread([row for row in earlier if row not in old]),
                  NEWCOMER if recap and plan.stages[i].provider == "agy" and not link.get("id") else "")
         before = "".join(f"{part}\n\n" for part in parts if part)
@@ -427,10 +427,10 @@ class Session:
     @staticmethod
     def reported(owed):
         """Reports from an earlier attempt are no part of the request, so they follow it."""
-        late = outbox.reports(owed)
-        return f"\n\n{outbox.LATE}\n\n{late}" if late else ""
+        late = outbox.words([row for row in owed if row["kind"] == outbox.REPORT])
+        return f"\n\n{late}" if late else ""
 
-    def recap(self, gap, held=()):
+    def recap(self, gap, held=(), *, stage=None):
         """The last turns, for a client that was not part of them. ``held``: entries that go out in full beside this."""
         return team.recap(self.history[-gap:])
 

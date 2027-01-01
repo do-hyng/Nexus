@@ -148,7 +148,7 @@ class Timeline(DesktopFixture):
     def test_steps_sit_between_the_messages_and_fold_at_the_end(self):
         self.state(codex={"events": [*PLAN, *said("m1", "First note"), *looked("r", "read", path="app.py"), *looked("q", "search", query="main"),
                                      *CHANGE, *command("a", "pytest", "1\n2\n3\n4\n"), *command("b", "nosuch", "not found", 1),
-                                     *said("m2", "Second note")], "text": "All done", "delay": .9})
+                                     *said("m2", "Second note"), {"wait_for_release": True}], "text": "All done"})
         w = self.launch("codex")
         self.send("고쳐줘")
         self.wait(lambda: "Second note" in self.order())
@@ -166,6 +166,7 @@ class Timeline(DesktopFixture):
         self.assertTrue(w.thread_view.isAncestorOf(w.progress))
         self.assertGreater(w.progress.mapTo(w.thread_view, w.progress.rect().topLeft()).y(),
                            work.mapTo(w.thread_view, work.rect().bottomLeft()).y())
+        (self.bin / "release").touch()
         self.idle()
         self.assertFalse(w.progress.isVisible())
         self.assertFalse(w.chat.plan_view.isVisible())

@@ -471,7 +471,8 @@ class Codex:
             if ev.get("method") in ("item/started", "item/completed") and p.get("turnId") == turn:
                 self.adopt(ev)
                 if (ev["method"] == "item/completed" and item.get("type") == "contextCompaction"
-                        and w.stage.kind in ("code", "docs")):
+                        and (w.stage.kind in ("code", "docs") or hasattr(self, "start_rules"))):
+                    col.window = None
                     w.shortened()
                 if (ev["method"] == "item/completed" and item.get("type") in ("agentMessage", "reasoning")
                         and isinstance(item.get("id"), str)):
@@ -489,7 +490,11 @@ class Codex:
                     continue
             if ev.get("method") == "thread/tokenUsage/updated":
                 # Kept as it arrives. A stopped turn has used its tokens as well.
-                _add(col.usage, w.delta(_counts((p.get("tokenUsage") or {}).get("total") or {})))
+                usage = p.get("tokenUsage") or {}
+                last = usage.get("last")
+                if p.get("threadId") == w.remote and turn and p.get("turnId") == turn and isinstance(last, dict):
+                    col.context_size(usage.get("modelContextWindow"), last.get("totalTokens"))
+                _add(col.usage, w.delta(_counts(usage.get("total") or {})))
                 col.tokens()
             elif ev.get("method") == "turn/completed":
                 finished = p["turn"]
@@ -498,6 +503,11 @@ class Codex:
                 ended = col.done = True
                 self.active_turn = None
                 col.success = finished["status"] == "completed" and not finished.get("error")
+                end = clock.direct if finished["status"] == "interrupted" else None
+                if (end and finished["status"] == "interrupted" and not finished.get("error")
+                        and end.turn == turn and p.get("threadId") == end.thread == w.remote):
+                    end.stopped = True
+                    continue
                 if not col.success:
                     error = finished.get("error") or {}
                     if all(it.get("type") == "userMessage" for it in finished.get("items") or ()):

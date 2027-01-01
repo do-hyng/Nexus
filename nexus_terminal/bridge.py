@@ -62,6 +62,7 @@ class Bridge:
         self.lock = threading.Lock()
         self.calls, self.gone, self.open = queue.SimpleQueue(), queue.SimpleQueue(), set()
         self.closed = False
+        self.wake = lambda: None  # ends the current wait of the turn's loop, see ``Pool.run``
         self.session = None
         self.generation = 0  # A standalone queue has no prompt boundaries until attached to a client.
         owner = self
@@ -184,6 +185,7 @@ class Bridge:
                 return False, "Only the active main agent may read this chat's history."
             self.open.add(call)
         self.calls.put(call)
+        self.wake()
         try:
             if not call.done.wait(LIMIT):
                 self.give_up(call)

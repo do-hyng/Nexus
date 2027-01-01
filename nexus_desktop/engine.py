@@ -15,7 +15,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, Signal, Slot, Qt
 
-from nexus_terminal import app, inquiries, outbox, planner, providers, team, workspace
+from nexus_terminal import app, evidence, inquiries, outbox, planner, providers, team, workspace
 from nexus_terminal.agy_acp import NOTICES
 from nexus_terminal.approvals import ToolRequest
 from nexus_terminal.config import ConfigError, ConfigStore, PROVIDERS
@@ -783,7 +783,9 @@ class DesktopSession(app.Session):
         if not self.preserve:
             return {}
         with self.turn.lock:
-            return {"reports": list(self.turn.reports)} if self.turn.reports else {}
+            shown = {r["author"]["id"] for r in self.turn.capture if r.get("author")}
+            reports = [r for r in self.turn.reports if r.get("job") not in shown]
+            return {"reports": reports} if reports else {}
 
     def keep_attempt(self):
         """A failed attempt stays visible after a restart. The finished turn replaces this record. False: it has to wait."""
@@ -1139,6 +1141,14 @@ class DesktopSession(app.Session):
 
         crew.recall, crew.snapshot = recall, snapshot
 
+        def whole():
+            return (current() and self.preserve and not turn.recovering and not turn.capture and not self.original_added
+                    and not self.original_sizes and 0 < len(self.original_request) <= 1600
+                    and room.public_text(self.original_request, strict=True) == self.original_request
+                    and not any(kind == "" for _, kind, _ in turn.events))
+
+        crew.whole = whole
+
     @staticmethod
     def assignments(cfg):
         return {"main": team.main_choice(cfg), "parallel": team.parallel(cfg),
@@ -1213,6 +1223,11 @@ class DesktopSession(app.Session):
             call["choice"] = team.helper_choice(cfg, stage.kind)
             call["ask"] = stage.write and worker.asks_edits
             call["reviewed"] = worker.reviewed
+            if (raw.get("final") is True and len(raw.get("parts") or []) == 1 and not background
+                    and lead.provider in PROVIDERS and stage.kind in ("code", "docs")
+                    and "source" not in call and "review" not in worker.lead.always and not self.crew.jobs
+                    and self.crew.whole()):
+                call["final"] = True
             parts.append((stage, call))
         return sorted(parts, key=lambda part: calls.index(part[1])), background
 
@@ -1294,22 +1309,26 @@ class DesktopSession(app.Session):
             pool.on_tokens = lambda provider, usage: self.tell_of(job, "tokens", {
                 "provider": provider, "model": stage.model, "role": stage.role, "helper": job.id, "usage": usage})
             pool.on_activity = lambda provider, action: active(action)
-            pool.on_step = lambda provider, step: self.show_step(provider, step, job)
+            def observe(provider, step):
+                if edits:
+                    edits.step(step)
+                self.show_step(provider, step, job)
+            pool.on_step = observe
 
         seat = job.crew.seat(stage, prepare)
         started = time.monotonic()
         try:
+            edits = evidence.Evidence(folder, call["files"]) if stage.write and stage.kind in ("code", "docs") else None
             prompt = team.helper_prompt(stage, call, folder)
             memory = None
-            if not seat.returning:
-                seat.memory = None  # another job in this same turn gets the full snapshot
 
             def context(shorten=None):
                 return job.crew.snapshot(shorten, stage.kind, source=call.get("source"), assignment=call["task"])
 
             if getattr(job.crew, "idle", None) and stage.kind in ("code", "docs") and stage.write:
+                # A later part of this request often reaches the client that just had these excerpts and duties.
                 memory, prompt = helpers.prepare(seat, stage, folder, job.crew.mode, call["choice"],
-                                                 job.crew.rules, context, prompt,
+                                                 job.crew.rules, context, prompt, returning=seat.returning,
                                                  continued=team.helper_prompt(stage, call, folder, continued=True))
             elif getattr(job.crew, "snapshot", None):
                 excerpt = context()
@@ -1343,6 +1362,11 @@ class DesktopSession(app.Session):
         # Only what the client reported counts. Nobody reads the answer to guess how it went.
         answer["state"] = ("limited" if result.denials else "done") if result.ok else "stopped" if result.kind == "cancel" else "failed"
         if result.ok:
+            if edits and not result.denials and not stopped():
+                job.evidence = edits.report(result.files)
+            if (call.get("final") and not result.denials and not result.native.get("unconfirmed")
+                    and result.text.strip() and len(result.text) <= team.REPORT_LIMIT):
+                job.reply_text = room.public_text(result.text, strict=True).strip()
             if getattr(job.crew, "snapshot", None) and result.text:
                 # Filter the whole excerpt before shortening it. A clipped tail can lose the
                 # key that identifies a multiline credential. The direct reply keeps its wording.
@@ -1448,14 +1472,18 @@ class DesktopSession(app.Session):
     def restated(self, plan):
         return questions.restated(plan) if plan.dialog else plan.request
 
-    def recap(self, gap, held=()):
+    def recap(self, gap, held=(), *, stage=None):
         """The turns this client missed. The full record says more than the short history."""
-        rows = handover.within(Archive.recent(self, self.journal.rounds - gap))
-        turns = {n: turn for n, turn in reversed(rows) if turn.get("request") != planner.COMPACT}  # 0.4.3 counted that as a turn
-        gap -= len(rows) - len(turns)
         search = self.preserve and team.RECALL in team.offered(self.pool.lead.tools if self.pool.lead else ())
-        return handover.recap(list(turns.values()), gap, [[row for row in held if outbox.place(row)[0] == n] for n in turns],
-                              numbers=list(turns), search=search, request=self.last_request)
+        link = self.journal.links.get(self.pool.link_key(stage), {}) if stage and search else {}
+        free = handover.remaining(link, stage.model) if link else None
+        with contextlib.closing(Archive.recent(self, self.journal.rounds - gap)) as recent:
+            rows = handover.within(recent)
+            turns = {n: turn for n, turn in reversed(rows) if turn.get("request") != planner.COMPACT}
+            gap -= len(rows) - len(turns)  # 0.4.3 counted /compact as a turn
+            pending = [[row for row in held if outbox.place(row)[0] == n] for n in turns]
+            return handover.recap(list(turns.values()), gap, pending, numbers=list(turns), search=search,
+                                  request=self.last_request, free_tokens=free, tail=recent if not held else ())
 
     def titled(self, text):
         """The main AI named this chat. The first name stays, and one the user typed always wins."""
@@ -1520,13 +1548,16 @@ class DesktopSession(app.Session):
                 break
         return 0
 
-    def mark_complete(self, count=1):
+    def mark_complete(self, count=1, *, helper=None):
         """A final message can also reach the checkpoint before a helper or follow-up."""
         for _, kind, _ in reversed(self.chat_events):
             if kind == handover.COMPLETE:
                 return
             if kind in PROVIDERS:
-                self.chat_events.append((len(self.capture), handover.COMPLETE, {"messages": count}))
+                marker = {"messages": count}
+                if helper:
+                    marker["helper"] = helper
+                self.chat_events.append((len(self.capture), handover.COMPLETE, marker))
                 self.send_event(handover.COMPLETE, {"messages": count})
                 return
 
@@ -1534,16 +1565,25 @@ class DesktopSession(app.Session):
         """A complete answer that the turn does not end with. It counts, also when the user stops at this very moment.
 
         Some clients send it as a message as well, others only with the result. True: it is in the conversation now."""
+        job = getattr(self.crew, "author", None)
+        direct = job and job.stage.provider == provider and text == job.reply_text
         text = str(ui(NOTICES[text])) if text in NOTICES else trim_message(clean(text))
         if not self.pending or not text:
             return False
-        place, count = len(self.capture), self.echoes(text)
+        place, count = len(self.capture), 0 if direct else self.echoes(text)
         self.turn.draft = None
         if not count:
             self.chat_events.append((place, provider, text))
             self.updates.append(text)
             self.send_event("message", {"provider": provider, "text": room.public_text(text)})
-        self.mark_complete(count or 1)
+        self.mark_complete(count or 1, helper=job.id if direct else None)
+        if direct:
+            # The completed message now owns the text. The next prompt (including
+            # an identical answer) belongs to its own writer.
+            with self.turn.lock:
+                self.turn.reports[:] = [r for r in self.turn.reports if r.get("job") != job.id]
+            self.crew.author = None
+            self.updates.clear()
         if self.preserve:
             # Nexus itself may be cut off before the turn ends.
             self.record_turns({"open": True, "answers": [], "events": self.lasting_events(), "outputs_version": 1,
@@ -1708,6 +1748,10 @@ class DesktopSession(app.Session):
         """Settle a result once, independently of how many times its record needs saving."""
         answer = data["answer"] = turn_record(data["stage"], data["result"], data["elapsed"])
         self.settle_messages(data)
+        job = getattr(self.crew, "author", None)
+        if job and answer["ok"] and answer["text"] == job.reply_text:
+            writer = job.call["answer"]
+            answer["author"] = {**{k: writer[k] for k in ("provider", "model", "role", "effort")}, "id": job.id}
         if self.preserve and (native := getattr(data["result"], "native", None)):
             turn.events.append((len(turn.capture), "native", {"provider": answer["provider"], "native": native}))
         turn.turn_files = list(answer["files"])
@@ -1916,10 +1960,10 @@ class DesktopSession(app.Session):
         self.pool.lead = self._lead(cfg, mode, stage, tools, write, self.crew)
 
     def _lead(self, cfg, mode, stage, tools, write, crew):
-        rules = "\n\n".join(filter(None, (team.rules(cfg, self.enabled(cfg), stage.provider, write=write),
-                                          team.standing(preferences(cfg)["instructions"]))))
+        instructions = team.standing(preferences(cfg)["instructions"])
+        rules = "\n\n".join(filter(None, (team.rules(cfg, self.enabled(cfg), stage.provider, write=write), instructions)))
         listed = getattr(self._catalogs.get(stage.provider), "models", ())
-        return Lead(mode, tools, rules, crew, team.always(cfg, write), providers.open_tools(listed, stage.model))
+        return Lead(mode, tools, rules, crew, team.always(cfg, write), providers.open_tools(listed, stage.model), instructions)
 
     def compact(self, plan, picks=(), approved_mode="auto", *, focus="", on_sent=None):
         """The client of this plan shortens its own conversation, the way its command does.

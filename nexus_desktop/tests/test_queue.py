@@ -78,10 +78,12 @@ class Delivery(Rows):
         for main, asking, history in product(CLIENTS, (False, True), (True, False)):
             with self.subTest(main=main, asking=asking, history=history):
                 # Antigravity takes them as its next prompt, the others while they work. Both go out together.
-                reading = {"await_addition_at": [1]} if main != "agy" else {}
+                reading = {"await_addition_at": [1], "last_addition": "Third"} if main != "agy" else {}
                 w = self.begin(main, history, **reading, **({"mode": "native_question"} if asking else {}))
                 self.add("Second", "Third")
                 self.assertEqual(self.rows(), (["Second", "Third"], ["First"]))
+                if history:  # they reach the client before its question, else about the same time
+                    QTest.qWait(600)
                 self.release()
                 if asking:
                     self.wait(lambda: w.chat.inquiry)

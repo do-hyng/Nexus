@@ -51,7 +51,7 @@ def addresses(text):
 def files(text):
     """Every picture and path in the user's own words as they are shown: where Qt finds it, and the address of the file."""
     at, out = 0, []
-    for found in images.MARK.finditer(text):
+    for found in images.marks(text):
         before, name = text[at:found.start()], images.shown(found[0])
         out.append((before, None))
         out.append((name, found[2]))

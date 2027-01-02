@@ -1403,8 +1403,10 @@ def run_acp():
             if MODE in ("ask", "foreign", "always") or STATE.get("outside"):  # outside the folder it also asks to read
                 ident = str(uuid.uuid4())
                 counted(150)
-                update("tool_call", toolCallId=ident, **({"kind": "read", "rawInput": {"Path": STATE["outside"]}} if STATE.get("outside")
-                                                          else {"kind": "execute", "rawInput": {"CommandLine": "Get-Date"}}))
+                update("tool_call", toolCallId=ident, **(
+                    {"kind": "search", "rawInput": {"SearchPath": STATE["outside"], "Query": STATE["query"]}} if STATE.get("query")
+                    else {"kind": "read", "rawInput": {"Path": STATE["outside"]}} if STATE.get("outside")
+                    else {"kind": "execute", "rawInput": {"CommandLine": "Get-Date"}}))
                 choices = [{"kind": "allow_always", "optionId": "all", "name": "Remember"},
                            {"kind": "reject_once", "optionId": "no", "name": "Reject"}]
                 if MODE != "always":

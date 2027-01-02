@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
-from nexus_terminal import agy_acp as acp, approvals, providers
+from nexus_terminal import agy_acp as acp, approvals, providers, workers
 from nexus_terminal.transport import Clock, Interrupted
 
 
@@ -249,6 +249,259 @@ class Protocol(TestCase):
                 with self.subTest(role=kind, change=change):
                     self.assertEqual(self.decision(pending={"b": change}), expected)
         self.clock.ask.assert_not_called()
+
+    def outside(self):
+        """Real files beside the project. An ordinary one, secret ones and folders."""
+        folder = self.project.parent / "other"
+        for name in ("manual.md", "second.md", ".env", ".env.example", "site.key", ".git/config", ".ssh/config",
+                     "AppData/Roaming/tool/sign-in.json", "AppData/Local/Temp/draft.md", "manual.md:notes"):
+            file = folder / name
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text("Put the settings in .env and the key in app.key.", encoding="utf-8")
+        (self.project / "inside.md").write_text("x", encoding="utf-8")
+        return folder.resolve().as_posix()
+
+    def test_words_to_look_for_in_one_ordinary_file_are_no_path(self):
+        self.w.reads, self.stage.write, self.stage.kind = True, False, "chat"
+        other = self.outside()
+        file = f"{other}/manual.md"
+
+        def search(**raw):
+            return {"kind": "search", "rawInput": {"SearchPath": file, "Query": ".env", **raw}}
+        cases = [(search(Query=words), "yes") for words in (".env", "app.key", ".git/config", "D:/x/.env.local", "settings")] + [
+            (search(CaseInsensitive=True, Limit=20, Includes=[], toolSummary="Settings in the manual"), "yes"),
+            (search(SearchPath=file.replace("/", "\\")), "yes"),
+            (search(SearchPath=f"{other}/.env.example"), "yes"),
+            ({**search(), "locations": [{"path": "/" + file, "line": 3}]}, "yes"),
+            # Nexus can't tell, or the words may name a file.
+            (search(SearchPath=other), "no"), (search(SearchPath=f"{other}/missing.md"), "no"), (search(SearchPath="manual.md"), "no"),
+            (search(SearchPath=""), "no"), (search(SearchPath=None), "no"), (search(SearchPath=[file]), "no"),
+            (search(Includes=["**/.env"]), "no"), (search(Includes=["*.md"]), "no"), (search(SearchDirectory=other), "no"),
+            (search(Paths=[file, f"{other}/second.md"]), "no"), (search(Query=[".env"]), "no"),
+            (search(Query="word", Pattern=".env"), "no"), (search(CommandLine="Get-Content"), "no"), (search(command=""), "no"),
+            ({**search(), "locations": [{"path": f"{other}/second.md"}]}, "no"), ({**search(), "locations": [{"path": other}]}, "no"),
+            ({**search(), "locations": [{"path": file}, {}]}, "no"), ({**search(), "locations": file}, "no"),
+            ({"kind": "search", "rawInput": {"SearchDirectory": other, "Pattern": "**/.env"}}, "no"),
+            ({"kind": "read", "rawInput": {"Path": file, "Query": ".env"}}, "no"),
+            # The file itself is a secret, also under another name that Windows accepts.
+            *((search(SearchPath=f"{other}/{name}", Query=words), "no") for name in (".env", ".git/config", "site.key")
+              for words in ("word", ".env")),
+            *((search(SearchPath=f"{other}/{name}", Query="app.key"), "no") for name in (".env.", "site.key.")),
+            (search(SearchPath=f"{other}/.env::$DATA"), "no"),
+            (search(SearchPath=f"{file}:notes"), "no"), (search(SearchPath=f"{other}/.ssh/config", Query="word"), "no"),
+            # As before, also without words to look for.
+            (search(Query="word"), "yes"), (search(SearchPath=other, Query="word"), "yes"),
+            *((search(Query=words), "yes") for words in ("", " ", None)), (search(SearchPath=f"{other}/.env", Query=""), "no")]
+        for change, expected in cases:
+            with self.subTest(change=change):
+                self.assertEqual(self.decision(pending={"b": change}), expected)
+        self.clock.ask.assert_not_called()
+
+    def main_ai(self, access, kind="chat", desktop=True):
+        """Antigravity as a desktop window starts it with this permission."""
+        pool = workers.Pool()
+        if desktop:
+            pool.free_reading, pool.full_access, pool.native_review = access != "manual", access == "full", access == "auto"
+        self.stage.kind, self.stage.write, self.stage.web = kind, access != "read", True
+        self.w.reads, self.w.full, self.w.cwd = pool.reads(self.stage), access == "full", str(self.project)
+
+    def test_the_main_ai_reads_one_ordinary_file_without_asking_except_in_manual_mode(self):
+        other = self.outside()
+        file = f"{other}/manual.md"
+        plain = ({"kind": "read", "rawInput": {"Path": file}},
+                 {"kind": "read", "rawInput": {"AbsolutePath": file, "StartLine": 1, "EndLine": 40, "toolAction": "Reading the manual"}},
+                 {"kind": "read", "rawInput": {"Path": file}, "title": "Read manual.md", "locations": [{"path": file, "line": 1}]},
+                 {"kind": "read", "rawInput": {"Path": f"{other}/.env.example"}},
+                 {"kind": "read", "rawInput": {"Path": f"{other}/AppData/Local/Temp/draft.md"}},
+                 {"kind": "search", "rawInput": {"SearchPath": file, "Query": "settings"}},
+                 {"kind": "search", "rawInput": {"SearchPath": file, "Query": ".env"}})
+        for access, kind, desktop, asked in (("auto", "chat", True, 0), ("full", "chat", True, 0), ("read", "chat", True, 0),
+                                             ("manual", "chat", True, 1), ("auto", "chat", False, 1), ("auto", "code", True, 1),
+                                             ("auto", "docs", True, 1)):  # a window, the terminal and helpers that write
+            self.main_ai(access, kind, desktop)
+            for request in plain:
+                for answer in (True, False):
+                    with self.subTest(access=access, kind=kind, desktop=desktop, request=request, answer=answer):
+                        self.clock.reset_mock()
+                        self.clock.ask.return_value = answer
+                        self.assertEqual(self.decision(pending={"b": request}), "yes" if answer or not asked else "no")
+                        self.assertEqual(self.clock.ask.call_count, asked)
+
+    def test_private_keys_and_logins_require_approval_and_are_denied_in_read_only(self):
+        other = self.outside()
+        names = ("id_rsa", "id_ed25519", "credentials.json", "tokens.json", "keys.PFX", "client.p12", "vault.kdbx",
+                 ".ssh/config", ".aws/credentials", ".codex/auth.json", ".gemini/oauth_creds.json",
+                 "AppData/Roaming/tool/sign-in.json", "AppData/Local/Temp/id_dsa", "ProgramData/tool/login")
+        for name in names:
+            file = Path(other) / name
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text("test only", encoding="utf-8")
+        self.clock.ask.return_value = False
+        for mode in ("auto", "full", "read"):
+            self.main_ai(mode)
+            for name in (*names, "CREDENTIALS.JSON. ", ".ssh", ".aws", "AppData/Roaming"):
+                for kind, raw in (("read", {"Path": f"{other}/{name}"}),
+                                  ("search", {"SearchPath": f"{other}/{name}", "Query": "word"})):
+                    with self.subTest(mode=mode, name=name, kind=kind):
+                        self.clock.reset_mock()
+                        self.assertEqual(self.told_and_asked([{"kind": kind, "rawInput": raw}], {}, {}), "no")
+                        self.assertEqual(self.clock.ask.call_count, int(mode != "read"))
+
+    def test_read_only_checks_each_file_and_folder_including_links_and_prior_locations(self):
+        other = self.outside()
+        self.main_ai("read")
+        for name in (".github/workflows/a.yml", ".vscode/settings.json", ".eslintrc", "items.sqlite"):
+            file = Path(other) / name
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text("ordinary", encoding="utf-8")
+            self.assertEqual(self.decision(pending={"b": {"kind": "read", "rawInput": {"Path": str(file)}}}), "yes")
+        manual, alias = f"{other}/manual.md", f"{other}/alias.md"
+        read = {"kind": "read", "rawInput": {"Path": manual}}
+        resolve = Path.resolve
+
+        def linked(path, strict=False):
+            targets = {"alias.md": ".env", "folder": ".ssh", "notes.md": "manual.md"}
+            return resolve(path.with_name(targets[path.name]) if path.name in targets else path, strict=strict)
+
+        with patch.object(Path, "resolve", linked):
+            for call, replacement in (
+                    ({"kind": "read", "rawInput": {"Path": alias}}, {}),
+                    ({"kind": "read", "rawInput": {"Files": [{"Path": manual}, {"Path": alias}]}}, {}),
+                    ({"kind": "read", "rawInput": {"Paths": [manual, "../other/alias.md"]}}, {}),
+                    ({"kind": "search", "rawInput": {"SearchPath": f"{other}/folder", "Query": "word"}}, {}),
+                    ({"kind": "search", "rawInput": {"SearchDirectory": f"{other}/folder", "Pattern": "*.txt"}}, {}),
+                    ({**read, "locations": [{"path": manual}, {"path": alias}]}, {"locations": [{"path": manual}]}),
+                    ({"kind": "read", "rawInput": {"Path": alias}}, read)):
+                with self.subTest(call=call, replacement=replacement):
+                    self.assertEqual(self.told_and_asked([call], replacement, {}), "no")
+            self.assertEqual(self.told_and_asked([{**read, "rawInput": {"Path": f"{other}/notes.md"}}], {}, {}), "yes")
+        self.clock.ask.assert_not_called()
+
+    def test_the_main_ai_still_asks_about_everything_else(self):
+        other = self.outside()
+        file = f"{other}/manual.md"
+        ordinary = {"kind": "read", "rawInput": {"Path": file}}
+
+        def read(**raw):
+            return {"kind": "read", "rawInput": raw}
+        requests = [
+            read(Path=other), read(Path=f"{other}/missing.md"), read(Path="manual.md"), read(Path=(self.project / "inside.md").as_posix()),
+            *(read(Path=f"{other}/{name}") for name in (".env", ".env.", ".git/config", ".ssh/config", "site.key", "site.key.",
+                                                       "manual.md:notes", "AppData/Roaming/tool/sign-in.json")),
+            read(Path=file, toolSummary="Reading app.key"),
+            read(Path=file, AbsolutePath=f"{other}/second.md"), read(Paths=[file]), read(Files=[{"Path": file}]), read(DirectoryPath=other),
+            read(Path=file, Reason="A rule protects this file"), read(Path=file, TargetFile=file), read(Path=file, NeedsApproval=True),
+            read(Path=file, Query="word"), read(Url="https://example.test"),
+            {**ordinary, "locations": [{"path": f"{other}/second.md"}]}, {**ordinary, "locations": [{"path": file, "access": "write"}]},
+            {**ordinary, "content": [{"type": "content", "content": {"type": "text", "text": "A hook wants to know"}}]},
+            {"kind": "search", "rawInput": {"SearchPath": other, "Query": "settings"}},
+            {"kind": "search", "rawInput": {"SearchDirectory": other, "Pattern": "*.md"}},
+            {"kind": "search", "rawInput": {"SearchPath": file}},  # without words to look for, Nexus can't tell what it is
+            *({"kind": "search", "rawInput": {"SearchPath": file, "Query": words}} for words in ("", " \t", None, [], ["settings"], {}, 0, False)),
+            {"kind": "edit", "rawInput": {"TargetFile": file}}, {"kind": "delete", "rawInput": {"Path": file}},
+            {"kind": "execute", "rawInput": {"CommandLine": f"Get-Content {file}"}}, {"kind": "fetch", "rawInput": {"Url": "https://example.test"}}]
+        cases = [({}, request) for request in requests] + [  # a request that wants the user's own answer
+            ({"options": [o for o in self.choices if o["kind"] != "allow_always"]}, ordinary),
+            ({"_meta": {"antigravity": {"reason": "hook"}}}, ordinary),
+            ({"toolCall": {"toolCallId": "b", "_meta": {"antigravity": {"reason": "hook"}}}}, ordinary)]
+        for access in ("auto", "full", "manual"):
+            self.main_ai(access)
+            for change, request in cases:
+                for answer in (True, False):
+                    with self.subTest(access=access, change=change, request=request, answer=answer):
+                        self.clock.reset_mock()
+                        self.clock.ask.return_value = answer
+                        self.assertEqual(self.decision({**self.body, **change}, {"b": request}), "yes" if answer else "no")
+                        self.clock.ask.assert_called_once()
+            self.clock.reset_mock()
+            for field in ("command", "CommandLine", "commandLine"):  # a read that runs something is refused without asking
+                for command in ("Get-Date", ""):
+                    self.assertEqual(self.decision(pending={"b": read(Path=file, **{field: command})}), "no")
+            self.assertEqual(self.decision(pending={"b": {**ordinary, "kind": "other"}}), "no")
+            self.clock.ask.assert_not_called()
+
+    def told_and_asked(self, messages, request, pending, **changes):
+        """What Nexus answers to a request after these messages. All of them go the way that those of the real client go."""
+        col = providers.Collector("agy")
+        for n, message in enumerate(messages):
+            self.adapter.update({"sessionUpdate": "tool_call_update" if n else "tool_call", "toolCallId": "b", **message}, col, pending)
+        body = {**self.body, "toolCall": {"toolCallId": "b", **request}, **changes}
+        self.adapter.reply("r", acp.PERMISSION, body, col, pending, set(), self.clock)
+        return self.w.pipe.send.call_args.args[0]["result"]["outcome"]["optionId"]
+
+    def test_what_the_client_told_before_its_request_counts_too(self):
+        """It tells about a call first and asks later. The request can leave out or replace what was told."""
+        other = self.outside()
+        file = f"{other}/manual.md"
+        hook = {"_meta": {"antigravity": {"reason": "hook"}}}
+        text = {"content": [{"type": "content", "content": {"type": "text", "text": "A hook wants to know"}}]}
+        empty = {"_meta": {}, "content": [], "rawOutput": None}
+        for kind, raw in (("read", {"Path": file}), ("search", {"SearchPath": file, "Query": ".env"})):
+            call = {"kind": kind, "name": "a_tool", "title": "The manual", "status": "pending", "rawInput": raw, "locations": [{"path": file}]}
+            cases = (  # the messages, the request and whether it needs the user's own answer
+                ([call], {}, False), ([{**call, **empty}], {**call, **empty}, False),
+                ([{"title": "The manual", "rawInput": {}}, call, {"status": "in_progress"}], {"title": "The manual"}, False),
+                ([{**call, **hook}], {}, True), ([call], hook, True),
+                ([{**call, **hook}, {"status": "in_progress"}], {**call, **empty}, True), ([{**call, **text}], empty, True),
+                ([{**call, "reason": "hook"}], {}, True), ([{**call, "autoApprove": False}], {}, True), ([call], {"autoApprove": False}, True),
+                ([{**call, "rawInput": {**raw, "Reason": "A rule protects this file"}}], call, True),
+                ([{**call, "rawInput": {**raw, "NeedsApproval": True}}], call, True), ([{**call, "rawInput": "manual.md"}], call, True),
+                ([{**call, "locations": [{"path": f"{other}/second.md"}]}], call, True))
+            for access in ("auto", "full", "manual", "read"):
+                self.main_ai(access)
+                for messages, request, special in cases:
+                    asked = access == "manual" or special and access != "read"
+                    for answer in (True, False):
+                        with self.subTest(access=access, messages=messages, request=request, answer=answer):
+                            self.clock.reset_mock()
+                            self.clock.ask.return_value = answer
+                            self.assertEqual(self.told_and_asked(messages, request, {}), "yes" if answer or not asked else "no")
+                            self.assertEqual(self.clock.ask.call_count, int(asked))
+
+    def test_a_call_that_the_user_refused_is_not_allowed_by_asking_again(self):
+        call = {"kind": "read", "rawInput": {"Path": f"{self.outside()}/manual.md"}}
+        once = [o for o in self.choices if o["kind"] != "allow_always"]  # the first request needs the user
+        for access in ("auto", "full"):
+            self.main_ai(access)
+            pending = {}
+            for messages, changes, answer in (([call], {"options": once}, False), ([], {}, False), ([{"status": "in_progress"}], {}, True)):
+                with self.subTest(access=access, messages=messages, answer=answer):
+                    self.clock.reset_mock()
+                    self.clock.ask.return_value = answer
+                    self.assertEqual(self.told_and_asked(messages, {}, pending, **changes), "yes" if answer else "no")
+                    self.clock.ask.assert_called_once()
+            self.clock.reset_mock()
+            self.assertEqual(self.told_and_asked([call], {}, {}), "yes")  # another call for the same file
+            self.clock.ask.assert_not_called()
+
+    def test_a_file_on_another_computer_is_not_even_looked_up(self):
+        """Looking for it would already contact that computer, so the user decides first."""
+        with patch.object(Path, "resolve", side_effect=AssertionError("looked up")):
+            for path in ("//server/share/manual.md", r"\\server\share\manual.md", r"\/server/share/manual.md", "//?/UNC/server/share/manual.md",
+                         "D:manual.md", "file:///D:/other/manual.md", None):
+                with self.subTest(path=path):
+                    self.clock.reset_mock()
+                    read = {"b": {"kind": "read", "rawInput": {"Path": path}}}
+                    self.main_ai("read")
+                    self.assertEqual(self.decision(pending=read), "no")
+                    self.clock.ask.assert_not_called()
+                    self.main_ai("auto")
+                    self.assertEqual(self.decision(pending=read), "yes")
+                    self.clock.ask.assert_called_once()
+
+    def test_a_link_counts_as_the_file_it_leads_to(self):
+        """The name of a link says nothing about what is behind it."""
+        other = self.outside()
+        resolve = Path.resolve
+
+        def linked(path, strict=False):
+            return resolve(Path(other) / {"to-secret.md": ".env", "to-manual.md": "manual.md"}.get(path.name, path.name), strict=strict)
+        self.main_ai("auto")
+        with patch.object(Path, "resolve", linked):
+            for name, asked in (("to-manual.md", 0), ("to-secret.md", 1)):
+                self.clock.reset_mock()
+                self.decision(pending={"b": {"kind": "read", "rawInput": {"Path": f"{other}/{name}"}}})
+                self.assertEqual(self.clock.ask.call_count, asked, name)
 
     def test_duplicate_id_and_cancelled_prompt_cannot_approve_a_second_time(self):
         col = providers.Collector("agy")

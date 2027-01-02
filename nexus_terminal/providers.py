@@ -659,7 +659,8 @@ _BULKY = {"node_modules", ".venv", "venv", "__pycache__", ".tox", ".cache"}
 
 def secret(path) -> bool:
     """Repository data and secret files, wherever they are."""
-    parts = re.split(r"[\\/:]+", str(path).strip().casefold())
+    # Windows ignores dots and spaces at the end of a name: ".env." opens .env.
+    parts = [part.rstrip(". ") for part in re.split(r"[\\/:]+", str(path).strip().casefold())]
     return ".git" in parts or any(_SECRET.fullmatch(part) and not _SAMPLE.fullmatch(part) for part in parts)
 
 

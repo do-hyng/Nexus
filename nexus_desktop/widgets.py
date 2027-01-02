@@ -1,6 +1,7 @@
 """Native workspace widgets for the start screen and conversation."""
 from __future__ import annotations
 
+import contextlib
 import math
 import os
 from pathlib import Path
@@ -9,7 +10,7 @@ import tempfile
 import time
 import uuid
 
-from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QEvent, QMimeData, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (QColor, QCursor, QDesktopServices, QFont, QFontMetricsF, QImage, QPainter, QTextBlockFormat, QTextCharFormat,
                            QTextCursor, QTextDocument, QTextFormat, QTextFrameFormat, QTextLayout, QTextOption)
 from PySide6.QtWidgets import (QApplication, QFrame, QLineEdit, QMenu,
@@ -28,6 +29,11 @@ from .visuals import (C, EDGE, GUTTER, Combo, Elided, Mark, Page, Question, SubM
 
 
 PAUSE = 1.  # seconds without a key
+SEALED = "application/x-nexus-message"  # on the clipboard: words with their pictures, which only Nexus reads
+PICTURE = QTextFormat.ObjectTypes.UserObject.value + 1  # Qt never passes an object type on to what is typed beside it
+FILE = QTextFormat.Property.UserProperty.value + 1
+_LABEL = re.compile(r"\[Image #(\d+)\]")
+_shared = set()  # names of files that were copied or dropped. Any message can have them by now, so none of them is deleted
 
 
 def typing_in(field):
@@ -43,6 +49,56 @@ def tallest_line(font):
     line.setLeadingIncluded(True)
     layout.endLayout()
     return line.ascent(), line.height()
+
+
+def picture_ink(path):
+    ink = QTextCharFormat()
+    ink.setObjectType(PICTURE)
+    ink.setProperty(FILE, path)
+    return ink
+
+
+def labels(document):
+    """(start, end, number, file) of every picture in the text. Words that only look like one have no file."""
+    text, cursor, out = document.toRawText(), QTextCursor(document), []
+    for found in _LABEL.finditer(text):
+        start, files = links.width(text[:found.start()]), set()
+        for end in range(start + 1, start + len(found[0]) + 1):
+            cursor.setPosition(end)
+            ink = cursor.charFormat()
+            files.add(ink.property(FILE) if ink.objectType() == PICTURE else None)
+        if len(files) == 1 and None not in files:
+            out.append((start, end, int(found[1]), *files))
+    return out
+
+
+def written(document, start=0, end=None):
+    """The words from one place to another with the file behind each picture. Nothing else in them can have one."""
+    raw = Editor.words(document).encode("utf-16-le", "surrogatepass")
+    end = len(raw) // 2 if end is None else end
+
+    def words(since, until):
+        return images.plain(raw[2 * since:2 * until].decode("utf-16-le", "surrogatepass"))
+
+    out, at = [], start
+    for first, last, number, path in labels(document):
+        if start <= first and last <= end:
+            out += (words(at, first), images.sealed(number, path))
+            at = last
+    return "".join((*out, words(at, end)))
+
+
+def files_in(text):
+    return {path for _, path in images.pictures(text)}
+
+
+def copied(text, words=images.shown):
+    """For the clipboard. Another program reads the ``words``, and a paste into Nexus brings the pictures back."""
+    data = QMimeData()
+    data.setText(words(text))
+    data.setData(SEALED, text.encode("utf-8", "surrogatepass"))
+    _shared.update(map(os.path.basename, files_in(text)))
+    return data
 
 
 class Editor(QPlainTextEdit):
@@ -72,9 +128,12 @@ class Editor(QPlainTextEdit):
         self.setViewportMargins(3, 0, 3, 0)
         self.composing = False
         self.typed_at = 0.  # the last key
-        self.pictures = {}  # the file behind each [Image #1]
+        self.before = ()  # (number, file) of the pictures in waiting messages that go out as one with this
+        self.captures = set()  # screenshots saved for this input that no message outside it has
+        self.away = set()  # the same in messages that left the input and can still come back
         self.paths = []  # other attached files, as they stand in the text
         self.caret = 0
+        self.textChanged.connect(self.renumber)
         self.textChanged.connect(self.mark_attached)
         self.cursorPositionChanged.connect(self.step_over)
         self.textChanged.connect(self.content_changed)
@@ -109,62 +168,100 @@ class Editor(QPlainTextEdit):
         return not block.previous().isValid() and line.lineNumber() == 0
 
     def committed(self):
-        """What is sent: the text with the file behind each picture. They count up in the order they stand."""
+        """What is sent: the text with the file behind each picture."""
         if self.composing:
             QApplication.inputMethod().reset()  # Windows commits the pending syllable here.
-        order = []
+        return written(self.document())
 
-        def file(found):
-            path = self.pictures.get(int(found[1]))
-            if not path:
-                return found[0]
-            if path not in order:
-                order.append(path)
-            return images.mark(order.index(path) + 1, path)
-
-        return re.sub(r"\[Image #(\d+)\]", file, self.toPlainText())
-
-    def take(self):
+    def take(self, *, sent=True):
+        """The message, and the input is empty. What isn't ``sent`` either comes back or is given up with ``forget``."""
         text = self.committed()
         self.clear()
-        self.pictures.clear()
+        self.forget(self.captures - files_in(text))  # taken out again before, and now there is no step back
+        if sent:  # it may have to wait, and the next message must not take its screenshots for deleted ones
+            self.away, self.captures = self.away | self.captures, set()
         return text
 
-    def returned(self, text):
-        """Words that come back with the files they were sent with."""
-        self.paths += [found for found in links.PATH.findall(text) if found not in self.paths]
-        return images.MARK.sub(lambda found: self.picture(found[2]), text)
+    def settle(self, text):
+        """This message can't come back any more, so its screenshots stay."""
+        self.away -= files_in(text)
 
-    def picture(self, path):
-        number = next((n for n, known in self.pictures.items() if known == path), max(self.pictures, default=0) + 1)
-        self.pictures[number] = path
-        return f"[Image #{number}]"
+    def forget(self, files):
+        """Delete screenshots that were pasted here and never sent. A file of the user is never among them."""
+        for path in self.captures.intersection(files):
+            if os.path.basename(path) not in _shared:
+                with contextlib.suppress(OSError):
+                    os.remove(path)
+        self.captures = self.captures.difference(files)
+
+    @property
+    def pictures(self):
+        """{number: file} of the pictures that stand in the text."""
+        return {number: path for _, _, number, path in labels(self.document())}
+
+    def numbers(self):
+        return [*self.before, *((number, path) for _, _, number, path in labels(self.document()))]
+
+    def follow(self, pictures):
+        """``pictures``: those of the messages that go out as one with this. The numbers here count on from them."""
+        self.before = pictures
+        self.renumber()
+
+    def renumber(self):
+        """What stands here is what the AI gets, so no number is left out once a picture or a message before it is gone."""
+        if self.composing:
+            return  # the finished syllable changes the text once more
+        found, order = labels(self.document()), images.numbered(self.numbers())
+        if all(order[path] == number for _, _, number, path in found):
+            return
+        cursor = QTextCursor(self.document())
+        cursor.joinPreviousEditBlock()  # one step back returns the picture together with the numbers
+        for start, end, number, path in reversed(found):
+            cursor.setPosition(end - 1)
+            cursor.setPosition(end - 1 - len(str(number)), QTextCursor.MoveMode.KeepAnchor)
+            cursor.insertText(str(order[path]), picture_ink(path))
+        cursor.endEditBlock()
+
+    def write(self, cursor, text, *, first=False):
+        """Insert words with the pictures they were sent or copied with. ``first``: these count before the ones already here."""
+        self.paths += [found for found in links.PATH.findall(images.shown(text)) if found not in self.paths]
+        at = 0
+        cursor.beginEditBlock()
+        for found in images.marks(text):
+            number, path = int(found[1]), found[2]
+            taken = {} if first else {file: n for n, file in self.numbers()}
+            number = taken.get(path) or (max(taken.values()) + 1 if number in taken.values() else number)
+            cursor.insertText(text[at:found.start()], QTextCharFormat())
+            cursor.insertText(f"[Image #{number}]", picture_ink(path))
+            at = found.end()
+        cursor.insertText(text[at:], QTextCharFormat())
+        cursor.endEditBlock()
 
     def attach(self, files):
         """A picture stands as [Image #1] and any other file as its path, like in the command lines of the AIs."""
         for name in files:
             path = os.path.normpath(name)
             if os.path.splitext(path)[1].lower() in images.SUFFIXES and images.kind(path):
-                words = self.picture(Path(path).as_posix())
+                words = images.sealed(max((number for number, _ in self.numbers()), default=0) + 1, path)
             else:
                 words = f'"{path}"' if re.search(r"\s", path) else path
                 if words not in self.paths:
                     self.paths.append(words)
             cursor = self.textCursor()
             before = self.document().characterAt(cursor.selectionStart() - 1) if cursor.selectionStart() else " "
-            self.insertPlainText(("" if before.isspace() else " ") + words + " ")
+            self.write(cursor, ("" if before.isspace() else " ") + words + " ")
+            self.setTextCursor(cursor)
         self.setFocus()
 
     def attached(self):
         """Where the attached files stand. Each of them counts as one character."""
-        names = [f"[Image #{number}]" for number in self.pictures] + self.paths
-        if not names:
-            return []
-        text, out = self.toPlainText(), []
-        for found in re.finditer("|".join(map(re.escape, sorted(names, key=len, reverse=True))), text):
-            start = links.width(text[:found.start()])
-            out.append((start, start + links.width(found[0])))
-        return out
+        out = [(start, end) for start, end, _, _ in labels(self.document())]
+        if self.paths:
+            text = self.toPlainText()
+            for found in re.finditer("|".join(map(re.escape, sorted(self.paths, key=len, reverse=True))), text):
+                start = links.width(text[:found.start()])
+                out.append((start, start + links.width(found[0])))
+        return sorted(out)
 
     def mark_attached(self):
         ink, marks = QTextCharFormat(), []
@@ -218,25 +315,35 @@ class Editor(QPlainTextEdit):
     def insertFromMimeData(self, source):
         """Pasting a file or a screenshot attaches it, the same as dropping it."""
         files = [url.toLocalFile() for url in source.urls() if url.isLocalFile()]
+        _shared.update(map(os.path.basename, files))  # Explorer can spell the temporary folder another way
         if not files and source.hasImage() and not source.hasText():
             picture = Path(tempfile.gettempdir()) / f"nexus-image-{uuid.uuid4().hex[:12]}.png"
             if QImage(source.imageData()).save(str(picture)):
                 files = [str(picture)]
+                self.captures.add(picture.as_posix())
         if files:
             self.attach(files)
-        elif images.MARK.search(source.text()):
-            self.insertPlainText(self.returned(source.text()))  # an earlier message, copied with its button
+        elif source.hasFormat(SEALED):  # from an earlier message or this one
+            cursor = self.textCursor()
+            self.write(cursor, source.data(SEALED).data().decode("utf-8", "surrogatepass"))
+            self.setTextCursor(cursor)
         elif source.hasText():
             super().insertFromMimeData(source)
+
+    def createMimeDataFromSelection(self):
+        cursor = self.textCursor()
+        text = written(self.document(), cursor.selectionStart(), cursor.selectionEnd())
+        if not images.marks(text):
+            return super().createMimeDataFromSelection()
+        return copied(text)
 
     def append_reply(self, text, follow):
         if not text:
             return
-        text = self.returned(text)
         anchor, position = self.textCursor().anchor(), self.textCursor().position()
         cursor = QTextCursor(self.document())
         cursor.movePosition(QTextCursor.MoveOperation.End)
-        cursor.insertText(("" if self.empty else "\n\n") + text)
+        self.write(cursor, ("" if self.empty else "\n\n") + text)
         if not follow:
             cursor.setPosition(anchor)
             cursor.setPosition(position, QTextCursor.MoveMode.KeepAnchor)
@@ -245,13 +352,16 @@ class Editor(QPlainTextEdit):
     def give_back(self, text):
         if not text:
             return
-        text = self.returned(text)
+        back = self.away & files_in(text)
+        self.away, self.captures = self.away - back, self.captures | back
         doc = self.document()
         if self.empty:
-            doc.setPlainText(text)  # Undo should only remove what the user types next.
+            doc.setUndoRedoEnabled(False)  # Undo should only remove what the user types next.
+            self.write(QTextCursor(doc), text, first=True)
+            doc.setUndoRedoEnabled(True)
             self.moveCursor(QTextCursor.MoveOperation.End)
             return
-        QTextCursor(doc).insertText(text + "\n\n")
+        self.write(QTextCursor(doc), text + "\n\n", first=True)
         # Qt moves the caret but leaves the uncommitted syllable on the first line.
         first = doc.firstBlock().layout()
         if preedit := first.preeditAreaText():
@@ -984,11 +1094,22 @@ class TextView(QTextBrowser):
         if self.user:
             self.setPlainText(images.shown(self.raw))
             typeset(self.document(), 135, list(links.files(self.raw)))
+            cursor = QTextCursor(self.document())
+            for found in images.marks(self.raw):  # a copied selection keeps its pictures
+                start = links.width(images.shown(self.raw[:found.start()]))
+                cursor.setPosition(start)
+                cursor.setPosition(start + len(f"[Image #{found[1]}]"), QTextCursor.MoveMode.KeepAnchor)
+                cursor.mergeCharFormat(picture_ink(found[2]))
         else:
             markdown(self.document(), self.raw)
             typeset(self.document(), 150)
         self.height_for_text()
         self.resized.emit()
+
+    def createMimeDataFromSelection(self):
+        cursor = self.textCursor()
+        text = written(self.document(), cursor.selectionStart(), cursor.selectionEnd()) if self.user else ""
+        return copied(text) if images.marks(text) else super().createMimeDataFromSelection()
 
     def loadResource(self, kind, url):
         return None
@@ -1064,7 +1185,11 @@ def copy_button(answer):
     duplicate.setFixedSize(28, 28)
 
     def copy_message():
-        QApplication.clipboard().setText(answer["text"])
+        text = answer["text"]
+        if images.marks(text):
+            QApplication.clipboard().setMimeData(copied(text, images.plain))
+        else:
+            QApplication.clipboard().setText(text)
         duplicate.setProperty("symbol", "check")
         duplicate.setProperty("symbolColor", "good")
         duplicate.setIcon(symbol_icon(duplicate))

@@ -1,6 +1,7 @@
 """One chat's unsent messages. The window executes the returned action exactly once."""
 from dataclasses import dataclass
 
+from nexus_terminal import images
 from nexus_terminal.planner import MAX_REQUEST
 
 
@@ -16,6 +17,7 @@ class Messages:
     held: tuple[str, ...] = ()  # messages that wait here, in the order they were sent
     early: bool = False
     storing: str = ""
+    added_pictures: tuple[tuple[int, str], ...] = ()  # additions already in this task's inbox
     stopped: bool = False
     retry: bool = False
     missed: bool = False
@@ -24,14 +26,28 @@ class Messages:
     @property
     def waiting(self):
         """All of them as the one text that starts the next task."""
-        return "\n\n".join(self.held)
+        return "\n\n".join(self.listed)
 
     @waiting.setter
     def waiting(self, text):
         self.held = (text,) if text else ()
 
+    @property
+    def listed(self):
+        """Early additions keep their labels while the preceding messages enter the inbox one by one."""
+        return self.held if self.for_task else images.apart(self.held)
+
+    @property
+    def ahead(self):
+        """The client may collect several additions in one prompt even after the inbox accepted them separately."""
+        waiting = tuple(images.pictures(self.waiting))
+        if self.route("x") in ("early", "add"):
+            return (*self.added_pictures, *images.pictures(self.storing), *waiting)
+        return waiting
+
     def begin(self):
         self.gate = "before"
+        self.added_pictures = ()
         self.retry = self.stopped = False
 
     def checkpoint(self, accepting):
@@ -101,7 +117,10 @@ class Messages:
 
     def stored(self, outcome, *, unfinished=False):
         text, self.storing = self.storing, ""
-        if outcome != "saved":
+        if outcome == "saved":
+            if self.phase != "idle" and (pictures := images.pictures(text)):
+                self.added_pictures = tuple(dict.fromkeys((*self.added_pictures, *pictures)))
+        else:
             self.held = (text, *self.held) if text else self.held
             if (outcome == "error" or self.closing or self.phase == "stopping"
                     or self.stopped or self.retry or unfinished or not self.same
@@ -113,6 +132,7 @@ class Messages:
         return self.advance()
 
     def finish(self, stopped, retry, lost):
+        self.added_pictures = ()
         self.stopped = lost or stopped and not self.handing_over
         self.retry = retry
         return self.advance()

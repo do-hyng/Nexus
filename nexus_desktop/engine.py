@@ -9,6 +9,7 @@ import re
 import threading
 import time
 import uuid
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -35,7 +36,7 @@ from . import helpers, meeting
 
 ROLE_LOCK = threading.RLock()
 STEPS_KEPT = 200  # per request, so that a stored conversation stays small
-SAID_KEPT = 60  # messages of one helper
+SAID_KEPT = 60  # messages of one helper, besides its report
 INSTRUCTIONS_LIMIT = 4_000
 
 
@@ -548,6 +549,13 @@ class TurnRecord:
     running: object | None = None
     begun: set = field(default_factory=set)
     finished: set = field(default_factory=set)
+    private: bool = False  # full history was off when this attempt began
+    withheld: list = field(default_factory=list)  # events from earlier attempts that began like that
+    brief_inputs: list[int] = field(default_factory=list)  # indices in the request as it stood before this attempt
+    brief_questions: set[int] = field(default_factory=set)  # positions of questions asked without full history
+    on_record: bool = False  # an earlier attempt began with it on, and left something there
+    given: int = 0  # answers from before this attempt
+    spent: int = 0  # and usage rows
     discussion: str = ""
     lock: threading.Lock = field(default_factory=threading.Lock)
 
@@ -762,8 +770,10 @@ class DesktopSession(app.Session):
         except ConfigError:
             if state in ("done", "paused", "uncertain"):
                 self.unsaved = state
-                if state == "done" and self.preserve:
-                    self.unrecorded.append((self.journal, self.journal.sid, self.journal.rounds, self.turn_body(False)))
+                if state == "done" and (row := self.final_body(False)):
+                    # A new turn with different settings may be the one that finally drains this inbox.
+                    self._private_inbox = self.turn.private
+                    self.unrecorded.append((self.journal, self.journal.sid, self.journal.rounds, row))
             raise
         self.unsaved = None
 
@@ -784,17 +794,66 @@ class DesktopSession(app.Session):
             return  # the next task has begun, and there is no record of this one
         events, answers = (body["events"], body["answers"]) if body else (self.chat_events, self.capture)
         at = max(0, len(answers) - 1)
-        for row, (_, said) in zip(rows, places):
-            events.append((at, "", row["text"]))
+        texts = [row["text"] for row in rows]
+        if body and self._private_inbox:  # final_body already shortened this record. Delivery keeps the originals.
+            texts = planner.cut(texts, 1500)
+        for text, (_, said) in zip(texts, places):
+            events.append((at, "", text))
             if said:
                 events.append((at, room.QUEUED, said))
 
     def note_request(self, plan):
         self.original_request, self.original_added = questions.original_request(plan), list(plan.added)
         self.original_sizes = None if plan.sizes is None else list(plan.sizes)
+        # A crash can leave inbox rows with no history setting. They still go to the client in full.
+        unknown = 1 + len(plan.added) - len(plan.full_inputs)
+        plan.full_inputs.extend([self.preserve and not self.pending] * unknown)
+
+    def recorded_request(self):
+        """Shorten only the archive copy. The retry itself still needs the exact messages and boundaries."""
+        brief = self.turn.brief_inputs
+        if not brief:
+            return self.original_request, self.original_sizes
+        parts = planner.split_request(self.original_request, self.original_sizes)
+        indices = [i for i in brief if i < len(parts)]
+        for i, short in zip(indices, planner.cut([parts[i] for i in indices], 1000)):
+            parts[i] = short
+        return f"\n\n{planner.ADDED}\n".join(parts), list(map(len, parts[1:]))
+
+    def recorded(self, events, *, brief=False):
+        """These events as the full record may hold them, and how many of them come before this attempt.
+
+        The setting counts that was on while an attempt ran, whatever it is by the time the turn is stored. Without full history
+        only what recovery needs stays, in its place: the user's messages, complete answers and how each helper ended.
+        ``brief``: nothing is left to recover. Without full history the recovery summary has no helpers then."""
+        turn = self.turn
+        if not (turn.private or turn.withheld or turn.brief_questions):
+            return events, turn.attempt
+        rows = list(events)
+        withheld = {id(e) for e in turn.withheld}
+        # A restart can restore a question reply from the plan without its original event identity.
+        private = [i for i, e in enumerate(rows)
+                   if id(e) in withheld or turn.private and i >= turn.attempt
+                   or i < turn.attempt and e[1] == "" and e[0] - 1 in turn.brief_questions]
+        whole = room.completed([tuple(e[1:]) for e in rows])
+        answers = [i for i in private if i in whole]
+        short = dict(zip(answers, planner.cut([rows[i][2] for i in answers], 2400)))  # as in the recovery summary
+        said = [i for i in private if rows[i][1] == ""]
+        short.update(zip(said, planner.cut([rows[i][2] for i in said], 1500)))
+        for i in private:
+            at, kind, body = rows[i]
+            if kind in PROVIDERS or i in short:
+                rows[i] = (at, kind, short[i]) if i in short else None
+            elif kind == "step":  # what it was about is not kept, but a refusal still counts
+                rows[i] = (at, "blocked", True) if room.blocked({"events": [rows[i]]}) else None
+            elif kind in ("said", "native") or brief and kind in ("begun", "helper"):
+                rows[i] = None
+            elif kind == "helper":
+                rows[i] = (at, kind, {k: v for k, v in body.items() if k not in ("speech", "native")})
+        return [e for e in rows if e], sum(e is not None for e in rows[:turn.attempt])
 
     def turn_body(self, ended):
-        """The full record of a turn. ``ended``: it was cut off."""
+        """All there is of a turn, whatever full history may hold of it. ``ended``: it was cut off."""
         return {"request": self.original_request, "added": self.original_added, "sizes": self.original_sizes, "answers": self.capture,
                 "events": self.chat_events, "attempt": self.turn.attempt, "stopped": ended,
                 "picked": self.turn_picks,
@@ -807,15 +866,42 @@ class DesktopSession(app.Session):
                 "output_root": Path(self.workdir).relative_to(self.cwd).as_posix(),
                 "outputs_version": 1}
 
+    def final_body(self, ended):
+        """The full record of a turn that is over, or None if it gets none.
+
+        Full history can be off by now and still have what an earlier attempt left. That stays as it is, and an answer
+        joins it the way the recovery summary has it: shortened, without steps, helpers, files or usage."""
+        turn = self.turn
+        if not self.preserve and (ended or not turn.on_record):
+            return None
+        events, attempt = self.recorded(self.chat_events, brief=not self.preserve)
+        request, sizes = self.recorded_request()
+        kept = [({**a, "text": one_line(a["text"].strip().partition("\n")[0], 200)}
+                 if i in turn.brief_questions else a) for i, a in enumerate(turn.capture)]
+        body = {**self.turn_body(ended), "events": events, "attempt": attempt, "request": request, "sizes": sizes}
+        if self.preserve:
+            return {**body, "answers": kept}
+        _, summary = planner.split_answer(self.history[-1][1])
+        complete = room.completed([tuple(e[1:]) for e in events])  # the summary repeats these, which have their own places here
+
+        def brief(answer):
+            if answer.get("asked"):
+                return answer
+            return {"role": "저장된 요약", "text": planner.remember([], "", answer["text"])[0][1] if complete else summary}
+
+        answers = kept[turn.given:]
+        return {**body, "provider": self.worked, "answers": [*kept[:turn.given], *map(brief, answers)],
+                "helpers": self.helper_usage[:turn.spent],
+                **({"blocked": True} if any(a.get("denials") for a in answers) else {})}
+
     def main_edits(self):
-        """Only full history has structured files. Never parse paths out of private progress notes."""
-        if self.preserve and self.turn.interrupted_files:
+        """Only attempts with full history leave structured files here. Never parse paths out of private progress notes."""
+        if self.turn.interrupted_files:
             return {"provider": self.worked, "files": self.turn.interrupted_files}
         return {}
 
     def shared_reports(self):
-        if not self.preserve:
-            return {}
+        """Like the files, only from attempts with full history."""
         with self.turn.lock:
             shown = {r["author"]["id"] for r in self.turn.capture if r.get("author")}
             reports = [r for r in self.turn.reports if r.get("job") not in shown]
@@ -825,7 +911,7 @@ class DesktopSession(app.Session):
         """A failed attempt stays visible after a restart. The finished turn replaces this record. False: it has to wait."""
         if not (self.turn.unfinished and self.pending and self.preserve):
             return True
-        return self.record_turns({"open": True, "answers": [], "events": self.lasting_events(), "outputs_version": 1,
+        return self.record_turns({"open": True, "answers": [], "events": self.recorded(self.lasting_events())[0], "outputs_version": 1,
                                   **self.shared_reports(), **self.main_edits()},
                                  self.journal.rounds + 1)
 
@@ -859,6 +945,7 @@ class DesktopSession(app.Session):
         self.pool.approval = self.pool.validate_access = self.pool.lead = None
         self.pool.full_access = self.pool.native_review = False
         self.turn = TurnRecord()
+        self._private_inbox = False
         self.original_request, self.original_added, self.original_sizes = "", [], None
         self.stopped_reason = self.progress_note = self.worked = ""
         self.by_user = False
@@ -972,6 +1059,9 @@ class DesktopSession(app.Session):
         first = len(plan.added)
         plan.dialog.append(entry)
         place = len(self.capture)
+        if self.turn.private:
+            entry["brief"] = True
+            self.turn.brief_questions.add(place)
         self.capture.append(dict(ticket.question, unanswered=True))
         self.send_event("inquiry", ticket)
         while not ticket.event.wait(.1):
@@ -1015,6 +1105,7 @@ class DesktopSession(app.Session):
         owed, at = plan.stages[i].owed, len(self.capture) - before
         known = len(owed)
         texts = super().take_over(plan, i, entries)
+        plan.full_inputs.extend([not self.turn.private] * len(texts))
         for text, row in zip(texts, owed[known:]):
             self.turn.joined.append(event := (at, "", text))
             self.turn.queued.append(place := outbox.place(row))
@@ -1101,25 +1192,42 @@ class DesktopSession(app.Session):
         """Show a helper's own screen: what it says and writes, next to its steps. Nothing of it goes to another AI from here.
 
         Returns what to call with its report. Most clients have said that by then."""
-        notes, said = job.records, []
+        notes, said = job.records, deque(maxlen=SAID_KEPT)
+        total = 0
+
+        def show(provider, text):
+            data = {"provider": provider, "helper": job.id, "role": job.stage.role, "text": room.public_text(text)}
+            notes.events.append((len(notes.capture), "said", data))
+            self.tell_of(job, "said", data)
 
         def says(provider, text):
-            text = trim_message(clean(text))
-            if text and len(said) < SAID_KEPT:
+            nonlocal total
+            if text := trim_message(clean(text)):
                 said.append(text)
-                data = {"provider": provider, "helper": job.id, "role": job.stage.role, "text": room.public_text(text)}
-                notes.events.append((len(notes.capture), "said", data))
-                self.tell_of(job, "said", data)
+                total += 1
+                if total <= SAID_KEPT:
+                    show(provider, text)
+                # ACP sends everything since its last acknowledged boundary, even after the display limit.
+                return provider == "agy"
 
         def reports(text, *, follows=False):
-            """``follows``: its row in the record carries the report, so the messages it repeats are not kept twice."""
-            number = repeated(said, text)
-            if not number:
-                if not follows:
-                    says(job.stage.provider, text)
-            elif follows:
-                for own in [e for e in notes.events if e[1] == "said" and e[2]["helper"] == job.id][-number:]:
-                    notes.events.remove(own)
+            """However much it has said before, its report is always there.
+
+            ``follows``: its row in the record carries the report, so the messages it repeats are not kept twice."""
+            tail = list(said)
+            number = repeated(tail, text)
+            unseen = min(number, max(0, total - SAID_KEPT))  # those of them that were too many to show
+            if follows:
+                number -= unseen
+                with notes.lock:  # another one can end at the same moment, and may have said the very same
+                    own = [i for i, e in enumerate(notes.events) if e[1] == "said" and e[2]["helper"] == job.id]
+                    for i in reversed(own[len(own) - number:]):
+                        notes.events.pop(i)
+            elif number:
+                for message in tail[len(tail) - unseen:]:
+                    show(job.stage.provider, message)
+            elif text := trim_message(clean(text)):
+                show(job.stage.provider, text)
             return number
 
         pool.on_message = says
@@ -1682,7 +1790,7 @@ class DesktopSession(app.Session):
             self.updates.clear()
         if self.preserve:
             # Nexus itself may be cut off before the turn ends.
-            self.record_turns({"open": True, "answers": [], "events": self.lasting_events(), "outputs_version": 1,
+            self.record_turns({"open": True, "answers": [], "events": self.recorded(self.lasting_events())[0], "outputs_version": 1,
                                **self.shared_reports(), **self.main_edits(),
                                "progress": self.left_behind(self.pending[0])}, self.journal.rounds + 1)
         return True
@@ -1715,15 +1823,22 @@ class DesktopSession(app.Session):
 
     def _restore_transcript(self, plan, results):
         # Even the first save can be interrupted, before the stage starts.
-        kept = self.lasting_events() if self.turn.unfinished else ()
+        before = self.turn
+        kept = self.lasting_events() if before.unfinished else []
         answers, events = questions.transcript(plan, results, kept)
-        reports = list(self.turn.reports) if self.turn.unfinished else []
-        edits = list(self.turn.interrupted_files) if self.turn.unfinished and self.preserve else []
+        reports = list(before.reports) if before.unfinished else []
+        edits = list(before.interrupted_files) if before.unfinished else []  # like the reports, only from attempts with full history
+        withheld = [*before.withheld, *(kept[before.attempt:] if before.private else ())] if kept else []
+        on_record = before.unfinished and (before.on_record or not before.private and bool(kept[before.attempt:] or reports or edits))
         queued = sorted(place for place in self.undelivered() if place[0] == self.journal.rounds + 1 and place[1])
         known = {said for _, kind, said in events if kind == room.QUEUED}
         events = [*events, *((len(answers), room.QUEUED, said) for _, said in queued if said not in known)]
         self.turn = TurnRecord(events=events, attempt=len(events), capture=[display_answer(r) for r in answers], reports=reports,
-                               usage=list(plan.spent), interrupted_files=edits, unfinished=self.turn.unfinished, queued=queued)
+                               usage=list(plan.spent), interrupted_files=edits, unfinished=before.unfinished, queued=queued,
+                               brief_inputs=[i for i, full in enumerate(plan.full_inputs) if not full],
+                               brief_questions={i + d["at"] for i, d in enumerate(plan.dialog) if d.get("brief")},
+                               private=not self.preserve, withheld=withheld, on_record=on_record, given=len(answers),
+                               spent=len(plan.spent))
 
     def finish_paused(self, *, silent=False):
         """Let interrupted chats take a new message without retrying a step."""
@@ -1736,6 +1851,10 @@ class DesktopSession(app.Session):
             self._restore_transcript(plan, results)
             self.end_turn(plan, index, silent=silent)
 
+    def stays_recorded(self):
+        """Ending a task adds nothing to it. What an earlier attempt left in the full record stays there, also if that is off by now."""
+        return self.preserve or self.turn.on_record or bool(Archive.attempt(self))  # it can still wait in memory
+
     def end_turn(self, plan, index, *, silent=False):
         """Finish a user-stopped turn under the existing session lease, with no retry job."""
         if self.unclosed:
@@ -1743,6 +1862,7 @@ class DesktopSession(app.Session):
             self.collect_due(plan.stages[index])
         before, state = (self.pending, self.history, self.journal.rounds, self.journal.unread, self.journal.blocked), self.journal.state
         links = {key: dict(link) for key, link in self.journal.links.items()}
+        preserve, self.preserve = self.preserve, self.stays_recorded()
         try:
             self._end_turn(plan, index)
         except ConfigError:
@@ -1753,6 +1873,8 @@ class DesktopSession(app.Session):
             if not self.by_user:  # the task is open again, and its outcome is as unknown as before
                 self.unsaved = self.journal.state = state if state in ("uncertain", "waiting") else "paused"
             raise
+        finally:
+            self.preserve = preserve
         self.turn.unfinished = False  # it is over now, also when storing that took a second try
         self.last_options = {}
         if not silent:
@@ -1832,9 +1954,10 @@ class DesktopSession(app.Session):
             if saved.crew:
                 saved.crew.note_stop(plan.stages[index].owed)
             saved.by_user = True
+            saved.preserve = saved.stays_recorded()
             saved.remember_attempt(plan)
             saved._finish_stop(plan, index)
-            row = copy.deepcopy(saved.turn_body(True)) if saved.preserve else None
+            row = copy.deepcopy(saved.final_body(True))
             if self.pending is not pending:
                 return  # the worker already has the final record, waiting for this lock
             saved.journal.save("paused", saved.history, None, {})
@@ -1921,8 +2044,8 @@ class DesktopSession(app.Session):
             turn.running = None
             self._record_result(turn, data)
         ended = event == "checkpoint" and data["state"] == "paused" and self.pending is None
-        if event == "checkpoint" and (data["state"] == "done" or ended) and self.preserve:
-            if not self.record_turns(self.turn_body(ended)):
+        if event == "checkpoint" and (data["state"] == "done" or ended) and (row := self.final_body(ended)):
+            if not self.record_turns(row):
                 self.send_event("warning", {"text": UNRECORDED})
         self.send_event(event, data)
 

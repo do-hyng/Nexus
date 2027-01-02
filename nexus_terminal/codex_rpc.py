@@ -52,8 +52,8 @@ def _rpc_error(error):
 
 def _inputs(prompt):
     """Codex reads the pictures itself and labels them [Image #1] and so on, in this order."""
-    words, files = images.split(prompt)
-    return [*({"type": "localImage", "path": path} for path in files), {"type": "text", "text": words}]
+    words, files = images.split(prompt, counted=True)
+    return [*({"type": "localImage", "path": path} for path in files.values()), {"type": "text", "text": words}]
 
 
 def _messages(event, col, *, child=False):

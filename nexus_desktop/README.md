@@ -1,4 +1,4 @@
-# Nexus v0.7.1
+# Nexus v0.7.2
 
 Use Codex, Claude Code and Antigravity in one workspace. Pick a model directly, give your main AI helpers or let all three work on one question together.
 
@@ -105,7 +105,7 @@ In **Nexus → Auto**, these settings determine which models run.
 - A Claude model listed under **Antigravity** runs through your Google account. A Claude model under **Claude Code** uses your Claude account. Google manages how Antigravity assigns work inside its own agent.
 - You can switch the main AI in the middle of a chat as often as you like. Each one remembers its own part. Nexus tells it what it missed: your requests, the answers, the files that changed and what helpers did. See [Switching AIs in a chat](#switching-ais-in-a-chat).
 - This also works after you press **Esc** or when a service reaches its limit. The next AI gets the last progress updates, the to-do list and the unfinished parts, so your next message can be anything you would say to the same AI: carry on, change something or do something else. It doesn’t get the other AI’s thoughts or the contents of files it read, and reads what it needs again.
-- You can change the mode, model, effort, main AI, helper assignments or permission during a task. The running task keeps its settings. A message sent with new settings waits for its own turn. When the task ends or fails, the message starts automatically with the settings shown then. The waiting line shows the AI and permission.
+- You can change the mode, model, effort, main AI, helper assignments or permission during a task. The running task keeps its settings. A message sent with new settings waits for its own turn. When the task ends or fails, the message starts automatically with the settings shown then.
 - To stop the running task and hand over a message with new settings right away, press **Ctrl+Enter**. For a message that already waits, press it with an empty input box. If you send with Ctrl+Enter, the first press queues the message and a second one hands it over.
 - **↑** in an empty input box brings a waiting message back so you can edit or drop it. **Esc** stops the task and brings the message back too, so nothing starts. Closing Nexus stops work in every chat, just like **Esc**. Drafts and messages still being prepared or waiting to start are discarded.
 - While an approval is open, **Ctrl+Enter** doesn’t hand anything over. Once a message waits, the next one joins it, even if you go back to the first model.
@@ -173,7 +173,7 @@ You can send a follow-up while Nexus prepares a task or waits for a folder. Outs
 
 The chat looks like the screen of each command-line app. Work and status lines keep that app’s own English wording, and the dot in front of a line has the service’s color. The answer appears as it is written. The last line, marked with a star, shows what’s running and how much time has passed.
 
-- **Commands, files read and searches** in a row share one line. Claude Code writes `Searched for 1 pattern, read 2 files`, Codex `Ran 2 commands` and Antigravity `Explored 2 files (…)`. While a command runs, the line shows it with the last lines of its output.
+- **Commands, files read and searches** in a row share one line. Claude Code writes `Searched for 1 pattern, read 2 files`, Codex `Ran 2 commands` and Antigravity `Explored 2 files (…)`. File names, search terms and the last three lines of a running command’s output appear on that same line. Hover over a long preview to read the rest.
 - **File changes** keep a line of their own with the changed lines and how many were added and removed.
 - **Codex** folds its work into one line such as `Worked for 35s` when it finishes. Claude Code and Antigravity leave their lines in place.
 - **To-do lists** and **thought summaries** appear when a service shares them. Nexus can’t show reasoning that a service keeps to itself.
@@ -211,18 +211,24 @@ Use **Settings → Permissions → Project default** to set a default for this p
 | **Auto** (default) | Goes ahead without asking. Each AI checks risky actions itself first and asks only when it has to. It can allow actions such as deleting a file without a prompt. |
 | **Ask for approval** | You decide on the actions each AI normally asks about. |
 | **Read-only** | Reads, answers and plans. Doesn’t change files. |
-| **Full access** | Runs commands and changes files anywhere without asking. Needs a separate confirmation. |
+| **Full access** | Runs commands and changes files anywhere, mostly without asking. Needs a separate confirmation to turn on. |
 
 The three services have different rules, so the same mode isn’t identical everywhere. **Settings → Permissions** shows the details for the mode you pick.
 
 | Mode | Codex | Claude Code | Antigravity |
 | --- | --- | --- | --- |
-| **Auto** | Works freely in the folder. Its automatic review decides on anything outside it or on the network. | Uses its own auto mode, which checks commands and network requests for risk. | Edits in the folder. Commands go through a sandbox and an automatic check. |
-| **Ask for approval** | Works freely in the folder. Asks you about anything outside it or on the network. | Asks before file edits and most commands. | Edits in the folder. Asks before each command. |
+| **Auto** | Works freely in the folder and reads outside it without asking. Its automatic review decides on changes outside the folder and on network access. | Uses its own auto mode, which checks commands and network requests for risk. | Edits in the folder. Commands go through a sandbox and an automatic check. |
+| **Ask for approval** | Works freely in the folder and reads outside it without asking. Asks you before it changes anything outside the folder or uses the network. | Asks before file edits and most commands. | Edits in the folder. Asks before each command. |
 | **Read-only** | Read-only sandbox. | Plan mode, but answers directly instead of asking you to approve a plan. | Reads files and searches the web. |
-| **Full access** | No sandbox, no questions. | Skips permission checks. Claude can still ask about a few actions. | Approves everything except direct access to files such as `.git` and `.env`. |
+| **Full access** | No sandbox, no questions. | Skips permission checks. Claude can still ask about a few actions. | Approves most requests without asking. Antigravity can still ask about a few actions. Direct access to files such as `.git` and `.env` in the folder stays blocked. |
 
-**Reading files outside the folder** follows one rule for the main AI, its helpers and the AIs in Assemble. You can name another folder in your request and they can read it. In **Ask for approval**, Claude Code asks you first, and so does Antigravity as the main AI. Codex can read outside the folder in every mode. Helpers for research and review and the AIs in an Assemble discussion still can’t change files.
+**Reading files outside the folder** is open to the main AI, its helpers and the AIs in Assemble. You can name another folder in your request and they can read it. Whether you’re asked first depends on what each client tells Nexus:
+
+- **Claude Code** asks in **Ask for approval**, in every role.
+- **Antigravity as the main AI** asks in **Ask for approval** too. In **Auto** or **Full access**, Nexus allows requests to read or search one ordinary file. It still asks about folders, missing files, hidden files, program data and requests it can’t identify. Nexus checks both the requested path and the link target. For sensitive files such as `.env`, `id_rsa`, `credentials.json`, `.pem`, `.key` and `.pfx` files, Nexus asks for approval in those modes and refuses access in **Read-only**. As a helper that can change files, Antigravity asks in **Auto** and **Ask for approval**.
+- **Codex** in every role, and **Antigravity as a research or review helper or in Assemble**, don’t tell Nexus which file they are about to read. They can read outside the folder in every mode, and no request appears, not even in **Ask for approval**.
+
+Helpers for research and review and the AIs in an Assemble discussion still can’t change files.
 
 In every mode, Nexus asks Antigravity to block direct reads of `.git`, `.env`, `.pem` and `.key` files it finds in your folder. Before reusing a running client, Nexus briefly checks for new paths such as `.env.local`. The scan skips some folders and sample files and can miss files in large projects. Commands can still reach these files.
 
@@ -233,7 +239,7 @@ When a request appears, check the action and the files it may affect. Open **Det
 - Choose **Allow once** or **Allow this turn** for the scope shown. Double-clicking **Allow once** approves only the request you see. Choose **Deny** or press **Esc** to decline.
 - **Always allow in this chat**, when available, covers matching requests from the same service in the same folder. A repeated command can have different effects if files change. Select **Revoke** to stop allowing it. The approval can stay active while the chat works in the background. Changing models, closing the chat or quitting Nexus clears it.
 - When Claude Code is your main AI and it asks before editing files, Nexus also asks before a helper that can write starts. **Details** shows the helper’s instructions.
-- **Full access** can read, change and delete files outside your folder. When you choose it for a chat, a warning appears above the message box with **Yes, continue** and **Cancel**. **Cancel** or Esc keeps your current permissions. Nexus also asks again before it saves full access as the default. Full access for a chat stays with it, also after a restart, until you pick another mode. If the folder has been replaced since, the chat opens as read-only and says so. To remove a full-access default, change it in Settings. A red warning triangle next to Permissions means full access is on. Windows and service restrictions still apply, and Claude can still ask about a single action.
+- **Full access** can read, change and delete files outside your folder. When you choose it for a chat, a warning appears above the message box with **Yes, continue** and **Cancel**. **Cancel** or Esc keeps your current permissions. Nexus also asks again before it saves full access as the default. Full access for a chat stays with it, also after a restart, until you pick another mode. If the folder has been replaced since, the chat opens as read-only and says so. To remove a full-access default, change it in Settings. A red warning triangle next to Permissions means full access is on. Windows and service restrictions still apply, and Claude or Antigravity can still ask about a single action.
 
 If Codex revises a file change before requesting approval, the expanded edit row updates to match. Open **Details** in the approval card to review the full request before deciding.
 

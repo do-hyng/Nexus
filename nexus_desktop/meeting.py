@@ -103,6 +103,14 @@ def requested(review, reviewer):
     return targets if targets and targets <= peers else peers
 
 
+def verdict(check):
+    """How a check ended: "pass", "issue" or "unknown". None unless its last line is exactly the one it was asked for.
+
+    Anything before that line is an explanation, and can quote an earlier verdict."""
+    match = re.fullmatch(r"(?ai)VERDICT:[ \t]*(PASS|ISSUE|UNKNOWN)", check.rstrip().rpartition("\n")[2])
+    return match and match[1].lower()
+
+
 def payload(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
@@ -220,12 +228,12 @@ class Conference:
                 "files": [public_text(p, strict=True) for p in paths[:80]], "more_files": len(paths) > 80,
                 "reported_result": clip_middle(public_text(result.text, strict=True), team.REPORT_LIMIT)})
             error = self.round("verify", {p: (VERIFY, reported) for p in reviewers})
-            findings = self.record["verify"].values()
-            if any(re.search(r"(?im)^VERDICT: *ISSUE\b", text) for text in findings):
+            findings = [verdict(text) for text in self.record["verify"].values()]
+            if "issue" in findings:
                 return ISSUE
             if error:
                 return INCOMPLETE
-            if (len(paths) > 80 or any(not re.search(r"(?i)(?:^|\n)VERDICT: *PASS\s*\Z", text) for text in findings)
+            if (len(paths) > 80 or any(found != "pass" for found in findings)
                     or any(kind == "helper" and isinstance(row, dict) and row.get("role") == LABELS["verify"]
                            and row.get("state") != "done" for _, kind, row in turn.events)):
                 return UNKNOWN

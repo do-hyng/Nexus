@@ -36,7 +36,7 @@ from .organize import DeleteDialog, GroupDialog, RenameDialog
 from .outputs import Removal, recycle
 from .visuals import Question, apply_style, icon
 from .timeline import CodeView, HelperWork
-from .widgets import TextView
+from .widgets import TextView, files_in
 from .workspace import SAVE_AGAIN, About, ChoiceWriter, ConversationView, Opening, Workspace, animated
 from .writers import Writers
 
@@ -221,6 +221,11 @@ class Conversation(ConversationView):
         self.prepare_choice.stop()
         self.saver.stop()
         self.clear_permissions()
+        if self.messages.held:
+            self.take_back(abort=True)  # never sent, so this is a draft as well
+        for editor in (self.composer.editor, self.choices.editor if self.choices else None):
+            if editor:
+                editor.forget(editor.captures)  # a draft ends with its page
         if self.lane is None and self.session.unstored:  # a parked chat has no thread, but still something to store
             self.lane = ThreadPoolExecutor(1, thread_name_prefix="nexus-chat")
         if self.lane is not None:
@@ -489,6 +494,8 @@ class Conversation(ConversationView):
                     if self.messages.waiting:
                         self.take_back(abort=True)
                     self.undo_submission(sent, text if waited else draft)
+                elif not retry:
+                    self.composer.editor.settle(text)
                 self.finished(code, error)
 
             self.session.queued_picks, self.session.picks = self.session.picks, []
@@ -578,6 +585,7 @@ class Conversation(ConversationView):
             if error or result is None:
                 self.queue.discard(self.queue.take(item))
             else:
+                self.composer.editor.settle(text)
                 _, number, role = result
                 self.activity.notes.append(ui("추가 요청 {number} · {role} 대기열에 저장", number=number, role=ui(role)))
             outcome = "error" if error else "closed" if result is None else "saved"
@@ -949,10 +957,14 @@ class Conversation(ConversationView):
         if not ticket.reply(values, self.session.sending):
             return
         self.tell()
+        answer = "\n".join(values)
         if ticket.request.custom:  # else they wait for the next question that takes them
-            self.choices.editor.take()
+            editor = self.choices.editor
+            editor.take(sent=False)
+            editor.captures -= files_in(answer)  # only the pictures in the submitted answer stay
+            editor.forget(editor.captures)
         self.end_inquiry(answered=True, more=ticket.current < ticket.count)
-        self.show_answer("\n".join(values) or inquiries.SKIPPED)
+        self.show_answer(answer or inquiries.SKIPPED)
         self.bottom()
         if self.live_step:
             self.running_step(self.live_step)
@@ -1820,6 +1832,7 @@ class Window(Workspace):
                 self.set_state("idle")
                 self.tell(error)
                 return
+            self.composer.editor.forget(files_in(draft))
             self.active_id = None
             self.chat.caption = ""
             self.chat.parked_draft = False
@@ -1846,7 +1859,7 @@ class Window(Workspace):
         """From this click onward the editor belongs to the destination chat."""
         self.set_state("loading", description)
         self.chat.typing = False
-        draft = self.composer.editor.take()
+        draft = self.composer.editor.take(sent=False)
         if not auto:
             self.chat.focus_editor(navigate=True)
         return draft
@@ -1873,6 +1886,7 @@ class Window(Workspace):
                 self.draw_list()
                 self.set_state("idle")
                 return
+            self.composer.editor.forget(files_in(draft))
             self.tell()
             self.clear_task()
             self.show_chat(False)

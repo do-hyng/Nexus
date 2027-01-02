@@ -36,11 +36,11 @@ EDITOR = len(PAGES)  # behind the pages, reached from the row in the page on the
 # What each client actually does in a mode. The values it receives are in nexus_terminal/lead.py and agy_acp.py.
 ACCESS_DETAIL = {
     "auto": {
-        "codex": "작업 폴더 안의 수정과 명령은 바로 진행합니다. 폴더 밖이나 네트워크가 필요하면 Codex 자동 검토가 먼저 판단합니다.",
+        "codex": "작업 폴더 안의 수정과 명령은 바로 진행하고, 폴더 밖도 묻지 않고 읽습니다. 폴더 밖을 바꾸거나 네트워크가 필요하면 Codex 자동 검토가 먼저 판단합니다.",
         "claude": "Claude Code의 자동 모드입니다. 명령과 네트워크 요청의 위험을 먼저 판단하고 대부분 묻지 않고 진행합니다.",
         "agy": "작업 폴더 안의 파일은 바로 고치고, 명령은 샌드박스와 자동 판단을 거쳐 실행합니다."},
     "manual": {
-        "codex": "작업 폴더 안의 수정과 명령은 바로 진행합니다. 폴더 밖이나 네트워크가 필요하면 직접 묻습니다.",
+        "codex": "작업 폴더 안의 수정과 명령은 바로 진행하고, 폴더 밖도 묻지 않고 읽습니다. 폴더 밖을 바꾸거나 네트워크가 필요하면 직접 묻습니다.",
         "claude": "Claude Code의 기본 방식입니다. 파일 수정과 대부분의 명령을 실행하기 전에 묻습니다.",
         "agy": "작업 폴더 안의 파일은 바로 고치고, 명령은 실행할 때마다 묻습니다."},
     "read": {
@@ -50,7 +50,7 @@ ACCESS_DETAIL = {
     "full": {
         "codex": "샌드박스 없이 모든 명령을 묻지 않고 실행합니다.",
         "claude": "권한 확인을 건너뜁니다. Claude가 따로 확인하는 일부 동작만 묻습니다.",
-        "agy": "모든 요청을 묻지 않고 승인합니다. .git과 .env 같은 파일을 직접 읽거나 고치는 일은 계속 막습니다."},
+        "agy": "대부분 묻지 않고 승인하지만, Antigravity가 따로 확인하는 일부 동작은 물을 수 있습니다. 작업 폴더의 .git과 .env 같은 파일을 직접 읽거나 고치는 일은 계속 막습니다."},
 }
 POLICIES = [("auto", "필요할 때만"), ("always", "항상 맡기기"), ("off", "메인 AI가 직접")]
 INSTRUCTIONS = "모든 대화에 적용할 추가 지침과 맥락을 AI에게 제공하세요."

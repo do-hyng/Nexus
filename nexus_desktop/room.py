@@ -12,7 +12,7 @@ from pathlib import PureWindowsPath
 import json
 import re
 
-from nexus_terminal import planner, textutil
+from nexus_terminal import images, planner, textutil
 from nexus_terminal.providers import LABELS
 from nexus_terminal.steps import DENIED
 from nexus_terminal.textutil import public_text
@@ -335,11 +335,17 @@ def recent_user(turn):
     return [text for _, text in public_messages(turn, users_only=True)]
 
 
+def _recorded(turn):
+    """The messages as the recall tool quotes them, with pictures only by name."""
+    for author, text in public_messages(turn):
+        yield author, images.named(text)
+
+
 def _read(label, turn, offset):
     """Page complete message bodies without skipping characters when a heading wraps to the next page."""
     header = HEAD + ("\n" + BLOCKED if blocked(turn) else "")
     result, position = header, 0
-    for author, text in public_messages(turn):
+    for author, text in _recorded(turn):
         end = position + len(text)
         if offset < end:
             start = max(offset, position)
@@ -355,7 +361,7 @@ def _read(label, turn, offset):
 
 def _recent(turn):
     first = latest = reply = report = progress = ""
-    for author, text in public_messages(turn):
+    for author, text in _recorded(turn):
         if author == "User":
             if not first:
                 first = "User · " + textutil.clip_middle(text, 130)
@@ -372,7 +378,7 @@ def _recent(turn):
 
 def _matches(turn, pattern):
     position = 0
-    for author, text in public_messages(turn):
+    for author, text in _recorded(turn):
         if match := pattern.search(text):
             start = max(0, match.start() - 100)
             piece = text[start:start + 400]

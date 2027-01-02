@@ -98,12 +98,17 @@ def _codex(step, live):
             WEB: ("Searching the web" if live else "Searched the web for", "" if live and not title else title)}[step["kind"]]
 
 
+def shell(step):
+    """Claude Code has two, and calls each by its own name."""
+    return step.get("tool") or "Bash"
+
+
 def _claude(step, live):
     title = first_line(step["title"])
     if step["kind"] == EDIT:
         return call("Write" if step["change"] == "add" else "Update", title)
     if step["kind"] == COMMAND and step["state"] == DENIED:
-        return call("Bash", title)
+        return call(shell(step), title)
     if step["kind"] == WEB:
         return call("Fetch", title) if re.match(r"https?://", title) else call("Web Search", f'"{title}"' if title else "")
     if step["kind"] == TOOL:
@@ -197,12 +202,13 @@ def one(provider, step, seconds=0):
 
 
 def doing(provider, steps, seconds=0):
-    """The line of a group while one of its steps runs."""
-    live = [s for s in steps if s["state"] == RUNNING or did(s)]
-    shown = [s for s in live if s["kind"] != THINK]
-    if not shown or live[-1]["kind"] == THINK and live[-1]["state"] == RUNNING:
+    """The line of a group while one of its steps runs. Side by side, the one that began last can be over first."""
+    running = [s for s in steps if s["state"] == RUNNING and s["kind"] != THINK]
+    if not running:
         return "Thinking"
-    text = TOGETHER.get(provider, _tools)(shown if provider == "claude" else shown[-1:], True)
+    # Claude Code counts the whole group. The others name what runs right now.
+    shown = [s for s in steps if s["kind"] != THINK and (s["state"] == RUNNING or did(s))] if provider == "claude" else running[-1:]
+    text = TOGETHER.get(provider, _tools)(shown, True)
     return text + (f" · {duration(seconds)}" if seconds >= 2 else "") + "…" * (provider == "claude")
 
 
@@ -213,7 +219,7 @@ def done(provider, steps):
 
 
 def hint(provider, step):
-    """What Claude Code puts under a running group: the command, file or pattern of the moment."""
+    """The command, file or pattern beside Claude Code's running count."""
     if provider != "claude" or step["state"] != RUNNING or step["kind"] not in (READ, SEARCH, COMMAND) or not step["title"]:
         return []
     if step["kind"] != COMMAND:
@@ -221,7 +227,7 @@ def hint(provider, step):
     lines, size = HINT
     text = step["title"]
     short = "\n".join(text[:size].split("\n")[:lines])
-    return ("$ " + short + "…" * (len(short) < len(text))).split("\n")
+    return ["$ " + short + "…" * (len(short) < len(text))]
 
 
 def change(provider, step):

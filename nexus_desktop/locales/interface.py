@@ -8,6 +8,9 @@ from . import CATALOGS, DEFAULT, resolve
 from .interface_en import TEXT
 
 _LANGUAGE = DEFAULT
+# Saved chats keep the label a step had when it ran. Each shows under its present name.
+RENAMED = {"회의 · 독립 의견": "Assemble · 독립 의견", "회의 · 상호 검토": "Assemble · 상호 검토",
+           "회의 · 재답변": "Assemble · 재답변", "회의 · 결과 검증": "Assemble · 결과 검증"}
 
 
 def language():
@@ -43,6 +46,7 @@ class Copy(str):
         if isinstance(source, tuple):
             template = CATALOGS[_LANGUAGE].TEXT[source[0]]
         else:
+            source = RENAMED.get(source, source)
             template = TEXT.get(source, source) if _LANGUAGE == "en" else source
         value = template.format(**fields) if fields else template
         result = super().__new__(cls, value)
@@ -66,9 +70,9 @@ def tagged(key, **fields):
     return Copy((key,), fields)
 
 
-def joined(parts, separator=" · "):
+def joined(parts, separator=" · ", around="{}"):
     values = {f"p{i}": part for i, part in enumerate(parts)}
-    return ui(separator.join("{" + key + "}" for key in values), **values)
+    return ui(around.format(separator.join("{" + key + "}" for key in values)), **values)
 
 
 def duration(seconds):

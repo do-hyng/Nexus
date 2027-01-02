@@ -277,7 +277,8 @@ class ProviderTests(Base):
         (native / "codex.exe").write_bytes(b"")
         (npm / "codex.cmd").write_text("@echo off")
         (self.project / "codex.exe").write_bytes(b"")
-        with mock.patch.dict(os.environ, {"PATH": f".;{npm}"}), \
+        # A client can also be at the place its own installer uses, whatever PATH says.
+        with mock.patch.dict(os.environ, {"PATH": f".;{npm}", "USERPROFILE": str(self.tmp), "LOCALAPPDATA": str(self.tmp)}), \
                 mock.patch("nexus_terminal.providers.platform.machine", return_value="AMD64"):
             os.environ.pop("NEXUS_TERMINAL_CODEX_EXE", None)
             self.assertEqual(providers.command("codex"), [str(native / "codex.exe")])

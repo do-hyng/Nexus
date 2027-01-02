@@ -4,7 +4,7 @@ from unittest.mock import patch
 
 from PySide6.QtCore import QPoint, Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QLabel, QMessageBox
+from PySide6.QtWidgets import QLabel
 
 from nexus_desktop.engine import edit_preferences
 from nexus_desktop.model_access import ModelAccess
@@ -18,17 +18,17 @@ from nexus_terminal.config import ConfigError, PROVIDERS
 
 
 class MeetingSettings(DesktopFixture):
-    def test_both_tabs_fit_in_both_languages_without_changing_the_chat(self):
+    def test_every_tab_fits_in_both_languages_without_changing_the_chat(self):
         w = self.launch(*PROVIDERS)
         w.resize(w.minimumSize())
         w.composer.provider.select_choice(("codex", "gpt-top"))
         w.composer.editor.setPlainText("Draft")
-        for language, tabs in (("ko", ["기본", "회의"]), ("en", ["Default", "Meeting"])):
+        for language, tabs in (("ko", ["Auto", "Assemble", "공통"]), ("en", ["Auto", "Assemble", "All chats"])):
             w.save(lambda cfg: edit_preferences(cfg, language=language))
             w.open_settings(AGENTS)
             pane = w.settings
             self.assertEqual(pane.tabs[AGENTS].text().strip(), "Nexus")
-            self.assertEqual([pane.nexus_tabs.tabText(i) for i in range(2)], tabs)
+            self.assertEqual([pane.nexus_tabs.tabText(i) for i in range(pane.nexus_tabs.count())], tabs)
             self.assertTrue(pane.main_agent.isVisible())
             QTest.keyClick(pane.nexus_tabs, Qt.Key.Key_Right)
             QTest.qWait(40)
@@ -140,14 +140,14 @@ class MeetingSettings(DesktopFixture):
             dialog.apply.click()
             return dialog.result()
 
-        pane.nexus_tabs.setCurrentIndex(0)
+        pane.nexus_tabs.setCurrentIndex(2)
         with intercept(ModelAccess, only_mini, "settings"):
-            self.dialog.return_value = QMessageBox.StandardButton.No
+            self.dialog.return_value = False
             pane.model_access["codex"][0].click()
-            self.assertIn("회의", self.dialog.call_args.args[2])
+            self.assertIn("Assemble", self.dialog.call_args.args[3])
             self.assertNotIn("allowed_models", w.store.load()["providers"]["codex"])
             self.assertEqual(w.store.load()["meeting"], saved)
-            self.dialog.return_value = QMessageBox.StandardButton.Yes
+            self.dialog.return_value = True
             pane.model_access["codex"][0].click()
         pane.nexus_tabs.setCurrentIndex(1)
         self.assertTrue(lead.isChecked())

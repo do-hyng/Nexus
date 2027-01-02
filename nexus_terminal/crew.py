@@ -78,6 +78,7 @@ class Job:
     touched: set = field(default_factory=set)  # files someone else changed meanwhile
     halted: bool = False  # the report is a note of Nexus about how it ended
     records: object = None  # where the host notes what it did, see ``changed``
+    reports: object = None  # what the host does with its report, for its own screen
     asking: float = 0  # when it began to wait for the user
     told: bool = False  # the main agent knows that it may wait
     batch: int = 0  # parts of one call share it
@@ -222,7 +223,7 @@ class Crew:
             return rest, last, (f"A request gets one review, and {last.title} is already at work, so no other one was started. "
                                 "Its report counts for this call as well.")
         if last.ok:
-            return rest, None, "This request already had its review, so no other one was started. Go on without another one."
+            return rest, None, "This request already had its review, so no other one was started."
         return rest, None, "The review of this request did not finish, and no other one was started. " + self._instead(["review"])
 
     def _start(self, parts, background, reply, ref, patience=0):
@@ -276,8 +277,8 @@ class Crew:
         for job in jobs:
             reason = self._blocked(job) if job.state == "queued" else ""
             lines.append(f"{job.title} is queued: {reason}. It starts by itself." if reason else f"{job.title} is working now.")
-        lines.append("Continue with work that does not depend on this, then call collect once."
-                     + (" Do not change the files you handed over until then." if any(j.stage.write for j in jobs) else ""))
+        lines.append(f"{COLLECT} brings the reports."
+                     + (" Leave the files you handed over alone until then." if any(j.stage.write for j in jobs) else ""))
         reply(True, "\n".join(lines))
 
     def _collect(self, raw, reply, ref, patience=0):
@@ -290,17 +291,15 @@ class Crew:
             jobs = ([self.jobs[i] for i in dict.fromkeys(ids) if i in self.jobs] if ids else
                     [j for j in self.jobs.values() if not j.delivered])
         if unknown:
-            raise PlanError("Unknown id: " + ", ".join(unknown) + ". A helper ends with the turn that started it. "
-                            "Check the files themselves instead of sending the work again.")
+            raise PlanError("Unknown id: " + ", ".join(unknown) + ". A helper ends with the turn that started it.")
         with self.lock:
             sent = [j for j in self.jobs.values() if self._noted(j)] if not jobs else []
         if sent:
             reply(True, "No helper is working. These reports went out with an earlier reply: " + ", ".join(j.title for j in sent)
-                  + f". If you do not see one of them, call {COLLECT} once with its id in ids. Do not hand the same work over again.")
+                  + f". {COLLECT} with an id in ids brings one again.")
         elif not jobs:
             reply(True, "No helper is working and every report was delivered." if self.jobs else
-                  "No helper is working. A helper ends with the task that started it, so there is nothing to wait for from an earlier "
-                  "one. If you have no report of it here, check the files themselves.")
+                  "No helper is working. A helper ends with the task that started it.")
         else:
             self._wait(ref, jobs, reply, patience, tuple(j for j in jobs if j.delivered))
 
@@ -376,13 +375,11 @@ class Crew:
             for job in asking:
                 job.told = True
             if busy:
-                why = ("The user sent a new message, so this wait ended early. Read it first. " if release else
-                       "This is normal: one call can only wait for a few minutes. Call collect now to go on waiting. " if not asking else
-                       ", ".join(j.title for j in asking) + " is waiting until the user answers an approval request in "
-                       "Nexus. It is not stuck. Do not stop it or do its part again. Call collect to go on waiting. ")
-                text = "\n\n".join(filter(None, (text, why +
-                                                 "Still working: " + ", ".join(j.title for j in busy) + ". Leave their files "
-                                                 "alone. Their reports follow with collect or before your turn ends.")))
+                why = ("The user sent a new message, so this wait ended early. " if release else
+                       "One call can only wait for a few minutes. " if not asking else
+                       ", ".join(j.title for j in asking) + " is waiting until the user answers an approval request in Nexus. ")
+                text = "\n\n".join(filter(None, (text, why + "Still working: " + ", ".join(j.title for j in busy)
+                                                 + f". Call {COLLECT} to go on waiting.")))
             if waiter.reply(bool(busy) or any(j.ok for j in ready), text) is False:
                 # The call was answered without us a moment ago. The next one gets the reports.
                 self._undo(first)
@@ -425,10 +422,8 @@ class Crew:
         if not hit:
             return ""
         names = ", ".join(os.path.relpath(p, self.cwd) if self.inside(p, self.path(".")) else p for p in hit[:20])
-        return ("\n\nSomeone else, you or another helper, worked on these files at the same time: " + names
-                + ". Read them again and make sure no change was lost." if job.stage.write else
-                "\n\nThese files changed while this helper was reading: " + names
-                + ". Check those points against the current files.")
+        return ("\n\nSomeone else, you or another helper, worked on these files at the same time, so a change may have been lost: "
+                if job.stage.write else "\n\nThese files changed while this helper was reading: ") + names + "."
 
     # --- called from the main agent's own loop --------------------------------
     def tick(self, clock):
@@ -575,7 +570,7 @@ class Crew:
             if isinstance(exc, KeyboardInterrupt) and job.stop.is_set():
                 job.halt()
             else:
-                job.finish(False, f"This helper stopped unexpectedly ({type(exc).__name__}). Check its files before going on. "
+                job.finish(False, f"This helper stopped unexpectedly ({type(exc).__name__})." + (" It may already have changed some files. " if job.stage.write else " ")
                                   + self._instead([job.stage.kind]))
         finally:
             with self.lock:

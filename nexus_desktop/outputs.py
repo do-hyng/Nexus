@@ -276,10 +276,11 @@ def reported_path(root, actual, value):
 class Capture:
     """One approved write stage. Existing edits remain protected for the full conversation."""
 
-    def __init__(self, journal, folder, *, created_this_run=()):
+    def __init__(self, journal, folder, *, created_this_run=(), overlapping=lambda: False):
         self.journal = journal
         self.root = local_root(folder)
         self.actual = workspace.check(self.root, journal.output)
+        self.overlapping = overlapping
         self.created_this_run = set(created_this_run)
         self.created = set()
         self.copy_evidence = {}
@@ -488,21 +489,9 @@ class Capture:
             except (OSError, RuntimeError, ValueError):
                 continue
 
-    def finish(self, answer):
-        workspace.check(self.root, self.journal.output)
-        explicit = {}
+    def _collect(self, answer, explicit, unsure):
         hints = {}
-        observed, unsure = set(), set()
-        for path in answer.get("files", []):
-            if not isinstance(path, str) or (path.startswith("(") and path.endswith(")")):
-                continue
-            try:
-                rel = reported_path(self.root, self.actual, path)
-                explicit[key_of(rel)] = rel
-                if path in answer.get("unsure", ()):
-                    unsure.add(key_of(rel))
-            except Ineligible:
-                continue
+        observed = set()
         if answer.get("ok"):
             for path in mentions(answer.get("text", "")):
                 try:
@@ -548,13 +537,43 @@ class Capture:
             if (key in observed and changes[key].get("manual") == INDIRECT and self.journal.output
                     and _screenshot(Path(rel))):
                 changes[key]["manual"] = OBSERVED
+        return changes, observed
+
+    def finish(self, answer):
+        workspace.check(self.root, self.journal.output)
+        explicit, unsure = {}, set()
+        for path in answer.get("files", []):
+            if not isinstance(path, str) or (path.startswith("(") and path.endswith(")")):
+                continue
+            try:
+                rel = reported_path(self.root, self.actual, path)
+                explicit[key_of(rel)] = rel
+                if path in answer.get("unsure", ()):
+                    unsure.add(key_of(rel))
+            except Ineligible:
+                continue
         successful = bool(answer.get("ok")) and not answer.get("denials")
-        if successful:
-            self._revised(changes)
-        if not changes:
+        shared = self.overlapping()
+        changes, observed = {}, set()
+        if not shared:
+            changes, observed = self._collect(answer, explicit, unsure)
+            if successful:
+                self._revised(changes)
+        if not changes and not explicit:
             return []
         j = self.journal
         with j.connect(True) as db:
+            # Another chat can have marked old entries as shared since our initial snapshot.
+            self.owned = ledger(db, j.scope, j.sid)
+            # A writer may have joined even while we collected signatures. Its shell edits can
+            # go unreported, so a reported path proves neither creation nor the final contents.
+            if shared or self.overlapping():
+                changes = {key: {"name": rel, "blocked": UNCERTAIN} for key, rel in explicit.items()}
+                if not changes:
+                    return []
+            for key in changes.keys() & self.owned.keys():
+                if self.owned[key].get("blocked"):
+                    changes[key] = self.owned[key]
             self._record_folders(db, changes.values())
             others = db.execute("SELECT sid FROM desktop_outputs WHERE sid<>?", (j.sid,)).fetchall() if exists(db, "desktop_outputs") else ()
             for other in others:

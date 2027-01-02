@@ -32,9 +32,12 @@ class HoverPanel(QWidget):
             timer.timeout.connect(call)
         self.hide()
 
-    def attach(self, anchor):
+    def attach(self, anchor, click=None):
         self.anchor = anchor
-        anchor.setCursor(Qt.CursorShape.ArrowCursor)  # there is nothing to click
+        if click:
+            anchor.clicked.connect(click)
+        else:
+            anchor.setCursor(Qt.CursorShape.ArrowCursor)  # there is nothing to click
         anchor.installEventFilter(self)
         self.owner.installEventFilter(self)
         # A click must not take the focus: it would leave the message box and keep the panel open.

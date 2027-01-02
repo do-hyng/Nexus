@@ -20,7 +20,7 @@ from nexus_desktop.engine import Ticket
 from nexus_desktop.organize import DeleteDialog
 from nexus_desktop.outputs import Capture, Removal, MISSING, MODIFIED
 from nexus_desktop.permission_ui import ToolPrompt
-from nexus_desktop.settings import ACCESS, Settings, FullWarning
+from nexus_desktop.settings import ACCESS, Settings
 from nexus_terminal import planner, approvals, team
 from nexus_terminal.workers import Worker, key_for
 from nexus_terminal.config import ConfigError, ConfigStore
@@ -54,24 +54,13 @@ class Permissions(td.DesktopFixture):
         self.assertEqual(modes.mode_for(w), "auto")
         self.assertEqual(w.composer.access.currentData(), "auto")
 
-        def cancel(box):
-            self.assertTrue(box.allow.isEnabled())
-            self.assertFalse(hasattr(box, "check"))
-            box.accept()
-            return box.result()
-
-        with intercept(FullWarning, cancel, "settings"):
-            self.change(dlg, "full")
+        self.dialog.return_value = False
+        self.change(dlg, "full")
         self.assertEqual(modes.mode_for(w), "auto")
         self.assertEqual(dlg.tool_mode.currentData(), "auto")
-
-        def confirm(box):
-            self.assertTrue(box.allow.isEnabled())
-            QTest.keyClick(box.allow, Qt.Key.Key_Return)
-            return box.result()
-
-        with intercept(FullWarning, confirm, "settings"):
-            self.change(dlg, "full")
+        self.dialog.return_value = True
+        self.change(dlg, "full")
+        self.assertEqual(self.dialog.call_count, 2)
         self.assertEqual(modes.mode_for(w), "full")
         self.assertTrue(w.composer.access.isVisible())
         self.assertIn("전체 허용", w.composer.access.display_text())
@@ -100,7 +89,6 @@ class Permissions(td.DesktopFixture):
         card = self.inline(ToolPrompt)
         self.assertIn("Get-Date", card.details.toPlainText())
         self.assertFalse(card.yes.isDefault())
-        self.assertEqual(w.composer.send.property("symbol"), "stop")
         entry = next(row for row in w.visible_entries() if row["id"] == w.active_id)
         self.assertEqual(entry["state"], "waiting")
         self.assertEqual(entry["status"], "승인을 기다리고 있어요")
@@ -192,7 +180,7 @@ class Permissions(td.DesktopFixture):
         w = self.launch("codex")
         self.send("모의 코드 작성")
         self.inline(ToolPrompt)
-        w.composer.send.click()
+        w.stop()
         self.idle()
         self.assertIsNone(w.prompt)
         self.assertTrue(w.composer.isVisible())
@@ -322,12 +310,7 @@ class Permissions(td.DesktopFixture):
         self.assertFalse(first.full)
         self.assertTrue(first.interactive)
 
-        def yes(box):
-            box.allow.click()
-            return box.result()
-
-        with intercept(FullWarning, yes, "settings"):
-            self.change(dlg, "full")
+        self.change(dlg, "full")
         self.assertIsNotNone(first.pipe.proc.poll())
         full = writer()
         self.assertTrue(full.full)
@@ -421,21 +404,22 @@ class Permissions(td.DesktopFixture):
         self.assertEqual(codex()["permissions"], {})
         clock.ask.assert_not_called()
 
-    def test_full_file_picker_uses_paths_only_and_respects_revocation(self):
-        w = self.launch()
-        self.wanted.write_text("do not include these contents", encoding="utf8")
-        with patch(
-            "nexus_desktop.workspace.QFileDialog.getOpenFileNames", return_value=([str(self.wanted)], "")
-        ):
-            w.save(lambda c: modes.set_access(c, self.project, self.scope, "full", confirmed=True))
-            w.attach()
-            self.assertIn(str(self.wanted), w.composer.editor.toPlainText())
-            self.assertNotIn("these contents", w.composer.editor.toPlainText())
-            w.composer.editor.clear()
-            w.save(lambda c: modes.set_access(c, self.project, self.scope, "auto"))
-            w.attach()
-            self.assertFalse(w.composer.editor.toPlainText())
-            self.idle()
+    def test_a_dropped_file_is_only_named_and_grants_nothing(self):
+        w = self.launch("codex")
+        self.wanted.write_text("do not include these contents", encoding="utf8")  # outside the work folder
+        for mode, scope in (("auto", "workspace-write"), ("full", "danger-full-access"), ("read", "read-only")):
+            with self.subTest(mode=mode):
+                w.save(lambda c, m=mode: modes.set_access(c, self.project, self.scope, m, confirmed=True))
+                self.drop(self.wanted)
+                text = w.composer.editor.toPlainText()
+                self.assertEqual(text, f'"{self.wanted}" ')
+                self.enter()
+                self.idle()
+                self.assertNotIn("these contents", str(self.turns()[-1]))
+                self.assertIn(str(self.wanted), self.turns()[-1]["prompt"])
+                self.assertEqual(self.connections()[-1]["scope"], scope)
+                w.new()
+                self.idle()
 
     def test_a_copy_saved_elsewhere_by_an_earlier_version_is_removed_only_when_chosen(self):
         self.state(claude={"mode": "desktop-copy"})
@@ -625,20 +609,19 @@ class Permissions(td.DesktopFixture):
             self.assertFalse(w.session.pool.full_access)
         self.assertEqual([c["scope"] for c in self.connections()], ["read-only"])
 
-    def test_attachment_picker_then_instruction_uses_the_chosen_folder(self):
+    def test_a_dropped_file_and_an_instruction_use_the_chosen_folder(self):
         source = self.project / "brief with spaces.txt"
         source.write_text("fixture")
         self.state(codex={"mode": "model-action", "act_on": "Please make the result", "reference": source.name})
         w = self.launch("codex", language="en")
         self.send("Hello")
         self.idle()
-        with patch("nexus_desktop.workspace.QFileDialog.getOpenFileNames", return_value=([str(source)], "")):
-            w.attach()
+        self.drop(source)
         editor = w.composer.editor
         editor.insertPlainText("Please make the result at result.html")
         message = editor.toPlainText()
-        self.assertTrue(message.startswith("Attached file paths\n"))
-        w.composer.send.click()
+        self.assertEqual(message, f'"{source}" Please make the result at result.html')
+        self.enter()
         self.idle()
         self.assertEqual(self.turns()[-1]["prompt"], message)
         self.assertEqual(Path(w.session.workdir), self.project)

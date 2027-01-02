@@ -3,7 +3,6 @@ from unittest.mock import patch
 
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QMessageBox
 
 from nexus_desktop import settings
 from nexus_desktop.engine import INSTRUCTIONS_LIMIT, edit_preferences, preferences
@@ -11,6 +10,7 @@ from nexus_desktop.tests import test_retry_identity
 from nexus_desktop.tests.test_chat_choices import ChoiceFixture
 from nexus_desktop.tests.test_helpers import CODE
 from nexus_desktop.window import Window
+from nexus_desktop.visuals import Question
 from nexus_terminal import lead, team
 from nexus_terminal.config import PROVIDERS
 
@@ -66,19 +66,19 @@ class Instructions(ChoiceFixture):
         leave = {"escape": lambda: QTest.keyClick(pane, Qt.Key.Key_Escape), "tab": lambda: pane.tabs[settings.ACCESS].click(),
                  "app": pane.back.click, "shortcut": lambda: self.win.open_settings(settings.ACCESS)}
         for name, go in leave.items():
-            with self.subTest(name), patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No) as ask:
+            with self.subTest(name), patch.object(Question, "ask", return_value=False) as ask:
                 pane.instructions.setPlainText("New words " + name)
                 go()
                 ask.assert_called_once()
                 self.assertEqual((pane.stack.currentIndex(), pane.written()), (settings.EDITOR, "New words " + name))
                 self.assertTrue(pane.tabs[settings.AGENTS].isChecked())
-        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
+        with patch.object(Question, "ask", return_value=True):
             pane.tabs[settings.ACCESS].click()
         self.assertEqual(pane.stack.currentIndex(), settings.ACCESS)
         pane.tabs[settings.AGENTS].click()
         pane.edit.click()
         self.assertEqual(pane.written(), "Earlier words")
-        with patch.object(QMessageBox, "question") as ask:  # nothing changed, so there is nothing to ask
+        with patch.object(Question, "ask") as ask:  # nothing changed, so there is nothing to ask
             QTest.keyClick(pane, Qt.Key.Key_Escape)
             self.assertEqual(pane.stack.currentIndex(), settings.AGENTS)
             pane.leave()
@@ -91,7 +91,7 @@ class Instructions(ChoiceFixture):
         self.launch("claude")
         self.write("Earlier words")
         sid = self.chat("One")
-        answer = {name: getattr(QMessageBox.StandardButton, name) for name in ("Yes", "No")}
+        answer = {"Yes": True, "No": False}
         for leave in ("Ctrl+N", "Ctrl+K", "Ctrl+B", "Ctrl+O", "close"):
             for said in ("No", "nothing changed", "Yes"):
                 with self.subTest(leave, said=said):
@@ -103,12 +103,12 @@ class Instructions(ChoiceFixture):
                     pane, before = self.editor(), (w.want_nav, folders.call_count)
                     if said != "nothing changed":
                         pane.instructions.setPlainText("Unsaved words")
-                    with patch.object(QMessageBox, "question", return_value=answer.get(said)) as ask:
+                    with patch.object(Question, "ask", return_value=answer.get(said)) as ask:
                         if leave == "close":
                             w.close()
                         else:
                             next(key for key in w.keys if key.key().toString() == leave).activated.emit()
-                    asked = [call for call in ask.call_args_list if "저장하지 않은 내용" in call.args[2]]  # not about the draft
+                    asked = [call for call in ask.call_args_list if "저장하지 않은 내용" in call.args[-1]]  # not about the draft
                     self.assertEqual(len(asked), int(said != "nothing changed"))
                     if said == "No":
                         self.assertTrue(w.isVisible() and not w.bus.closed)
@@ -162,7 +162,7 @@ class Instructions(ChoiceFixture):
                 if name != "agy":  # they keep what it was told, so they have to hear that it is gone
                     self.assertIn(DELETED.format("Use the summer palette."), self.rules_told(name))
                 turns = self.turns(name)
-                self.assertEqual([t["prompt"].partition("\n\n[Nexus]")[0] for t in turns], ["One", "Two", "Three", "Four"])
+                self.assertEqual([t["prompt"] for t in turns], ["One", "Two", "Three", "Four"])
                 self.assertEqual(len({t["sid"] for t in turns}), 1)
 
     def test_what_the_user_deleted_is_quoted_and_nothing_else(self):
@@ -330,10 +330,10 @@ class Instructions(ChoiceFixture):
                 w.save(lambda d, p="off" if alone else "auto": [team.set_helper(d, r, policy=p) for r in ("code", "docs", "research", "review")])
                 self.pick_main((name, model), None, "auto")
                 self.chat("One")
-                self.assertEqual("Your own subagents stay" in self.heard(name), not alone)
+                self.assertEqual("not a subagent of your own" in self.heard(name), not alone)
                 w.save(lambda d, n=name: team.set_helper(d, "code", provider=next(p for p in PROVIDERS if p != n), policy="always"))
                 self.chat("Two")
-                self.assertIn("Never do it yourself", self.heard(name))
+                self.assertIn("never do it yourself", self.heard(name))
                 self.assertNotIn("instructions for every chat", self.rules_told(name))
                 self.assertNotIn("deleted", self.rules_told(name))
 
@@ -677,7 +677,7 @@ class Instructions(ChoiceFixture):
                     self.idle()
                     self.pick_main((name, model), None, "auto")
                     self.chat("Go")
-                    self.assertEqual("for the review once the work is done" in self.heard(name), policies[-1] == "always")
+                    self.assertEqual("needs a review before your final answer" in self.heard(name), policies[-1] == "always")
 
     def test_a_damaged_setting_is_ignored(self):
         for value in (None, 3, ["x"], "x" * (INSTRUCTIONS_LIMIT + 1), "a\0b"):

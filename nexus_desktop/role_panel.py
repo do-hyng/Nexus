@@ -18,22 +18,19 @@ MIDDLE = Qt.AlignmentFlag.AlignVCenter
 
 class RolePanel(HoverPanel):
     def __init__(self, owner):
-        super().__init__(owner, ui("역할 분담"))
+        super().__init__(owner, ui("AI 세팅"))
 
     def prepare(self):
         wipe(self.body)
         owner, cfg = self.owner, self.owner.cfg
         picked = owner.composer.provider.choice()
-        direct = team.direct_choice(*picked)
         meeting = picked == team.MEETING
         enabled = [p for p in PROVIDERS if owner.enabled(p)]
         top = row(margin=(4, 4, 4, 0), spacing=28)
         upcoming = owner.chat.busy and owner.chat.other_model()
-        top.addWidget(label(ui("다음 작업의 역할 분담") if upcoming else ui("역할 분담"), "strong"))
+        top.addWidget(label(ui("다음 작업의 AI 세팅") if upcoming else ui("AI 세팅"), "strong"))
         top.addStretch()
-        hint = (ui("Nexus 도우미 꺼짐") if direct else
-                ui("설정 → Nexus → {mode}에서 변경", mode=ui("회의") if meeting else ui("기본")))
-        top.addWidget(label(hint, "small"))
+        top.addWidget(label(ui("누르면 변경할 수 있습니다"), "small"))
         self.body.addLayout(top)
         card = frame("usageCard")
         self.grid = QGridLayout(card)
@@ -55,14 +52,11 @@ class RolePanel(HoverPanel):
             lead = choices["lead"]
             for at, name in enumerate(sorted(PROVIDERS, key=lambda p: p != lead), 1):
                 member = choices["members"][name]
-                title = ui("회의 메인") if name == lead else ui("참여 AI")
+                title = ui("메인") if name == lead else ui("참여 AI")
                 self.fill(at, title, name, member["model"], member["effort"],
                           ui("서비스 꺼짐") if name not in enabled else None)
             return
         self.fill(1, ui("메인 AI"), who, model, owner.composer.effort.currentData() or effort)
-        if direct:
-            self.body.addWidget(label(ui("선택한 CLI의 자체 도구와 하위 에이전트는 계속 쓸 수 있습니다."), "small"))
-            return
         self.grid.addWidget(line(), 2, 0, 1, 5)
         mode = owner.session.access.mode(cfg, owner.session.cwd)
         helpers, policies = team.available(cfg, enabled, who), dict(POLICIES)

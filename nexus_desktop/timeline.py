@@ -1,10 +1,9 @@
 """What the AIs do, step by step, inside the conversation.
 
-Every client reports the same Step (nexus_terminal.steps), and all three look
-alike. Commands, lookups and thoughts in a row share one line that names what
-runs right now with the end of its output, and later says how many there were.
-A changed file keeps a line of its own and shows its changed lines right away.
-A helper is one block that follows the same rules inside.
+Every client reports the same Step (nexus_terminal.steps), and a line words it like that client's own screen does
+(phrases.py). Commands, lookups and thoughts in a row share one line that names what runs right now with the end of
+its output, and later says how many there were. A changed file keeps a line of its own and shows its changed lines
+right away. A helper is one block that follows the same rules inside.
 """
 from __future__ import annotations
 
@@ -16,92 +15,21 @@ from PySide6.QtWidgets import QFrame, QPlainTextEdit, QSizePolicy, QTextEdit, QW
 
 from nexus_terminal.providers import LABELS
 from nexus_terminal.textutil import trim_message
-from nexus_terminal.steps import COMMAND, DENIED, EDIT, FAILED, OK, PLAN, READ, RUNNING, SEARCH, STOPPED, THINK, TOOL, UNKNOWN, WEB
-from .locales.interface import bind, count_ui, duration, joined, ui
+from nexus_terminal.steps import COMMAND, DENIED, EDIT, FAILED, OK, PLAN, RUNNING, THINK
+from . import phrases
+from .locales.interface import Copy, bind, joined, ui
 from .locales.notifications import notice
 from .theme import C
 from .details import token_pair
-from .visuals import ActivityRing, Elided, box, button, label, pic, recolor, row, service_label, set_role, wipe
+from .meeting import STEPS
+from .visuals import EDGE, GUTTER, Counted, Elided, Mark, box, button, label, pic, row, service_label, set_role, wipe
+from .widgets import Reply, TextView, Voice
 
-SYMBOLS = {READ: "file", SEARCH: "search", EDIT: "edit", COMMAND: "terminal", WEB: "globe", THINK: "spark", PLAN: "list",
-           TOOL: "plug"}
-VERBS = {READ: ("읽는 중", "읽음"), SEARCH: ("찾는 중", "검색"), EDIT: ("수정 중", "수정"), COMMAND: ("실행 중", "실행"),
-         WEB: ("웹 확인 중", "웹 확인"), THINK: ("생각 중", "생각"), PLAN: ("할 일", "할 일"), TOOL: ("사용 중", "사용")}
-# What a client is busy with before a step of its own says more.
-ACTIONS = {"read": "파일 확인 중", "write": "파일 변경 중", "command": "명령 실행 요청", "web": "웹 검색 중",
-           "asking": "승인 대기 중", "working": "진행 중", "compose_command": "명령 작성 중", "compose_file": "파일 작성 중"}
-ALONE = frozenset((EDIT, PLAN))  # never part of a group
+MIDDLE = Qt.AlignmentFlag.AlignVCenter
 PEEK = 3  # lines of a running command's output shown without opening it
 OPEN_LINES = 40  # an edit up to this size opens by itself
-FEW = 3  # more updates than this in a row become one line in a stored conversation
 MANY = 8  # a finished piece of work with more lines than this folds into one
-
-
-def verb(step):
-    if step["state"] == DENIED:
-        return ui("실행 안 함")
-    if step["kind"] == EDIT and step["state"] != RUNNING:
-        return ui({"add": "새 파일", "delete": "삭제"}.get(step["change"], "수정"))
-    return ui(VERBS[step["kind"]][step["state"] != RUNNING])
-
-
-def headline(step):
-    """What a step is about, in one line."""
-    if step["kind"] == THINK:
-        return " ".join(step["output"].split())[:200]
-    if step["kind"] == PLAN:
-        return next((text for state, text in step["items"] if state == "active"), "")
-    return step["title"].split("\n")[0]
-
-
-def remark(step):
-    """The short result at the end of a line."""
-    parts = []
-    if step["state"] == DENIED:
-        parts.append(ui("거부됨"))
-    elif step["state"] == STOPPED:
-        parts.append(ui("중지됨"))
-    elif step["state"] == UNKNOWN:
-        parts.append(ui("결과 확인 안 됨"))
-    elif step["state"] == FAILED:
-        parts.append(ui("실패 · 코드 {code}", code=step["code"]) if step["code"] else ui("실패"))
-    elif step["kind"] == SEARCH and step["code"] == 1:
-        parts.append(ui("결과 없음"))
-    if step["kind"] == PLAN:
-        parts.append(ui("{done}/{total} 완료", done=sum(s == "done" for s, _ in step["items"]), total=len(step["items"])))
-    if step["kind"] == READ and step["state"] == OK and step["count"]:
-        parts.append(count_ui(step["count"], "1줄", "{num}줄"))
-    if step.get("seconds", 0) >= 1:
-        parts.append(duration(step["seconds"]))
-    return joined(parts)
-
-
-def summary(steps):
-    """One line for a finished piece of work: what kind of steps, and how many."""
-    ran = [s for s in steps if s["state"] == OK or
-           (s["kind"] == COMMAND and s["state"] == FAILED and s["code"] is not None)]
-    count = {kind: [s for s in ran if s["kind"] == kind] for kind in SYMBOLS}
-    files = {name for s in count[EDIT] for name in s["title"].split(", ")}
-    parts = [(len(count[COMMAND]), "명령 1개 실행", "명령 {num}개 실행"), (len(files), "파일 1개 수정", "파일 {num}개 수정"),
-             (len({name for s in count[READ] for name in s["title"].split(", ")}), "파일 1개 읽음", "파일 {num}개 읽음"),
-             (len(count[SEARCH]), "검색 1회", "검색 {num}회"), (len(count[WEB]), "웹 확인 1회", "웹 확인 {num}회"),
-             (len(count[TOOL]), "도구 1회 사용", "도구 {num}회 사용")]
-    named = [count_ui(n, one, many) for n, one, many in parts if n]
-    states = {s["state"] for s in steps}
-    return joined(named or [ui("생각") if count[THINK] else ui("할 일") if count[PLAN] else ui("실패") if FAILED in states
-                            else ui("중지됨") if STOPPED in states else ui("결과 확인 안 됨") if UNKNOWN in states else ui("실행 안 함")])
-
-
-def refusals(steps):
-    """The commands that did not run. A failed one is marked on its own line: agents often try something
-    else afterwards, so a number here would read as if the whole work had failed."""
-    refused = sum(s["state"] == DENIED for s in steps)
-    return count_ui(refused, "거부 1개", "거부 {num}개") if refused else ""
-
-
-def tint(step):
-    """The color of a step's symbol: green and red tell how a command ended."""
-    return "bad" if step["state"] == FAILED else "good" if step["kind"] == COMMAND and step["state"] == OK else "muted"
+ENDED = {"codex": "closed", "agy": "dot"}  # the sign before a finished line. Claude Code has none.
 
 
 class CodeView(QTextEdit):
@@ -115,7 +43,7 @@ class CodeView(QTextEdit):
         self.setFrameShape(QFrame.Shape.NoFrame)
         self.setLineWrapMode(QTextEdit.LineWrapMode.NoWrap)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self.document().setDocumentMargin(8)
+        self.document().setDocumentMargin(1)
         self.changes = None
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
 
@@ -180,79 +108,96 @@ class CodeView(QTextEdit):
 
 class PlanView(QWidget):
     """A client's own to-do list."""
-    MARKS = {"done": ("check", "good"), "active": ("right", "text"), "todo": ("circle", "muted"),
-             "failed": ("close", "bad")}
+    MARKS = {"done": ("check", "good"), "active": ("active", "text"), "todo": ("todo", "muted"), "failed": ("close", "bad")}
 
     def __init__(self, items=()):
         super().__init__()
-        self.lines = box(self, (0, 2, 0, 2), 5)
+        self.lines = box(self, (GUTTER, 0, 0, 2), 3)
         self.show_items(items)
 
     def show_items(self, items):
         wipe(self.lines)
-        for state, text in items:
-            line = row(spacing=8)
+        for n, (state, text) in enumerate(items):
+            line = row(spacing=6)
+            corner = label("" if n else "└", "peek")
+            corner.setFixedWidth(12)
+            line.addWidget(corner, 0, Qt.AlignmentFlag.AlignTop)
             symbol, color = self.MARKS.get(state, self.MARKS["todo"])
-            line.addWidget(pic(symbol, 14, color), 0, Qt.AlignmentFlag.AlignTop)
-            line.addWidget(label(text, "medium" if state == "active" else "desc", True), 1)
+            line.addWidget(pic(symbol, 13, color), 0, Qt.AlignmentFlag.AlignTop)
+            words = label(text, "strong" if state == "active" else "desc", True)
+            words.setProperty("removed", state == "done")
+            line.addWidget(words, 1)
             self.lines.addLayout(line)
 
 
 class Line(QWidget):
-    """A clickable line with a body that is only built when it is opened."""
+    """A line like on a client's screen. What is behind it is only built when somebody opens it."""
+    toggled = Signal(bool)
 
-    def __init__(self, symbol):
+    def __init__(self, provider=""):
         super().__init__()
+        self.provider = provider
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
-        self.lay = box(self, 0, 4)
+        self.lay = box(self)
         self.head = button("", "step")
         self.head.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self.head.setFixedHeight(28)
-        line = row(self.head, (6, 0, 6, 0), 8)
-        self.symbol = pic(symbol, 15, "muted")
-        self.verb = label("", "stepVerb")
-        self.title = Elided("", "stepTitle", self.head)
+        self.head.setFixedHeight(24)
+        line = row(self.head, (EDGE, 0, 6, 0))
+        self.mark = Mark(self.head)
+        self.verb = Counted("stepVerb")
+        self.title = Elided("", "stepTitle", self.head, fit=True)
         self.plus, self.minus = label("", "plus"), label("", "minus")
-        self.note = label("", "small")
-        self.arrow = pic("right", 12, "muted")
-        keep = self.arrow.sizePolicy()
-        keep.setRetainSizeWhenHidden(True)  # the notes of all lines end at the same edge
-        self.arrow.setSizePolicy(keep)
-        for part, stretch in ((self.symbol, 0), (self.verb, 0), (self.title, 1), (self.plus, 0), (self.minus, 0),
-                              (self.note, 0), (self.arrow, 0)):
-            line.addWidget(part, stretch, Qt.AlignmentFlag.AlignVCenter)
+        self.counts = QWidget()
+        sums = row(self.counts, (5, 0, 0, 0))
+        for part in (label("(", "stepTitle"), self.plus, self.minus, label(")", "stepTitle")):
+            sums.addWidget(part)
+        self.note = label("", "stepNote")
+        self.note.setContentsMargins(5, 0, 0, 0)
+        line.addWidget(self.mark)
+        for part in (self.verb, self.title, self.counts, self.note):
+            line.addWidget(part, 0, MIDDLE)
+        line.addStretch()
         self.head.clicked.connect(self.toggle)
         self.lay.addWidget(self.head)
         self.peek = None
         self.body = None
         self.opened = False
 
-    def show_peek(self, step):
-        """The end of what a running command says. A finished one is quiet until somebody opens it."""
-        lines = [line for line in step["output"].split("\n") if line.strip()][-PEEK:] if (
-            step and step["kind"] == COMMAND and step["state"] == RUNNING and not self.opened) else []
+    def show_peek(self, *parts):
+        """The rows behind the corner: what runs, and the end of what it says so far."""
+        lines = [line for part in parts for line in part]
         if lines and self.peek is None:
             self.peek = label("", "peek")
             self.peek.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-            self.peek.setContentsMargins(29, 0, 6, 4)
+            self.peek.setContentsMargins(EDGE + GUTTER, 0, 6, 4)
             self.lay.insertWidget(1, self.peek)
         if self.peek is not None:
-            self.peek.setText("\n".join(line.replace("\t", "    ")[:300] for line in lines))
+            rows = [line if isinstance(line, Copy) else line.replace("\t", "    ")[:300] for line in lines]
+            bind(self.peek, "text", joined(rows, "\n  ", "└ {}") if rows else "")
             self.peek.setVisible(bool(lines))
 
-    def set_symbol(self, name, color="muted"):
-        if (self.symbol.property("artname"), self.symbol.property("artcolor")) != (name, color):
-            self.symbol.setProperty("artname", name)
-            recolor(self.symbol, color)
+    def follow(self, step):
+        """A finished step is quiet until somebody opens it, and an opened one shows all of this inside."""
+        if not step or self.opened or step["state"] != RUNNING:
+            self.show_peek()
+            return
+        said = [line for line in step["output"].split("\n") if line.strip()] if step["kind"] == COMMAND else []
+        self.show_peek(phrases.hint(self.provider, step), said[-PEEK:])
 
-    def describe(self, word, title, note, added=0, removed=0):
-        bind(self.verb, "text", word)
+    def describe(self, word, title="", note="", added=0, removed=0, *, role="stepVerb", numbers=True):
+        if self.verb.objectName() != role:
+            set_role(self.verb, role)
+        self.verb.say(word, numbers and self.provider == "claude")
+        self.title.setContentsMargins(0 if phrases.tight(self.provider, title) else 5, 0, 0, 0)
         self.title.set_full(title)
-        bind(self.note, "text", note)
+        self.title.setVisible(bool(title))
+        bind(self.note, "text", f"({note})" if note else "")
         self.note.setVisible(bool(note))
         for part, sign, number in ((self.plus, "+", added), (self.minus, "−", removed)):
             part.setText(f"{sign}{number:,}")
             part.setVisible(bool(number))
+        self.minus.setContentsMargins(4 if added else 0, 0, 0, 0)
+        self.counts.setVisible(bool(added or removed))
         self.head.setAccessibleName(" ".join(filter(None, (str(word), title, str(note)))))
 
     def can_open(self):
@@ -266,35 +211,33 @@ class Line(QWidget):
 
     def expand(self, opened):
         opened = opened and self.can_open()
-        self.opened = opened
-        self.arrow.setProperty("artname", "down" if opened else "right")
-        self.arrow.update()
+        self.opened = self.mark.opened = opened
+        self.mark.update()
         if opened and self.body is None:
             self.body = self.build()
             self.lay.addWidget(self.body)
         if self.body is not None:
             self.body.setVisible(opened)
+        self.toggled.emit(opened)
 
     def refresh_arrow(self):
-        self.arrow.setVisible(self.can_open())
-        self.head.setCursor(Qt.CursorShape.PointingHandCursor if self.can_open() else Qt.CursorShape.ArrowCursor)
+        self.mark.openable = self.can_open()
+        self.mark.update()
+        self.head.setCursor(Qt.CursorShape.PointingHandCursor if self.mark.openable else Qt.CursorShape.ArrowCursor)
 
 
 class StepLine(Line):
     def __init__(self, step, provider, *, unfold=False):
-        super().__init__(SYMBOLS[step["kind"]])
-        self.provider, self.touched, self.unfold = provider, False, unfold
+        super().__init__(provider)
+        self.touched, self.unfold, self.since = False, unfold, time.monotonic()
         self.head.clicked.connect(lambda: setattr(self, "touched", True))
         self.update_step(step)
 
     def update_step(self, step):
         self.step = step
-        done = step["state"] in (OK, RUNNING)
-        self.describe(verb(step), headline(step), remark(step), step["added"] * done, step["removed"] * done)
-        self.set_symbol(SYMBOLS[step["kind"]], tint(step))
-        set_role(self.note, {FAILED: "navBad", DENIED: "navWarn"}.get(step["state"], "small"))
+        self.show_words()
         self.refresh_arrow()
-        self.show_peek(step)
+        self.follow_step()
         if self.body is not None:
             if step["kind"] == EDIT:
                 self.body.setVisible(self.opened and self.can_open())
@@ -303,18 +246,45 @@ class StepLine(Line):
               and 0 < len(step["diff"]) <= OPEN_LINES):
             self.expand(True)
 
+    def show_words(self):
+        step, running = self.step, self.step["state"] == RUNNING
+        seconds = time.monotonic() - self.since if running else 0
+        word, title = phrases.one(self.provider, step, seconds)
+        counted = self.provider != "claude" and step["state"] in (OK, RUNNING)
+        note = phrases.remark(self.provider, step)
+        if running and seconds >= 2 and self.provider != "claude":
+            note = phrases.duration(seconds)
+        own = step["kind"] == EDIT or running
+        self.describe(word, title, note, step["added"] * counted, step["removed"] * counted,
+                      role="stepHead" if step["kind"] == EDIT else "stepNow" if running else "stepVerb",
+                      numbers=step["kind"] != EDIT)
+        set_role(self.note, {FAILED: "navBad", DENIED: "navWarn"}.get(step["state"], "stepNote"))
+        color = {FAILED: "bad", DENIED: "warn"}.get(step["state"], "good" if step["kind"] == EDIT and not running else "muted")
+        self.mark.show_sign("dot" if own or step["state"] in (FAILED, DENIED) else ENDED.get(self.provider, ""), color, running)
+
+    def tick(self, now):
+        if self.step["state"] == RUNNING:
+            self.show_words()
+
+    def follow_step(self):
+        if change := phrases.change(self.provider, self.step):
+            self.show_peek([change])
+        else:
+            self.follow(self.step)
+
     def expand(self, opened):
         super().expand(opened)
-        self.show_peek(self.step)
+        self.follow_step()
 
     def can_open(self):
         step = self.step
-        return bool(step["output"] or step["diff"] or step["items"] or "\n" in step["title"] or len(step["title"]) > 90)
+        return bool(step["output"] or step["diff"] or step["items"] or "\n" in step["title"] or len(step["title"]) > 90
+                    or self.provider == "claude" and step["title"] and step["kind"] not in (EDIT, THINK))
 
     def build(self):
         self.command = self.code = self.plan = None
         body = QWidget()
-        self.parts = box(body, (29, 0, 6, 4), 5)
+        self.parts = box(body, (EDGE + GUTTER, 0, 6, 4), 4)
         self.body = body
         self.fill()
         return body
@@ -324,14 +294,16 @@ class StepLine(Line):
         if step["kind"] == PLAN:
             if self.plan is None:
                 self.plan = PlanView()
+                self.plan.lines.setContentsMargins(0, 0, 0, 2)
                 self.parts.addWidget(self.plan)
             self.plan.show_items(step["items"])
             return
-        long_title = step["kind"] != THINK and ("\n" in step["title"] or len(step["title"]) > 90)
+        long_title = step["kind"] != THINK and ("\n" in step["title"] or len(step["title"]) > 90
+                                                or self.provider == "claude" and step["kind"] != EDIT)
         if long_title and self.command is None:
             self.command = CodeView()
             self.parts.insertWidget(0, self.command)
-            self.command.show_text(step["title"])
+            self.command.show_text("$ " * (step["kind"] == COMMAND) + step["title"])
         elif self.command is not None and step["kind"] == EDIT:
             self.command.show_text(step["title"] if long_title else "")
             self.command.setVisible(long_title)
@@ -358,41 +330,51 @@ class Bundle(Line):
     """Several steps in a row, as one line."""
 
     def __init__(self, provider, steps):
-        super().__init__("layers")
-        self.provider, self.order, self.steps, self.rows = provider, [], {}, {}
+        super().__init__(provider)
+        self.order, self.steps, self.rows, self.since = [], {}, {}, {}
         for step in steps:
             self.add(step)
+
+    @property
+    def first(self):
+        return self.steps[self.order[0]]["kind"]
 
     def add(self, step):
         if step["id"] not in self.steps:
             self.order.append(step["id"])
+            self.since[step["id"]] = time.monotonic()
         self.steps[step["id"]] = step
-        steps = [self.steps[i] for i in self.order]
-        live = self.live = next((s for s in reversed(steps) if s["state"] == RUNNING), None)
-        refused = refusals(steps)
-        kinds = {s["kind"] for s in steps}
-        self.set_symbol(SYMBOLS[live["kind"]] if live else SYMBOLS[kinds.pop()] if len(kinds) == 1 else "layers")
-        if live:
-            number = count_ui(len(steps), "1개", "{num}개")
-            self.describe(verb(live), headline(live), joined([number, refused]) if refused else number)
-        else:
-            self.describe(summary(steps), "", refused)
-        set_role(self.note, "navWarn" if refused else "small")
+        running = [s for s in map(self.steps.get, self.order) if s["state"] == RUNNING]
+        # While it thinks, the line keeps telling what was done. A running step comes first either way.
+        self.live = next((s for s in reversed(running) if s["kind"] != THINK), running[-1] if len(running) == len(self.order) else None)
+        self.show_words()
         self.refresh_arrow()
-        self.show_peek(live)
+        self.follow(self.live)
         if self.body is not None:
             self.place(step)
 
+    def show_words(self):
+        steps, live = [self.steps[i] for i in self.order], self.live
+        refused = phrases.refusals(steps)
+        words = phrases.doing(self.provider, steps, time.monotonic() - self.since[live["id"]]) if live else phrases.done(self.provider, steps)
+        self.describe(words, note=refused, role="stepNow" if live else "stepVerb")
+        set_role(self.note, "navWarn" if refused else "stepNote")
+        self.mark.show_sign("dot" if live else ENDED.get(self.provider, ""), "muted", bool(live))
+
+    def tick(self, now):
+        if self.live:
+            self.show_words()
+
     def expand(self, opened):
         super().expand(opened)
-        self.show_peek(self.live)
+        self.follow(self.live)
 
     def can_open(self):
         return bool(self.order)
 
     def build(self):
         body = QWidget()
-        self.inner = box(body, (21, 0, 0, 0), 0)
+        self.inner = box(body, (GUTTER, 0, 0, 2))
         for ident in self.order:
             self.place(self.steps[ident])
         return body
@@ -401,26 +383,58 @@ class Bundle(Line):
         if step["id"] in self.rows:
             self.rows[step["id"]].update_step(step)
         else:
-            self.rows[step["id"]] = StepLine(step, self.provider)
+            self.rows[step["id"]] = Row(step, self.provider)
             self.inner.addWidget(self.rows[step["id"]])
 
 
-class Work(QFrame):
-    """The steps between two messages. A long one folds into one line when the turn is over."""
-    grown = Signal()
+class Row(StepLine):
+    """A step inside its group. The group counts, so each row names what it did."""
 
-    def __init__(self, provider, *, folded=False):
-        super().__init__()
-        self.setObjectName("message")
-        self.provider, self.folded = provider, folded
+    def show_words(self):
+        super().show_words()
+        step = self.step
+        if self.provider == "claude" and step["kind"] != THINK:
+            about = step["title"].split("\n")[0]
+            self.describe({"command": "Bash", "read": "Read", "search": "Search"}[step["kind"]], f"({about})",
+                          phrases.remark(self.provider, step), role="stepNow" if step["state"] == RUNNING else "stepVerb", numbers=False)
+
+
+class TurnFold(Line):
+    """Everything on the way to an answer behind one line, as Codex ends a turn. Opened, each piece stands at its own place."""
+
+    def __init__(self, provider, panels, seconds, ended=None):
+        super().__init__(provider)
+        self.panels = panels
+        self.describe(phrases.worked(seconds, ended))
+        self.mark.show_sign("closed")
+        self.refresh_arrow()
+        self.expand(False)
+
+    def can_open(self):
+        return True
+
+    def expand(self, opened):
+        self.opened = self.mark.opened = opened
+        self.mark.update()
+        for panel in self.panels:
+            panel.setVisible(opened)
+
+
+class Work(Voice):
+    """What happens between two messages. A long one folds into one line when the turn is over."""
+    unfolds = False
+
+    def __init__(self, provider, *, folded=False, size=14):
+        super().__init__(provider)
+        self.provider, self.folded, self.size = provider, folded, size
         self.steps, self.lines, self.last = {}, {}, None
-        self.lay = box(self, 0, 0)
-        self.head = Line("layers")
+        self.items = {}  # every step and every text in between, in their order
+        self.head = Line(provider)
         self.head.can_open = lambda: True
         self.head.build = self.build
         self.lay.addWidget(self.head)
         self.rows = QWidget()
-        self.inner = box(self.rows, 0, 0)
+        self.inner = box(self.rows, 0, 4)
         self.lay.addWidget(self.rows)
         self.built = not folded
         self.rows.setVisible(not folded)
@@ -430,16 +444,15 @@ class Work(QFrame):
         """A stored conversation can hold thousands of steps. Create a line only when somebody looks."""
         if not self.built:
             self.built = True
-            for step in self.steps.values():
-                self.place(step)
+            for key, item in self.items.items():
+                self.place(item) if isinstance(item, dict) else self.write(key, item)
         return self.rows
 
     def add(self, step):
-        self.steps[step["id"]] = step
+        self.steps[step["id"]] = self.items[step["id"]] = step
         if self.built:
             self.place(step)
         self.describe()
-        self.grown.emit()
 
     def place(self, step):
         ident = step["id"]
@@ -448,11 +461,12 @@ class Work(QFrame):
             line.add(step)
         elif line:
             line.update_step(step)
-        elif step["kind"] not in ALONE and (isinstance(self.last, Bundle)
-                                            or self.last and self.last.step["kind"] not in ALONE):
+        elif self.last and phrases.together(self.provider, self.last.first if isinstance(self.last, Bundle) else self.last.step["kind"],
+                                            step["kind"]):
             previous = self.last
             if not isinstance(previous, Bundle):
                 bundle = Bundle(self.provider, [previous.step])
+                bundle.since[previous.step["id"]] = previous.since
                 self.inner.replaceWidget(previous, bundle)
                 previous.hide()
                 previous.deleteLater()
@@ -463,7 +477,7 @@ class Work(QFrame):
             self.last.add(step)
             self.lines[ident] = self.last
         else:
-            line = self.lines[ident] = self.last = StepLine(step, self.provider, unfold=not self.folded)
+            line = self.lines[ident] = self.last = StepLine(step, self.provider, unfold=self.unfolds or not self.folded)
             self.inner.addWidget(line)
 
     def describe(self):
@@ -471,17 +485,24 @@ class Work(QFrame):
             return
         steps = list(self.steps.values())
         added, removed = (sum(s[k] for s in steps if s["state"] == OK) for k in ("added", "removed"))
-        refused = refusals(steps)
-        self.head.describe(summary(steps), "", refused, added, removed)
-        role = "navWarn" if refused else "small"
-        if self.head.note.objectName() != role:
-            set_role(self.head.note, role)
+        refused = phrases.refusals(steps)
+        self.head.describe(phrases.done(self.provider, steps), "", refused, added, removed)
+        set_role(self.head.note, "navWarn" if refused else "stepNote")
+        self.head.mark.show_sign("closed")
         self.head.refresh_arrow()
+
+    def tick(self, now):
+        for line in dict.fromkeys(self.lines.values()):
+            line.tick(now)
 
     def length(self):
         """How many lines the steps take, whether or not those lines exist yet."""
-        steps = list(self.steps.values())
-        return sum(s["kind"] in ALONE or not i or steps[i - 1]["kind"] in ALONE for i, s in enumerate(steps))
+        number, first = 0, None
+        for item in self.items.values():
+            kind = item["kind"] if isinstance(item, dict) else None
+            if first is None or kind is None or not phrases.together(self.provider, first, kind):
+                number, first = number + 1, kind
+        return number
 
     def unfold(self):
         """A stored conversation reads like it did when it was new."""
@@ -501,42 +522,20 @@ class Work(QFrame):
         self.head.show()
 
 
-class Notes(QFrame):
-    """What an AI said on the way to its answer, in one line. The texts are drawn only when somebody looks."""
-
-    def __init__(self, provider, texts, draw):
-        super().__init__()
-        self.setObjectName("message")
-        self.head = Line("layers")
-        self.head.can_open = lambda: True
-        self.head.build = self.build
-        self.texts, self.draw = texts, draw
-        box(self, 0, 0).addWidget(self.head)
-        self.head.head.layout().insertWidget(1, service_label(provider, role="stepVerb"), 0, Qt.AlignmentFlag.AlignVCenter)
-        self.head.describe(count_ui(len(texts), "진행 상황 1개", "진행 상황 {num}개"), "", "")
-        self.head.refresh_arrow()
-
-    def build(self):
-        body = QWidget()
-        lay = box(body, (29, 6, 0, 6), 14)
-        for text in self.texts:
-            lay.addWidget(self.draw(text))
-        return body
-
-
 def meeting_text(outcome):
     """Show the participant’s public words and translate the final control line."""
     speech = outcome["speech"]
     body, _, last = speech.rstrip().rpartition("\n")
     key, _, value = last.partition(":")
     value = value.strip().lower()
-    if outcome.get("role") == "회의 · 상호 검토" and key.upper() == "REPLY":
+    step = STEPS.get(outcome.get("role"))
+    if step == "review" and key.upper() == "REPLY":
         if value == "none":
             return body.rstrip() or ui("추가 답변 요청 없음")
         peers = [p.strip() for p in value.split(",")]
         if all(p in LABELS for p in peers):
             last = ui("추가 답변 요청 · {names}", names=", ".join(LABELS[p] for p in peers))
-    elif outcome.get("role") == "회의 · 결과 검증" and key.upper() == "VERDICT":
+    elif step == "verify" and key.upper() == "VERDICT":
         result = {"pass": "검증 통과", "issue": "문제 발견", "unknown": "검증 불확실"}.get(value)
         if result:
             last = ui(result)
@@ -544,134 +543,192 @@ def meeting_text(outcome):
 
 
 class HelperWork(Work):
-    """A helper beside the main agent: one line that follows it, and its own steps inside."""
+    """An AI beside the main one. Folded, one line follows it. Opened, it is that AI's whole screen: its words, its steps
+    and the text it writes at the moment."""
+    unfolds = True  # its changed lines are open like those of the main AI
 
-    def __init__(self, provider, role, using=""):
-        super().__init__(provider, folded=True)
-        self.inner.setContentsMargins(21, 0, 0, 0)  # inside its line, like the steps of a group
-        if using:  # the main AI may have picked it, so say what works here
-            self.using = label(using, "small", True)
-            self.using.setContentsMargins(6, 2, 6, 4)
-            self.inner.addWidget(self.using)
+    def __init__(self, provider, role, size=14):
+        super().__init__(provider, folded=True, size=size)
+        self.speaker = None  # the line names it, and the main AI goes on speaking below
+        self.inner.setContentsMargins(GUTTER, 2, 0, 4)  # inside its line, like the steps of a group
+        self.extra = 0
+        self.using = self.tokens = self.draft = None
         self.since = self.waiting = self.outcome = None
-        self.tokens = None
-        self.ring = ActivityRing()
-        self.ring.set_service(provider)
-        self.who = service_label(provider, ui("{client} · {role}", client=LABELS[provider], role=ui(role)), "stepVerb")
-        line = self.head.head.layout()
-        line.insertWidget(0, self.ring, 0, Qt.AlignmentFlag.AlignVCenter)
-        line.insertWidget(2, self.who, 0, Qt.AlignmentFlag.AlignVCenter)
-        self.head.symbol.hide()
-        self.head.can_open = lambda: bool(self.steps or using or self.tokens and self.tokens.text())
+        self.writing = ""
+        self.texts = {}  # the built ones, by their place among the items
+        role = role.removeprefix("회의 · ").removeprefix("Assemble · ")
+        self.who = service_label(provider, ui("{client} · {role}", client=LABELS[provider], role=ui(role)), "stepWho")
+        self.head.head.layout().insertWidget(1, self.who, 0, MIDDLE)
+        self.head.verb.setContentsMargins(6, 0, 0, 0)
+        self.head.can_open = lambda: bool(self.items or self.using or self.writing or self.tokens and self.tokens.text())
+        self.head.toggled.connect(self.describe)
         self.show_state("queued")
+
+    def fact(self, text):
+        """A line about the work itself. It stays above everything the AI says and does."""
+        line = label(text, "small", True)
+        line.setContentsMargins(EDGE + GUTTER, 0, 6, 0)
+        self.inner.insertWidget(self.extra, line)
+        self.extra += 1
+        return line
+
+    def works_with(self, model):
+        if self.using is None:
+            self.using = self.fact(model)
+            self.head.refresh_arrow()
 
     def show_state(self, state):
         if state == "running" and self.since is None:
             self.since = time.monotonic()
-        self.ring.set_state(state == "running", False)
-        self.waiting = ui("진행 중") if state == "running" else ui("차례 대기 중")
+        self.waiting = "" if state == "running" else ui("차례 대기 중")
+        self.head.mark.show_sign("dot", self.provider + "_text", state == "running")
         self.describe()
 
     def act(self, action):
-        """A question to the user and a long text come before the step that was there earlier."""
-        if action in ACTIONS and (not self.steps or action in ("asking", "compose_command", "compose_file")):
-            self.waiting = ui(ACTIONS[action])
-            self.describe()
-        elif action == "working":  # the user has answered
-            self.waiting = None
+        """A question to the user comes before whatever it did last."""
+        if action in ("asking", "working"):  # working: the user has answered
+            self.waiting = ui("승인 대기 중") if action == "asking" else ""
             self.describe()
 
     def add(self, step):
-        self.waiting = None
+        self.waiting = ""
         super().add(step)
 
+    def say(self, text):
+        """What it says between two steps, and its report at the end."""
+        self.draw_draft("")
+        key = f"said {len(self.items)}"
+        self.items[key] = text
+        if self.built:
+            self.write(key, text)
+        self.waiting = ""
+        self.describe()
+
+    def write(self, key, text):
+        self.texts[key] = Reply(self.provider, TextView(trim_message(text), self.size))
+        self.inner.addWidget(self.texts[key])
+        self.last = None  # later steps stand below it
+
+    def unsay(self, number):
+        """The report repeats the last messages."""
+        for key in [key for key, item in self.items.items() if isinstance(item, str)][-number:] if number else ():
+            del self.items[key]
+            if text := self.texts.pop(key, None):
+                self.inner.removeWidget(text)
+                text.hide()
+                text.deleteLater()
+
+    def draw_draft(self, text):
+        """The words it writes at the moment. Folded, only the last line of them shows."""
+        self.writing = text
+        if text and self.built:
+            if self.draft is None:
+                self.draft = Draft(self.provider, self.size)
+                self.inner.addWidget(self.draft)
+            self.draft.show_text(text)
+        elif self.draft is not None:
+            self.inner.removeWidget(self.draft)
+            self.draft.hide()
+            self.draft.deleteLater()
+            self.draft = None
+
+    def show_draft(self, text):
+        self.draw_draft(text)
+        self.waiting = ""
+        self.describe()
+
+    def build(self):
+        if not self.built:
+            super().build()
+            self.draw_draft(self.writing)
+        return self.rows
+
     def tick(self, now):
+        super().tick(now)
         if self.since is not None and self.outcome is None:
-            bind(self.head.note, "text", duration(now - self.since))
+            self.head.note.setText(f"({phrases.duration(now - self.since)})")
             self.head.note.show()
 
     def show_tokens(self, answer):
-        # Keep the collapsed summary readable even with long file names and large counters.
+        # Keep the folded line readable even with long file names and large counters.
         pair = token_pair([answer], answer.get("direction") if self.outcome is None else None)
         if pair and self.tokens is None:
-            self.tokens = label("", "small")
-            self.tokens.setContentsMargins(6, 2, 6, 4)
-            self.inner.insertWidget(int(hasattr(self, "using")), self.tokens)
+            self.tokens = self.fact("")
         if self.tokens is not None:
             bind(self.tokens, "text", pair)
             self.tokens.setVisible(bool(pair))
-            bind(self.head.head, "accessibleDescription", pair)
+            self.head.head.setAccessibleDescription(pair)
             self.head.refresh_arrow()
 
     def describe(self):
-        steps = list(self.steps.values())
         if self.outcome is not None:
             self.settle()
-        elif self.waiting or not steps:
-            self.head.describe(self.waiting or ui("진행 중"), "", "")
-            self.head.show_peek(None)
         else:
-            step = next((s for s in reversed(steps) if s["state"] == RUNNING), steps[-1])
-            self.head.describe(verb(step), headline(step), "")
-            self.head.show_peek(step)
-        self.tick(time.monotonic())
+            self.head.describe("")
+            self.head.show_peek(*([] if self.head.opened else self.latest()))
+            self.tick(time.monotonic())
         self.head.refresh_arrow()
 
-    def finish(self, outcome):
-        """``outcome`` is what the conversation keeps: ok, elapsed, reason and the number of files."""
+    def latest(self):
+        """What the folded line shows of a running AI: its wait, the words it writes or its last step."""
+        if self.waiting:
+            return [[self.waiting]]
+        if self.writing:
+            return [[next((line for line in reversed(self.writing.split("\n")) if line.strip()), "")]]
+        item = next(reversed(self.items.values()), None)
+        if isinstance(item, str):
+            return [[item.strip().split("\n")[-1]]]
+        if item is None:
+            return []
+        step = next((s for s in reversed(self.steps.values()) if s["state"] == RUNNING), item)
+        word, title = phrases.one(self.provider, step)
+        return [[word + " " * (bool(title) and not phrases.tight(self.provider, title)) + title], phrases.hint(self.provider, step)]
+
+    def finish(self, outcome, echo=0):
+        """``outcome`` is what the conversation keeps: ok, elapsed, reason and the number of files.
+
+        ``echo``: how many of its last messages the report repeats."""
         self.outcome = outcome
+        self.draw_draft("")
         if isinstance(outcome.get("speech"), str) and outcome["speech"]:
-            speech = label(meeting_text(outcome), "normal", True)
-            speech.setTextFormat(Qt.TextFormat.PlainText)
-            speech.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-            speech.setContentsMargins(6, 4, 8, 8)
-            self.inner.addWidget(speech)
-            self.head.can_open = lambda: True
+            self.unsay(echo)
+            self.say(meeting_text(outcome))
         self.show_tokens(outcome)
-        self.ring.set_state(False, False)
-        self.ring.hide()
-        self.head.set_symbol(*(("warning", "warn") if outcome.get("state") == "limited" else ("check", "good") if outcome["ok"] else ("close", "bad")))
-        self.head.symbol.show()
+        self.head.mark.show_sign("dot", "warn" if outcome.get("state") == "limited" else self.provider + "_text" if outcome["ok"] else "bad")
         self.describe()
 
     def settle(self):
+        """The result in the words that Claude Code has for its own agents."""
         outcome, steps = self.outcome, list(self.steps.values())
         done = [s for s in steps if s["kind"] == EDIT and s["state"] == OK]
-        parts = [summary(steps)] if steps else []
-        if outcome.get("files") and not done:
-            parts.append(count_ui(outcome["files"], "변경 파일 1개", "변경 파일 {num}개"))
+        used = sum(s["kind"] not in (THINK, PLAN) for s in steps)
         limited = outcome.get("state") == "limited"
-        state = (ui("일부 제한") if limited else ui("완료")) if outcome["ok"] else ui("끝내지 못함") if outcome.get("state") == "failed" else ui("중지됨")
-        refused = refusals(steps)
-        note = [*([refused] if refused else []), duration(outcome["elapsed"])]
-        self.head.describe(joined([state, *parts]), notice(outcome.get("reason", "")), joined(note),
-                           sum(s["added"] for s in done), sum(s["removed"] for s in done))
-        set_role(self.head.note, "navBad" if not outcome["ok"] else "navWarn" if refused or limited else "small")
-        self.head.show_peek(None)
+        facts = [phrases.count(used, "tool use")] if used else []
+        if outcome.get("files") and not done:
+            facts.append(phrases.count(outcome["files"], "file") + " changed")
+        refused = phrases.refusals(steps)
+        facts += [*filter(None, (refused, "partly blocked" if limited and not refused else "")), phrases.duration(outcome["elapsed"])]
+        state = "Done" if outcome["ok"] else "Failed" if outcome.get("state") == "failed" else "Interrupted"
+        self.head.describe(state, notice(outcome.get("reason", "")), " · ".join(facts),
+                           sum(s["added"] for s in done), sum(s["removed"] for s in done), numbers=False)
+        set_role(self.head.note, "navBad" if not outcome["ok"] else "navWarn" if refused or limited else "stepNote")
+        self.head.show_peek([])
 
 
-class Draft(QFrame):
+class Draft(Reply):
     """The answer while it is being written. The finished message takes its place."""
 
     def __init__(self, provider, size):
-        super().__init__()
-        self.setObjectName("message")
-        self.provider = provider
-        lay = box(self, 0, 4)
-        head = row(spacing=8)
-        head.addWidget(service_label(provider))
-        head.addWidget(label(ui("작성 중"), "desc"))
-        head.addStretch()
-        lay.addLayout(head)
         self.view = QPlainTextEdit()
         self.view.setReadOnly(True)
+        self.view.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.view.setFrameShape(QFrame.Shape.NoFrame)
         self.view.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.view.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.view.setStyleSheet(f"font-size:{size}px;")
         self.view.document().setDocumentMargin(1)
+        super().__init__(provider, self.view)
         bind(self.view, "accessibleName", ui("작성 중인 답변"))
-        lay.addWidget(self.view)
 
     def show_text(self, text):
         text = trim_message(text)

@@ -68,8 +68,13 @@ def parse(raw, *, claude=False):
 BEFORE = "[Nexus] The user sent the next message before answering your question. The answer is newer."
 
 
-def collect(clock, provider, batch):
-    """(answers, their entries in the list of what the client still has to receive), or None if nobody can answer."""
+SKIPPED = "(skipped)"  # Antigravity's own word for a question that the user leaves out
+
+
+def collect(clock, provider, batch, *, skip=False):
+    """(answers, their entries in the list of what the client still has to receive), or None if nobody can answer.
+
+    ``skip``: the client goes on without an answer that the user leaves out."""
     if not batch or not getattr(clock, "on_input", None):
         return None
     answers, noted = {}, []
@@ -79,11 +84,12 @@ def collect(clock, provider, batch):
             clock.check_cancel()
             known = {row["id"] for row in clock.owed}
             selected = clock.on_input(provider, q, n, len(batch))
-            if (not selected or not q.multiple and len(selected) != 1
-                    or not all(isinstance(v, str) and v.strip() and (q.custom or v in q.labels)
-                               for v in selected)):
-                raise Interrupted("permission", "질문에 대한 답변을 확인할 수 없습니다.")
-            answers[q.key] = selected
+            if selected or not skip or selected is None:
+                if (not selected or not q.multiple and len(selected) != 1
+                        or not all(isinstance(v, str) and v.strip() and (q.custom or v in q.labels)
+                                   for v in selected)):
+                    raise Interrupted("permission", "질문에 대한 답변을 확인할 수 없습니다.")
+                answers[q.key] = selected
             # The client gets all answers at once or none. Until then a stop must not lose one.
             # The window notes an answer together with its own record of it.
             row = next((r for r in clock.owed if r["kind"] == outbox.ANSWER and r["id"] not in known), None)
@@ -96,9 +102,9 @@ def collect(clock, provider, batch):
         clock.deadline += elapsed
 
 
-def _answers(clock, provider, batch, call):
+def _answers(clock, provider, batch, call, *, skip=False):
     """For a request the client waits on: the answers go out with the reply. ``call`` is how the client will name it."""
-    found = collect(clock, provider, batch)
+    found = collect(clock, provider, batch, skip=skip)
     if not found:
         return None
     answers, rows = found
@@ -112,7 +118,7 @@ def _answers(clock, provider, batch, call):
 
 
 def exchange(question, answer):
-    return f"Question: {question}{outbox.ANSWERED}{', '.join(answer)}"
+    return f"Question: {question}{outbox.ANSWERED}{', '.join(answer) or SKIPPED}"
 
 
 def codex_reply(event, worker, turn, pending, clock, thread):
@@ -128,12 +134,11 @@ def codex_reply(event, worker, turn, pending, clock, thread):
     return {"id": event["id"], "result": {"answers": {k: {"answers": v} for k, v in answers.items()}}}
 
 
-ALONE = ("Nobody can answer questions during this part. Choose the most reasonable option yourself, "
-         "say so in your result and continue.")
+ALONE = "Nobody can answer questions during this part. Decide yourself."
 
 
-ASK_IN_TEXT = ("This question could not be shown. Ask at most 4 short questions with up to 9 options each, "
-               "or write the question as your normal reply and end your turn.")
+ASK_IN_TEXT = ("This question could not be shown. At most 4 short questions with up to 9 options each can be. "
+               "The user also reads a question in your normal reply.")
 
 
 def codex_message(item, clock):
@@ -152,6 +157,50 @@ def codex_message(item, clock):
     collect(clock, "codex", batch)  # the answers travel like messages, in the order they were given
     clock.store()
     return True
+
+
+def _form(schema):
+    """Antigravity asks with a form. For each question: what the user sees, the value behind each option, and the field for other words."""
+    fields = schema.get("properties") if isinstance(schema, dict) else None
+    if not isinstance(fields, dict) or not 1 <= len(fields) <= 40:
+        return []
+    found = []
+    for key, field in fields.items():
+        if not isinstance(field, dict):
+            return []
+        if key.endswith("_other") and key.removesuffix("_other") in fields:
+            continue
+        many = field.get("type") == "array"
+        source = field.get("items") if many else field
+        text = field.get("title") or field.get("description")
+        if field.get("type") not in ("string", "array") or not isinstance(source, dict) or not _plain(text, 4000):
+            return []
+        rows = source.get("anyOf") or source.get("oneOf") or []
+        values = {}
+        for option in rows if isinstance(rows, list) else [None]:
+            name, value = (option.get("title"), option.get("const")) if isinstance(option, dict) else (None, None)
+            if not _plain(name, 4000) or not isinstance(value, str) or " ".join(name.split()) in values:
+                return []
+            values[" ".join(name.split())] = value
+        other = key + "_other" if key + "_other" in fields else None if values else key
+        if many and not values or "enum" in source:
+            return []
+        found.append((Inquiry(key, text, tuple(values), tuple(values), many, other is not None), values, other))
+    return found
+
+
+def agy_reply(params, clock):
+    """The client waits for its form. What the user skips, and what nobody can answer, it decides itself."""
+    form = _form(params.get("requestedSchema")) if params.get("mode") == "form" and _plain(params.get("toolCallId"), 512) else []
+    answers = _answers(clock, "agy", [q for q, _, _ in form], params.get("toolCallId"), skip=True) or {}
+    content = {}
+    for q, values, other in form:
+        picked = [values[v] for v in answers.get(q.key, ()) if v in values]
+        if picked:
+            content[q.key] = picked if q.multiple else picked[0]
+        if own := [v for v in answers.get(q.key, ()) if v not in values]:
+            content[other] = own[0]
+    return {"action": "accept", "content": content} if content else {"action": "decline"}
 
 
 def claude_reply(event, worker, clock):

@@ -7,7 +7,7 @@ from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from . import outbox, planner, providers, team, workspace
+from . import images, outbox, planner, providers, team, workspace
 from .config import PROVIDERS, ConfigError, ConfigStore, file_lock
 from .lead import join
 from .planner import Plan
@@ -17,18 +17,17 @@ from .workers import Pool
 OK, FAILED, DECLINED, CANCELLED = 0, 1, 5, 130
 CATALOG_TTL = 600
 UPDATE_EVERY = 24 * 3600
-STOPPED_TURN = "[Nexus] The user stopped this request. Do not resume it unless they ask for it."
-# Chats saved before 0.2.5 hold the first one.
-STOPPED_TURNS = ("[Nexus] 사용자가 중단한 요청입니다. 명시적으로 요청하기 전에는 재개하지 마세요.", STOPPED_TURN)
+STOPPED_TURN = "[Nexus] The user stopped this request."
+# Chats saved before 0.2.5 hold the first one, those before 0.7.0 the second.
+STOPPED_TURNS = ("[Nexus] 사용자가 중단한 요청입니다. 명시적으로 요청하기 전에는 재개하지 마세요.",
+                 "[Nexus] The user stopped this request. Do not resume it unless they ask for it.", STOPPED_TURN)
 # On a retry the client gets only this, so it has to say which language to answer in.
-CONTINUE = ("Continue the interrupted task. Check the current state first and do not repeat what is already done. "
-            "Answer in the language the user has been writing in.")
+CONTINUE = "Continue the interrupted task where it stopped. Answer in the language the user has been writing in."
 
 
 REQUEST = "[This request]"  # sets the new request apart from what goes out before it
 # Antigravity takes a summary for its own shortened history. It would search its logs and folders for the rest first.
-NEWCOMER = ("This is the start of your own conversation: your logs and folders hold nothing more of the summary above. "
-            "Look at files only when the request needs them.")
+NEWCOMER = "Your session logs contain no earlier turns."
 PREPARED_CHANGED = "요청을 준비한 뒤 CLI 실행 파일이 바뀌었습니다. 서비스 연결을 다시 확인하세요."
 
 
@@ -285,11 +284,11 @@ class Session:
                     outbox.add(rows, outbox.MESSAGE, text)
             journal.leave(rows)
             journal.recovered_seq = entries[-1][0]
-            self.came_late(texts)
+            self.came_late([seq for seq, _ in entries[-len(rows):]], rows)
         self._input.previous = None
 
-    def came_late(self, texts):
-        """Hook: these messages belong to the record of the task that has just ended."""
+    def came_late(self, numbers, rows):
+        """Hook: these messages belong to the record of the task that has just ended. ``numbers``: theirs in the inbox."""
 
     def collect_due(self, stage):
         """What earlier tasks left behind goes out before the request, oldest first."""
@@ -410,7 +409,7 @@ class Session:
         gap = rounds - link.get("round", 0)
         # What it missed in its own turns is older than the turns it was not part of.
         old = [row for row in earlier if outbox.holds(link, row)]
-        recap = self.recap(gap, earlier, stage=plan.stages[i]) if gap > 0 else ""
+        recap = images.named(self.recap(gap, earlier, stage=plan.stages[i])) if gap > 0 else ""
         parts = (outbox.unread(old), recap, outbox.unread([row for row in earlier if row not in old]),
                  NEWCOMER if recap and plan.stages[i].provider == "agy" and not link.get("id") else "")
         before = "".join(f"{part}\n\n" for part in parts if part)

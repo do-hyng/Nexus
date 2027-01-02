@@ -51,6 +51,7 @@ class NavigationKeys(DesktopFixture):
             p.show_chat(True)
             p.set_state("running")
         if state == "question":
+            p.composer.editor.typed_at = 0.  # a while ago
             p.handle("inquiry", question("other"))
         if field == "search":
             self.shortcut(K.Key_K)
@@ -111,7 +112,7 @@ class NavigationKeys(DesktopFixture):
             if state == "idle":
                 fields.append("settings")  # only the guide is available during work
             if state == "question":
-                fields.append("answer")
+                fields[1] = "answer"
             for action, how, field in product(("settings", "new", "project", "saved"), ("key", "mouse"), fields):
                 with self.subTest(state=state, action=action, how=how, field=field):
                     p = w.chat

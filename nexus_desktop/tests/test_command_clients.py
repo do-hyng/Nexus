@@ -54,7 +54,7 @@ class ClientCommands(DesktopFixture):
                     with self.subTest(provider=provider, linked=linked, text=text):
                         before = len(self.turns())
                         w.composer.editor.setPlainText(text)
-                        self.mouse(w.composer.send)
+                        self.enter()
                         self.idle()
                         self.assertEqual(len(self.turns()), before)
                         self.assertEqual(w.composer.editor.toPlainText(), text)

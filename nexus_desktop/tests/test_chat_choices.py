@@ -12,7 +12,6 @@ from PySide6.QtWidgets import QDialog, QLabel
 from nexus_desktop import modes
 from nexus_desktop.engine import Archive
 from nexus_desktop.organize import DeleteDialog
-from nexus_desktop.settings import FullWarning
 from nexus_desktop.tests.test_desktop import DesktopFixture
 from nexus_desktop.tests.test_failed_lookup import PICKED
 from nexus_desktop.tests.test_model_access import choose
@@ -452,7 +451,7 @@ class ChatChoices(ChoiceFixture):
         sid = self.chat("준비")
         w.new()
         self.idle()
-        w.session.pool.close()
+        self.private_folder()
         self.state(codex={"text": "Done", "delay": 3})
         self.send("앞 작업")
         self.wait(lambda: w.accept)
@@ -527,10 +526,6 @@ class FullAccess(ChoiceFixture):
         self.project.mkdir()
 
     def test_picking_the_current_default_during_work_survives_a_new_default(self):
-        def confirm(box):
-            box.allow.click()
-            return box.result()
-
         w = self.launch("codex", "claude", "agy")
         for main, mode in (("codex", "read"), ("claude", "manual"), ("agy", "auto"), ("codex", "full")):
             with self.subTest(main=main, mode=mode):
@@ -542,9 +537,11 @@ class FullAccess(ChoiceFixture):
                 before = len(self.turns(main))
                 self.send("Inspect", provider=main)
                 self.wait(lambda: w.accept and len(self.turns(main)) > before)
-                with intercept(FullWarning, confirm, "settings"):
-                    w.composer.access.pick(mode)
-                    w.composer.access.activated.emit(w.composer.access.currentIndex())
+                w.composer.access.pick(mode)
+                w.composer.access.activated.emit(w.composer.access.currentIndex())
+                if mode == "full":
+                    rows = w.composer.permission_list
+                    rows.rows[rows.YES].click()
                 self.idle()
                 sid = w.active_id
                 w.new()

@@ -29,7 +29,8 @@ class Answers(Chat):
         return "claude" if main == "codex" else "codex"
 
     def shown(self, text):
-        return sum(v.toPlainText().count(text) for v in self.win.thread_view.findChildren(TextView))
+        """In the conversation, or below it while it still waits for the AI."""
+        return sum(v.toPlainText().count(text) for v in self.win.chat.findChildren(TextView))
 
     def recorded(self, text):
         """How often it is part of the conversation. The summary for the next AI does not count."""
@@ -250,15 +251,15 @@ class InterruptedAnswer(Answers):
                 w = self.begin()
                 self.send(FIRST, provider=main)
                 self.wait(lambda: w.chat.draft_panel)
-                band, _ = w.chat.draft_panel
+                place = w.thread_body.indexOf(w.chat.draft_panel)
                 self.send(SECOND)
                 self.wait(lambda: w.received and not w.adding)
                 if main == "codex":
-                    self.wait(lambda: w.chat.draft_panel and "Ignore red" in w.chat.draft_panel[1].view.toPlainText())
+                    self.wait(lambda: w.chat.draft_panel and "Ignore red" in w.chat.draft_panel.view.toPlainText())
                 w.stop()
                 self.idle()
                 if main != "codex":
-                    view = band.itemAt(1).widget().findChild(TextView)
+                    view = w.thread_body.itemAt(place).widget().findChild(TextView)
                     self.assertTrue(view.isVisible())
                     self.assertEqual(view.toPlainText(), first)
                 self.state()
@@ -284,8 +285,8 @@ class InterruptedAnswer(Answers):
         time.sleep(.15)  # Let the next delta through the display throttle.
         self.send(SECOND)
         self.wait(lambda: w.received and not w.adding and w.chat.draft_panel and
-                  w.chat.draft_panel[1].view.toPlainText().endswith("and more"))
-        self.assertEqual(w.chat.draft_panel[1].view.toPlainText(), first + " and more")
+                  w.chat.draft_panel.view.toPlainText().endswith("and more"))
+        self.assertEqual(w.chat.draft_panel.view.toPlainText(), first + " and more")
         w.stop()
         self.idle()
         self.assertEqual((self.shown(DRAFT), self.recorded(DRAFT)), (1, 1))

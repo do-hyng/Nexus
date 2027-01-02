@@ -3,7 +3,7 @@ from dataclasses import replace
 from itertools import product
 from types import SimpleNamespace
 
-from PySide6.QtCore import QMimeData, QPoint, QSize, Qt
+from PySide6.QtCore import QMimeData, QPoint, QRect, QSize, Qt
 from PySide6.QtGui import QWheelEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QLabel
@@ -28,8 +28,8 @@ COMMAND = ToolRequest("codex", "command", ".", '{"command":"npm test","file_path
 
 
 def settle():
-    # A resize can post another layout request when a scrollbar appears.
-    for _ in range(4):
+    # A resize can post another layout request when a scrollbar appears. Each level of the layout takes a round.
+    for _ in range(6):
         QT.processEvents()
 
 
@@ -60,7 +60,8 @@ class QuestionGeometry(DesktopFixture):
     def panel_visible(self, panel):
         self.visible(panel.editor, "answer")
         self.visible(panel.hint, "hint")
-        self.visible(panel.send, "arrow")
+        if panel.ticket.request.multiple:  # as Claude Code asks, which makes it the tallest
+            self.visible(panel.send, "row below")
 
     def begin(self):
         w = self.launch("claude", language="en")
@@ -74,25 +75,25 @@ class QuestionGeometry(DesktopFixture):
         w, p = self.begin()
         w.resize(935, 630)
         self.activate_window()
-        ticket = question("several")
+        ticket = question("several", provider="claude")
         p.handle("inquiry", ticket)
         panel = p.choices
         settle()
-        field = panel.editor
-        middle = field.mapTo(panel, field.rect().center())
-        points = [QPoint(x, middle.y()) for x in range(panel.width())]
-        for y in range(panel.options.geometry().bottom() + 1, panel.height()):
-            points.extend(QPoint(x, y) for x in (2, middle.x(), panel.width() - 2))
+        field, own = panel.editor, panel.own.geometry()
+        points = [QPoint(x, own.center().y()) for x in range(panel.width())]
+        for y in (*range(own.top(), own.bottom() + 1), *range(panel.hint.geometry().top(), panel.height())):
+            points.extend(QPoint(x, y) for x in (2, own.center().x(), panel.width() - 2))
         for pt in points:
             panel.select(0)
-            p.composer.editor.setFocus()
+            w.search.setFocus()
             QTest.mouseClick(w.windowHandle(), Qt.MouseButton.LeftButton, pos=panel.mapTo(w, pt))
-            self.assert_focus(field)
-            self.assertEqual(panel.index, len(panel.rows), pt)
+            self.assert_focus(field)  # the list has the keys, wherever the click was
+            self.assertEqual(panel.index, len(panel.rows) if own.contains(pt) else 0, pt)
+        self.assertFalse(panel.selected)
         panel.select(0)
         self.mouse(field, QPoint(23, field.height() // 2))
         QTest.keyClick(w.windowHandle(), Qt.Key.Key_2)
-        QTest.keyClick(w.windowHandle(), Qt.Key.Key_Return)
+        QTest.keyClick(w.windowHandle(), Qt.Key.Key_Return, Qt.KeyboardModifier.ControlModifier)
         self.assertEqual(ticket.answer, ["2"])
 
     def test_resizing_both_editors_keeps_the_caret_visible(self):
@@ -108,22 +109,25 @@ class QuestionGeometry(DesktopFixture):
             text = "\n".join(f"Keep line {n}" for n in range(lines))
             paste(draft, text)
             settle()
-            p.handle("inquiry", question("other"))
-            settle()
-            with self.subTest(start=start, lines=lines):
-                self.assert_focus(draft)
-                self.check_caret(draft)
-            reply = p.choices.editor
-            paste(reply, text + " and this sentence" * 12)
-            for size, side in product(((1200, 800), (935, 630)), (True, False)):
-                w.resize(*size)
-                w.want_nav = side
-                w.arrange()
-                settle()
-                with self.subTest(start=start, lines=lines, size=size, side=side):
-                    self.check_caret(draft)
-                    self.check_caret(reply)
-            p.end_inquiry()
+            for asking in (False, True, False):
+                if asking:
+                    draft.typed_at = 0.  # a while ago
+                    p.handle("inquiry", question("other"))
+                    paste(p.choices.editor, text + " and this sentence" * 12)
+                field = p.field
+                self.assert_focus(field)
+                for size, side in product(((1200, 800), (935, 630)), (True, False)):
+                    w.resize(*size)
+                    w.want_nav = side
+                    w.arrange()
+                    settle()
+                    with self.subTest(start=start, lines=lines, asking=asking, size=size, side=side):
+                        self.check_caret(field)
+                if asking:
+                    p.choices.editor.clear()
+                    p.end_inquiry()
+                    settle()
+            self.assertEqual(draft.toPlainText(), text)
 
     def check_caret(self, editor):
         viewport, cursor = editor.viewport().rect(), editor.cursorRect()
@@ -135,8 +139,9 @@ class QuestionGeometry(DesktopFixture):
         self.activate_window()
         word = "test_reopening_shows_each_reply_once_even_if_the_user_responded_the_same_way_twice"
         names = (word + "_before", word + "_after")
-        details = (names[0], names[1] + " — src/" + word * 2 + ".py")
-        ticket = question("several")
+        parts = ((names[0], ""), (names[1], "src/" + word * 2 + ".py"))
+        details = tuple(" — ".join(filter(None, row)) for row in parts)
+        ticket = question("several", provider="claude")
         ticket.request = replace(ticket.request, labels=names, details=details)
         p.handle("inquiry", ticket)
         panel = p.choices
@@ -145,33 +150,38 @@ class QuestionGeometry(DesktopFixture):
             w.arrange()
             settle()
             self.assertEqual(panel.options.horizontalScrollBar().maximum(), 0)
-            for n, (button, _) in enumerate(panel.rows):
-                view = button.layout().itemAt(1).widget()
-                self.assertEqual(button.accessibleName(), details[n])
-                self.assertTrue(button.rect().contains(view.geometry()))
-                metrics = view.fontMetrics()
-                lines = (metrics.horizontalAdvance(details[n]) + view.width() - 1) // view.width()
-                self.assertGreaterEqual(view.height(), lines * metrics.lineSpacing() - 2)
+            for (button, columns), row in zip(panel.rows, parts):
+                self.assertEqual(button.accessibleName(), " · ".join(filter(None, row)))
+                views = self.texts(columns)
+                self.assertEqual(len(views), 1 + bool(row[1]))
+                for view, words in zip(views, row):
+                    self.assertTrue(button.rect().contains(QRect(view.mapTo(button, QPoint()), view.size())))
+                    metrics = view.fontMetrics()
+                    lines = (metrics.horizontalAdvance(words) + view.width() - 1) // view.width()
+                    self.assertGreaterEqual(view.height(), lines * metrics.lineSpacing() - 2)
         panel.select(1)
         settle()
         self.mouse(panel.rows[1][0])
         self.mouse(panel.send)
         self.assertEqual(ticket.answer, [names[1]])
 
+    @staticmethod
+    def texts(columns):
+        """The name of an option and its description."""
+        words = columns.line.itemAt(columns.line.count() - 1).layout()
+        return [words.itemAt(i).widget() for i in range(words.count())]
+
     def test_reading_earlier_messages_while_typing_does_not_hide_the_answer(self):
         w, p = self.begin()
         w.resize(935, 630)
         p.app_line("Status", TEXTS[-1])
+        p.composer.editor.insertPlainText("\n".join(f"Keep part {n}" for n in range(11)))
+        QTest.keyClick(p.composer.editor, Qt.Key.Key_Return)
         p.handle("inquiry", question("other"))
         panel = p.choices
         settle()
+        self.assertTrue(p.queue.isVisible())
         bar = p.thread_area.verticalScrollBar()
-        self.assertEqual(bar.value(), bar.maximum())
-        p.composer.editor.setFocus()
-        p.composer.editor.insertPlainText("\n".join(f"Keep part {n}" for n in range(11)))
-        QTest.keyClick(p.composer.editor, Qt.Key.Key_Return)
-        settle()
-        self.assertTrue(p.waiting)
         self.assertEqual(bar.value(), bar.maximum())
         self.assertGreater(bar.maximum(), 0)
         bar.setValue(0)
@@ -188,18 +198,21 @@ class QuestionGeometry(DesktopFixture):
                 w.resize(size)
                 w.want_nav = side
                 w.arrange()
-                p.messages.waiting = "\n".join(f"Next {n}" for n in range(waiting))
+                p.messages.held = tuple(f"Next {n}" for n in range(waiting))
                 p.show_waiting()
                 for count in (0, 2, 4):
                     if count:
-                        t = question("several")
+                        p.composer.editor.clear()
+                        t = question("several", provider="claude")
                         details = OPTIONS[:count]
-                        t.request = replace(t.request, labels=tuple(s.split()[0] for s in details), details=details)
+                        t.request = replace(t.request, labels=tuple(s.split(" — ")[0] for s in details), details=details)
                         p.handle("inquiry", t)
-                    for answer, draft in product(TEXTS if count else ("",), TEXTS):
+                    for text in TEXTS:  # in the input, or in the answer
                         with self.subTest(font=font, size=size, side=side, waiting=waiting, options=count,
-                                          answer=len(answer.splitlines()), draft=len(draft.splitlines())):
-                            self.check_layout(p, size, answer, draft)
+                                          lines=len(text.splitlines())):
+                            self.check_layout(p, size, text)
+                    if count:
+                        p.choices.editor.clear()
                     p.end_inquiry()
 
     def test_approval_and_retry_show_the_question_before_the_buttons(self):
@@ -222,10 +235,13 @@ class QuestionGeometry(DesktopFixture):
                         p.end_inquiry()
 
     def check_request(self, p, other, asking, retry, wheel):
-        w, draft = p.host, p.composer.editor
+        w = p.host
         bar = p.thread_area.verticalScrollBar()
+        p.composer.editor.clear()
         if asking:
-            p.handle("inquiry", question("several"))
+            p.composer.editor.typed_at = 0.  # a while ago
+            p.handle("inquiry", question("several", provider="claude"))
+        draft = p.field  # where the user types
         draft.clear()
         paste(draft, "\n".join(f"Line {n}" for n in range(12)))
         settle()
@@ -352,14 +368,15 @@ class QuestionGeometry(DesktopFixture):
         p.handle("inquiry", t)
         panel = p.choices
         settle()
-        QTest.keyClick(panel.editor, Qt.Key.Key_4)
-        p.composer.editor.setPlainText(TEXTS[-1])
-        settle()
-        self.visible(panel.rows[3][0], "last option")
+        panel.select(3)
+        for lines in range(1, 4):  # of messages that wait below the list
+            p.enqueue("\n".join(TEXTS[-1].splitlines()[:lines * 4]))
+            settle()
+            self.visible(panel.rows[3][0], "last option")
 
     def test_resizing_during_approval_returns_the_space_to_the_options(self):
         w, p = self.begin()
-        ticket = question("several")
+        ticket = question("several", provider="claude")
         ticket.request = replace(ticket.request, labels=OPTIONS, details=OPTIONS)
         p.handle("inquiry", ticket)
         panel = p.choices
@@ -381,32 +398,34 @@ class QuestionGeometry(DesktopFixture):
             self.assertEqual(panel.options.height(), before)
             self.visible(panel.rows[3][0], "last option")
 
-    def check_layout(self, p, size, answer, draft):
+    def check_layout(self, p, size, text):
         w, panel = p.host, p.choices
-        p.composer.editor.setPlainText(draft)
+        p.field.setPlainText(text)
+        settle()
+        self.assertEqual(w.size(), size)
+        self.assertGreaterEqual(p.thread_area.viewport().height(), 60 if size.height() == 630 else 95)
+        parts = [p.thread_area, panel, p.queue] if panel else [p.thread_area, p.queue, p.composer]
+        for above, below in zip(parts, parts[1:]):
+            gap = below.mapTo(p, QPoint()).y() - above.mapTo(p, QPoint()).y() - above.height()
+            self.assertIn(gap, range(20), (above, below))
         if panel:
-            panel.editor.setPlainText(answer)
-            settle()
-            self.assertEqual(w.size(), size)
-            self.assertGreaterEqual(p.thread_area.viewport().height(), 60 if size.height() == 630 else 95)
-            gap = p.composer.mapTo(p, QPoint()).y() - panel.mapTo(p, QPoint()).y() - panel.height()
-            self.assertIn(gap, range(20))
-            self.visible(p.composer.editor, "message")
             self.panel_visible(panel)
-            if not answer:
+            if not text:
                 QTest.keyClick(panel.editor, Qt.Key.Key_Home)
-                for n, (option, _) in enumerate(panel.rows):
+                for n, (option, columns) in enumerate(panel.rows):
                     if n:
                         QTest.keyClick(panel.editor, Qt.Key.Key_Down)
                     settle()
                     self.assertEqual(panel.index, n)
                     self.visible(option, f"option {n + 1}")
-                    label = option.layout().itemAt(1).widget()
-                    self.assertGreaterEqual(label.height(), label.heightForWidth(label.width()))
+                    for label in self.texts(columns):
+                        self.assertGreaterEqual(label.height(), label.heightForWidth(label.width()))
+        else:
+            self.visible(p.composer.editor, "message")
 
         for kind, request in ((RetryPrompt, STAGE), (ToolPrompt, COMMAND)):
             with self.subTest(card=kind.__name__):
-                self.check_card(p, size, kind(p, request), "\n" in answer or "\n" in draft)
+                self.check_card(p, size, kind(p, request), "\n" in text)
 
     def check_card(self, p, size, card, long_text):
         w, panel = p.host, p.choices
@@ -414,9 +433,10 @@ class QuestionGeometry(DesktopFixture):
         try:
             settle()
             self.assertEqual(w.size(), size)
-            self.visible(p.composer.editor, "message")
-            self.assertLess(p.waiting.mapTo(w, QPoint(0, p.waiting.height())).y(), card.mapTo(w, QPoint()).y())
-            if panel:
+            self.visible(p.queue, "waiting messages")
+            if not panel:
+                self.visible(p.composer.editor, "message")
+            else:
                 self.panel_visible(panel)
                 if panel.index < len(panel.rows):
                     self.visible(panel.rows[panel.index][0], "highlighted option")

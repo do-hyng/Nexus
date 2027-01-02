@@ -2,7 +2,7 @@
 from nexus_desktop.tests.test_chat_choices import ChoiceFixture
 from nexus_desktop.tests.test_failed_lookup import PICKED
 from nexus_desktop.tests.test_helpers import CODE
-from nexus_terminal import team
+from nexus_terminal import lead, team
 
 
 class NexusMode(ChoiceFixture):
@@ -29,8 +29,23 @@ class NexusMode(ChoiceFixture):
                 self.assertTrue(w.session.capture[-1]["ok"])
                 self.assertEqual([c["recall"] for c in self.calls(name) if "recall" in c], [True])
                 self.assertEqual(self.tools(name), {team.RECALL})
-                self.assertNotIn("assign this work to a helper", self.heard(name))
+                self.assertNotIn("always gives this work to a helper", self.heard(name))
                 self.assertEqual(team.helper_choice(w.cfg, "code")["policy"], "always")
+                w.close()
+
+    def test_direct_messages_are_verbatim_with_only_title_instructions_at_startup(self):
+        for name, (model, effort) in PICKED.items():
+            with self.subTest(name=name):
+                self.state(**{name: {"text": "OK"}})
+                w = self.configure(name)
+                self.pick((name, model), effort, "auto")
+                for text in ("지금 넥서스 리뷰해줘", "다시해줘"):
+                    self.chat(text)
+                    call = self.turns(name)[-1]
+                    self.assertEqual(call["prompt"], text)
+                    self.assertEqual(self.heard(name).strip(), lead.AGY_TITLE if name == "agy" else lead.TITLE)
+                self.assertEqual(len({c["sid"] for c in self.turns(name)}), 1)
+                self.assertEqual(self.tools(name), {team.RECALL})
                 w.close()
 
     def test_switching_to_nexus_and_back_on_the_same_model(self):
@@ -45,12 +60,12 @@ class NexusMode(ChoiceFixture):
                 self.assertEqual(self.chat("Use the configured roles."), sid)
                 self.assertTrue(w.session.capture[-1]["ok"])
                 self.assertTrue(set(team.TOOLS) <= self.tools(name))
-                self.assertIn("assign this work to a helper", self.heard(name))
+                self.assertIn("always gives this work to a helper", self.heard(name))
                 self.pick((name, model), effort, "auto")
                 self.assertEqual(self.chat("Continue alone."), sid)
                 self.assertTrue(w.session.capture[-1]["ok"])
                 self.assertEqual(before, {team.RECALL})
-                self.assertNotIn("assign this work to a helper", self.heard(name))
+                self.assertNotIn("always gives this work to a helper", self.heard(name))
                 w.close()
 
     def test_direct_models_keep_their_own_subagents(self):
@@ -102,7 +117,7 @@ class NexusMode(ChoiceFixture):
         self.idle()
         self.assertTrue(w.session.capture[-1]["ok"])
         self.assertEqual(self.tools("codex"), {team.RECALL})
-        self.assertNotIn("assign this work to a helper", self.heard("codex"))
+        self.assertNotIn("always gives this work to a helper", self.heard("codex"))
         self.chat("Now use the configured roles.")
         self.assertIn(team.TOOL, self.tools("codex"))
 

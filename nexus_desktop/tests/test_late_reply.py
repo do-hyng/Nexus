@@ -14,7 +14,7 @@ from nexus_desktop.widgets import TextView
 
 class LateReply(DesktopFixture):
     def test_lost_client_during_a_set_of_questions(self):
-        for main, when in product(("codex", "claude"), ("before loss", "before withdrawal", "after withdrawal")):
+        for main, when in product(("codex", "claude", "agy"), ("before loss", "before withdrawal", "after withdrawal")):
             with self.subTest(main=main, when=when):
                 self.loss(main, when)
 
@@ -40,22 +40,23 @@ class LateReply(DesktopFixture):
         with patch.object(w.session, "send_event", show), patch.object(w.session, "_ask_user", asking):
             try:
                 self.send("Design a page", provider=main)
-                self.wait(lambda: w.chat.inquiry)
+                QTest.keyClicks(w.composer.editor, "Draft")
+                self.wait(lambda: w.chat.inquiry and w.composer.surface.isHidden())
                 QTest.keyClick(w.focusWidget(), Qt.Key.Key_Return)
                 self.wait(lambda: w.chat.inquiry and w.chat.inquiry.current == 2)
                 field = w.chat.choices.editor
-                QTest.keyClicks(w.composer.editor, "Draft")
                 QTest.keyClicks(field, "Gallery")
                 proc = w.session.pool.hot[main].pipe.proc
+                send = Qt.Key.Key_Return, Qt.KeyboardModifier.ControlModifier
                 if when == "before loss":
-                    QTest.keyClick(field, Qt.Key.Key_Return)
+                    QTest.keyClick(field, *send)
                 proc.kill()
                 proc.wait(timeout=5)
                 if late:
                     release.set()
                     self.assertTrue(done.wait(16))  # no Qt callbacks until after the key
                 if when != "before loss":
-                    QTest.keyClick(field, Qt.Key.Key_Return)
+                    QTest.keyClick(field, *send)
                 self.assertEqual(field.toPlainText(), "Gallery" if late else "")
             finally:
                 release.set()

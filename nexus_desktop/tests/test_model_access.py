@@ -3,11 +3,12 @@ import time
 from unittest.mock import patch
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QMessageBox, QScrollArea
+from PySide6.QtWidgets import QScrollArea
 from PySide6.QtTest import QTest
 
 from nexus_desktop.model_access import ModelAccess
 from nexus_desktop.settings import AGENTS, Settings
+from nexus_desktop.visuals import Question
 from nexus_desktop.tests.test_desktop import DesktopFixture
 from nexus_desktop.tests.test_recent import intercept
 
@@ -63,9 +64,9 @@ class ModelAccessTests(DesktopFixture):
     def test_separate_provider_choices_are_persistent_and_used_by_the_workers(self):
         w = self.launch("codex", "claude", "agy")
         settings = Settings(w, AGENTS)
-        cases = (("codex", "gpt-top", "persistent", "Codex · GPT Top", "gpt-top"),
-                 ("claude", "claude-opus-9-9", "high", "Claude Code · Opus 9.9", "claude-opus-9-9"),
-                 ("agy", "claude-opus-9", "high", "Antigravity · Claude Opus 9", "claude-opus-9-high"))
+        cases = (("codex", "gpt-top", "persistent", "GPT Top", "gpt-top"),
+                 ("claude", "claude-opus-9-9", "high", "Opus 9.9", "claude-opus-9-9"),
+                 ("agy", "claude-opus-9", "high", "Claude Opus 9", "claude-opus-9-high"))
         for name, model, effort, title, actual in cases:
             self.restrict(settings, name, model)
             choose(settings.main_agent.boxes["provider"], name)
@@ -97,11 +98,11 @@ class ModelAccessTests(DesktopFixture):
         w.composer.provider.select_choice(("codex", "gpt-mini"))
         self.assertEqual(keys(w.composer.effort), [None, "low", "medium"])
         self.assertNotEqual(w.session.prepare("질문", dict(provider="codex", model="gpt-mini")).stages[0].effort, "persistent")
-        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No):
+        with patch.object(Question, "ask", return_value=False):
             self.restrict(settings, "codex", "gpt-mini")
         self.assertNotIn("allowed_models", w.cfg["providers"]["codex"])
         self.assertEqual(team.main_choice(w.cfg)["model"], "gpt-top")
-        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
+        with patch.object(Question, "ask", return_value=True):
             self.restrict(settings, "codex", "gpt-mini")
         self.assertEqual(team.main_choice(w.cfg), {"provider": "codex", "model": None, "effort": None})
         self.assertEqual(settings.main_agent.value(), {"provider": "codex", "model": None, "effort": None})

@@ -50,7 +50,7 @@ class ContextBudget(TestCase):
                 self.assertEqual(text.count(f"Keep clause {i}."), 1)
         self.assertIn("Don't deploy.", text)
         self.assertIn("stop here", text)
-        self.assertIn("recall", text)
+        self.assertIn(handover.FOCUSED, text)
 
     def test_remaining_space_language_and_ambiguity(self):
         rows = records(12)

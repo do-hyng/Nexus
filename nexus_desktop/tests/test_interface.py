@@ -18,7 +18,8 @@ from nexus_desktop.settings import ACCESS, AGENTS, GUIDE, PathText, Settings
 from nexus_desktop.tests import test_desktop as td
 from nexus_desktop.tests.test_library import seed
 from nexus_desktop.visuals import C, Elided, MARK, Combo, Switch, apply_style, box, brand_icon, button, tone
-from nexus_desktop.widgets import Request, TextView, typeset
+from nexus_desktop.widgets import PromptMark, Request, TextView, typeset
+from nexus_desktop.workspace import COLUMN, PAD
 from nexus_terminal.approvals import ToolRequest
 from nexus_terminal.config import ConfigStore, PROVIDERS
 from nexus_terminal.providers import LABELS
@@ -150,14 +151,11 @@ class Interface(td.DesktopFixture):
 
     def test_single_symbols_sit_in_the_middle_of_their_button(self):
         w = self.launch(*PROVIDERS)
-        w.composer.editor.setPlainText("x")
         w.append_message({"role": "답변", "provider": "claude", "text": ANSWER})
         self.settle()
         copied = next(b for b in w.thread_view.findChildren(QPushButton) if b.property("symbol") == "copy")
-        for b in (w.composer.send, w.composer.add, copied):
-            across, down = self.middle(b)
-            self.assertLessEqual(max(abs(across), abs(down)), .5, b.property("symbol"))
-        self.assertEqual(self.middle(w.composer.send)[0], 0)
+        across, down = self.middle(copied)
+        self.assertLessEqual(max(abs(across), abs(down)), .5)
         before = copied.grab().toImage()
         with mock.patch.object(QApplication, "clipboard"):
             copied.click()
@@ -214,8 +212,9 @@ class Interface(td.DesktopFixture):
         w = self.launch("codex", "claude")
         for anchor, panel, other in ((w.usage_button, w.usage, w.duties), (w.roles_button, w.duties, w.usage)):
             with self.subTest(panel=type(panel).__name__):
-                QTest.mouseClick(anchor, Qt.MouseButton.LeftButton)
-                self.assertFalse(panel.isVisible())  # a click does nothing
+                if panel is w.usage:
+                    QTest.mouseClick(anchor, Qt.MouseButton.LeftButton)
+                    self.assertFalse(panel.isVisible())  # a click does nothing
                 self.hover(anchor)
                 self.assertFalse(panel.isVisible())  # passing by is not enough
                 self.wait_for(panel.isVisible)
@@ -253,23 +252,6 @@ class Interface(td.DesktopFixture):
                      "메인 AI가 직접 처리", "동시에 작업 · 켜짐"):
             self.assertIn(text, shown)
         self.assertEqual(shown.count("자동 · 메인 AI가 선택"), 1)  # the review, which was never set
-        picker = w.composer.provider
-        for language, status, native in (("en", "Nexus helpers off", "subagents"),
-                                         ("ko", "Nexus 도우미 꺼짐", "하위 에이전트")):
-            w.save(lambda data: edit_preferences(data, language=language))
-            for service, model in (("agy", "gemini-9-pro"), ("codex", "gpt-top"), ("claude", "claude-opus-9-9")):
-                with self.subTest(language=language, service=service):
-                    picker.select_choice((service, model))
-                    self.assertEqual(picker.choice(), (service, model))
-                    w.duties.prepare()
-                    shown = texts()
-                    self.assertIn(status, shown)
-                    self.assertTrue(any(native in line for line in shown))
-                    self.assertIn(LABELS[service], shown)
-                    self.assertIn(picker.currentText().partition(" · ")[2], shown)
-                    self.assertNotIn("항상 맡기기", shown)
-                    self.assertNotIn("동시에 작업 · 켜짐", shown)
-        picker.select_choice((None, None))
         for mode, closed in (("full", 0), ("read", 2)):  # code and documents; research and reviews stay
             with mock.patch.object(w.session.access, "mode", return_value=mode):
                 w.duties.prepare()
@@ -316,7 +298,6 @@ class Interface(td.DesktopFixture):
         picker = w.composer.provider
         self.assertTrue(all(picker.itemIcon(i).isNull() for i in range(picker.count())))
         self.assertFalse(w.emblem.pixmap().isNull())
-        self.assertFalse(w.composer.add.icon().isNull())
         self.assertFalse(w.usage_button.icon().isNull())
 
         def check_names(widget, expected):
@@ -333,7 +314,7 @@ class Interface(td.DesktopFixture):
                 self.assertGreaterEqual(index, 0)
                 self.assertRegex(picker.itemText(index), rf"^{name}( Code)? · ")
                 answer = {"provider": key, "role": "검토", "text": "확인했습니다."}
-                chat = w.append_message(answer).itemAt(1).widget()
+                chat = w.append_message(answer)
                 check_names(chat, name)
                 details = Details(w, answer, str(self.project))
                 check_names(details, name)
@@ -370,14 +351,15 @@ class Interface(td.DesktopFixture):
         for dark in (False, True):
             palette = theme.Colors()
             palette.set(dark)
-            for ground in ("page", "nav", "panel", "alt", "bubble"):
+            for ground in ("page", "nav", "panel", "alt", "request"):
                 for ink in ("text", "sub", "muted"):
                     with self.subTest(dark=dark, ink=ink, ground=ground):
                         self.assertGreaterEqual(contrast(getattr(palette, ink), getattr(palette, ground)), 4.5)
             for ink, ground, least in (("on_primary", "primary", 7), ("on_primary", "hover", 7), ("good", "page", 4.5),
                                        ("bad", "page", 4.5), ("bad", "bad_bg", 4.5), ("warn", "warn_bg", 4.5),
                                        ("warn", "nav", 4.5), ("text", "pick", 7), ("text", "select", 4.5),
-                                       ("focus", "page", 3), ("focus", "panel", 3)):
+                                       ("focus", "page", 3), ("focus", "panel", 3), ("nexus_text", "page", 4.5),
+                                       ("nexus_text", "panel", 4.5), ("link", "page", 4.5), ("link", "request", 4.5)):
                 with self.subTest(dark=dark, ink=ink, ground=ground):
                     self.assertGreaterEqual(contrast(getattr(palette, ink), getattr(palette, ground)), least)
 
@@ -410,15 +392,14 @@ class Interface(td.DesktopFixture):
                     w.want_nav = sidebar
                     w.arrange()
                     self.settle()
-                    self.assertReachable(c.add, c.provider, c.effort, c.access, c.send, w.usage_button, w.project,
-                                         w.roles_button)
+                    self.assertReachable(c.editor, c.provider, c.effort, c.access, w.usage_button, w.project, w.roles_button)
                     if not w.nav.isHidden():
                         self.assertReachable(w.fresh, w.search, w.create_group, w.settings_button)
                     self.assertTrue(w.title.isVisible() and w.emblem.isVisible())
                     self.assertFalse(w.hint.isVisible())
                     self.assertFalse(w.usage.isVisible())
                     self.assertLess(self.region(w.usage_button).right(), self.region(w.roles_button).left())
-                    self.assertLessEqual(c.width(), 730)
+                    self.assertAlmostEqual(c.width(), min(COLUMN, w.pages.width() - 2 * PAD), delta=1)
                     middle = self.region(c).center().x()
                     self.assertLessEqual(abs(middle - self.region(w.footer).center().x()), 1)
                     self.assertLess(self.region(w.title).bottom(), self.region(c).top())
@@ -428,64 +409,59 @@ class Interface(td.DesktopFixture):
                     self.assertLess(self.region(c.effort).right(), self.region(c.access).left())
                     self.assertLessEqual(self.region(c).right() - self.region(c.access).right(), 12)
 
-    def test_compact_composer_expands_and_collapses_in_both_chat_states(self):
+    def ink(self, widget):
+        """The rows of a part that hold something darker or lighter than its ground."""
+        image = widget.grab().toImage()
+        scale = image.devicePixelRatio()
+        ground = image.pixelColor(image.width() - 1, image.height() // 2)
+        return [y / scale for y in range(image.height())
+                if any(abs(image.pixelColor(x, y).lightness() - ground.lightness()) > 50
+                       or abs(image.pixelColor(x, y).alpha() - ground.alpha()) > 90 for x in range(image.width()))]
+
+    def test_the_input_is_one_prompt_line_that_grows_with_its_text(self):
         w = self.launch()
         c, editor = w.composer, w.composer.editor
         for chat in (False, True):
-            w.show_chat(chat)
-            w.resize(935, 630)
-            editor.setPlainText("한글 입력 🙂")
-            editor.moveCursor(QTextCursor.MoveOperation.End)
-            self.settle()
-            compact_height = c.surface.height()
-            self.assertLessEqual(compact_height, 56)
-            self.assertFalse(c.expanded)
-            self.assertTrue(editor.focusPolicy() & Qt.FocusPolicy.TabFocus)
-            self.assertLess(self.region(c.add).right(), self.region(editor).left())
-            self.assertLess(self.region(editor).right(), self.region(c.send).left())
-            self.assertLessEqual(abs(self.region(editor).center().y() - self.region(c.send).center().y()), 1)
-            self.assertEqual(editor.verticalScrollBar().maximum(), 0)
-            QTest.keyClick(editor, Qt.Key.Key_Return, Qt.KeyboardModifier.ShiftModifier)
-            editor.insertPlainText("둘째 줄")
-            self.settle()
-            self.assertTrue(c.expanded)
-            self.assertEqual(editor.toPlainText(), "한글 입력 🙂\n둘째 줄")
-            self.assertLess(self.region(editor).bottom(), self.region(c.add).top())
-            self.assertEqual(self.region(c.add).center().y(), self.region(c.send).center().y())
-            self.assertEqual(editor.verticalScrollBar().maximum(), 0)
-            self.assertGreater(self.region(c.provider).top(), self.region(c.surface).bottom())
-            self.assertReachable(editor, c.add, c.send, c.effort, c.provider)
-            editor.selectAll()
-            QTest.keyClick(editor, Qt.Key.Key_Backspace)
-            self.settle()
-            self.assertFalse(c.expanded)
-            self.assertEqual(c.surface.height(), compact_height)
-            self.assertFalse(self.turns())
-
-    def test_wrap_threshold_stays_stable_when_buttons_move_to_their_own_row(self):
-        w = self.launch()
-        w.resize(935, 630)
-        c, editor = w.composer, w.composer.editor
-        self.settle()
-        advance = editor.fontMetrics().horizontalAdvance("d"*100) / 100
-        text = "d" * int((editor.viewport().width() + 20) / advance)
-        editor.setPlainText(text)
-        self.settle()
-        self.assertTrue(c.expanded)
-        self.assertEqual(editor.document().firstBlock().layout().lineCount(), 1)
-        self.assertFalse(c.reflow.isActive())
-        editor.insertPlainText(text)
-        self.settle()
-        self.assertGreater(editor.document().firstBlock().layout().lineCount(), 1)
-        self.assertEqual(editor.verticalScrollBar().maximum(), 0)
-        self.assertLess(self.region(editor).bottom(), self.region(c.send).top())
-        editor.undo()
-        self.settle()
-        self.assertEqual(editor.toPlainText(), text)
-        w.resize(1340, 790)
-        self.settle()
-        self.assertFalse(c.expanded)
-        self.assertFalse(c.reflow.isActive())
+            with self.subTest(chat=chat):
+                w.show_chat(chat)
+                w.resize(935, 630)
+                editor.clear()
+                self.settle()
+                empty = c.surface.height(), editor.height()
+                editor.setPlainText("한글 입력 🙂")
+                editor.moveCursor(QTextCursor.MoveOperation.End)
+                self.settle()
+                line = editor.fontMetrics().height()
+                one, field = c.surface.height(), editor.height()
+                self.assertLess(one, 2 * line + 8)
+                self.assertFalse(c.surface.findChildren(QPushButton))
+                self.assertTrue(editor.focusPolicy() & Qt.FocusPolicy.TabFocus)
+                self.assertLessEqual(self.region(c.mark).right(), self.region(editor).left())
+                mark = self.ink(c.mark)
+                self.assertTrue(mark)
+                self.assertLess(max(mark), line + 6)  # beside the first line
+                edges = self.ink(c.surface)
+                self.assertGreaterEqual(max(edges), one - 2)  # the line below the words
+                self.assertGreater(min(edges), 2)  # nothing above them
+                self.assertEqual(editor.verticalScrollBar().maximum(), 0)
+                QTest.keyClick(editor, Qt.Key.Key_Return, Qt.KeyboardModifier.ShiftModifier)
+                editor.insertPlainText("둘째 줄")
+                self.settle()
+                self.assertEqual(editor.toPlainText(), "한글 입력 🙂\n둘째 줄")
+                self.assertGreater(editor.height(), field + line - 4)
+                self.assertEqual(self.ink(c.mark), mark)  # it stays at the first line
+                self.assertEqual(editor.verticalScrollBar().maximum(), 0)
+                self.assertGreater(self.region(c.provider).top(), self.region(c.surface).bottom())
+                self.assertReachable(editor, c.effort, c.provider, c.access)
+                editor.setPlainText("긴 줄 " * 80)  # wraps by itself
+                self.settle()
+                self.assertGreater(editor.document().firstBlock().layout().lineCount(), 2)
+                self.assertEqual(editor.verticalScrollBar().maximum(), 0)
+                editor.selectAll()
+                QTest.keyClick(editor, Qt.Key.Key_Backspace)
+                self.settle()
+                self.assertEqual((c.surface.height(), editor.height()), empty)
+        self.assertFalse(self.turns())
 
     def test_korean_composition_survives_wrapping_and_submit_is_not_triggered(self):
         w = self.launch()
@@ -494,7 +470,8 @@ class Interface(td.DesktopFixture):
         editor.moveCursor(QTextCursor.MoveOperation.End)
         QApplication.sendEvent(editor, QInputMethodEvent("추", []))
         self.settle()
-        self.assertTrue(c.expanded and editor.composing)
+        self.assertTrue(editor.composing)
+        self.assertGreater(editor.height(), 2 * editor.fontMetrics().height())
         self.assertTrue(editor.document().lastBlock().layout().preeditAreaText())
         commit = QInputMethodEvent()
         commit.setCommitString("추가")
@@ -517,23 +494,22 @@ class Interface(td.DesktopFixture):
             w.arrange()
             w.refresh_controls()
             self.settle()
-            self.assertReachable(w.composer.add, w.composer.send)
-            self.assertEqual(w.composer.send.property("symbol"), "stop")
+            self.assertReachable(w.composer.editor, w.composer.provider)
             self.assertTrue(w.composer.provider.isEnabled() and w.composer.effort.isEnabled())
         w.state = "idle"
         with mock.patch.object(w.session, "pending", (mock.Mock(waiting=None), 0, None)):
             w.refresh_controls()
             w.chat.stopped_marker("완료 여부가 불확실합니다. 변경된 파일을 확인하세요.")
             self.settle()
-            self.assertReachable(w.resume, w.composer.send)
+            self.assertReachable(w.resume, w.composer.editor)
             self.assertTrue(w.chat.isAncestorOf(w.resume))
             self.assertLess(self.region(w.resume).bottom(), self.region(w.composer).top())
-            self.assertTrue(w.composer.send.isEnabled())
+            self.assertTrue(w.composer.editor.isEnabled())
             self.assertFalse(w.progress.isVisible())
             self.assertFalse(w.notice.isVisible())
             self.assertLess(self.region(w.thread_area).bottom(), self.region(w.composer).top())
         w.refresh_controls()
-        self.assertTrue(w.composer.send.isEnabled())
+        self.assertTrue(w.composer.editor.isEnabled())
 
     def test_usage_replaces_switches_and_service_settings_stay_reachable(self):
         from nexus_desktop.visuals import Switch
@@ -630,25 +606,30 @@ class Interface(td.DesktopFixture):
                 self.assertGreaterEqual(copy.y(), view.geometry().bottom())
                 self.assertLess(copy.y() - (view.y() + last), view.fontMetrics().height())
 
-    def test_requests_hug_their_text_and_copy_the_original(self):
+    def test_requests_are_bands_across_the_chat_and_copy_the_original(self):
         w = self.launch()
         w.resize(1201, 777)
         long = "여러 줄로 이어지는 긴 요청입니다. " * 20
         for text in ("네, 좋아요", long):
             w.append_message({"text": text}, True)
         w.append_message({"role": "답변", "provider": "claude", "text": ANSWER})
-        self.settle()
-        short, wide = w.thread_view.findChildren(Request)
-        self.assertLess(short.bubble.width(), 130)
-        self.assertEqual(short.view.document().blockCount(), 1)
-        self.assertLessEqual(wide.bubble.width(), int(wide.width() * .8))
-        for each in (short, wide):
-            self.assertEqual(each.bubble.geometry().right(), each.rect().right())
-            self.assertEqual(each.view.verticalScrollBar().maximum(), 0)
-        before = short.bubble.width()
-        w.save(lambda d: edit_preferences(d, font_size=21))
-        self.settle()
-        self.assertGreater(short.bubble.width(), before)
+        for name, size in (("light", 15), ("dark", 21)):
+            with self.subTest(theme=name, size=size):
+                w.save(lambda d: edit_preferences(d, theme=name, font_size=size))
+                self.settle()
+                short, wide = w.thread_view.findChildren(Request)
+                self.assertEqual((short.view.document().blockCount(), short.band.width()), (1, wide.band.width()))
+                self.assertGreater(wide.band.height(), 3 * short.band.height())
+                for each in (short, wide):
+                    self.assertEqual(each.band.width(), each.width())
+                    self.assertEqual(each.view.verticalScrollBar().maximum(), 0)
+                    mark, copied = each.findChild(PromptMark), each.findChild(QPushButton)
+                    self.assertLessEqual(self.region(mark).right(), self.region(each.view).left())
+                    self.assertLess(self.region(each.view).right(), self.region(copied).left())
+                    self.assertTrue(self.region(each.band).contains(self.region(copied)))
+                    self.assertLess(max(self.ink(mark)), 2 * each.view.fontMetrics().height())
+                    image = each.band.grab().toImage()
+                    self.assertEqual(image.pixelColor(image.width() // 2, 1), QColor(C.request))
         copies = [b for b in w.thread_view.findChildren(QPushButton) if b.accessibleName() == "본문 복사"]
         copied = []
         with mock.patch("nexus_desktop.widgets.QApplication.clipboard") as board:
@@ -677,6 +658,37 @@ class Interface(td.DesktopFixture):
         typeset(empty, 150)
         self.assertEqual(empty.toPlainText(), "")
 
+    def test_code_in_a_sentence_has_a_color_of_its_own(self):
+        """A box with almost the color of the page was all that set it apart."""
+        self.addCleanup(C.set, C.dark)
+
+        def light(color):
+            part = [c / 12.92 if c <= .04045 else ((c + .055) / 1.055) ** 2.4 for c in QColor(color).getRgbF()[:3]]
+            return .2126 * part[0] + .7152 * part[1] + .0722 * part[2]
+
+        for dark in (True, False):
+            C.set(dark)
+            doc, looks = QTextDocument(), {}
+            doc.setMarkdown("`a.py` and [`b.py`](b.py), **`c()`** with words\n\n| `d` | e |\n| --- | --- |\n| f | `g` |\n\n```\nh = 1\n```\n",
+                            QTextDocument.MarkdownFeature.MarkdownDialectGitHub)
+            typeset(doc, 150)
+            block = doc.begin()
+            while block.isValid():
+                part = block.begin()
+                while not part.atEnd():
+                    style = part.fragment().charFormat()
+                    looks[part.fragment().text().strip()] = style.foreground().color().name().upper() if style.foreground().style().value else None
+                    part += 1
+                block = block.next()
+            for word in ("a.py", "c()", "d", "g"):
+                self.assertEqual(looks[word], C.code, word)
+            self.assertEqual(looks["b.py"], C.link)  # a file named as code is a link first
+            for word in ("with words", "e", "f", "h = 1"):
+                self.assertNotEqual(looks[word], C.code, word)
+            ends = sorted((light(C.code), light(C.page)))
+            self.assertGreater((ends[1] + .05) / (ends[0] + .05), 4.5)
+            self.assertEqual(len({C.code, C.text, C.link, C.nexus_text, C.claude_text, C.codex_text, C.agy_text} - {C.agy_text}), 6)
+
     def test_theme_switch_repaints_without_stale_color(self):
         seed(self.config, self.project, "대화")
         w = self.launch()
@@ -696,6 +708,7 @@ class Interface(td.DesktopFixture):
             self.assertEqual(tone("muted"), C.muted)
             view = w.thread_view.findChild(TextView)
             self.assertIn(C.text, view.styleSheet())
+            self.assertIn(C.code.lower(), view.document().toHtml())
             row = w.recents.itemWidget(w.recents.item(0))
             self.assertTrue(row.more.icon().isNull())
         w.close_settings()

@@ -125,7 +125,7 @@ class ClientSignals(DesktopFixture):
         self.assertFalse(job.started or job.ok or self.turns("codex"))
         self.assertNotIn("user declined", job.text)
         self.assertIn("permission", job.text)
-        self.assertIn("ask", job.text)
+        self.assertIn("ask the user before you do it yourself", job.text)
 
     def check_block(self, access, request):
         self.state(agy={"mode": request})

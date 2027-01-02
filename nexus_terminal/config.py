@@ -47,8 +47,23 @@ def defaults() -> dict:
     }
 
 
+def _shared_byte(fh, unlock=False):
+    """Windows shared byte-range locks conflict with the existing msvcrt exclusive lock."""
+    import ctypes
+    import msvcrt
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    handle = ctypes.c_void_p(msvcrt.get_osfhandle(fh.fileno()))
+    offset = ctypes.create_string_buffer(32)  # zeroed OVERLAPPED, offset 0
+    if unlock:
+        ok = kernel.UnlockFileEx(handle, 0, 1, 0, offset)
+    else:
+        ok = kernel.LockFileEx(handle, 1, 0, 1, 0, offset)  # FAIL_IMMEDIATELY, shared
+    if not ok:
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
 @contextlib.contextmanager
-def file_lock(path: Path, timeout: float, *, existing=False):
+def file_lock(path: Path, timeout: float, *, existing=False, shared=False):
     """Cross-process lock the OS releases by itself if the holder dies."""
     if not existing:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -60,10 +75,13 @@ def file_lock(path: Path, timeout: float, *, existing=False):
                 if sys.platform == "win32":
                     import msvcrt
                     fh.seek(0)
-                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                    if shared:
+                        _shared_byte(fh)
+                    else:
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
                 else:
                     import fcntl
-                    fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(fh, (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB)
                 break
             except OSError:
                 if time.monotonic() >= deadline:
@@ -75,7 +93,10 @@ def file_lock(path: Path, timeout: float, *, existing=False):
             if sys.platform == "win32":
                 import msvcrt
                 fh.seek(0)
-                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                if shared:
+                    _shared_byte(fh, unlock=True)
+                else:
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
     finally:
         fh.close()
 

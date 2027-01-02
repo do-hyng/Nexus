@@ -8,13 +8,13 @@
 
 **Switch between Codex, Claude Code and Antigravity in one chat, or put them to work together.**
 
-<a href="https://github.com/do-hyng/Nexus/releases/download/v0.6.2/Nexus-v0.6.2-Setup.msi"><img src="docs/images/windows.svg" height="50" alt="Windows installer" /></a> &nbsp; <a href="https://github.com/do-hyng/Nexus/releases/download/v0.6.2/Nexus-v0.6.2-portable-x64.zip"><img src="docs/images/portable.svg" height="50" alt="Portable ZIP" /></a>
+<a href="https://github.com/do-hyng/Nexus/releases/download/v0.7.0/Nexus-v0.7.0-Setup.msi"><img src="docs/images/windows.svg" height="50" alt="Windows installer" /></a> &nbsp; <a href="https://github.com/do-hyng/Nexus/releases/download/v0.7.0/Nexus-v0.7.0-portable-x64.zip"><img src="docs/images/portable.svg" height="50" alt="Portable ZIP" /></a>
 
-Windows x64 &nbsp;·&nbsp; English and Korean &nbsp;·&nbsp; Unsigned downloads &nbsp;·&nbsp; [SHA-256](https://github.com/do-hyng/Nexus/releases/download/v0.6.2/SHA256SUMS.txt)
+Windows x64 &nbsp;·&nbsp; English and Korean &nbsp;·&nbsp; Unsigned downloads &nbsp;·&nbsp; [SHA-256](https://github.com/do-hyng/Nexus/releases/download/v0.7.0/SHA256SUMS.txt)
 
-[![Nexus v0.6.2](docs/images/version.svg)](https://github.com/do-hyng/Nexus/releases/latest) [![Windows CI](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml) [![Installation and use only](docs/images/usage.svg)](LICENSE.md)
+[![Nexus v0.7.0](docs/images/version.svg)](https://github.com/do-hyng/Nexus/releases/latest) [![Windows CI](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml) [![Installation and use only](docs/images/usage.svg)](LICENSE.md)
 
-**[Features](#what-you-can-do-in-nexus) · [Quick start](#quick-start) · [How it works](#how-it-works) · [Switching AIs](#switching-ais) · [User guide](nexus_desktop/README.md) · [Release notes](docs/releases/v0.6.2.md)**
+**[Features](#what-you-can-do-in-nexus) · [Quick start](#quick-start) · [How it works](#how-it-works) · [Switching AIs](#switching-ais) · [User guide](nexus_desktop/README.md) · [Release notes](docs/releases/v0.7.0.md)**
 
 </div>
 
@@ -28,7 +28,7 @@ Nexus is a Windows app that runs the official AI coding clients installed on you
 
 | Goal | How it works |
 | --- | --- |
-| [Hold a meeting](nexus_desktop/README.md#hold-a-meeting) | Codex, Claude Code and Antigravity propose solutions and review each other’s ideas. You choose which AI leads. |
+| [Ask all three AIs at once](nexus_desktop/README.md#let-all-three-ais-work-together) | Codex, Claude Code and Antigravity propose solutions and review each other’s ideas. You choose which AI leads. |
 | [Split a task among AIs](#how-it-works) | The main AI can assign code and documentation to helpers and combine their reports. You can also use different models from the same service. |
 | [Continue with another AI](#switching-ais) | Switch from Codex to Claude Code and back. Nexus fills in the turns each one missed, and the main AI can look up an earlier decision in the chat. |
 | [Choose who does what](#roles-and-permissions) | Pick a service, model and reasoning effort for each role, or let the main AI choose. Research and review stay read-only. |
@@ -55,7 +55,7 @@ Nexus uses these sign-ins and doesn’t accept API keys. A service that works on
 <details>
 <summary>Example calendar task with all three services enabled and the initial settings</summary>
 
-Select **Nexus → Default** below the message box. If **Main AI** is set to **Auto** in Settings, Nexus picks the first enabled service in this order — Codex, Claude Code, Antigravity. Here’s what happens if the main AI delegates the code and documentation.
+Select **Nexus → Auto** below the message box. If **Main AI** is set to **Auto** in Settings, Nexus picks the first enabled service in this order — Codex, Claude Code, Antigravity. Here’s what happens if the main AI delegates the code and documentation.
 
 ```mermaid
 flowchart TD
@@ -72,11 +72,11 @@ flowchart TD
 
 **Codex, Claude Code and Antigravity can each lead the work.** Use the menu below the message box to choose how they work.
 
-- **Nexus → Default** uses the main AI and helper roles in **Settings → Nexus → Default**. For example, **Nexus · Codex** means Codex leads the team.
-- **Nexus → Meeting** requires all three services. Each receives the same request and relevant chat history, proposes a solution independently, reviews the other proposals and responds to objections. The discussion is read-only and uses more of each service’s allowance. Choose one lead and set each service’s model and effort in **Settings → Nexus → Meeting**.
+- **Nexus → Auto** uses the main AI and helper roles in **Settings → Nexus → Auto**. For example, **Nexus · Codex** means Codex leads the team.
+- **Nexus → Assemble** requires all three services. Each receives the same request and relevant chat history, proposes a solution independently, reviews the other proposals and responds to objections. The discussion is read-only and uses more of each service’s allowance. Choose one lead and set each service’s model and effort in **Settings → Nexus → Assemble**.
 - **Pick a model under Codex, Claude or Antigravity** to use it directly. Nexus helpers stay off, even for roles set to **Always**. The client can still use its own tools and subagents.
 
-Switching modes keeps your chat history, search and permissions. In a meeting, the lead summarizes the discussion and can carry out requested changes using the chat’s permissions and your usual helper assignments.
+Switching modes keeps your chat history, search and permissions. In Assemble, the lead summarizes the discussion and can carry out requested changes using the chat’s permissions and your usual helper assignments.
 
 **The main AI and a helper can use different models from the same service.** For example, choose Claude Code for both the main AI and research, then pick a different model for each. Even if you pick the same model twice, the helper works in a separate session. See [Inside Nexus](#inside-nexus) for the files behind this workflow.
 
@@ -113,7 +113,7 @@ Here are three example configurations. A and B stand for different models within
 | **Antigravity A** | Claude Code | Codex | Antigravity A | Auto |
 
 - **Work in parallel.** The main AI can keep testing while helpers edit separate files. Nexus queues writers whose assigned files overlap or are unspecified. Review waits for the relevant edits to finish.
-- **Check the result.** Expand a helper in the chat to see its model and the steps it took. A completed report tells you the helper finished. The main AI still needs to check the work.
+- **Check the result.** Each helper stays folded in one line. Open it at any time to see its model, its messages and every step in full. A completed report tells you the helper finished. The main AI still needs to check the work.
 - **Use each client’s own subagents.** The main AI and helpers can use them within their permissions. Only the main AI can assign work to Nexus helpers.
 
 <details>
@@ -161,7 +161,7 @@ See the [guide](nexus_desktop/README.md#switching-ais-in-a-chat) and [session ar
 
 ## Roles and permissions
 
-In **Settings → Nexus → Default**, choose who handles **code**, **documents**, **research** and **review** in Nexus mode. For each role, select a service, then choose a model and effort where available. Leave the model or effort on **Auto** to let the main AI choose among allowed options. Changes to role assignments during a task apply to the next request.
+In **Settings → Nexus → Auto**, choose who handles **code**, **documents**, **research** and **review** in Nexus mode. For each role, select a service, then choose a model and effort where available. Leave the model or effort on **Auto** to let the main AI choose among allowed options. Changes to role assignments during a task apply to the next request.
 
 - **Choose a service.** You can select the main AI’s service for any helper role. Changing the main AI later keeps your saved role assignments.
 - **Leave the service on Auto.** Code, documents and research use other services. Review favors a service that didn’t edit the files and can use the main AI’s service in a separate session when eligible.
@@ -196,16 +196,17 @@ Each service handles approvals differently. See [Permissions](nexus_desktop/READ
 | --- | --- |
 | Continue after a service hits its limit | Choose a model from another service below the message box and ask it to continue. Nexus passes along the status and progress of the interrupted task. |
 | Change models mid-task | Select the AI, model, effort or permission below the message box. The current task keeps its settings. A message sent with changed settings waits for the next turn. |
-| Add instructions | In a meeting, new messages wait for the next meeting. In other modes, press **Enter** with the same settings. Codex and Claude Code can take follow-ups during work. Antigravity handles them after its current reply. If you stop first, undelivered follow-ups go with your next message. |
-| Answer a question | Answer questions above the message box without disturbing your draft. To start an answer with a number, press **↓** until you reach the answer field or click it. |
+| Add instructions | In Assemble, new messages wait for the next turn. In other modes, press **Enter** with the same settings. Codex and Claude Code can take follow-ups during work. Antigravity handles them after its current reply. If you stop first, undelivered follow-ups go with your next message. |
+| Add files and pictures | Drop them on the window, or paste a picture with **Ctrl+V**. A picture appears as `[Image #1]` and any other file as its full path. |
+| Answer a question | The choices take the place of the message box. Use **↑** and **↓** with **Enter**, a number or a click, or type your own answer if the question allows it. To start an answer with a number, go to the answer line first. Your draft returns afterwards. |
 | Use slash commands | Type `/` to choose `/permissions`, `/compact`, `/tokens` or `/model`. Nexus blocks other slash commands. For a review, type “review the code”. |
-| Choose a model | Type `/model` and press **Enter**. Under **Nexus**, select **Default** or **Meeting**. To use a model directly, open **Codex**, **Claude** or **Antigravity** and pick a model. |
+| Choose a model | Type `/model` and press **Enter**. Under **Nexus**, select **Auto** or **Assemble**. To use a model directly, open **Codex**, **Claude** or **Antigravity** and pick a model. |
 | Show or hide live token counts | Type `/tokens` on its own, even during a task. Each use switches the display on or off and confirms the new setting in the chat. Nexus remembers this choice for all chats. The timer and final counts stay visible. |
-| Stop and continue | **Stop** ends the task and its helpers. Edits stay on disk. **Esc** stops work unless a permission prompt is open, in which case it declines that prompt. |
-| [Retry an interrupted step](nexus_desktop/README.md#continue-a-task) | Check the files, then use **Retry interrupted step** above the input. Retry keeps the original mode, main model and effort. It uses current permissions and, in Nexus mode, current helper settings. For a meeting, Nexus reuses completed contributions when the record is available. If saving fails, Nexus retries the save without running the AI again. |
-| Set rules for every chat | Write them under **Settings → Nexus → Default → Custom instructions**. Every main AI and helper follows them, and a change also reaches chats that are already open. |
+| Stop and continue | **Esc** ends the task and its helpers. Edits stay on disk. If a permission prompt is open, the first **Esc** declines it and a second one ends the task. |
+| [Retry an interrupted step](nexus_desktop/README.md#continue-a-task) | Check the files, then use **Retry interrupted step** above the input. Retry keeps the original mode, main model and effort. It uses current permissions and, in Nexus mode, current helper settings. For Assemble, Nexus reuses completed contributions when the record is available. If saving fails, Nexus retries the save without running the AI again. |
+| Set rules for every chat | Write them under **Settings → Nexus → All chats → Custom instructions**. Every main AI and helper follows them, and a change also reaches chats that are already open. |
 | Shorten a long chat | Send `/compact` on its own to summarize the selected AI’s conversation and keep any retry. [Text after the command works differently for each AI](nexus_desktop/README.md#shorten-a-long-chat). |
-| Work in several chats | Different folders can run in parallel. Chats that write to the same folder take turns. |
+| Work in several chats | Run separate chats in the same project at once. They share the files. For independent edits, open a different folder or an existing Git worktree. |
 | Check usage | The timer shows one count at a time. Input starts at ↑ ≈1 as Nexus prepares your message. Output starts at ↓ ≈1 as text arrives. The client’s reported counts replace these estimates and appear together on completion. Point at **Usage** for balances, reset times and the latest breakdown by role. |
 
 ![Sample remaining balances and reset times for all three services](docs/images/usage-panel.png)

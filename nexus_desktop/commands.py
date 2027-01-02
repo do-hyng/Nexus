@@ -1,6 +1,7 @@
 """Local composer commands. None of them reaches a model as text."""
 from __future__ import annotations
 
+from contextlib import suppress
 from dataclasses import dataclass
 import re
 import string
@@ -9,11 +10,12 @@ from unicodedata import category
 from PySide6.QtCore import QEvent, Qt, QTimer, Signal
 from PySide6.QtWidgets import QFrame, QSizePolicy
 
+from nexus_terminal.config import ConfigError
 from nexus_terminal.planner import COMPACT
 
 from . import modes
 from .locales.interface import ui
-from .visuals import Dialog, Elided, Page, box, button, label, pic, plain_key, row, scroll
+from .visuals import Elided, box, button, label, plain_key, row, scroll
 
 
 @dataclass(frozen=True)
@@ -29,6 +31,7 @@ COMMANDS = (
     Command("/tokens", "실시간 토큰 표시 켜기 또는 끄기"),
     Command("/model", "Nexus 또는 모델 선택"),
 )
+INSET = (12, 7, 12, 7)  # a button ignores its layout when it reports a height, so the text has to fit between these
 _LEADING = re.compile(r"^[\s\ufeff]+")  # A pasted BOM counts as whitespace at the start.
 
 
@@ -105,11 +108,12 @@ class CommandMenu(QFrame):
             item = button("", "command")
             item.setFocusPolicy(Qt.FocusPolicy.NoFocus)
             item.setCheckable(True)
-            line = row(item, (12, 9, 12, 9), 12)
+            line = row(item, INSET, 12)
             line.addWidget(label(cmd.name, "strong"))
             line.addWidget(label(ui(cmd.description), "muted"))
             line.addStretch()
-            line.addWidget(label("↵", "muted"))
+            if cmd.name in ("/permissions", "/model"):  # a list follows
+                line.addWidget(label("›", "muted"))
             item.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
             item.clicked.connect(lambda checked=False, name=cmd.name: self.requested.emit(name))
             self.rows[cmd.name] = item
@@ -159,22 +163,23 @@ class CommandMenu(QFrame):
         return True
 
 
-class ModelList(QFrame):
-    """Two levels in the command area. The editor keeps the keyboard throughout."""
+class ChoiceList(QFrame):
+    """A selector below the message box, opened as a list in the command area. The editor keeps the keyboard throughout."""
 
     ROOT = object()  # None is the Nexus group, just as it is in the bottom selector.
+    opened, closed = Signal(), Signal()
 
-    def __init__(self, editor, provider):
+    def __init__(self, editor, control):
         super().__init__()
         self.setObjectName("card")
-        self.editor, self.provider = editor, provider
-        self.service, self.selected = self.ROOT, None
+        self.editor, self.control = editor, control
+        self.page, self.selected = self.ROOT, None
         self.rows = {}
         layout = box(self, 5, 2)
         self.back = button("", "command")
         self.back.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.back.clicked.connect(self.go_back)
-        heading = row(self.back, (12, 9, 12, 9), 12)
+        heading = row(self.back, INSET, 12)
         self.caption = label("", "strong")
         heading.addWidget(self.caption)
         heading.addStretch()
@@ -188,49 +193,77 @@ class ModelList(QFrame):
         self.hide()
         editor.installEventFilter(self)
         editor.content_changed.connect(self.hide)
-        provider.installEventFilter(self)
-        provider.opening.connect(self.hide)
-        provider.refreshed.connect(self.refresh)
+        control.installEventFilter(self)
+        control.opening.connect(self.hide)
 
+    # What a list shows and does -------------------------------------------
+    def entries(self):
+        """(key, title, a few words beside it or None, whether it can be chosen) for each row of this page."""
+        raise NotImplementedError
+
+    def heading(self):
+        """The title of a page below the first one."""
+        raise NotImplementedError
+
+    def current(self):
+        """The row that is in use now."""
+        return self.control.currentData()
+
+    def opens(self, key):
+        """Whether this row leads to another page."""
+        return False
+
+    def chosen(self, key):
+        raise NotImplementedError
+
+    def dismiss(self):
+        """Esc."""
+        self.hide()
+
+    # ------------------------------------------------------------------------
     def open(self):
-        if self.provider.isEnabled():
-            self.provider.opening.emit()
+        if self.control.isEnabled():
+            self.control.opening.emit()
+            self.opened.emit()
             self.editor.setFocus()
-            self.show_page(self.ROOT, self.provider.currentData())
+            self.show_page(self.ROOT, self.control.currentData())
+
+    def hideEvent(self, event):
+        super().hideEvent(event)
+        self.closed.emit()
 
     def go_back(self):
-        self.show_page(self.ROOT, self.service)
+        self.show_page(self.ROOT, self.page)
 
-    def show_page(self, service, selected):
-        self.service = service
+    def show_page(self, page, selected):
+        self.page = page
         self.rows = {}
         self.area.takeWidget().deleteLater()
-        page = QFrame()
-        self.items = box(page, spacing=2)
-        self.area.setWidget(page)
-        self.back.setVisible(service is not self.ROOT)
+        content = QFrame()
+        self.items = box(content, spacing=2)
+        self.area.setWidget(content)
+        self.back.setVisible(page is not self.ROOT)
         self.show()
         self.refresh()
         if selected not in self.rows or not self.rows[selected].isEnabled():
             selected = next((k for k, item in self.rows.items() if item.isEnabled()), None)
         self.select(selected)
 
-    def add_choice(self, key, title):
+    def add_choice(self, key, title, detail):
         item = self.rows[key] = button("", "command")
         item.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         item.setCheckable(True)
-        line = row(item, (12, 9, 12, 9), 12)
-        if self.service is not self.ROOT:
-            item.title = Elided(title, "strong", item)
+        line = row(item, INSET, 12)
+        # Whatever comes last takes the free space and slides by under the pointer if it is longer.
+        if detail is None:
+            item.title, item.detail = Elided(title, "strong", item), None
             line.addWidget(item.title, 1)
         else:
-            line.addWidget(label(title, "strong"))
-            item.detail = label("", "muted")
-            line.addWidget(item.detail)
-            line.addStretch()
-        item.mark = label("", "muted")
-        line.addWidget(item.mark)
-        line.addWidget(label("›" if self.service is self.ROOT else "↵", "muted"))
+            item.title, item.detail = label(title, "strong"), Elided(detail, "muted", item)
+            line.addWidget(item.title)
+            line.addWidget(item.detail, 1)
+        if self.opens(key):
+            line.addWidget(label("›", "muted"))
         item.clicked.connect(lambda checked=False: self.choose(key))
         self.items.addWidget(item)
         return item
@@ -238,38 +271,27 @@ class ModelList(QFrame):
     def refresh(self):
         if self.isHidden():
             return
-        p = self.provider
-        root = self.service is self.ROOT
-        choices = p.GROUPS if root else p.available(self.service)
-        current = p.currentData() if root else p.choice()
-        if not root:
-            title = p.GROUPS[self.service] + "   ·" + ui("  뒤로")
+        if self.page is not self.ROOT:
+            title = self.heading() + "   ·" + ui("  뒤로")
             self.caption.setText(title)
             self.back.setAccessibleName(title)
-        # Never put a different model under a pending click during a catalog refresh.
-        for key, item in self.rows.items():
-            if key not in choices:
-                item.setEnabled(False)
-        for key, title in choices.items():
-            item = self.rows.get(key) or self.add_choice(key, title)
-            detail = ""
-            if root:
-                available = p.available(key)
-                if key is None:
-                    detail = " / ".join(available.values())
-                else:
-                    count = len(available)
-                    detail = ui("모델 1개") if count == 1 else ui("모델 {total}개", total=count)
-                item.detail.setText(detail)
-                item.setEnabled(bool(available))
-            else:
+        entries, current = list(self.entries()), self.current()
+        # Never put a different choice under a pending click while the list is refreshed.
+        for key in self.rows.keys() - {entry[0] for entry in entries}:
+            self.rows[key].setEnabled(False)
+        for key, title, detail, usable in entries:
+            item = self.rows.get(key) or self.add_choice(key, title, detail)
+            if detail is None:
                 item.title.set_full(title)
-                item.setEnabled(True)
-            item.mark.setText("✓" if current == key else "")
-            item.setAccessibleName(" · ".join(filter(None, (title, detail, item.mark.text()))))
+            else:
+                item.title.setText(title)
+                item.detail.set_full(detail)
+            item.setEnabled(usable)
+            item.setAccessibleName(" · ".join(filter(None, (title, detail))))
+            item.setAccessibleDescription(ui("현재 선택됨") if current == key else "")
         if self.rows:
             height = next(iter(self.rows.values())).minimumSizeHint().height()
-            visible = min(len(self.rows), 4 if root else 3)
+            visible = min(len(self.rows), 4 if self.page is self.ROOT else 3)
             self.area.setFixedHeight(height * visible + self.items.spacing() * (visible - 1))
 
     def select(self, key):
@@ -284,19 +306,14 @@ class ModelList(QFrame):
             self.area.ensureWidgetVisible(self.rows[self.selected], 0, 0)
 
     def choose(self, key):
-        if self.isHidden() or key not in self.rows or not self.rows[key].isEnabled():
-            return
-        if self.service is self.ROOT:
-            self.show_page(key, self.provider.choice())
-        else:
-            self.hide()
-            self.provider.select_choice(key)
+        if not self.isHidden() and key in self.rows and self.rows[key].isEnabled():
+            self.chosen(key)
 
     def eventFilter(self, watched, event):
         if self.isHidden():
             return False
-        if watched is self.provider:
-            if event.type() == QEvent.Type.EnabledChange and not self.provider.isEnabled():
+        if watched is self.control:
+            if event.type() == QEvent.Type.EnabledChange and not self.control.isEnabled():
                 self.hide()
             return False
         if event.type() in (QEvent.Type.FocusOut, QEvent.Type.Hide):
@@ -309,8 +326,8 @@ class ModelList(QFrame):
         if modifiers and not (enter and modifiers == Qt.KeyboardModifier.ControlModifier):
             return False
         if key == Qt.Key.Key_Escape:
-            self.hide()
-        elif key in (Qt.Key.Key_Left, Qt.Key.Key_Backspace) and self.service is not self.ROOT:
+            self.dismiss()
+        elif key in (Qt.Key.Key_Left, Qt.Key.Key_Backspace) and self.page is not self.ROOT:
             self.go_back()
         elif key in (Qt.Key.Key_Up, Qt.Key.Key_Down, Qt.Key.Key_Home, Qt.Key.Key_End):
             keys = [k for k, item in self.rows.items() if item.isEnabled()]
@@ -320,12 +337,47 @@ class ModelList(QFrame):
                 else:
                     delta = 1 if key == Qt.Key.Key_Down else -1
                     self.select(keys[(keys.index(self.selected) + delta) % len(keys)])
-        elif enter or (key == Qt.Key.Key_Right and self.service is self.ROOT):
+        elif enter or (key == Qt.Key.Key_Right and self.opens(self.selected)):
             if not event.isAutoRepeat():
                 self.choose(self.selected)
         else:
             return False
         return True
+
+
+class ModelList(ChoiceList):
+    """Nexus and the three services, then what each of them offers."""
+
+    def __init__(self, editor, provider):
+        super().__init__(editor, provider)
+        provider.refreshed.connect(self.refresh)
+
+    def heading(self):
+        return self.control.GROUPS[self.page]
+
+    def current(self):
+        return self.control.currentData() if self.page is self.ROOT else self.control.choice()
+
+    def entries(self):
+        if self.page is not self.ROOT:
+            for key, title in self.control.available(self.page).items():
+                yield key, title, None, True
+            return
+        for key, title in self.control.GROUPS.items():
+            models = self.control.available(key)
+            detail = (" / ".join(models.values()) if key is None else
+                      ui("모델 1개") if len(models) == 1 else ui("모델 {total}개", total=len(models)))
+            yield key, title, detail, bool(models)
+
+    def opens(self, key):
+        return self.page is self.ROOT
+
+    def chosen(self, key):
+        if self.opens(key):
+            self.show_page(key, self.control.choice())
+        else:
+            self.hide()
+            self.control.select_choice(key)
 
 
 DESCRIPTIONS = {
@@ -334,100 +386,82 @@ DESCRIPTIONS = {
     "read": "파일을 읽고 질문에 답하거나 계획을 세워요. 파일을 변경하지 않아요.",
     "full": "확인 없이 프로젝트 밖의 파일을 변경하거나 명령을 실행할 수 있어요.",
 }
+BRIEF = {  # beside the name in the list
+    "auto": "묻지 않고 진행, 꼭 필요할 때만 확인",
+    "manual": "추가 권한이 필요할 때마다 직접 승인",
+    "read": "읽고 답하기만, 파일은 변경하지 않음",
+    "full": "확인 없이 프로젝트 밖의 파일과 명령까지 허용",
+}
+
+
+FULL_ACCESS = ("전체 허용을 켜면 메인 AI와 도우미가 승인 없이 컴퓨터의 모든 파일을 바꾸고, 네트워크를 쓰는 명령도 실행할 수 있습니다.",
+               "주의해서 사용하세요. 데이터가 사라지거나 유출되고 예상하지 못한 일이 생길 위험이 크게 높아집니다.")
 
 
 def permission_description(mode):
     return ui(DESCRIPTIONS[mode])
 
 
-class PermissionPicker(Dialog):
-    """Shared session modes. This dialog only selects, it never grants access."""
-    def __init__(self, owner):
-        super().__init__(owner)
-        self.mode = None
-        default = modes.default_for(owner)
-        selection = owner.session.next_access or owner.session.access
-        self.current = selection.mode(owner.cfg, owner.session.cwd)
-        self.options = {}
-        self.setWindowTitle(ui("세션 권한"))
-        screen = owner.screen().availableGeometry()
-        self.resize(min(574, screen.width() - 42), min(534, screen.height() - 68))
-        outer = box(self, (22, 18, 22, 16), 12)
-        title = row(spacing=10)
-        title.addWidget(pic("shield", 21, "text"))
-        title.addWidget(label(ui("세션 권한"), "title"))
-        title.addStretch()
-        title.addWidget(label("/permissions", "muted"))
-        outer.addLayout(title)
-        scope = Elided(owner.session.cwd, "medium")
-        outer.addWidget(scope)
-        explanation = (ui("지금 선택한 권한은 이번 작업이 끝나면 이 대화에 적용돼요.")
-                       if owner.state in ("running", "stopping") else
-                       ui("이 대화의 메인 AI와 도우미에 함께 적용됩니다. 새 대화는 프로젝트 기본 권한으로 시작합니다."))
-        outer.addWidget(label(explanation, "desc", True))
-        page = Page()
-        options = box(page, (1, 1, 4, 1), 3)
-        for pos, (mode, name) in enumerate(modes.ACCESS_NAMES.items(), 1):
-            description = permission_description(mode)
-            item = button("", "permissionOption")
-            item.setCheckable(True)
-            item.setChecked(mode == self.current)
-            title = ui("{mode} · 기본값", mode=ui(name)) if mode == default else ui(name)
-            item.setAccessibleName(f"{pos}. {title}")
-            item.setAccessibleDescription(description)
-            item.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
-            line = row(item, (14, 9, 14, 9), 14)
-            line.addWidget(label(str(pos), "muted"))
-            words = box(spacing=3)
-            words.addWidget(label(title, "bad" if mode == "full" else "strong"))
-            words.addWidget(label(description, "desc", True))
-            line.addLayout(words, 1)
-            if mode == self.current:
-                line.addWidget(pic("check", 18, "text"))
-            else:
-                line.addSpacing(18)
-            item.clicked.connect(lambda checked=False, value=mode: self.choose(value))
-            item.installEventFilter(self)
-            self.options[mode] = item
-            options.addWidget(item)
-        options.addStretch()
-        self.area = scroll(page)
-        outer.addWidget(self.area, 1)
-        footer = row(spacing=8)
-        self.settings = button(ui("권한 설정 열기"), "flat", "sliders", size=15)
-        self.settings.setEnabled(owner.can_navigate() and not owner.has_work())
-        self.settings.clicked.connect(lambda: self.choose("settings"))
-        footer.addWidget(self.settings)
-        footer.addStretch()
-        cancel = button(ui("취소"), "outline")
-        cancel.clicked.connect(self.reject)
-        footer.addWidget(cancel)
-        outer.addLayout(footer)
-        self.options[self.current].setFocus()
+class PermissionList(ChoiceList):
+    """The modes for this chat. It only asks, the window applies the choice. Full access needs a yes of its own."""
+    picked = Signal(str, object)  # the mode, and for full access the folder the user approved it for
+    YES, NO = "yes", "no"
 
-    def choose(self, mode):
-        self.mode = mode
-        self.accept()
+    def __init__(self, editor, access):
+        super().__init__(editor, access)
+        self.warning = QFrame()
+        lines = box(self.warning, (12, 2, 12, 8), 6)
+        for text, role in zip(FULL_ACCESS, ("noticeText", "bad")):
+            lines.addWidget(label(ui(text), role, True))
+        self.warning.hide()
+        self.layout().insertWidget(1, self.warning)
 
-    def eventFilter(self, watched, event):
-        if event.type() == QEvent.Type.KeyPress and plain_key(event):
-            keys = list(self.options.values())
-            if event.key() in (Qt.Key.Key_Up, Qt.Key.Key_Down):
-                delta = 1 if event.key() == Qt.Key.Key_Down else -1
-                target = keys[(keys.index(watched) + delta) % len(keys)]
-                target.setFocus(Qt.FocusReason.TabFocusReason if delta > 0 else Qt.FocusReason.BacktabFocusReason)
-                self.area.ensureWidgetVisible(target)
-                return True
-            if event.key() in (Qt.Key.Key_Enter, Qt.Key.Key_Return):
-                if not event.isAutoRepeat():
-                    watched.click()
-                return True
-        return super().eventFilter(watched, event)
+    def open(self, folder, *, full=False):
+        """``full``: it was picked in the selector below, so only its own yes is left to ask for."""
+        self.folder, self.approved, self.asks_only = folder, None, full
+        super().open()
+        if full:
+            self.choose("full")
 
-    def keyPressEvent(self, event):
-        if plain_key(event) and Qt.Key.Key_1 <= event.key() < Qt.Key.Key_1 + len(self.options):
-            if not event.isAutoRepeat():
-                self.choose(list(self.options)[event.key() - Qt.Key.Key_1])
-            event.accept()
+    def go_back(self):
+        self.hide() if self.asks_only else super().go_back()
+
+    def show_page(self, page, selected):
+        self.warning.setVisible(page is not self.ROOT)
+        super().show_page(page, selected)
+
+    def heading(self):
+        return ui("전체 허용을 켤까요?")
+
+    def entries(self):
+        if self.page is self.ROOT:
+            for i in range(self.control.count()):
+                mode = self.control.itemData(i)
+                yield mode, self.control.itemText(i), ui(BRIEF[mode]), True
+        else:
+            yield self.YES, ui("예, 계속"), ui("이 대화에 전체 허용 적용"), True
+            yield self.NO, ui("취소"), ui("전체 허용을 켜지 않고 돌아가기"), True
+
+    def opens(self, key):
+        return self.page is self.ROOT and key == "full"
+
+    def dismiss(self):
+        if self.page is self.ROOT:
+            self.hide()
+        else:
+            self.go_back()
+
+    def chosen(self, key):
+        if self.opens(key):
+            with suppress(ConfigError):  # without an approvable folder the change itself says why
+                self.approved = modes.folder_info(self.folder)
+                self.show_page(key, self.YES)
+                return
+        elif key == self.NO:
+            self.go_back()
             return
-        super().keyPressEvent(event)
+        self.hide()
+        if key == self.YES:
+            self.picked.emit("full", self.approved)
+        else:
+            self.picked.emit(key, None)

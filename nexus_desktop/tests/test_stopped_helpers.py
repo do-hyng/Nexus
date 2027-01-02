@@ -97,7 +97,6 @@ class Resuming(Chat):
                 prompt = self.check(main, "working", STOPPED, background=background, history=history, policy="always")
                 self.assertIn("may already have changed some files", prompt)
                 self.assertIn("only if the user asks", prompt)
-                self.assertIn("settings that apply now", prompt)
 
     def test_another_ai_hears_it_as_well(self):
         for main in MAINS:
@@ -346,7 +345,7 @@ class CutOff(unittest.TestCase):
         for _ in range(2):  # sent, and nobody knows whether it arrived
             text = self.call({}, "collect")[0][1]
             self.assertIn(first.id, text)
-            self.assertIn("Do not hand the same work over again", text)
+            self.assertIn("with an id in ids brings one again", text)
             self.assertNotIn("every report was delivered", text)
         self.assertIn("report of", self.call({"ids": [first.id]}, "collect")[0][1])
         self.crew.owed.clear()  # the client went on with it

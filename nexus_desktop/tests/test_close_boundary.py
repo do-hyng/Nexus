@@ -3,7 +3,6 @@ import threading
 from unittest.mock import patch
 
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QMessageBox
 
 from nexus_desktop.engine import Archive
 from nexus_desktop.tests.test_delivery import CODE
@@ -21,7 +20,7 @@ class CloseBoundary(DesktopFixture):
         w = self.launch("claude")
         self.send("Change the map", provider="claude")
         self.wait(lambda: w.chat.draft_panel)
-        visible = w.chat.draft_panel[1].view.toPlainText()
+        visible = w.chat.draft_panel.view.toPlainText()
         self.assertTrue(visible)
         waiting, release = threading.Event(), threading.Event()
         interrupt = Pipe.interrupt
@@ -205,12 +204,12 @@ class CloseBoundary(DesktopFixture):
         w.settings.edit_instructions()
         w.settings.instructions.setPlainText("Not yet saved")
         self.dialog.reset_mock()
-        self.dialog.return_value = QMessageBox.StandardButton.No
+        self.dialog.return_value = False
         self.assertFalse(w.close())
         self.assertTrue(w.isVisible())
         self.assertFalse(w.closing)
         self.assertEqual(w.settings.written(), "Not yet saved")
-        self.dialog.return_value = QMessageBox.StandardButton.Yes
+        self.dialog.return_value = True
         self.assertTrue(w.close())
         self.wait(lambda: w.bus.closed)
         self.assertEqual(self.dialog.call_count, 2)

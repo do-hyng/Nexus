@@ -237,7 +237,7 @@ class SideBySide(DesktopFixture):
         self.send("구현해줘")
         self.idle()
         report = self.answers()[-1]["report"]
-        self.assertIn("at the same time: app.py.", report)
+        self.assertIn("at the same time, so a change may have been lost: app.py.", report)
         self.assertNotIn("other.py", report)
 
     def test_every_ai_keeps_its_own_subagents(self):
@@ -252,9 +252,8 @@ class SideBySide(DesktopFixture):
         self.assertEqual([c["own_helpers"] for c in self.connections()], [[None, None]] * 2)
         helper = next(c for c in self.calls("claude") if "acceptEdits" in c["args"] or "auto" in c["args"] and "--tools" in c["args"])
         self.assertIn("Agent", helper["args"][helper["args"].index("--tools") + 1].split(","))
-        self.assertIn("your own subagents", self.turns("codex")[0]["prompt"])
         # What fits a role goes to the service set for it.
-        self.assertRegex(self.connections()[-1]["rules"], r"services the user set there.*\(code, docs, research, review\).*not to a subagent")
+        self.assertRegex(self.connections()[-1]["rules"], r"\(code, docs, research, review\), use `delegate` and not a subagent of your own")
 
     def test_the_work_of_a_codex_subagent_belongs_to_the_turn(self):
         w = self.launch("codex", "claude")
@@ -463,7 +462,7 @@ class SideBySide(DesktopFixture):
                     self.assertNotIn("--dangerously-skip-permissions", args)
                     self.assertTrue({"command(*)", "write_file(*)", "mcp(*)", "execute_url(*)"} <= set(rules["deny"]))
                     self.assertIn("read_url(*)", rules["allow"])
-                    self.assertIn("subagents", turn["prompt"])
+                    self.assertIn("Nothing can be run here", turn["prompt"])
                     self.assertIn("\n목록 확인.txt\n", turn["prompt"])  # it cannot list a folder by itself
                     self.assertNotIn(".env", turn["prompt"])
                 elif who == "claude":
@@ -496,12 +495,12 @@ class SideBySide(DesktopFixture):
             self.send("구현해줘")
             card = self.inline(ToolPrompt)
             line = next(iter(w.chat.helpers.values()))
-            self.wait(lambda: "승인 대기 중" in line.head.verb.text())
+            self.wait(lambda: "승인 대기 중" in line.head.peek.text())
             self.wait(lambda: self.answers())
             early = self.answers()[0]
             self.assertTrue(early["handoff"])
             self.assertIn("waiting until the user answers", early["report"])
-            self.assertIn("Do not stop it", early["report"])
+            self.assertIn("Call collect to go on waiting", early["report"])
             card.accept()
             self.idle()
         self.assertEqual(len(self.answers()), 2)  # told once, then the report
@@ -521,7 +520,7 @@ class SideBySide(DesktopFixture):
                 self.send("문서 정리해줘")
                 self.idle()
                 block, = w.thread_view.findChildren(HelperWork)
-                self.assertTrue(block.head.verb.text().startswith("끝내지 못함"))
+                self.assertEqual(block.head.verb.text(), "Failed")
                 self.assertIn(reason, block.head.title.full)
                 kept, = (e[2] for e in Archive.read(w.session)[0][-1]["events"] if e[1] == "helper")
                 self.assertIn(reason, kept["reason"])

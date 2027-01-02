@@ -2,6 +2,7 @@
 
 ``state.json`` beside it selects behavior; every call writes its own file in ``calls`` (probes run in parallel).
 """
+import base64
 import json
 import os
 import subprocess
@@ -302,13 +303,38 @@ def shell_outputs(prompt, can_write):
     return False
 
 
+def words_only(frame):
+    """Note the pictures of a message apart, with the label and the file each AI sees beside them. The rest only deals with words."""
+    params = frame.get("params") or {}
+    for holder, key in ((params, "input"), (params, "prompt"), (frame.get("message") or {}, "content")):
+        parts = holder.get(key)
+        if not isinstance(parts, list) or not all(part["type"] in ("text", "image", "localImage") for part in parts):
+            continue
+        pictures, left = [], []
+        for n, part in enumerate(parts):
+            if part["type"] == "localImage":  # Codex opens the file and writes the label itself
+                with open(part["path"], "rb") as source:
+                    pictures.append([f"[Image #{len(pictures) + 1}]", part["path"], len(source.read())])
+            elif part["type"] == "image":
+                tag = re.fullmatch(r'<image name=(\[Image #\d+\]) path="(.+)">', left.pop()["text"])
+                assert parts[n + 1] == {"type": "text", "text": "</image>"}
+                source = part.get("source") or {"media_type": part.get("mimeType"), "data": part.get("data")}
+                pictures.append([*tag.groups(), len(base64.b64decode(source["data"], validate=True)), source["media_type"]])
+            elif part["text"] != "</image>":
+                left.append(part)
+        if pictures:
+            log(pictures=pictures)
+        holder[key] = left[0]["text"] if NAME == "claude" and len(left) == 1 else left
+    return frame
+
+
 def reader(inbox):
     try:
         while data := os.read(sys.stdin.fileno(), 8192):
             reader.buf += data
             while b"\n" in reader.buf:
                 line, reader.buf = reader.buf.split(b"\n", 1)
-                inbox.put(json.loads(line))
+                inbox.put(words_only(json.loads(line)))
     except OSError:
         pass
     finally:
@@ -1190,9 +1216,11 @@ def run_acp():
         out = {"jsonrpc": "2.0", "id": msg.get("id")}
         if method == "initialize":
             opening()
-            assert params["protocolVersion"] == 1 and not params["clientCapabilities"]
+            assert params["protocolVersion"] == 1 and params["clientCapabilities"] in ({}, {"elicitation": {"form": {}}})
+            forms = bool(params["clientCapabilities"])
             result = {"protocolVersion": 1, "agentCapabilities": {
-                "loadSession": True, "sessionCapabilities": {"resume": {}}}}
+                "loadSession": True, "promptCapabilities": {"image": not STATE.get("no_pictures")},
+                "sessionCapabilities": {"resume": {}}}}
         elif method in ("session/new", "session/resume", "session/load"):
             gone = STATE.get("gone")
             if method != "session/new" and gone and not (gone == "load" and method == "session/load"):
@@ -1316,11 +1344,45 @@ def run_acp():
                                   "sessionId": sid, "usage": {"inputTokens": 50, "outputTokens": 9}}})
                             ended_helper = True
                             break
-                    if name == "recall" or "Call collect now" not in text:
+                    if name == "recall" or "Call collect to go on" not in text:
                         break
                     name, given = "collect", {}
             if ended_helper:
                 continue
+            if asked == 1 and (MODE in ("native_question", "foreign_question") or "form" in STATE):
+                questions = STATE.get("form") or [["Which style?", ["Minimal", "Bold"], False], ["Which pages?", ["About", "Home"], True]]
+                shown = {"toolCallId": "call_" + uuid.uuid4().hex, "name": "ask_question", "kind": "other", "title": "Run ask_question",
+                         "rawInput": {"questions": [{"question": text, "options": options, "is_multi_select": many}
+                                                    for text, options, many in questions]}}
+                counted(150)
+                update("tool_call", status="pending", **shown)
+                if not forms:  # it writes them down and ends its turn
+                    for text, options, _ in questions:
+                        update("agent_message_chunk", content={"type": "text", "text": "\n".join(
+                            ["", text, *(f"- [{n}] {option}" for n, option in enumerate(options, 1)), ""])})
+                    emit({**out, "result": {"stopReason": "end_turn", "usage": {"inputTokens": 120, "outputTokens": 9}}})
+                    continue
+                fields = {}
+                for n, (text, options, many) in enumerate(questions, 1):
+                    rows = [{"const": str(i), "title": option} for i, option in enumerate(options, 1)]
+                    fields[f"q{n}"] = {"title": text, **({"type": "array", "items": {"anyOf": rows}} if many else
+                                                         {"type": "string", "oneOf": rows})}
+                    fields[f"q{n}_other"] = {"type": "string", "title": "Other", "description": f"Optional free-form answer to: {text}"}
+                emit({"jsonrpc": "2.0", "method": "elicitation/create", "id": "1", "params": {
+                    "sessionId": "foreign" if MODE == "foreign_question" else sid, "toolCallId": shown["toolCallId"], "mode": "form",
+                    "message": f"The agent has {len(questions)} questions.",
+                    "requestedSchema": {"type": "object", "properties": STATE.get("fields", fields)}}})
+                answer = incoming.get(timeout=HOLD)
+                assert answer["id"] == "1"
+                log(input_replies=answer["result"].get("content"), action=answer["result"]["action"])
+                if answer["result"]["action"] == "cancel":  # the user stopped. Skipping a question is no reason to end the turn
+                    stop = incoming.get(timeout=HOLD)
+                    assert stop["method"] == "session/cancel" and stop["params"]["sessionId"] == sid
+                    log(cancelled=NAME)
+                    emit({**out, "result": {"stopReason": "cancelled"}})
+                    continue
+                update("tool_call_update", status="in_progress", **shown)
+                update("tool_call_update", status="completed", **shown)
             if MODE in ("ask", "foreign", "always"):
                 ident = str(uuid.uuid4())
                 counted(150)

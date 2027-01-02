@@ -24,7 +24,6 @@ class TokenToggle(DesktopFixture):
         self.assertFalse(editor.toPlainText())
         self.assertTrue(w.chat.thread_area.isVisible())
         lines = [t.text() for t in w.thread_view.findChildren(QLabel)]
-        self.assertIn("Nexus", lines)
         self.assertIn("실시간 토큰 표시를 껐습니다.", lines)
         self.assertFalse(w.active_id or self.turns() or w.session.pending)
         w.close()
@@ -75,7 +74,7 @@ class TokenToggle(DesktopFixture):
             self.assertFalse(chat.token_timer.isActive())
         self.assertTrue(line.tokens.isHidden())
         self.assertFalse(line.tokens.text() or line.head.head.accessibleDescription())
-        self.assertFalse(w.usage.tokens or p.waiting or p.adding)
+        self.assertFalse(w.usage.tokens or p.messages.waiting or p.adding)
         p.composer.editor.setPlainText("/tokens")
         w.submit_now()
         self.assertIn("↑ 300 tokens", other.elapsed.text())
@@ -158,10 +157,10 @@ class TokenDisplay(DesktopFixture):
         gate = self.bin / "continue-codex-0"
         try:
             self.send("안녕")
-            self.assertIn("↑ ≈1 토큰", w.elapsed.text())
-            self.wait(lambda: "↑ ≈2 토큰" in w.elapsed.text())
+            self.assertIn("↑ ≈1 tokens", w.elapsed.text())
+            self.wait(lambda: "↑ ≈2 tokens" in w.elapsed.text())
             self.assertFalse(w.usage.tokens)
-            self.wait(lambda: "↓ ≈10 토큰" in w.elapsed.text())
+            self.wait(lambda: "↓ ≈10 tokens" in w.elapsed.text())
             self.assertNotIn("↑", w.elapsed.text())
         finally:
             gate.touch()
@@ -352,7 +351,7 @@ class TokenDisplay(DesktopFixture):
         self.assertNotIn("↑", w.elapsed.text())
         QApplication.processEvents()
         self.assertGreaterEqual(w.elapsed.width(), w.elapsed.sizeHint().width())
-        self.assertLess(w.elapsed.geometry().right(), p.interrupt_hint.geometry().left())
+        self.assertLess(w.elapsed.geometry().right(), p.progress.width())
         self.assertEqual(token_pair([{"usage": {"output": True, "input": -12}}]), "")
         self.assertEqual(token_pair([{"usage": None}]), "")
         self.assertEqual(token_pair([{"usage": {"output": 4}}]), "↑ — · ↓ 4 토큰")

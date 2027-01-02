@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 from unittest import mock
 
+from nexus_desktop import helpers
 from nexus_desktop.engine import DesktopSession, edit_preferences
 from nexus_terminal import team
 from nexus_terminal.codex_rpc import Codex
@@ -46,9 +47,8 @@ class HelperAccount(Base):
                     for name in ("pid", "sid"):
                         self.assertEqual(row[name] == first[name], kept, name)
                     short = kept and receipts
-                    self.assertEqual("Same chat." in row["prompt"], short)
-                    for text in ("Stand by the green", "Implement your part"):
-                        self.assertEqual(text in row["prompt"], not short)
+                    self.assertEqual(helpers.SAME in row["prompt"], short)
+                    self.assertEqual("Stand by the green" in row["prompt"], not short)
                 self.assertEqual(asked.call_count, 3 if same else 4)  # once per part, and once for a new client
 
     def test_another_account_between_parts_of_one_request_replaces_the_client_and_repeats_everything(self):

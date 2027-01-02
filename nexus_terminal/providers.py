@@ -31,10 +31,11 @@ CLAUDE_MODELS = ("opus", "sonnet", "haiku", "fable")
 CLAUDE_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 _CLAUDE_ID = re.compile(r"(?:claude-)?[a-z][a-z0-9.-]*(?:\[1m\])?")
 _CLAUDE_INIT = "nexus-model-list"
+# What each maker documents for Windows, and the program it leaves behind. Its new PATH only reaches programs started later.
 INSTALL = {
-    "codex": "npm install -g @openai/codex",
-    "claude": "https://code.claude.com 의 공식 설치 안내",
-    "agy": "Antigravity 공식 CLI 설치 안내",
+    "codex": ("irm https://chatgpt.com/codex/install.ps1 | iex", r"%LOCALAPPDATA%\Programs\OpenAI\Codex\bin\codex.exe"),
+    "claude": ("irm https://claude.ai/install.ps1 | iex", r"%USERPROFILE%\.local\bin\claude.exe"),
+    "agy": ("irm https://antigravity.google/cli/install.ps1 | iex", r"%LOCALAPPDATA%\agy\bin\agy.exe"),
 }
 _LOGIN = {"codex": ["login"], "claude": ["auth", "login", "--claudeai"], "agy": ["login"]}
 
@@ -151,12 +152,21 @@ def command(provider: str) -> list[str]:
         if found:
             return [found]
         shim = _which(provider + ".cmd")
+        if shim and (target := _npm_target(provider, shim)):
+            return target
+        own = os.path.expandvars(INSTALL[provider][1])
+        if os.path.isabs(own) and os.path.isfile(own):
+            return [own]
         if shim:
-            target = _npm_target(provider, shim)
-            if target:
-                return target
             raise CliMissing(f"{LABELS[provider]} 실행 파일을 찾을 수 없습니다 (.cmd만 있음)")
-    raise CliMissing(f"{LABELS[provider]} CLI가 설치되어 있지 않습니다. 설치: {INSTALL[provider]}")
+    raise CliMissing(f"{LABELS[provider]} CLI가 설치되어 있지 않습니다")
+
+
+def installed(provider: str) -> bool:
+    try:
+        return bool(command(provider))
+    except CliMissing:
+        return False
 
 
 # --- login and catalog ------------------------------------------------------
@@ -258,7 +268,23 @@ def login(provider: str, cwd: str) -> int:
     return process.foreground(command(provider) + _LOGIN[provider], cwd, child_env())
 
 
-# --- updates ----------------------------------------------------------------
+# --- installing and updating ------------------------------------------------
+
+def install(provider: str) -> tuple[str, str]:
+    """Run the maker's own installer in a console window. Returns (installed|failed, message)."""
+    shell = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+    home = os.path.expanduser("~")
+    try:
+        code = process.foreground(
+            [shell, "-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", INSTALL[provider][0]], home,
+            {**child_env(), "CODEX_NON_INTERACTIVE": "1"})  # otherwise it asks whether to open Codex in that window
+        compatibility.forget(provider)
+        # Only a client that answers is installed. An installer can also end with an error over a detail such as PATH.
+        version = _version(command(provider), home) if installed(provider) else None
+    except OSError as exc:
+        return "failed", redact(str(exc))
+    return ("installed", f"설치했습니다 ({version})") if version else ("failed", f"설치가 끝나지 않았습니다 (종료 코드 {code})")
+
 
 def _version(exe: list[str], cwd: str) -> str | None:
     hit = re.search(r"\d+(?:\.\d+)+", process.capture(exe + ["--version"], cwd, child_env())[1])

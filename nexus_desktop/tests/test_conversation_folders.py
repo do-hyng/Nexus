@@ -4,11 +4,12 @@ from __future__ import annotations
 from pathlib import Path
 from unittest.mock import patch
 
-from PySide6.QtWidgets import QDialog, QLabel, QMessageBox
+from PySide6.QtWidgets import QDialog, QLabel
 
 from nexus_desktop.engine import Archive
 from nexus_desktop.organize import DeleteDialog
 from nexus_desktop.outputs import Capture, EXISTING, INDIRECT, MODIFIED, OBSERVED, Removal
+from nexus_desktop.visuals import Question
 from nexus_desktop.tests.test_desktop import DesktopFixture
 from nexus_desktop.tests.test_library import seed
 from nexus_desktop.tests.test_recent import intercept
@@ -110,10 +111,10 @@ class ConversationFolders(DesktopFixture):
             self.assertEqual(len(box.selected()), 1)
             box.pick_all.click()
             self.assertEqual(len(box.selected()), 11)
-            with intercept(QMessageBox, lambda _: QMessageBox.StandardButton.No, "organize"):
+            with intercept(Question, lambda _: False, "organize"):
                 box.apply.click()
                 self.assertNotEqual(box.result(), QDialog.DialogCode.Accepted)
-            with intercept(QMessageBox, lambda _: QMessageBox.StandardButton.Yes, "organize"):
+            with intercept(Question, lambda _: True, "organize"):
                 box.apply.click()
             checked.append(box.result())
             return box.result()

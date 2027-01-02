@@ -8,21 +8,23 @@ import time
 from pathlib import Path
 from unittest import mock
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QMimeData, QPointF, Qt, QUrl
+from PySide6.QtGui import QDragEnterEvent, QDropEvent
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QDialog, QMessageBox
+from PySide6.QtWidgets import QApplication, QDialog
 
 from nexus_terminal.config import ConfigStore, PROVIDERS
 from nexus_terminal import team
 from nexus_terminal.tests.test_nexus_terminal import Base, result_folder
 from nexus_desktop.engine import Archive, preferences, edit_preferences
 from nexus_desktop.settings import AGENTS, Settings
-from nexus_desktop.visuals import apply_style
+from nexus_desktop.visuals import Question, apply_style
 from nexus_desktop.widgets import Editor, TextView
 from nexus_desktop.permission_ui import RetryPrompt
 from nexus_desktop.window import Window
 
 QT = QApplication.instance() or QApplication([])
+ASK = Question.__dict__["ask"]  # for tests that look at the question itself
 QT.setQuitOnLastWindowClosed(False)
 
 
@@ -33,8 +35,9 @@ class DesktopFixture(Base):
         self.windows = []
         self.enterContext(mock.patch.dict(os.environ, self.env))
         self.enterContext(mock.patch.object(sys, "excepthook", lambda k, v, tb: self.errors.append(v)))
-        self.dialog = self.enterContext(mock.patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes))
-        self.enterContext(mock.patch.object(QMessageBox, "warning", return_value=QMessageBox.StandardButton.Ok))
+        self.dialog = self.enterContext(mock.patch.object(Question, "ask", return_value=True))
+        self.enterContext(mock.patch.object(Question, "tell"))
+        self.animated = self.enterContext(mock.patch("nexus_desktop.window.animated", return_value=False))  # everything is in its place at once
         self.tidying = mock.patch.object(Window, "tidy_records")  # it would look into the real home
         self.tidying.start()
         self.addCleanup(self.tidying.stop)
@@ -74,6 +77,7 @@ class DesktopFixture(Base):
         self.win = w = Window(self.config, str(self.project))
         self.windows.append(w)
         w.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+        w.activateWindow = lambda: None  # an invisible window must not take the keyboard from whoever works on this PC
         w.show()
         self.wait(lambda: not w.fetching and not w.bus.callbacks)
         QTest.qWait(30)
@@ -87,7 +91,6 @@ class DesktopFixture(Base):
             w.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, False)
             w.show()
             w.windowHandle().requestActivate()
-            w.activateWindow()
             self.wait(w.isActiveWindow)
         return w
 
@@ -119,18 +122,45 @@ class DesktopFixture(Base):
         QTest.mouseClick(w.windowHandle(), Qt.MouseButton.LeftButton, pos=point)
         QT.processEvents()
 
-    def send(self, text, *, provider=None, model=None, effort=None):
+    def choose(self, provider, model=None, effort=None):
         w = self.win
+        w.composer.provider.populate(w.cfg, w.catalogs, (provider, model))
+        w.refresh_efforts(restore=effort)
+
+    def send(self, text, *, provider=None, model=None, effort=None):
         if provider or model or effort:
-            w.composer.provider.populate(w.cfg, w.catalogs, (provider, model))
-            w.refresh_efforts(restore=effort)
-        w.composer.editor.setPlainText(text)
-        if w.state == "running":
-            self.assertEqual(w.composer.send.property("symbol"), "stop")
-            QTest.keyClick(w.composer.editor, Qt.Key.Key_Return)
-        else:
-            self.assertEqual(w.composer.send.property("symbol"), "arrow")
-            w.composer.send.click()
+            self.choose(provider, model, effort)
+        self.win.composer.editor.setPlainText(text)
+        self.enter()
+
+    def enter(self):
+        """Send with the key the user chose."""
+        editor = self.win.composer.editor
+        QTest.keyClick(editor, Qt.Key.Key_Return, Qt.KeyboardModifier.ControlModifier if editor.key == "ctrl"
+                       else Qt.KeyboardModifier.NoModifier)
+
+    def escape(self):
+        QTest.keyClick(self.win.chat.field, Qt.Key.Key_Escape)
+
+    def drop(self, *files, data=None):
+        """Drop files on the conversation. Like Qt, give the event to the first part there that takes drops."""
+        if data is None:
+            data = QMimeData()
+            data.setUrls([QUrl.fromLocalFile(str(name)) for name in files])
+        w = self.win
+        target = w.childAt(w.chat.mapTo(w, w.chat.rect().center()))
+        while not target.acceptDrops():
+            target = target.parentWidget()
+        at = QPointF(target.rect().center())
+        copy, left, plain = Qt.DropAction.CopyAction, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier
+        for event in (QDragEnterEvent(at.toPoint(), copy, data, left, plain), QDropEvent(at, copy, data, left, plain)):
+            event.ignore()
+            QApplication.sendEvent(target, event)
+            self.assertTrue(event.isAccepted())
+
+    def assert_waits(self, item, waits=True):
+        """A message that the AI doesn't have yet is faded. It says nothing about it in words."""
+        self.assertEqual((item.waiting, item.view.faded, item.problem.isHidden()), (waits, waits, True))
 
     def connections(self, name="codex"):
         return [c for c in self.calls(name) if "connect" in c]
@@ -164,12 +194,6 @@ class DesktopFixture(Base):
         self.assertIsNone(QT.activeModalWidget())
         self.assertTrue(self.win.composer.isVisible())
         self.assertTrue(self.win.thread_view.isAncestorOf(card))
-        button = self.win.composer.send
-        if self.win.state in ("planning", "running"):
-            self.assertEqual(button.property("symbol"), "stop")
-            self.assertTrue(button.isEnabled())
-        else:
-            self.assertFalse(button.isEnabled())
         return card
 
     def idle(self):
@@ -190,7 +214,7 @@ class Desktop(DesktopFixture):
         self.assertTrue(w.start.isVisible())
         self.assertEqual(w.composer.editor.toPlainText(), draft)
         self.assertFalse(self.turns())
-        w.composer.send.click()
+        self.enter()
         self.idle()
         self.assertEqual(len(self.turns()), 1)
         self.assertEqual(w.thread_body.count(), 4)
@@ -248,8 +272,6 @@ class Desktop(DesktopFixture):
 
     def test_send_starts_file_task_without_a_preview(self):
         w = self.launch("claude")
-        self.assertEqual(w.composer.add.property("symbol"), "plus")
-        self.assertNotIn("계획", w.composer.send.accessibleName())
         w.resize(1500, 900)
         with mock.patch.object(QDialog, "exec", side_effect=AssertionError("unexpected dialog")):
             self.send("코드 구현해 줘")
@@ -352,7 +374,7 @@ class Desktop(DesktopFixture):
         w.restore(sid)
         self.idle()
         self.assertFalse(w.progress.isVisible())
-        self.assertTrue(w.composer.send.isEnabled())
+        self.assertTrue(w.composer.editor.isEnabled())
         self.assertTrue(w.chat.isAncestorOf(w.resume))
         self.assertTrue(w.resume.isVisible())
         self.assertEqual(w.session.journal.state, "uncertain")
@@ -430,7 +452,7 @@ class Desktop(DesktopFixture):
             self.assertTrue(tile.isVisible())
             self.assertGreater(tile.width(), 160)
         w.usage.hide()
-        self.assertTrue(w.composer.add.isVisible())
+        self.assertTrue(w.composer.editor.isVisible())
         w.append_message({"text": "답변 **확인**"})
         for key in ("dark", "light", "system"):
             w.save(lambda d: edit_preferences(d, theme=key))
@@ -499,19 +521,12 @@ class Desktop(DesktopFixture):
         w = self.launch()
         src = self.project / "경로.txt"
         src.write_text("원문은 입력되지 않음", encoding="utf8")
-        with mock.patch("nexus_desktop.workspace.QFileDialog.getOpenFileNames", return_value=([str(src)], "")):
-            w.attach()
-        self.assertIn(src.name, w.composer.editor.toPlainText())
-        self.assertNotIn("원문은", w.composer.editor.toPlainText())
-        with mock.patch("nexus_desktop.workspace.QFileDialog.getOpenFileNames", return_value=([str(self.bin/"agy.py")], "")):
-            w.attach()
-        self.assertNotIn("agy.py", w.composer.editor.toPlainText())
-        self.assertIn("작업 폴더", w.notice_label.text())
+        self.drop(src, self.bin / "agy.py")  # the second one lies outside the work folder
+        self.assertEqual(w.composer.editor.toPlainText(), f'"{src}" "{self.bin / "agy.py"}" ')
         w.resize(935, 630)
         w.composer.editor.setPlainText("긴 입력\n"*55)
         w.tell("연결 오류. " * 170)
         QTest.qWait(75)
-        self.assertLess(w.composer.editor.geometry().bottom(), w.composer.send.geometry().top())
         self.assertLess(w.composer.geometry().bottom(), w.height())
         self.assertGreater(w.composer.editor.verticalScrollBar().maximum(), 0)
 

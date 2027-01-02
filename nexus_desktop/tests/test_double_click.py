@@ -55,14 +55,19 @@ class DoubleClick(DesktopFixture):
         self.assertEqual(watch.kind, QEvent.Type.MouseButtonDblClick if double else QEvent.Type.MouseButtonPress)
 
     def decide(self, p, action, focus):
-        p.handle("inquiry", question("other", 1, 2))
-        panel = p.choices
-        if action == "arrow":
+        """Returns where the first press went. ``focus``: "typing" in the input, or in the answer to a question."""
+        panel = None
+        if action in ("submit", "option", "asked"):
+            p.composer.editor.typed_at = 0.
+            p.handle("inquiry", question("several" if action == "submit" else "other", 1, 2, "claude"))
+            panel = p.choices
+        if action == "submit":
             panel.editor.setPlainText("Blue")
             button = panel.send
         elif action == "option":
             button = panel.rows[0][0]
         else:
+            action = "no" if action == "asked" else action
             if action in ("retry", "cancel"):
                 card = RetryPrompt(p, STAGE)
                 button = card.yes if action == "retry" else card.no
@@ -71,14 +76,14 @@ class DoubleClick(DesktopFixture):
                 card = ToolPrompt(p, req, can_repeat=True)
                 button = getattr(card, action)
             p.present(card, lambda allowed: None)
-        field = {"input": p.composer.editor, "reply": panel.editor, "search": self.win.search}[focus]
+        field = self.win.search if focus == "search" else p.field
         field.setFocus()
         self.assert_focus(field)
         pos = self.first(button)
         self.assertIsNone(p.prompt)
-        if action in ("arrow", "option"):
+        if action in ("submit", "option"):
             self.assertIsNone(p.inquiry)
-            p.handle("inquiry", question("other", 2, 2))
+            p.handle("inquiry", question("other", 2, 2, "claude"))
         return pos
 
     @staticmethod
@@ -89,16 +94,17 @@ class DoubleClick(DesktopFixture):
 
     def test_same_viewport_double_click_selects_a_word(self):
         p = self.begin()
-        band = p.append_message({"text": "The build passed", "provider": "claude"})
-        answer = band.itemAt(1).widget().body
-        p.handle("inquiry", question("other"))
-        self.addCleanup(p.end_inquiry)
-        draft, reply = p.composer.editor, p.choices.editor
+        answer = p.append_message({"text": "The build passed", "provider": "claude"}).body
+        draft = p.composer.editor
         draft.setPlainText("Change the logo")
-        reply.setPlainText("Use blue instead")
-        settle()
-        for view, word in ((answer, "build"), (draft, "logo"), (reply, "blue")):
+        self.addCleanup(p.end_inquiry)
+        for word in ("build", "logo", "blue"):
             with self.subTest(word=word):
+                if word == "blue":
+                    p.handle("inquiry", question("other"))
+                    p.choices.editor.setPlainText("Use blue instead")
+                view = {"build": answer, "logo": draft, "blue": p.choices and p.choices.editor}[word]
+                settle()
                 pos = self.word_position(view, word)
                 self.assertIs(self.win.childAt(pos), view.viewport())
                 QTest.mouseDClick(self.win.windowHandle(), Qt.MouseButton.LeftButton, pos=pos)
@@ -111,9 +117,11 @@ class DoubleClick(DesktopFixture):
         w.resize(1200, 960)
         handle = w.windowHandle()
         origin = handle.position()
-        actions = ("yes", "repeat", "no", "option", "arrow", "retry", "cancel")
-        for action, under, focus in product(actions, ("blank", "answer", "input", "question"),
-                                            ("input", "reply", "search")):
+        actions = ("yes", "repeat", "no", "retry", "cancel", "asked", "option", "submit")
+        for action, under, focus in product(actions, ("blank", "answer", "typing", "question"), ("typing", "search")):
+            asking = action in ("asked", "option", "submit")
+            if under == "question" and not asking:
+                continue
             with self.subTest(action=action, under=under, focus=focus):
                 try:
                     draft.setPlainText("Keep this message")
@@ -121,17 +129,19 @@ class DoubleClick(DesktopFixture):
                     w.search.setText("Find")
                     pos = self.decide(p, action, focus)
                     panel = p.choices
-                    band = p.append_message({"text": "Answer with several words", "provider": "claude"})
-                    answer = band.itemAt(1).widget().body
+                    if asking:
+                        panel.editor.setPlainText("Keep this answer")
+                        panel.select(0)
+                    answer = p.append_message({"text": "Answer with several words", "provider": "claude"}).body
                     settle()
                     if under == "blank":
                         target = p.thread_view
                         local = target.mapTo(w, QPoint(3, 5))
                     elif under == "question":
                         target = panel
-                        local = panel.mapTo(w, QPoint(3, panel.editor.geometry().center().y()))
+                        local = panel.mapTo(w, QPoint(3, panel.own.geometry().center().y()))
                     else:
-                        view, word = (draft, "this") if under == "input" else (answer, "with")
+                        view, word = (p.field, "this") if under == "typing" else (answer, "with")
                         target, local = view.viewport(), self.word_position(view, word)
                     # Put each possible replacement under the same screen point without
                     # relying on the font or the exact position of the previous button.
@@ -141,9 +151,9 @@ class DoubleClick(DesktopFixture):
 
                     def state():
                         return (w.search.text(), w.search.cursorPosition(), w.search.selectedText(),
-                                panel.index, panel.selected.copy(), p.inquiry,
+                                asking and (panel.index, panel.selected.copy(), p.inquiry),
                                 [(e.toPlainText(), e.textCursor().anchor(), e.textCursor().position())
-                                 for e in (draft, panel.editor, answer)])
+                                 for e in (draft, answer, *([panel.editor] if asking else []))])
 
                     before = state()
                     self.second(target, local, 0)
@@ -179,24 +189,28 @@ class DoubleClick(DesktopFixture):
 
     def test_answers_and_checkboxes(self):
         p = self.begin()
-        for gap, action in product((60, 180, 400, 700), ("send", "option", "several")):
+        for gap, action in product((60, 180, 400, 700), ("submit", "option", "several")):
             with self.subTest(gap=gap, action=action):
-                first = question("several" if action == "several" else "other", 1, 2)
+                kind = "other" if action == "option" else "several"
+                first = question(kind, 1, 2, "claude")
+                p.composer.editor.typed_at = 0.
                 p.handle("inquiry", first)
                 panel = p.choices
                 try:
-                    if action == "send":
+                    if action == "submit":
                         QTest.keyClicks(panel.editor, "blue")
-                    pos = self.first(panel.send if action == "send" else panel.rows[0][0])
+                    pos = self.first(panel.send if action == "submit" else panel.rows[0][0])
                     if action == "several":
                         self.assertEqual(panel.selected, {0})
                         self.second(panel.rows[0][0], pos, gap)
                         self.assertEqual(panel.selected, set() if gap == 700 else {0})
                     else:
-                        self.assertEqual(first.answer, ["blue" if action == "send" else "Red"])
-                        following = question("other", 2, 2)
+                        self.assertEqual(first.answer, ["blue" if action == "submit" else "Red"])
+                        following = question(kind, 2, 2, "claude")
                         p.handle("inquiry", following)
-                        self.second(panel.send if action == "send" else panel.rows[0][0], pos, gap)
+                        if action == "submit":
+                            panel.toggle(0)
+                        self.second(panel.send if action == "submit" else panel.rows[0][0], pos, gap)
                         self.assertEqual(following.answer, ["Red"] if gap == 700 else None)
                 finally:
                     p.end_inquiry()

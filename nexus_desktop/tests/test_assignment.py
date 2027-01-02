@@ -93,13 +93,13 @@ class Assignments(Base):
                 self.assertIn("Never change the old price.", again)
                 self.assertIn("Check this again.", again)
 
-    def test_same_task_uses_shorter_rules_without_weakening_access(self):
+    def test_a_helper_gets_the_words_of_the_main_ai_as_they_are(self):
+        """Nexus once wrote rules in front of and behind them. What a helper may do is up to its permissions."""
         self.configure()
-        task = {"role": "code", "task": "Check the fee."}
-        self.send("Work on the total.", codex={"handoffs": [task]})
-        self.send("Update the total.", codex={"handoffs": [task]})
-        first, later = [r["prompt"].split("You are taking one part")[-1] for r in self.turns("claude")]
-        self.assertLess(len(later), len(first) * .7)
-        self.assertIn("do not commit", later.lower())
-        self.assertIn("permission", later.lower())
-        self.assertIn("Check the fee.", later)
+        task = {"role": "code", "task": "Check the fee.\n  Keep `rate = 3`, and answer only \"OK\"."}
+        for text in ("Work on the total.", "Update the total."):
+            self.send(text, codex={"handoffs": [task]})
+        first, later = self.turns("claude")
+        for row in (first, later):
+            self.assertEqual(row["prompt"].partition("[Your part]\n")[2], task["task"] + "\n")
+            self.assertEqual(row["args"][row["args"].index("--permission-mode") + 1], "auto")

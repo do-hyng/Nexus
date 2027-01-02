@@ -70,11 +70,13 @@ class CardKeyboard(DesktopFixture):
         w, draft = self.win, p.composer.editor
         p.append_message({"text": "Testing the build", "provider": "codex"})
         self.copy_word(p.thread_view.findChild(TextView), "Testing")
-        p.handle("inquiry", question("free"))
         req = ToolRequest("codex", "command", ".", '{"command": "python tools/build.py"}', "", ("command",))
-        for text in ("", "Draft"):
-            with self.subTest(draft=text):
+        for asking, text in product((False, True), ("", "Draft")):
+            with self.subTest(asking=asking, draft=text):
                 draft.setPlainText(text)
+                if asking and not p.inquiry:
+                    draft.typed_at = 0.  # a while ago
+                    p.handle("inquiry", question("free"))
                 card = ToolPrompt(p, req)
                 p.present(card, lambda allowed: None)
                 try:
@@ -82,23 +84,25 @@ class CardKeyboard(DesktopFixture):
                     self.copy_word(card.details, "python")
                 finally:
                     self.mouse(card.no)
-                self.assert_focus(draft if text else p.choices.editor)
+                self.assert_focus(p.choices.editor if asking else draft)
                 QTest.keyClick(w.windowHandle(), "x")
-                self.assertEqual((draft.toPlainText(), p.choices.editor.take()), ("xDraft", "") if text else ("", "x"))
+                self.assertEqual((draft.toPlainText(), p.choices.editor.take() if asking else ""),
+                                 (text, "x") if asking else ("x" + text, ""))
 
     def test_card_clicks_keep_typing_in_the_chosen_editor(self):
         p = self.begin()
         w, draft = self.win, p.composer.editor
-        p.handle("inquiry", question("free"))
-        reply = p.choices.editor
         req = ToolRequest("codex", "read", ".", '{"file_path": "report.csv"}', "", ("read",))
-        fields = {"draft": draft, "reply": reply, "search": w.search}
-        for tool, name, text in product((False, True), fields, ("", "Keep")):
-            field = fields[name]
+        for asking, tool, name, text in product((False, True), (False, True), ("typing", "search"), ("", "Keep")):
+            if asking and not p.inquiry:
+                draft.clear()
+                draft.typed_at = 0.
+                p.handle("inquiry", question("free"))
+            typing = p.choices.editor if asking else draft
+            field = typing if name == "typing" else w.search
             for action in ("no", "yes", "repeat", "esc") if tool else ("no", "yes", "esc"):
-                with self.subTest(tool=tool, field=name, text=text, action=action):
-                    draft.setPlainText(text)
-                    reply.setPlainText("Answer")
+                with self.subTest(asking=asking, tool=tool, field=name, text=text, action=action):
+                    typing.setPlainText(text)
                     w.search.clear()
                     self.mouse(field)
                     card = ToolPrompt(p, req, can_repeat=True) if tool else RetryPrompt(p, STAGE)
@@ -127,10 +131,10 @@ class CardKeyboard(DesktopFixture):
                         self.assertEqual(decided, [action in ("yes", "repeat")])
                         self.assert_focus(field)
                         QTest.keyClick(w.windowHandle(), "x")
-                        expected = {"draft": text, "reply": "Answer", "search": ""}
+                        expected = {"typing": text, "search": ""}
                         expected[name] += "x"
-                        self.assertEqual({"draft": draft.toPlainText(), "reply": reply.toPlainText(),
-                                          "search": w.search.text()}, expected)
+                        self.assertEqual({"typing": typing.toPlainText(), "search": w.search.text()}, expected)
+                        self.assertEqual(draft.toPlainText(), "" if asking else typing.toPlainText())
                     finally:
                         if p.prompt:
                             card.reject()

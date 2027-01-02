@@ -1,11 +1,12 @@
 """Fixed text for an AI is in English. The user's own words go along unchanged."""
 import ast
+import json
 from pathlib import Path
 import re
 import unittest
 from types import SimpleNamespace
 
-from nexus_desktop import handover, questions
+from nexus_desktop import handover, helpers, meeting, questions, room
 from nexus_desktop.engine import Archive
 from nexus_desktop.locales.interface import activate, ui
 from nexus_desktop.locales.notifications import english
@@ -35,23 +36,44 @@ class Wording(unittest.TestCase):
             team.set_helper(cfg, role, policy="always")
         self.english(team.rules(cfg, PROVIDERS, "claude"))
 
-    def test_the_answer_stays_in_the_users_language(self):
-        for text in (lead.AGY_TITLE, app.CONTINUE, handover.HEAD, team.helper_prompt(
-                Stage("조사", "research", "claude", "m", "low"), {"task": "한글 과제", "files": []}, ".")):
+    def test_a_message_without_the_users_own_words_names_the_language(self):
+        for text in (lead.AGY_TITLE, app.CONTINUE):
             self.assertRegex(text, "(?i)language")
 
-    def test_what_a_helper_is_told(self):
+    def test_a_helper_gets_the_words_of_the_main_ai_and_no_advice(self):
+        """Rules on how to work, on reports and on what not to do stood here once. Permissions decide what a helper may do."""
         for role, name in team.HELPERS.items():
             for who in PROVIDERS:
                 for write in (True, False):
-                    stage = Stage(name, role, who, "m", "low", write=write)
-                    text = team.helper_prompt(stage, {"task": "Do it", "files": ["a.py"]}, ".")
-                    self.english(re.sub(r"\[Files in.*", "", text, flags=re.S))
-                    self.assertIn("[Your part]\nDo it\n\n[Related files]\na.py", text)
-                    self.assertIn("in the language of the task", text)
-                    self.assertEqual("[Files in the folder" in text, who == "agy" and not write)
-        text = team.helper_prompt(Stage("조사", "research", "agy", "m", "low"), {"task": "한글 과제", "files": []}, ".")
-        self.assertIn("[Your part]\n한글 과제\n", text)
+                    with self.subTest(role=role, who=who, write=write):
+                        stage = Stage(name, role, who, "m", "low", write=write)
+                        text = team.helper_prompt(stage, {"task": "한글 과제\n  둘째 줄", "files": ["a.py"]}, ".")
+                        place, _, part = text.rpartition("[Your part]\n")
+                        self.assertEqual(part, "한글 과제\n  둘째 줄\n\n[Related files]\na.py\n")
+                        self.assertEqual(place, team.listing(".") + "\n\n" if who == "agy" and not write else "")
+                        self.assertEqual(team.helper_prompt(stage, {"task": "t", "files": []}, ".").rpartition("[Your part]")[2], "\nt\n")
+        alone = team.helper_prompt(Stage("코드 작성", "code", "codex", "m", "low", write=True), {"task": "t", "files": [], "final": True}, ".")
+        self.assertEqual(alone, "Your answer goes straight to the user.\n\n[Your part]\nt\n")
+
+    def test_nothing_tells_an_ai_how_to_work(self):
+        """What has to be prevented is a matter of permissions and code. A sentence only brought results nobody had asked for."""
+        cfg = defaults()
+        for name in PROVIDERS:
+            cfg["providers"][name]["enabled"] = True
+        for role in team.HELPERS:
+            team.set_helper(cfg, role, policy="always")
+        row = {"id": "a", "kind": "report", "text": "r", "state": "waiting"}
+        said = [team.rules(cfg, PROVIDERS, name) + json.dumps(team.tools(cfg, PROVIDERS, name)) + team.summary(team.tools(cfg, PROVIDERS, name))
+                for name in PROVIDERS]
+        said += [app.STOPPED_TURN, app.CONTINUE, app.NEWCOMER, approvals.DECLINED, approvals.LOOK_ONLY, inquiries.ALONE, inquiries.ASK_IN_TEXT,
+                 outbox.FINISHED, outbox.LATE, outbox.EARLIER, outbox.words([row]), handover.HEAD, handover.LOOK_UP, handover.LEFT_OUT, handover.FOCUSED,
+                 handover.snapshot("", {}, {"request": "x"}), helpers._reminder(["a.py"]), room.HEAD, team.LOOK_ONLY, team.ONE_BY_ONE, team.standing("x"),
+                 meeting.PROPOSE, meeting.REVIEW, meeting.RESPOND, meeting.VERIFY, meeting.SUMMARIZE, agy_acp.SANDBOX_HINT, lead.READ_ONLY, lead.WRITABLE,
+                 Worker.follow(None, [{"kind": "message", "text": "x"}])]
+        advice = re.compile(r"(?i)\b(briefly|check once|verify|as needed|do not (?:repeat|retype|edit|change|commit|delegate|invent)|never (?:poll|guess)|"
+                            r"make sure|be careful|you own|build on the report|keep your role)\b")
+        for text in said:
+            self.assertIsNone(advice.search(text), text)
 
     def test_what_the_next_ai_reads(self):
         plan = {"id": "p", "kind": "plan", "items": [["done", "a"], ["active", "b"], ["pending", "c"], ["failed", "d"]]}

@@ -212,7 +212,7 @@ class ClientRecovery(ChoiceFixture):
                 old = self.turns()[-1]
                 self.pick(("codex", "gpt-top"), "high", "auto")
                 self.chat("/compact")
-                self.assertIn("대화를 압축했습니다", self.lines())
+                self.assertIn("Context compacted", self.lines())
                 actual = [c for c in self.calls() if c.get("compact")][-1]
                 self.assertEqual(actual["pid"], old["pid"])
                 expected = ("gpt-mini", "low") if older else ("gpt-top", "high")

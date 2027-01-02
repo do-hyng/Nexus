@@ -33,53 +33,46 @@ class ComposerText(DesktopFixture):
                     self.assertEqual(prompt.count(part), 1, prompt)
                 w.close()
 
-    def test_a_question_during_file_selection_does_not_take_the_attachment(self):
+    def test_a_dropped_file_goes_where_the_user_writes(self):
+        """Into the message while the user still writes one. Then into the answer, if the question takes other words."""
         source = self.project / "Sample.txt"
         source.write_text("chosen", encoding="utf-8")
-        for name in ("codex", "claude"):
+        for name in ("codex", "claude", "agy"):
             with self.subTest(name=name):
                 self.state(**{name: {"mode": "native_question"}})
                 w = self.launch(name, language="en")
                 self.send("Help with choices", provider=name)
                 editor = w.composer.editor
                 editor.insertPlainText("See also")
-
-                def choose(*_):
-                    self.wait(lambda: w.chat.inquiry is not None)
-                    return [str(source)], ""
-
-                with patch("nexus_desktop.workspace.QFileDialog.getOpenFileNames", choose):
-                    w.composer.add.click()
-                self.assertFalse(editor.isReadOnly())
-                during = editor.toPlainText()
+                self.wait(lambda: w.chat.inquiry is not None)
+                if not w.composer.surface.isHidden() or name == "codex":  # whose first question has only options
+                    self.drop(source)
+                else:
+                    editor.insertPlainText(f' "{source}" ')
                 w.chat.choices.rows[1][0].click()
                 self.wait(lambda: w.chat.inquiry and w.chat.inquiry.current == 2)
-                QTest.keyClicks(w.chat.choices.editor, "Gallery")
-                w.chat.choices.send.click()
+                self.assertTrue(w.composer.surface.isHidden())
+                QTest.keyClicks(w.focusWidget(), "As in")
+                self.drop(source)
+                QTest.keyClick(w.focusWidget(), Qt.Key.Key_Return, Qt.KeyboardModifier.ControlModifier)
                 self.idle()
                 w.close()
-                self.assertEqual(during, editor.toPlainText())
                 replies, = [c["input_replies"] for c in self.calls(name) if "input_replies" in c]
-                self.assertNotIn(source.name, str(replies))
-                self.assertEqual(editor.toPlainText(), "See also\nAttached file paths\nSample.txt\n\n")
+                self.assertIn(f'As in "{source}"', str(replies).replace("\\\\", "\\"))
+                self.assertEqual(editor.toPlainText(), f'See also "{source}" ')
 
-    def test_an_attachment_survives_a_question_ending_during_file_selection(self):
+    def test_a_dropped_file_survives_a_question_that_ends(self):
         self.state(claude={"mode": "native_question"})
         w = self.launch("claude", language="en")
         source = self.project / "Sample.txt"
         source.write_text("chosen", encoding="utf-8")
         self.send("Help with choices")
         self.wait(lambda: w.chat.inquiry is not None)
-        QTest.keyClicks(w.composer.editor, "See also")
-
-        def choose(*_):
-            w.stop()
-            self.idle()
-            return [str(source)], ""
-
-        with patch("nexus_desktop.workspace.QFileDialog.getOpenFileNames", choose):
-            w.composer.add.click()
-        self.assertEqual(w.composer.editor.toPlainText(), "See also\nAttached file paths\nSample.txt\n\n")
+        QTest.keyClicks(w.focusWidget(), "See also")
+        self.drop(source)
+        w.stop()
+        self.idle()
+        self.assertEqual(w.composer.editor.toPlainText(), f'See also "{source}" ')
         self.assertFalse(any("input_replies" in c for c in self.calls()))
 
     def test_attachment_survives_shift_enter_takeover_and_compact(self):
@@ -87,13 +80,12 @@ class ComposerText(DesktopFixture):
         source = self.project / "Sample\u00a01.png"
         source.write_bytes(b"chosen")
         (self.project / "Sample 1.png").write_bytes(b"different")
-        with patch("nexus_desktop.workspace.QFileDialog.getOpenFileNames", return_value=([str(source)], "")):
-            w.attach()
+        self.drop(source)  # no picture, whatever its name says
         editor = w.composer.editor
         editor.insertPlainText("Compare\u00a0them.")
         QTest.keyClick(editor, Qt.Key.Key_Return, Qt.KeyboardModifier.ShiftModifier)
         editor.insertPlainText("Only read.\u2028First line.\u2029Second line.")
-        expected = f"Attached file paths\n{source.name}\n\nCompare\u00a0them.\nOnly read.\nFirst line.\nSecond line."
+        expected = f'"{source}" Compare\u00a0them.\nOnly read.\nFirst line.\nSecond line.'
         w.submit()
         self.idle()
         self.assertEqual(self.turns("codex")[-1]["prompt"], expected)
@@ -112,7 +104,7 @@ class ComposerText(DesktopFixture):
         self.wait(lambda: self.turns("codex") and w.accept)
         held, draft = "    Use Sample\u00a01.png", "Also verify\u00a0the size."
         self.send(held, provider="claude")
-        self.wait(lambda: w.chat.waiting)
+        self.wait(lambda: w.chat.queue.held)
         w.composer.editor.setPlainText(draft)
         w.chat.take_back()
         expected = held + "\n\n" + draft

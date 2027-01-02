@@ -5,7 +5,7 @@ import re
 import uuid
 from collections import deque
 
-from . import __version__, approvals, inquiries, leftovers, outbox, planner, providers, team
+from . import __version__, approvals, images, inquiries, leftovers, outbox, planner, providers, team
 from .codex_children import Child, ChildFact, tag
 from .process import WINDOWS
 from .sessions import digest, path_key
@@ -51,7 +51,9 @@ def _rpc_error(error):
 
 
 def _inputs(prompt):
-    return [{"type": "text", "text": prompt}]
+    """Codex reads the pictures itself and labels them [Image #1] and so on, in this order."""
+    words, files = images.split(prompt)
+    return [*({"type": "localImage", "path": path} for path in files), {"type": "text", "text": words}]
 
 
 def _messages(event, col, *, child=False):

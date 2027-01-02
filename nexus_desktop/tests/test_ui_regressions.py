@@ -31,7 +31,6 @@ class ChatControls(DesktopFixture):
         for index, expected in ((1, {1}), (1, set()), (1, {1}), (0, {1, 0})):
             QTest.mouseClick(w.chat.choices.rows[index][0], Qt.MouseButton.LeftButton)
             self.assertEqual(w.chat.choices.selected, expected)
-            self.assertEqual(w.composer.send.property("symbol"), "stop")
         QTest.mouseClick(w.chat.choices.send, Qt.MouseButton.LeftButton)
         self.idle()
         self.assertEqual([c["input_replies"] for c in self.calls() if "input_replies" in c],

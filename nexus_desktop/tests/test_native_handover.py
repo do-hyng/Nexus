@@ -41,12 +41,12 @@ class NativeSwitch(ChoiceFixture):
         self.send("Which work is complete?", provider="claude")
         self.idle()
         prompt = self.turns("claude")[-1]["prompt"]
-        self.assertEqual(prompt.count("Native subagent reports"), 1)
+        self.assertEqual(prompt.count("Reports of its own subagents"), 1)
         self.assertIn('"completed": 1', prompt)
         self.assertIn("prices.py", prompt)
         self.send("Thanks", provider="claude")
         self.idle()
-        self.assertNotIn("Native subagent reports", self.turns("claude")[-1]["prompt"])
+        self.assertNotIn("Reports of its own subagents", self.turns("claude")[-1]["prompt"])
 
     def test_helper_native_edits_reach_a_replacement_writer(self):
         w = self.launch("claude", "codex", "agy")
@@ -63,6 +63,6 @@ class NativeSwitch(ChoiceFixture):
         self.state(codex={"handoffs": [task]})
         self.chat("Continue on those files")
         prompt = self.turns("agy")[-1]["prompt"]
-        self.assertIn("Native subagent reports", prompt)
+        self.assertIn("Reports of its own subagents", prompt)
         self.assertIn("fees.py", prompt)
         self.assertIn("same_role", prompt)

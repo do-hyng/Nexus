@@ -55,8 +55,10 @@ class CountUp:
         return self.shown < self.target
 
 
-def token_pair(answers, direction=None):
-    """One counter while working, both on the finished reply and in usage details."""
+def token_pair(answers, direction=None, *, native=False):
+    """One counter while working, both on the finished reply and in usage details.
+
+    ``native``: in the words of the clients, which count in English."""
     inputs, outputs = [], []
     estimate = 0
     for answer in answers:
@@ -70,6 +72,9 @@ def token_pair(answers, direction=None):
         return ""
     incoming = f"{sum(inputs):,}" if inputs else "—"
     output = f"≈{sum(outputs) + estimate:,}" if estimate else f"{sum(outputs):,}" if outputs else "—"
+    if native:
+        number = incoming if direction == "input" else output
+        return f"{'↑' if direction == 'input' else '↓'} {number} tokens" if number != "—" else ""
     if direction == "input":
         return ui("↑ {incoming} 토큰", incoming=incoming)
     if direction == "output":
@@ -145,9 +150,8 @@ class Activity:
     def tokens(self):
         return token_pair([*self.answers, *self.live.values()])
 
-    @property
-    def running_tokens(self):
-        return token_pair([*self.answers, *self.live.values()], self.direction) if self.direction else ""
+    def running_tokens(self, native=False):
+        return token_pair([*self.answers, *self.live.values()], self.direction, native=native) if self.direction else ""
 
     def report(self, direction=None):
         groups = {}

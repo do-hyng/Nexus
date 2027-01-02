@@ -2,6 +2,51 @@
 
 [Releases and downloads](https://github.com/do-hyng/Nexus/releases) · [Release procedure](docs/RELEASING.md)
 
+## [v0.7.0](docs/releases/v0.7.0.md) · 2027-01-02
+
+- A chat now looks like the command-line app that is at work. Lines and status use that client’s own words, such as `Ran 2 commands` for Codex, `Searched for 1 pattern, read 2 files` for Claude Code and `Explored 2 files (…)` for Antigravity. Codex folds its work into `Worked for …` when it finishes.
+- A dot in the service’s color marks each message and step. The AI’s name appears only when another one takes over. Your own messages are rows that start with `>`, and the chat uses the full width of the window.
+- The first screen keeps a single line in the middle. When you send a message, the line slides down and widens into the chat. If animations are off in Windows, it changes at once.
+- The two Nexus modes are now called **Auto** and **Assemble**. They were **Default** and **Meeting**. Your saved roles and models stay as they are.
+- In **Assemble**, each AI is one folded line that follows its work. Open it at any time to read everything it says and does. Helpers in **Auto** work the same way. The lines keep their order when you reopen the chat.
+- **AI setup** at the top right shows who does what in this chat and opens the Nexus settings. Custom instructions, the time limit and the allowed models moved to the **All chats** tab.
+- Nexus dropped most of the fixed instructions it used to add. The AI gets your message word for word, and a helper gets the main AI’s assignment word for word, along with excerpts of the chat. Permissions still keep research and review read-only.
+- Automatic chat titles stay. The title request is kept apart from your words on all three services.
+- `/permissions` and the **Permissions** selector open the same four-line list above the message box. Full access asks once more before it turns on.
+- Drop files on the window or paste a picture. A picture appears as `[Image #1]` and any other file as its full path. One **Backspace** removes the whole reference.
+- When Codex, Claude Code or Antigravity asks a question, its choices take the place of the message box, with the keys and words of that client. Pick one with the arrow keys and **Enter**, a number or a click, or type an answer of your own where the client allows it. Your draft returns afterwards.
+- Questions from Antigravity now arrive as choices. Before, they appeared as plain text and the turn ended.
+- **Enter** sends and **Esc** stops. The buttons for adding files, sending and stopping are gone.
+- Messages you send during a task wait in faded text right above the message box, in the order you typed them. Each one moves into the chat once the AI has it. The hint below the message box that said **Enter** adds a request is gone.
+- The chat no longer shifts up when you start typing Korean, and long text in a narrow window is no longer cut off at the bottom of the message box.
+- Install a missing client or update it in **Settings**. All question windows share one design, and the folder menu no longer lists recent folders.
+- Start another chat in the same project while the first one runs. Each chat has its own history and approvals, and **Esc** stops only the open one. Edits to the same file can still conflict. Use separate folders or existing Git worktrees to isolate changes.
+- Nexus keeps uncertain files out of automatic deletion during parallel work. A nested project or an older private output folder may still have to wait.
+
+<details>
+<summary>한국어</summary>
+
+- 대화가 지금 일하는 CLI의 화면처럼 보입니다. 작업 줄과 상태는 그 CLI의 표현을 그대로 씁니다. Codex는 `Ran 2 commands`, Claude Code는 `Searched for 1 pattern, read 2 files`, Antigravity는 `Explored 2 files (…)`처럼 표시합니다. Codex는 작업이 끝나면 과정을 `Worked for …` 한 줄로 접습니다.
+- 메시지와 작업마다 서비스 색의 점이 붙습니다. AI 이름은 다른 AI로 바뀔 때만 나옵니다. 내가 보낸 메시지는 `>`로 시작하는 줄로 표시하고, 대화는 창 너비를 모두 씁니다.
+- 첫 화면에는 입력 줄 하나만 가운데에 있습니다. 메시지를 보내면 이 줄이 아래로 내려가며 대화 너비로 펼쳐집니다. Windows에서 애니메이션을 꺼 두었다면 바로 바뀝니다.
+- Nexus의 두 모드 이름이 **Auto**와 **Assemble**로 바뀌었습니다. 이전 이름은 **기본**과 **회의**입니다. 저장한 역할과 모델은 그대로 유지됩니다.
+- **Assemble**에서는 AI마다 한 줄로 접혀 있고 그 줄이 진행 상황을 따라갑니다. 언제든 펼치면 그 AI의 말과 작업을 모두 볼 수 있습니다. **Auto**의 도우미도 같습니다. 대화를 다시 열어도 줄의 순서가 그대로입니다.
+- 오른쪽 위 **AI 세팅**에서 이 대화의 역할을 보고 Nexus 설정을 열 수 있습니다. 사용자 지정 지침과 작업 시간, 사용할 모델은 **공통** 탭으로 옮겼습니다.
+- Nexus가 덧붙이던 고정 지시문을 대부분 없앴습니다. AI는 사용자가 쓴 메시지를 그대로 받고, 도우미는 메인 AI의 지시문을 대화 발췌와 함께 그대로 받습니다. 조사와 검토가 읽기 전용인 것은 계속 권한으로 지킵니다.
+- 제목 자동 생성은 유지합니다. 제목 요청은 세 서비스 모두 사용자의 말과 분리합니다.
+- `/permissions`와 입력창 아래 **권한** 버튼이 같은 네 줄 목록을 엽니다. 전체 허용은 켜기 전에 한 번 더 묻습니다.
+- 파일은 창에 끌어다 놓고 그림은 붙여 넣으세요. 그림은 `[Image #1]`로, 다른 파일은 전체 경로로 표시되고 **Backspace** 한 번으로 지워집니다.
+- Codex, Claude Code, Antigravity가 질문하면 입력창 자리에 선택지가 나옵니다. 키와 문구는 그 CLI와 같습니다. 방향키와 **Enter**, 숫자, 클릭으로 고르고, CLI가 허용하면 답을 직접 쓸 수도 있습니다. 쓰던 글은 답한 뒤 돌아옵니다.
+- Antigravity의 질문도 이제 선택지로 나옵니다. 전에는 일반 글로만 보이고 작업이 끝났습니다.
+- **Enter**로 보내고 **Esc**로 멈춥니다. 파일 추가, 보내기, 중지 버튼은 없앴습니다.
+- 작업 중에 보낸 메시지는 입력창 바로 위에서 보낸 순서대로 흐리게 기다립니다. AI가 받으면 대화로 옮겨집니다. **Enter**로 추가 요청을 보낸다는 입력창 아래 안내문은 없앴습니다.
+- 한글을 입력하기 시작할 때 대화가 위로 밀리지 않습니다. 좁은 창에서 긴 글을 쓸 때 입력창 아래쪽이 잘리지도 않습니다.
+- 설정에서 CLI를 설치하거나 업데이트할 수 있습니다. 모든 확인 창의 디자인을 통일했고, 폴더 메뉴에서 최근 폴더 목록을 뺐습니다.
+- 같은 프로젝트에서 다른 대화를 동시에 진행할 수 있습니다. 기록과 승인은 대화별로 분리하고 **Esc**는 열린 대화의 작업만 멈춥니다. 같은 파일을 동시에 편집하면 충돌할 수 있습니다. 작업을 분리하려면 다른 폴더나 기존 Git 워크트리를 선택하세요.
+- 병렬 작업 중 어느 대화에서 만들었는지 불확실한 파일은 삭제 대상으로 자동 선택하지 않습니다. 상위·하위 프로젝트나 이전 방식의 전용 결과물 폴더에서는 대기할 수 있습니다.
+
+</details>
+
 ## [v0.6.2](docs/releases/v0.6.2.md) · 2027-01-01
 
 - Open `/model` above the message box. Choose **Nexus → Default** for your usual team or **Nexus → Meeting** for a three-way discussion. Choose **Codex**, **Claude** or **Antigravity** to work directly with a model.

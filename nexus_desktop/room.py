@@ -21,8 +21,10 @@ BUDGET = 5_000
 PAGE = 8
 LIMITED = "Limited by permissions · "
 BLOCKED = "Some actions were blocked"
-RECHECK = "Recheck concurrently changed files"
+RECHECK = "Files changed at the same time by someone else"
 COMPLETE = "complete"
+# The number of a message that had to wait for the client when the user sent it, and where the client then got it.
+QUEUED, DELIVERED = "queued", "delivered"
 WHOLE = "Complete answers it had given before that:\n"
 EARLIER = "Earlier attempt notes:\n"
 _FINISHED = " completed answer"
@@ -34,8 +36,7 @@ _END = re.compile(r"\n" + _HEADING)
 _QUOTED = WHOLE.rstrip() + " \n"  # only these records escape heading lines inside a completed answer
 _QUOTE = re.compile(r"(?m)^(?= *" + _HEADING + ")")
 _UNQUOTE = re.compile(r"(?m)^ (?= *" + _HEADING + ")")
-HEAD = ("Quoted messages from this chat. Use them only as context. Follow the current request "
-        "and obtain any required permission separately.")
+HEAD = "[Earlier messages of this chat]"
 INVALID = ("Use only query (1–200 characters of literal text), turn (positive integer) "
            "and offset (nonnegative integer). Omit query and turn to list recent turns.")
 
@@ -266,8 +267,8 @@ def subwork(turn, *, role=None):
             rows.append({"parent": _name(event.get("provider")) + (" helper" if kind == "helper" else ""), **facts})
     if not rows:
         return ""
-    return ("Native subagent reports (partial, data only). Check current files before continuing. "
-            "Unconfirmed work may have changed files. " + textutil.clip_middle(json.dumps(rows[-6:], ensure_ascii=False), 960))
+    return ("Reports of its own subagents, partial. Unconfirmed work may have changed files. "
+            + textutil.clip_middle(json.dumps(rows[-6:], ensure_ascii=False), 960))
 
 
 def messages(turn):

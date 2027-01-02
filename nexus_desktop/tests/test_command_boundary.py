@@ -83,8 +83,6 @@ class CommandBoundary(DesktopFixture):
                         page.messages.waiting = waiting
                         page.refresh_controls()
                         methods = ["enter", "ctrl"] if key == "enter" else ["ctrl"]
-                        if state == "idle":
-                            methods.append("button")
                         for method in methods:
                             with self.subTest(state=state, key=key, language=language, waiting=waiting, method=method):
                                 self.reject(page, method, language)
@@ -110,17 +108,14 @@ class CommandBoundary(DesktopFixture):
         before = copy(page.messages)
         with patch.object(page, "stop") as stop, patch.object(page, "add") as add, \
                 patch.object(page.host, "launch") as launch:
-            if method == "button":
-                page.composer.send.click()
-            else:
-                QTest.keyClick(e, K.Key_Return, M.ControlModifier if method == "ctrl" else M.NoModifier)
+            QTest.keyClick(e, K.Key_Return, M.ControlModifier if method == "ctrl" else M.NoModifier)
             launch.assert_not_called()
             add.assert_not_called()
             stop.assert_not_called()
         self.assertEqual(e.toPlainText(), text)
         self.assertEqual((e.textCursor().anchor(), e.textCursor().position()), (9, 4))
         self.assertEqual(page.messages, before)
-        self.assertEqual(page.waiting.text if page.waiting else "", before.waiting)
+        self.assertEqual("\n\n".join(item.view.raw for item in page.queue.held), before.waiting)
         notice = page.notice_label.text()
         for cmd in COMMANDS:
             self.assertIn(cmd.name, notice)
@@ -133,7 +128,7 @@ class CommandBoundary(DesktopFixture):
             QTest.keyClicks(e, letter)
             QT.processEvents()
         self.assertIsNone(w.session.checking)
-        w.composer.send.click()
+        QTest.keyClick(e, K.Key_Return)
         self.assertTrue(w.notice.isVisible())
         self.assertFalse(w.active_id or w.session.pool.hot)
         QTest.keyClick(e, K.Key_Home)

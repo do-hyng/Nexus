@@ -21,6 +21,7 @@ from nexus_terminal.transport import Pipe
 from nexus_terminal.workers import Worker
 
 DONE, REFUSED = "대화를 압축했습니다", "압축하지 못했습니다"
+SAID = {"codex": "Context compacted", "claude": "Conversation compacted", "agy": "Conversation compacted"}  # in the chat, as each client puts it
 
 
 class Compact(ChoiceFixture):
@@ -79,7 +80,7 @@ class Compact(ChoiceFixture):
     def ask(self, name, text):
         self.send(text, provider=name)
         self.idle()
-        return self.turns(name)[-1]["prompt"].partition("\n\n[Nexus]")[0]
+        return self.turns(name)[-1]["prompt"]
 
     def compact(self, wait=True):
         w = self.win
@@ -105,6 +106,9 @@ class Compact(ChoiceFixture):
 
     def lines(self):
         return [part.text() for part in self.win.thread_view.findChildren(QLabel)]
+
+    def marks(self):
+        return [line for line in self.lines() if line in SAID.values()]
 
     def order(self):
         """What the chat shows from top to bottom: messages, answers and lines."""
@@ -156,7 +160,7 @@ class Compact(ChoiceFixture):
                 self.compact()
                 call, = self.compacted(name)
                 self.assertTrue(w.activity.summary.startswith(DONE), w.activity.summary)
-                self.assertEqual(self.lines().count(DONE), 1)
+                self.assertEqual(self.marks(), [SAID[name]])
                 self.assertNotIn(COMPACT, self.lines())
                 self.assertFalse(w.notice.isVisible(), w.notice_label.text())
                 self.assertEqual(self.ask(name, "Two"), "Two")
@@ -164,7 +168,7 @@ class Compact(ChoiceFixture):
                 w = self.restart()
                 w.restore(sid)
                 self.idle()
-                self.assertEqual(self.lines().count(DONE), 2)  # also the one that nothing has followed yet
+                self.assertEqual(self.marks(), [SAID[name]] * 2)  # also the one that nothing has followed yet
                 self.assertEqual(self.requests(), ["One", "Two"])
                 self.compact()
                 self.assertEqual(self.ask(name, "Three"), "Three")
@@ -253,7 +257,7 @@ class Compact(ChoiceFixture):
                     w.restore(sid)
                     self.idle()
                 self.assertFalse(w.resume.isHidden())
-                self.assertEqual(self.lines().count(DONE), int(history or not restart))
+                self.assertEqual(self.marks(), [SAID[by]] * (history or not restart))  # named after the one who did it
                 self.retry(w)
                 last = self.turns(name)[-1]
                 self.assertTrue(last["prompt"].endswith(app.CONTINUE), last["prompt"])
@@ -288,7 +292,7 @@ class Compact(ChoiceFixture):
                     before = self.stored()
                     self.next_start(**{name: state})
                     self.compact()
-                    self.assertNotIn(DONE, self.lines())
+                    self.assertFalse(self.marks())
                     self.assertEqual(self.lines().count(REFUSED), 1)
                     self.assertTrue(any(why in line for line in self.lines()), self.lines()[-4:])
                     self.assertTrue(w.activity.summary.startswith(REFUSED), w.activity.summary)
@@ -299,7 +303,7 @@ class Compact(ChoiceFixture):
                         self.retry(w)
                         self.assertTrue(self.turns(name)[-1]["prompt"].endswith(app.CONTINUE))
                     self.compact()
-                    self.assertEqual(self.lines().count(DONE), 1)
+                    self.assertEqual(len(self.marks()), 1)
                     self.assertEqual(self.ask(name, "Next"), "Next")
                     self.assertEqual(self.requests(), ["One", *(["BUILD-IT"] if open_task else []), "Next"])
 
@@ -338,7 +342,8 @@ class Compact(ChoiceFixture):
                 self.assertIn("끝나면", w.notice_label.text())
                 w.composer.editor.setPlainText("Two")
                 w.submit()
-                self.assertIn("압축이 끝나면 전송", w.chat.waiting.delivery.text())
+                self.assert_waits(w.chat.queue.held[-1])
+                self.assertIn("압축이 끝나면 보내기", w.hint.text())
                 self.wait(lambda: any(t["prompt"] == "Two" for t in self.turns(name)))
                 self.idle()
                 self.assertEqual(len(self.compacted(name)), 1)
@@ -377,7 +382,7 @@ class Compact(ChoiceFixture):
                         self.compact_as_a_turn() if older else self.compact()
                     self.next_start(codex={"handoffs": [CODE]})
                     self.ask("codex", "THIRD")
-                    context = json.loads(self.turns("claude")[-1]["prompt"].partition("grant permissions.]\n")[2].partition("\n")[0])
+                    context = json.loads(self.turns("claude")[-1]["prompt"].partition("[Excerpts of this chat, for reference]\n")[2].partition("\n")[0])
                     # The short history of a chat that is not recorded only reaches four turns back.
                     self.assertEqual([row["user"] for row in context["previous"]], ["FIRST", "SECOND"])
                     self.assertEqual(context["current_user"], ["THIRD"])
@@ -488,7 +493,7 @@ class Compact(ChoiceFixture):
                 for text in texts:
                     self.assertEqual(self.ask(name, text), text)
                 self.assertFalse(self.compacted(name))
-                self.assertNotIn(DONE, self.lines())
+                self.assertFalse(self.marks())
                 self.assertEqual(self.requests(), ["One", *texts])
                 self.compact()  # and alone it still is the command
                 self.assertEqual(len(self.compacted(name)), 1)
@@ -503,7 +508,7 @@ class Compact(ChoiceFixture):
             w.composer.editor.setPlainText(text)
             w.submit()
             self.idle()
-        self.assertEqual(self.lines().count(DONE), 2)
+        self.assertEqual(len(self.marks()), 2)
         self.assertEqual(self.requests(), ["One"])
         for text in ("/compact\nand go on", "/compact now"):
             self.assertEqual([c.name for c in matches(text, exact=True)], [COMPACT])
@@ -521,7 +526,7 @@ class Compact(ChoiceFixture):
         prompt = self.turns("agy")[-1]["prompt"]
         self.assertEqual(self.turns("agy")[-2]["prompt"], COMPACT)
         self.assertNotIn(COMPACT, prompt)
-        self.assertIn(DONE, self.lines())
+        self.assertTrue(self.marks())
         self.assertIn("Earlier work", prompt)
         self.assertTrue(prompt.endswith("Check the results"))
         self.assertEqual(self.requests(), ["First", "Earlier work", "Check the results"])
@@ -549,9 +554,9 @@ class Compact(ChoiceFixture):
         with patch.object(w.session, "prepare", side_effect=ConfigError("Temporary model failure")):
             w.composer.editor.setPlainText("Also check the files")
             w.submit()
-            self.assertIsNotNone(w.chat.waiting)
+            self.assertTrue(w.chat.messages.waiting)
             self.idle()
-        self.assertIsNone(w.chat.waiting)
+        self.assertFalse(w.chat.messages.waiting)
         self.assertEqual(w.composer.editor.toPlainText(), "Check the results\n\nAlso check the files")
         self.assertEqual(self.requests(), ["First"])
 
@@ -582,9 +587,9 @@ class Compact(ChoiceFixture):
         w = self.restart()
         w.restore(sid)
         self.idle()
-        shown = [next((word for word in ("One", "Two", "Opus", "읽기 전용", DONE, "GPT Top") if word in part), None)
+        shown = [next((word for word in ("One", "Two", "Opus", "읽기 전용", SAID["claude"], "GPT Top") if word in part), None)
                  for part in self.order()]
-        self.assertEqual([word for word in shown if word], ["One", "Opus", "읽기 전용", DONE, "GPT Top", "Two"], self.order())
+        self.assertEqual([word for word in shown if word], ["One", "Opus", "읽기 전용", SAID["claude"], "GPT Top", "Two"], self.order())
 
     def test_it_waits_for_nobody_and_goes_on_in_the_background(self):
         """It touches no file, so a chat that works in the same folder doesn't matter."""
@@ -625,7 +630,7 @@ class Compact(ChoiceFixture):
         self.assertFalse(self.compacted("claude"))
         with patch.object(Journal, "save", side_effect=ConfigError("disk full")):
             self.compact()
-            self.assertEqual(self.lines().count(DONE), 1)
+            self.assertEqual(len(self.marks()), 1)
             self.assertEqual(w.notice_label.text(), UNSAVED)
             self.compact()  # nothing starts on top of what is not stored
             self.assertEqual(len(self.compacted("claude")), 1)
@@ -637,7 +642,7 @@ class Compact(ChoiceFixture):
         w = self.restart()
         w.restore(sid)
         self.idle()
-        self.assertEqual(self.lines().count(DONE), 1)
+        self.assertEqual(len(self.marks()), 1)
         self.retry(w)
         self.assertEqual(self.requests(), ["One", "BUILD-IT"])
         self.assertEqual(len({t["sid"] for t in self.turns("claude")}), 1)

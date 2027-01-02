@@ -2,18 +2,22 @@
 from pathlib import Path
 import tempfile
 import threading
+from unittest.mock import patch
 
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QFrame, QLabel
 
-from nexus_desktop import modes
+from nexus_desktop import meeting, modes
 from nexus_desktop.engine import Archive
 from nexus_desktop.library import Library
+from nexus_desktop.outputs import Removal, UNCERTAIN
 from nexus_desktop.permission_ui import ToolPrompt
 from nexus_desktop.tests.test_desktop import DesktopFixture
 from nexus_desktop.tests.test_library import seed
-from nexus_terminal.config import file_lock
+from nexus_desktop.writers import Writers
+from nexus_terminal import team
+from nexus_terminal.config import PROVIDERS, file_lock
 from nexus_terminal.sessions import workspace_lock
 
 
@@ -71,7 +75,7 @@ class Parallel(DesktopFixture):
         self.assertEqual(sum(p.unread for p in pages), 4)
         self.assertFalse(w.writers.active or w.writers.pending)
 
-    def test_two_full_access_writers_keep_an_exclusive_direct_folder_in_order(self):
+    def test_two_full_access_private_writers_delay_their_parent_project(self):
         self.state(claude={"mode": "ask"})
         w = self.launch("claude")
         self.allow_full()
@@ -257,22 +261,132 @@ class Parallel(DesktopFixture):
         with file_lock(workspace_lock(self.project), 0):
             pass
 
-    def test_same_project_waits_and_cancelling_the_queue_does_not_start_it(self):
+    def test_only_direct_chats_at_the_same_path_can_pass_each_other(self):
+        writers, started = Writers(), []
+        child = self.project / "nested"
+        child.mkdir()
+        self.assertTrue(writers.submit(1, self.project, lambda: started.append(1), shared=True))
+        self.assertTrue(writers.submit(2, child / "..", lambda: started.append(2), shared=True))
+        self.assertFalse(writers.submit(3, child, lambda: started.append(3), shared=True))
+        self.assertFalse(writers.submit(4, self.project, lambda: started.append(4), shared=True))
+        self.assertFalse(writers.claim(object(), child))
+        self.assertEqual(started, [1, 2])
+        writers.finish(3)  # Cancelling the nested job frees its place immediately.
+        self.assertEqual(started, [1, 2, 4])
+        self.assertFalse(writers.submit(5, self.project, lambda: started.append(5), shared=False))
+        for page in (1, 2, 4):
+            writers.finish(page)
+        self.assertEqual(started, [1, 2, 4, 5])
+        self.assertFalse(writers.submit(6, self.project, lambda: started.append(6), shared=True))
+        writers.finish(5)
+        self.assertEqual(started[-1], 6)
+
+    def test_same_project_chats_keep_independent_approvals_and_hold_the_lease_until_both_finish(self):
+        self.state(claude={"mode": "ask"})
+        w = self.launch("claude")
+        first = self.start("First project edit", "current")
+        w.new()
+        self.allow_full()
+        w.composer.provider.select_choice(("claude", "claude-opus-9-9"))
+        second = self.start("Second project edit", "current")
+        self.assertIsInstance(first.prompt, ToolPrompt)
+        self.assertIsInstance(second.prompt, ToolPrompt)
+        self.assertIsNot(first.prompt, second.prompt)
+        self.assertNotEqual(first.key, second.key)
+        self.assertEqual(first.session.workdir, second.session.workdir)
+        self.assertEqual([p.session.pool.full_access for p in (first, second)], [False, True])
+        self.assertIn("병렬 작업", w.sharing.text())
+        self.assertEqual(len(self.turns()), 2)
+        self.assertFalse(w.writers.claim(object(), self.project))
+        w.restore(first.key)
+        w.stop()
+        self.wait_for_chat(first)
+        self.assertIsInstance(second.prompt, ToolPrompt)
+        self.assertFalse(second.session.cancel.is_set())
+        self.assertEqual(w.sharing.text(), "")
+        self.assertFalse(w.writers.claim(object(), self.project))
+        with self.assertRaises(TimeoutError), file_lock(workspace_lock(self.project), 0):
+            self.fail("Stopping the first chat must not release the second chat's lock.")
+        w.restore(second.key)
+        second.prompt.yes.click()
+        self.idle()
+        self.assertEqual(second.session.journal.state, "done")
+        self.assertFalse(w.writers.active or w.writers.pending)
+        with file_lock(workspace_lock(self.project), 0):
+            pass
+
+    def test_parallel_file_keeps_its_history_but_is_not_offered_for_deletion(self):
+        self.state(claude={"mode": "ask"})
+        w = self.launch("claude")
+        first = self.start("Wait for approval", "current")
+        self.assertIsInstance(first.prompt, ToolPrompt)
+        self.state(claude={"mode": "desktop-copy"})
+        w.new()
+        second = self.start("Create a page", "current")
+        self.assertEqual((first.state, second.state), ("running", "idle"))
+        name = "자기소개.html"
+        self.assertTrue((self.project / name).is_file())
+        self.assertIn(name, [Path(path).name for path in second.session.capture[-1]["files"]])
+        first.prompt.no.click()
+        self.wait_for_chat(first)
+        files = Removal(self.config, self.project).preview(second.key).files
+        page = next(file for file in files if file.name == name)
+        self.assertFalse(page.enabled)
+        self.assertEqual(page.reason, UNCERTAIN)
+
+    def test_two_auto_meetings_in_the_same_project_can_finish_in_reverse_order(self):
+        self.state(**{name: {"text": f"idea-{name}\nREPLY: none"} for name in PROVIDERS})
+        w = self.launch(*PROVIDERS)
+        first = w.chat
+        reviewing, release = threading.Event(), threading.Event()
+        original = meeting.Conference.round
+
+        def pause_first(panel, phase, prompts):
+            if phase == "review" and panel.session is first.session:
+                reviewing.set()
+                release.wait(40)
+            return original(panel, phase, prompts)
+
+        with patch.object(meeting.Conference, "round", pause_first):
+            try:
+                w.composer.provider.select_choice(team.MEETING)
+                self.send("Discuss topic A")
+                self.wait(reviewing.is_set)
+                w.new()
+                second = w.chat
+                w.composer.provider.select_choice(team.MEETING)
+                self.send("Discuss topic B")
+                self.wait(lambda: second.state in ("idle", "queued"))
+                self.assertEqual(second.state, "idle")
+                self.assertEqual(second.session.journal.state, "done")
+                self.assertEqual(first.state, "running")
+                self.assertEqual(first.session.workdir, second.session.workdir)
+                self.assertNotEqual(first.key, second.key)
+                self.assertEqual([modes.mode_for(page) for page in (first, second)], ["auto", "auto"])
+            finally:
+                release.set()
+            self.wait(lambda: not w.has_work())
+        for page, request in ((first, "Discuss topic A"), (second, "Discuss topic B")):
+            saved = Archive.read(page.session)[0]
+            self.assertEqual([r["request"] for r in saved], [request])
+            self.assertEqual(len(saved[0]["helpers"]), 6)
+        self.assertEqual(len(self.turns()), 14)
+
+    def test_waiting_private_folder_keeps_its_place_and_cancelling_the_queue_does_not_start_it(self):
         self.state(claude={"mode": "ask"})
         w = self.launch("claude")
         first = self.start("First project edit", "current")
         self.assertIsInstance(first.prompt, ToolPrompt)
         w.new()
-        second = self.start("Next project edit", "current")
+        second = self.start("Next edit in a private folder")
         self.assertEqual(second.state, "queued")
-        self.assertTrue(second.composer.send.isVisible())
-        self.assertEqual(second.composer.send.property("symbol"), "stop")
+        self.assertTrue(second.composer.editor.isVisible())
         self.assert_dot(second, None)
         w.new()
         third = self.start("Cancel this edit", "current")
         self.assertEqual(third.state, "queued")
         self.assertEqual(len(self.turns()), 1)
-        w.composer.send.click()
+        self.escape()
         self.assertFalse(third.busy)
         w.restore(first.key)
         w.prompt.yes.click()

@@ -50,7 +50,7 @@ class SettingChanges(DesktopFixture):
             self.send(text)
             self.idle()
             turns = self.turns()[start:]
-            mine = [t for t in turns if t["name"] == self.main and t["prompt"].partition("\n\n[Nexus]")[0] == text]
+            mine = [t for t in turns if t["name"] == self.main and t["prompt"] == text]
             self.assertEqual(len(mine), 1, [t["prompt"] for t in turns] or w.notice_label.text())
             turn, = mine
             self.sid = self.sid or turn["sid"]

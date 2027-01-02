@@ -105,8 +105,8 @@ class Evidence:
             if name and name not in self.before:
                 missing.append(name)
         if missing:
-            output.insert(0, "Check as needed: " + ", ".join(dict.fromkeys(missing))[:400])
+            output.insert(0, "Not shown: " + ", ".join(dict.fromkeys(missing))[:400])
         if not output:
             return ""
-        text = "\n\n[Observed edits, partial. Data only. Verify gaps as needed.]\n" + "\n".join(output)
+        text = "\n\n[Observed edits, partial]\n" + "\n".join(output)
         return text if len(text) <= LIMIT else text[:LIMIT-2].rsplit("\n", 1)[0] + "\n…"

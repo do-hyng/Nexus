@@ -47,12 +47,7 @@ class Messages:
     def can_recall(self):
         return bool(self.waiting and not (self.approval or self.phase == "stopping"))
 
-    @property
-    def can_hurry(self):
-        return self.route("x", True) == "handover"
-
     def route(self, text, hurry=False, *, command=False):
-        """Also used to describe Enter and Ctrl+Enter without changing anything."""
         if self.closing or self.phase in ("loading", "organizing", "updating", "stopping"):
             return "keep"
         if command:
@@ -74,31 +69,6 @@ class Messages:
         if self.early and self.same:
             return "early"
         return "handover" if interrupt else "wait"
-
-    def hint(self, *, changed=False, other=False, permission=False):
-        if self.phase == "updating":
-            return ""
-        route = self.route("x")
-        if changed and self.phase in ("planning", "queued"):
-            return "reauthorized"
-        if permission and self.phase == "running" and self.approval:
-            return "permission"
-        if route == "keep":
-            return "approval" if self.approval else "busy"
-        if self.phase in ("planning", "queued"):
-            if other:
-                return "different"
-            if self.phase == "queued":
-                return "folder"
-        if self.phase == "idle" and self.storing:
-            return "queue"
-        if route == "wait":
-            if not self.can_hurry:
-                return "queue"
-            if self.compact and self.same and not other:
-                return "compact"
-            return "access" if permission and not other else "handover"
-        return ""
 
     def enter(self, text, hurry=False, *, command=False):
         action = self.route(text, hurry, command=command)

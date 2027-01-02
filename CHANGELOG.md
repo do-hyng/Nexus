@@ -2,6 +2,23 @@
 
 [Releases and downloads](https://github.com/do-hyng/Nexus/releases) · [Release procedure](docs/RELEASING.md)
 
+## [v0.7.1](docs/releases/v0.7.1.md) · 2027-01-02
+
+- In **Assemble** and as a review helper, Claude Code can read files outside the chat’s folder, like Codex and a main AI. Before, Nexus refused this without asking, so only some of the AIs saw the folder you named.
+- A research helper from Claude Code no longer asks about every file outside the folder. Only **Ask for approval** still asks.
+- Antigravity answers in a read-only chat when a file is outside the folder. Before, the turn ended without an answer.
+- The text below the message box about **Enter** and **Ctrl+Enter** is gone. The keys work as before.
+
+<details>
+<summary>한국어</summary>
+
+- **Assemble**의 Claude Code와 검토 도우미로 일하는 Claude Code가 Codex나 메인 AI처럼 대화 폴더 밖의 파일을 읽습니다. 전에는 Nexus가 묻지 않고 거부해서 요청에 적은 폴더를 일부 AI만 볼 수 있었습니다.
+- Claude Code 조사 도우미가 폴더 밖 파일마다 묻지 않습니다. **직접 승인**에서만 묻습니다.
+- 읽기 전용 대화에서 Antigravity가 폴더 밖 파일을 읽고 답합니다. 전에는 답 없이 끝났습니다.
+- 입력창 아래에 나오던 **Enter**와 **Ctrl+Enter** 안내문을 없앴습니다. 키는 그대로 작동합니다.
+
+</details>
+
 ## [v0.7.0](docs/releases/v0.7.0.md) · 2027-01-02
 
 - A chat now looks like the command-line app that is at work. Lines and status use that client’s own words, such as `Ran 2 commands` for Codex, `Searched for 1 pattern, read 2 files` for Claude Code and `Explored 2 files (…)` for Antigravity. Codex folds its work into `Worked for …` when it finishes.

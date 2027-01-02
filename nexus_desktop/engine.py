@@ -1386,6 +1386,7 @@ class DesktopSession(app.Session):
             # A reviewer stays read-only even when the main agent may do anything.
             pool.full_access = self.pool.full_access and stage.write
             pool.native_review = call["reviewed"]
+            pool.free_reading = self.pool.free_reading
             pool.on_tokens = lambda provider, usage: self.tell_of(job, "tokens", {
                 "provider": provider, "model": stage.model, "role": stage.role, "helper": job.id, "usage": usage})
             pool.on_activity = lambda provider, action: active(action)
@@ -2005,8 +2006,15 @@ class DesktopSession(app.Session):
     def _rights(self, pool, access, mode):
         pool.full_access = mode == "full"
         pool.native_review = mode == "auto"
+        pool.free_reading = mode != "manual"  # only this mode asks about files outside the folder
         pool.approval = self.confirm if mode in (*modes.PROMPT_MODES, "full") else None
         pool.validate_access = lambda: self.access is access and access.mode(self.config(), self.cwd) == mode
+
+    def peer_rights(self, pool, name):
+        """In Assemble nobody writes. What the three read follows the chat, as for a main AI of the same service."""
+        pool.free_reading = self.pool.free_reading
+        if name == "claude" and self.pool.approval:  # the others read outside the folder without asking
+            pool.approval = lambda request: self.confirm(request, pool)
 
     def start_early(self, checking, choice, catalog):
         """On the chat lane, share only the process. A draft owns no turn, permissions or account receipt."""

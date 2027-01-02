@@ -441,7 +441,7 @@ class UsageInterface(td.DesktopFixture):
             self.assertEqual(w.deletion.message.objectName(), "bad")
             w.deletion.close_button.click()
             self.assertTrue(w.deletion.isHidden())
-            self.assertEqual(w.hint.isVisible(), chat)
+            self.assert_no_hint()
 
     def test_fade_restarts_and_cannot_hide_a_persistent_warning(self):
         w = self.launch()
@@ -457,5 +457,5 @@ class UsageInterface(td.DesktopFixture):
         toast.timer.start(10)
         self.wait(toast.isHidden)
         self.assertTrue(w.notice.isVisible())
-        self.assertFalse(w.hint.isVisible())
+        self.assert_no_hint()
         self.assertEqual(w.notice_label.text(), "삭제할 수 없습니다.")

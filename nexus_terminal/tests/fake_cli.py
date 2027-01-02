@@ -746,6 +746,7 @@ def run_live():
                       "index": 0, "delta": {"type": "text_delta", "text": part}}})
         if STATE.get("wait_for_release"):
             wait_for_release()
+        early = []  # messages that arrive behind an open question. The real client reads them after the answer
         if MODE in ("native_question", "foreign_question", "secret_question") and count == 1:
             questions = [{"question": "Which style?", "header": "Style",
                           "options": [{"label":"Minimal", "description":"Keep it simple"},
@@ -759,7 +760,9 @@ def run_live():
                     q.update(id=f"q{n}", isOther=n==1, isSecret=MODE=="secret_question")
                 emit({"method":"item/tool/requestUserInput", "id":"input-1",
                       "params":{"threadId":target,"turnId":turn,"itemId":"question-a","questions":questions}})
-                packet = incoming.get(timeout=HOLD)
+                while (packet := incoming.get(timeout=HOLD)).get("method") == "turn/steer":
+                    emit({"id": packet["id"], "result": {"turnId": turn}})
+                    early.append({**packet, "id": None})
                 if packet.get("method") == "turn/interrupt":
                     log(cancelled=NAME)
                     emit({"id":packet["id"], "result":{}})
@@ -774,7 +777,8 @@ def run_live():
                 emit({"type":"control_request","request_id":"input-2","session_id":target,
                       "request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","tool_use_id":"question-b",
                                  "input":{"questions":questions}}})
-                packet = incoming.get(timeout=HOLD)
+                while (packet := incoming.get(timeout=HOLD)).get("type") == "user":
+                    early.append(packet)
                 assert packet["response"]["request_id"] == "input-2"
                 response_body = packet["response"]["response"]
                 assert "updatedPermissions" not in response_body
@@ -976,6 +980,16 @@ def run_live():
             emit({"type": "control_request", "request_id": "approval-t", "session_id": sid, "request": {
                 "subtype": "can_use_tool", "tool_name": tool, "tool_use_id": "call-t", "input": STATE.get("input", {})}})
             log(permission=incoming.get(timeout=HOLD)["response"]["response"]["behavior"])
+        reading = ""
+        if NAME == "claude" and STATE.get("outside"):  # a file beside the folder, as Claude Code 2.1.358 handles it
+            given = lambda flag: ARGS[ARGS.index(flag) + 1] if flag in ARGS else ""
+            reading = "allow" if claude_mode in ("auto", "plan", "bypassPermissions") or "Read" in given("--allowedTools").split(",") else "deny"
+            asks = reading == "deny" and given("--permission-prompts") == "host"
+            if asks:
+                emit({"type": "control_request", "request_id": "outside-1", "session_id": sid, "request": {
+                    "subtype": "can_use_tool", "tool_name": "Read", "tool_use_id": "read-1", "input": {"file_path": STATE["outside"]}}})
+                reading = incoming.get(timeout=HOLD)["response"]["response"]["behavior"]
+            log(reading=reading, asked=asks)
         if MODE == "elicit":
             emit({"method": "mcpServer/elicitation/request", "id": "elicit-1", "params": {
                 **context, "serverName": "calendar", "mode": "form", "message": "Allow calendar to run create?",
@@ -1068,7 +1082,7 @@ def run_live():
             time.sleep(max(0, until - time.monotonic()))
         while time.monotonic() < until:
             try:
-                extra = incoming.get(timeout=max(0, until - time.monotonic()))
+                extra = early.pop(0) if early else incoming.get(timeout=max(0, until - time.monotonic()))
             except queue.Empty:
                 break
             if not extra:
@@ -1076,7 +1090,8 @@ def run_live():
             if NAME == "codex":
                 assert extra["method"] == "turn/steer" and extra["params"]["expectedTurnId"] == turn
                 detail = extra["params"]["input"][0]["text"]
-                emit({"id": extra["id"], "result": {"turnId": turn}})
+                if extra["id"] is not None:
+                    emit({"id": extra["id"], "result": {"turnId": turn}})
                 taken(context, detail, **number(extra["params"]))
             else:
                 ids.append(extra["uuid"])
@@ -1089,7 +1104,7 @@ def run_live():
                 if STATE.get("hold_after_addition"):
                     until = time.monotonic() + HOLD
                     continue
-                await_addition -= 1
+                await_addition -= STATE.get("last_addition", "") in detail  # several may come together or one by one
                 if not await_addition:
                     break
                 until = time.monotonic() + HOLD
@@ -1118,6 +1133,8 @@ def run_live():
                 emit({"type": "rate_limit_event", "rate_limit_info": info})
             refused = MODE == "ask" and answer["behavior"] == "deny"
             denied = [{"tool_name": "Bash", "tool_input": {"command": "npm test"}}] if MODE == "denied" or refused else []
+            if reading == "deny":
+                denied = [{"tool_name": "Read", "tool_input": {"file_path": STATE["outside"]}}]
             if not denied and claude_writes and MODE not in ("desktop-copy", "workspace-test", "model-action"):
                 wrote("app.py", model, sid)
             # The real client reports a running total of the whole conversation here, with its subagents.
@@ -1383,10 +1400,11 @@ def run_acp():
                     continue
                 update("tool_call_update", status="in_progress", **shown)
                 update("tool_call_update", status="completed", **shown)
-            if MODE in ("ask", "foreign", "always"):
+            if MODE in ("ask", "foreign", "always") or STATE.get("outside"):  # outside the folder it also asks to read
                 ident = str(uuid.uuid4())
                 counted(150)
-                update("tool_call", toolCallId=ident, kind="execute", rawInput={"CommandLine": "Get-Date"})
+                update("tool_call", toolCallId=ident, **({"kind": "read", "rawInput": {"Path": STATE["outside"]}} if STATE.get("outside")
+                                                          else {"kind": "execute", "rawInput": {"CommandLine": "Get-Date"}}))
                 choices = [{"kind": "allow_always", "optionId": "all", "name": "Remember"},
                            {"kind": "reject_once", "optionId": "no", "name": "Reject"}]
                 if MODE != "always":

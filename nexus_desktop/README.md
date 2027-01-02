@@ -1,4 +1,4 @@
-# Nexus v0.7.0
+# Nexus v0.7.1
 
 Use Codex, Claude Code and Antigravity in one workspace. Pick a model directly, give your main AI helpers or let all three work on one question together.
 
@@ -106,7 +106,7 @@ In **Nexus → Auto**, these settings determine which models run.
 - You can switch the main AI in the middle of a chat as often as you like. Each one remembers its own part. Nexus tells it what it missed: your requests, the answers, the files that changed and what helpers did. See [Switching AIs in a chat](#switching-ais-in-a-chat).
 - This also works after you press **Esc** or when a service reaches its limit. The next AI gets the last progress updates, the to-do list and the unfinished parts, so your next message can be anything you would say to the same AI: carry on, change something or do something else. It doesn’t get the other AI’s thoughts or the contents of files it read, and reads what it needs again.
 - You can change the mode, model, effort, main AI, helper assignments or permission during a task. The running task keeps its settings. A message sent with new settings waits for its own turn. When the task ends or fails, the message starts automatically with the settings shown then. The waiting line shows the AI and permission.
-- When the waiting line offers **Ctrl+Enter**, you can stop the running task and hand your message over right away. For a message that already waits, press it with an empty input box. If you send with Ctrl+Enter, the first press queues the message and a second one hands it over.
+- To stop the running task and hand over a message with new settings right away, press **Ctrl+Enter**. For a message that already waits, press it with an empty input box. If you send with Ctrl+Enter, the first press queues the message and a second one hands it over.
 - **↑** in an empty input box brings a waiting message back so you can edit or drop it. **Esc** stops the task and brings the message back too, so nothing starts. Closing Nexus stops work in every chat, just like **Esc**. Drafts and messages still being prepared or waiting to start are discarded.
 - While an approval is open, **Ctrl+Enter** doesn’t hand anything over. Once a message waits, the next one joins it, even if you go back to the first model.
 - Each change leaves a short line in the chat, such as “**Nexus** Switched to High effort”. The lines are saved with your next message and aren’t sent to the AI.
@@ -188,7 +188,7 @@ A stop leaves a note in the chat. Each retry gets a separate activity record. If
 
 Retry keeps the original mode, main service, model and reasoning level. It uses current permissions and, in Nexus mode, current helper settings. If the original model cannot be verified, check the connection and model list before trying again. You can also start a new request with another model. If the CLI originally used a model alias or its own default, Nexus keeps that choice. The service can change the underlying model.
 
-If the default changes, a new message sent during the retry goes to the AI shown in the composer. With the default shortcuts, Enter queues it and Ctrl+Enter hands it over when offered.
+If the default changes, a new message sent during the retry goes to the AI shown in the composer. With the default shortcuts, Enter queues it and Ctrl+Enter hands it over right away.
 
 If Retry opens a different client session, Nexus supplies available progress, changed files and the number of successful main commands it recorded. Check external effects before retrying. The record may be incomplete. If a model list can’t be read, Nexus keeps the last one from the same client and asks again within a minute.
 
@@ -222,9 +222,11 @@ The three services have different rules, so the same mode isn’t identical ever
 | **Read-only** | Read-only sandbox. | Plan mode, but answers directly instead of asking you to approve a plan. | Reads files and searches the web. |
 | **Full access** | No sandbox, no questions. | Skips permission checks. Claude can still ask about a few actions. | Approves everything except direct access to files such as `.git` and `.env`. |
 
+**Reading files outside the folder** follows one rule for the main AI, its helpers and the AIs in Assemble. You can name another folder in your request and they can read it. In **Ask for approval**, Claude Code asks you first, and so does Antigravity as the main AI. Codex can read outside the folder in every mode. Helpers for research and review and the AIs in an Assemble discussion still can’t change files.
+
 In every mode, Nexus asks Antigravity to block direct reads of `.git`, `.env`, `.pem` and `.key` files it finds in your folder. Before reusing a running client, Nexus briefly checks for new paths such as `.env.local`. The scan skips some folders and sample files and can miss files in large projects. Commands can still reach these files.
 
-A permission change applies to requests still being prepared or waiting to start, even if you’ve picked a different AI for your next message. Once a task is running, it keeps its permissions. A message sent with a new mode waits until that task ends. When the waiting line offers **Ctrl+Enter**, press it to stop the task and start your message. The conversation continues with what the AI already knows. A new choice never approves a request that is already open. The mode you pick here applies even if your own CLI is set up differently.
+A permission change applies to requests still being prepared or waiting to start, even if you’ve picked a different AI for your next message. Once a task is running, it keeps its permissions. A message sent with a new mode waits until that task ends. Press **Ctrl+Enter** to stop the task and start your message right away. The conversation continues with what the AI already knows. A new choice never approves a request that is already open. The mode you pick here applies even if your own CLI is set up differently.
 
 When a request appears, check the action and the files it may affect. Open **Details** to see the original request. You can draft your next message while deciding.
 

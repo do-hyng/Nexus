@@ -694,12 +694,7 @@ class Composer(QFrame):
         self.controls = frame("composerControls")
         layout.addWidget(self.controls)
         tools = row(self.controls, (EDGE, 0, 0, 0), 4)
-        self.hint = Elided("", "small")  # one line, so that the input keeps its room in a narrow window
-        policy = self.hint.sizePolicy()
-        policy.setRetainSizeWhenHidden(True)  # it keeps the choices at the right
-        self.hint.setSizePolicy(policy)
-        self.hint.hide()
-        tools.addWidget(self.hint, 1)
+        tools.addStretch(1)  # nothing is written here, the choices stand at the right
         self.provider = ChatModel()
         self.model_list = ModelList(self.editor, self.provider)
         layout.insertWidget(0, self.model_list)

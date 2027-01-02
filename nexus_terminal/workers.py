@@ -167,15 +167,17 @@ class Worker:
     bridge = lead = None  # Antigravity as the main agent takes Nexus's tools from a server
     profile = None
     asks_edits = False
+    reads = False  # set where the client has no mode of its own that settles it
     kept = None  # while the client shortens its conversation: its link from before, see ``link``
     untitled = False  # the main agent has not written its first message, which may name the chat
 
     def __init__(self, stage, cwd, exe, link, interactive=False, full=False, journal=None, *, native=False, questions=False,
-                 lead=None):
+                 lead=None, reads=False):
         self.full = planner.uses_full(stage, full)
         self.interactive = _host_approval(stage, interactive, full)
         self.native_review = bool(native and self.interactive and stage.write)
         self.can_write, self.reviewed = stage.write, self.native_review  # what a helper may have as well
+        self.reads = reads
         self.stage, self.cwd, self.exe = stage, cwd, exe
         self.key = key_for(stage, self.full, self.native_review)
         self.name = stage.provider
@@ -218,7 +220,7 @@ class Worker:
             self.rpc = agy_acp.Antigravity(self)
         else:
             argv, _, _ = providers.build(self.name, exe, model=stage.model, effort=stage.effort, cwd=cwd,
-                                          write=stage.write or self.full, web=stage.web, prompt="")
+                                          write=stage.write or self.full, web=stage.web, prompt="", reads=self.reads)
             if self.name == "claude":
                 if not self.brief:
                     argv.remove("--no-session-persistence")
@@ -730,6 +732,7 @@ class Pool:
         self.approval = None
         self.full_access = False
         self.native_review = False
+        self.free_reading = False  # files outside the folder too, without asking
         self.validate_access = None
         self.on_message = None
         self.on_answer = None  # a complete answer that the turn does not end with, see ``run``
@@ -764,6 +767,10 @@ class Pool:
         # Child processes may make decisions without consulting the host. Never
         # reuse their sessions for a stricter run, a review or the terminal.
         return bool(self.native_review and self.approval and stage.write and not self.full_access)
+
+    def reads(self, stage):
+        """Codex reads everywhere and a main AI follows its own mode. This is for everyone else who only reads."""
+        return bool(self.free_reading and not stage.write and not self.lead_for(stage))
 
     def interactive(self, stage):
         # A read-only Antigravity main still needs ACP to receive tools and rules.
@@ -871,7 +878,7 @@ class Pool:
             if worker and (worker.login != login or worker.pipe.proc.poll() is not None or worker.key != key or worker.exe != exe
                            or worker.client_version != version
                            or worker.fingerprint != current or worker.cwd != cwd or worker.remote != link.get("id")
-                           or worker.interactive != interactive or worker.launch != launch
+                           or worker.interactive != interactive or worker.launch != launch or worker.reads != self.reads(stage)
                            or name == "agy" and not early and any(
                                f"read_file({path})" not in worker.denied for path in providers.secret_paths(cwd, seconds=.2))
                            or lead and name == "claude" and not worker.switch(stage, clock)
@@ -903,7 +910,7 @@ class Pool:
                     clock.check_cancel()  # replacing a client can take longer than stopping the turn
                     worker = (main.LeadWorker(stage, cwd, exe, saved, lead, journal) if lead else
                               Worker(stage, cwd, exe, saved, interactive, full, journal, native=native,
-                                     questions=self.on_input is not None, lead=served))
+                                     questions=self.on_input is not None, lead=served, reads=self.reads(stage)))
                     worker.login, worker.fingerprint = login, current
                     worker.client_version, worker.launch = version, launch
                     worker.untitled = stage.kind == "chat" and (

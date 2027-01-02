@@ -29,7 +29,8 @@ def _valid_id(value):
 
 
 def can_prompt(stage):
-    return stage.write or getattr(stage, "kind", "") in {"question", "research"}
+    kind = getattr(stage, "kind", "")
+    return stage.write or kind in {"question", "research"} or kind == "review" and stage.provider == "claude"
 
 
 def _present(clock, provider, title, cwd, params, reason, categories, *, for_turn=False, repeatable=True):

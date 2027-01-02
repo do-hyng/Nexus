@@ -287,7 +287,7 @@ class CommandTests(td.DesktopFixture):
                 self.rows().rows["read"].click()
                 self.assertEqual(modes.mode_for(w), "auto")
                 self.assertEqual(w.session.next_access.override, "read")
-                self.assertIn("다음 메시지", w.hint.text())
+                self.assert_no_hint()
                 self.assertFalse(w.composer.editor.toPlainText())
                 add.assert_not_called()
                 w.select_session_access(w.composer.access.findData("auto"))

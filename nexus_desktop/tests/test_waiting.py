@@ -16,7 +16,6 @@ from nexus_desktop.tests.test_interface import contrast
 from nexus_desktop.visuals import C
 from nexus_desktop.widgets import Request, TextView
 from nexus_terminal.config import ConfigError
-from nexus_terminal.providers import LABELS
 from nexus_terminal.sessions import Journal
 
 CTRL = Qt.KeyboardModifier.ControlModifier
@@ -159,7 +158,7 @@ class Waiting(DesktopFixture):
         self.assertEqual((w.state, w.composer.editor.toPlainText(), self.turns("claude")), ("running", "", []))
         self.wait(lambda: w.chat.queue.held[0].isVisible())
         self.assert_waits(w.chat.queue.held[-1])
-        self.assertEqual(w.hint.text(), "Enter로 Claude · 자동 차례에 예약 · Ctrl+Enter로 지금 넘기기 · ↑로 대기 중인 메시지 되돌리기")
+        self.assert_no_hint()
         self.type("색도")
         self.assertEqual(w.chat.messages.waiting, "제목을 바꿔줘\n\n색도")
         w.composer.editor.setPlainText("다음에 쓸 말")
@@ -357,7 +356,7 @@ class Waiting(DesktopFixture):
         self.type("먼저")
         w.composer.provider.select_choice((None, None))
         self.assert_waits(w.chat.queue.held[-1])
-        self.assertIn("Codex · 자동 차례에 예약", w.hint.text())
+        self.assert_no_hint()
         self.type("나중")
         self.assertEqual(w.chat.messages.waiting, "먼저\n\n나중")
         (self.bin / "release").touch()
@@ -382,7 +381,7 @@ class Waiting(DesktopFixture):
         self.idle()
         self.assertEqual(self.order(), ["클로드에게"])
 
-    def test_the_hint_names_both_the_next_ai_and_the_new_permission(self):
+    def test_no_hint_while_another_ai_and_permission_wait(self):
         for current, other in zip(PICKED, ("claude", "agy", "codex")):
             with self.subTest(current=current):
                 self.state(**{current: {"delay": 15}})
@@ -392,13 +391,11 @@ class Waiting(DesktopFixture):
                 self.pick(other)
                 self.access("read")
                 self.type("Next")
-                line = w.hint.text()
+                self.assert_no_hint()
                 self.assert_waits(w.chat.queue.held[-1])
                 w.stop()
                 self.idle()
                 w.close()
-                self.assertIn(LABELS[other], line)
-                self.assertIn("읽기 전용", line)
 
     def test_the_new_permission_goes_along_and_another_chat_stays_open(self):
         w = self.start()
@@ -431,7 +428,7 @@ class Waiting(DesktopFixture):
                 self.send("첫 작업")
                 self.wait(lambda: w.accept and len(self.connections()) > before)
                 self.access("read")
-                self.assertIn("다음 메시지는 읽기 전용 권한으로", w.hint.text())
+                self.assert_no_hint()
                 self.type("읽고 알려줘")
                 self.assert_waits(w.chat.queue.held[-1])
                 self.assertFalse(w.chat.queue.sent)

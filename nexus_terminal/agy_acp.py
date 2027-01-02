@@ -127,6 +127,15 @@ def _outcome(option=None):
     return {"outcome": {"outcome": "selected", "optionId": option}}
 
 
+def _words(value):
+    """Every text in the details of an action, however deep."""
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, (dict, list, tuple)):
+        for item in value.values() if isinstance(value, dict) else value:
+            yield from _words(item)
+
+
 def _permission(worker, clock, params, pending) -> tuple[dict, bool | None]:
     """Return the one-shot wire response and the user's decision, if anyone was asked."""
     if not worker.interactive or not worker.remote or params.get("sessionId") != worker.remote:
@@ -162,11 +171,15 @@ def _permission(worker, clock, params, pending) -> tuple[dict, bool | None]:
         return denied, None
     category = {"execute": "command", "read": "read", "search": "read", "edit": "write",
                 "delete": "write", "move": "write", "fetch": "network"}.get(kind)
+    commands = [raw[k] for k in ("command", "CommandLine", "commandLine") if k in raw]
+    if category == "read" and worker.reads:
+        # The client ends its turn without an answer once a request is declined.
+        refused = commands or any(map(providers.secret, _words([raw, current.get("locations")])))
+        return (denied, None) if refused else (_outcome(choices["allow_once"]), True)
     if not category or not approvals.can_prompt(worker.stage):
         return denied, None
     if category != "read" and not worker.stage.write or category == "network" and not worker.stage.web:
         return denied, None
-    commands = [raw[k] for k in ("command", "CommandLine", "commandLine") if k in raw]
     if category == "command":
         if len(commands) != 1 or not isinstance(commands[0], str) or not commands[0].strip():
             return denied, None

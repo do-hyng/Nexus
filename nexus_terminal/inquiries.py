@@ -5,7 +5,7 @@ from dataclasses import dataclass
 import re
 import time
 
-from . import outbox
+from . import images, outbox
 from .transport import Interrupted
 
 
@@ -114,7 +114,7 @@ def _answers(clock, provider, batch, call, *, skip=False):
     first = next((n for n, row in enumerate(clock.owed) if row["state"] == outbox.WAITING), None)
     if first is not None:
         clock.owed.insert(first, {"id": "before", "kind": outbox.NOTE, "text": BEFORE, "state": outbox.WAITING})
-    return answers
+    return images.named(answers)  # such a reply takes words only
 
 
 def exchange(question, answer):

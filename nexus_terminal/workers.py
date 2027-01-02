@@ -384,7 +384,7 @@ class Worker:
             uid = str(uuid.uuid4())
             outstanding.add(uid)
             clock.replied[uid] = batch
-            if images.MARK.search(content):
+            if images.marks(content):
                 content = images.blocks(content, lambda kind, data: {
                     "type": "image", "source": {"type": "base64", "media_type": kind, "data": data}})
             sent = self.pipe.send({"type": "user", "uuid": uid, "parent_tool_use_id": None,
@@ -769,8 +769,10 @@ class Pool:
         return bool(self.native_review and self.approval and stage.write and not self.full_access)
 
     def reads(self, stage):
-        """Codex reads everywhere and a main AI follows its own mode. This is for everyone else who only reads."""
-        return bool(self.free_reading and not stage.write and not self.lead_for(stage))
+        """Codex reads everywhere and a main AI follows its own mode. This is for everyone else who only reads, and for
+        Antigravity as the main AI: in every mode it can ask Nexus about a file outside the folder."""
+        main = stage.provider == "agy" and stage.kind == "chat"
+        return bool(self.free_reading and (main or not stage.write) and not self.lead_for(stage))
 
     def interactive(self, stage):
         # A read-only Antigravity main still needs ACP to receive tools and rules.

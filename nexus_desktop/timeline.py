@@ -21,7 +21,7 @@ from .locales.interface import Copy, bind, joined, ui
 from .locales.notifications import notice
 from .theme import C
 from .details import token_pair
-from .meeting import STEPS
+from .meeting import STEPS, verdict
 from .visuals import EDGE, GUTTER, Counted, Elided, Mark, box, button, label, pic, row, service_label, set_role, wipe
 from .widgets import Reply, TextView, Voice
 
@@ -164,17 +164,18 @@ class Line(QWidget):
         self.opened = False
 
     def show_peek(self, *parts):
-        """The rows behind the corner: what runs, and the end of what it says so far."""
+        """Keep transient activity in the fixed header so the next line never moves."""
         lines = [line for part in parts for line in part]
         if lines and self.peek is None:
-            self.peek = label("", "peek")
-            self.peek.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-            self.peek.setContentsMargins(EDGE + GUTTER, 0, 6, 4)
-            self.lay.insertWidget(1, self.peek)
+            self.peek = Elided("", "peek", self.head)
+            self.peek.setContentsMargins(6, 0, 0, 0)
+            self.peek.setMinimumWidth(96)  # A long command must leave room for its output.
+            layout = self.head.layout()
+            layout.insertWidget(layout.count() - 1, self.peek, 1, MIDDLE)
         if self.peek is not None:
-            rows = [line if isinstance(line, Copy) else line.replace("\t", "    ")[:300] for line in lines]
-            bind(self.peek, "text", joined(rows, "\n  ", "└ {}") if rows else "")
-            self.peek.setVisible(bool(lines))
+            rows = [line if isinstance(line, Copy) else " ".join(line[:300].expandtabs(4).splitlines()) for line in lines if line]
+            self.peek.set_full(joined(rows, around="· {}") if rows else "")
+            self.peek.setVisible(bool(rows))
 
     def follow(self, step):
         """A finished step is quiet until somebody opens it, and an opened one shows all of this inside."""
@@ -182,7 +183,9 @@ class Line(QWidget):
             self.show_peek()
             return
         said = [line for line in step["output"].split("\n") if line.strip()] if step["kind"] == COMMAND else []
-        self.show_peek(phrases.hint(self.provider, step), said[-PEEK:])
+        # A row inside an open group already names the command, file or pattern.
+        hint = [] if self.title.full else phrases.hint(self.provider, step)
+        self.show_peek(hint, said[-PEEK:])
 
     def describe(self, word, title="", note="", added=0, removed=0, *, role="stepVerb", numbers=True):
         if self.verb.objectName() != role:
@@ -395,7 +398,7 @@ class Row(StepLine):
         step = self.step
         if self.provider == "claude" and step["kind"] != THINK:
             about = step["title"].split("\n")[0]
-            self.describe({"command": "Bash", "read": "Read", "search": "Search"}[step["kind"]], f"({about})",
+            self.describe({"command": phrases.shell(step), "read": "Read", "search": "Search"}[step["kind"]], f"({about})",
                           phrases.remark(self.provider, step), role="stepNow" if step["state"] == RUNNING else "stepVerb", numbers=False)
 
 
@@ -468,6 +471,7 @@ class Work(Voice):
                 bundle = Bundle(self.provider, [previous.step])
                 bundle.since[previous.step["id"]] = previous.since
                 self.inner.replaceWidget(previous, bundle)
+                bundle.show()  # Otherwise Qt can lay out an empty row before it shows the replacement.
                 previous.hide()
                 previous.deleteLater()
                 self.lines[previous.step["id"]] = self.last = bundle
@@ -535,10 +539,8 @@ def meeting_text(outcome):
         peers = [p.strip() for p in value.split(",")]
         if all(p in LABELS for p in peers):
             last = ui("추가 답변 요청 · {names}", names=", ".join(LABELS[p] for p in peers))
-    elif step == "verify" and key.upper() == "VERDICT":
-        result = {"pass": "검증 통과", "issue": "문제 발견", "unknown": "검증 불확실"}.get(value)
-        if result:
-            last = ui(result)
+    elif step == "verify" and (found := verdict(speech)):
+        last = ui({"pass": "검증 통과", "issue": "문제 발견", "unknown": "검증 불확실"}[found])
     return "\n".join(filter(None, (body, last)))
 
 

@@ -8,7 +8,7 @@ from unittest import mock
 
 from PySide6.QtCore import QPoint, QRect, Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QLabel
+from PySide6.QtWidgets import QLabel, QVBoxLayout, QWidget
 
 from nexus_desktop import phrases
 from nexus_desktop.engine import Archive, DesktopSession, edit_preferences
@@ -94,6 +94,77 @@ class Words(unittest.TestCase):
         self.assertEqual([phrases.status("agy", "", "", a) for a in ("read", "write", "command")],
                          ["Reading file...", "Editing files...", "Running command..."])
         self.assertEqual([phrases.interrupt(p) for p in ("codex", "claude", "agy")], ["esc to interrupt", "esc to interrupt", "esc to cancel"])
+
+
+class ProgressLayout(unittest.TestCase):
+    def below(self, work):
+        page = QWidget()
+        page.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+        page.resize(480, 450)
+        layout = QVBoxLayout(page)
+        layout.addWidget(work)
+        marker = QLabel("Working")
+        layout.addWidget(marker)
+        layout.addStretch()
+        self.addCleanup(page.deleteLater)
+        self.addCleanup(page.close)
+        page.show()
+
+        def position():
+            QTest.qWait(10)
+            return marker.y()
+        return position
+
+    def test_folded_activity_never_pushes_the_next_participant_down(self):
+        for name, role in product(PROVIDERS, ("Assemble · 독립 의견", "코드 작성")):
+            with self.subTest(name=name, role=role):
+                work = HelperWork(name, role)
+                position = self.below(work)
+                positions = [position()]
+                work.show_state("running")
+                positions.append(position())
+                for kind, title in (("think", ""), ("read", "app.py"), ("search", "one\ntwo"), ("command", "run\n" * 6)):
+                    for state in ("running", "ok"):
+                        work.add(step(kind, title, state))
+                        positions.append(position())
+                        self.assertGreater(work.head.peek.width(), 0)
+                        self.assertNotIn("\n", work.head.peek.text())
+                work.act("asking")
+                positions.append(position())
+                work.show_draft("First line\n" + "long text " * 100)
+                positions.append(position())
+                work.finish({"ok": True, "elapsed": 3})
+                positions.append(position())
+                self.assertEqual(len(set(positions)), 1, positions)
+
+    def test_live_output_stays_in_place_alone_grouped_and_inside_an_open_group(self):
+        for name in PROVIDERS:
+            with self.subTest(name=name):
+                work = Work(name)
+                position = self.below(work)
+                first = "python -m unittest " + "tests.long_module " * 10
+                work.add(step("command", first, "running", "a"))
+                anchor = position()
+                work.add(step("command", first, "running", "a", output="first line\nlast output"))
+                self.assertEqual(position(), anchor)
+                self.assertGreater(work.last.peek.contentsRect().width(), 50)
+                work.add(step("command", "second\nwith arguments", "running", "b", output="one\ntwo\nthree"))
+                self.assertTrue(work.last.isVisible())  # Even before Qt handles the next layout request.
+                self.assertEqual(position(), anchor)
+                work.add(step("command", "second\nwith arguments", ident="b"))
+                self.assertEqual(position(), anchor)
+                self.assertGreater(work.last.peek.contentsRect().width(), 50)
+                self.assertIn("last output", work.last.peek.text())
+                work.last.head.click()
+                opened = position()
+                self.assertGreater(opened, anchor)
+                work.add(step("command", first, "ok", "a", output="first line\nlast output"))
+                self.assertEqual(position(), opened)
+                row = work.last.rows["b"]
+                row.head.click()
+                self.assertEqual(row.command.toPlainText(), "$ second\nwith arguments")
+                work.last.head.click()
+                self.assertEqual(position(), anchor)
 
 
 class Look(DesktopFixture):
@@ -357,8 +428,8 @@ class Look(DesktopFixture):
         w, p = self.page("codex")
         w.resize(935, 630)
         self.feed(p, "codex", *(f"Message {n}. " * 60 for n in range(6)))
-        QTest.qWait(50)
         bar = p.thread_area.verticalScrollBar()
+        self.wait(lambda: bar.maximum() // 2 >= 55 and not p.placing)  # closer to the end than 55 still follows
         bar.setValue(bar.maximum() // 2)
         self.assertFalse(p.follow)
         place = bar.value()
@@ -396,7 +467,7 @@ class Look(DesktopFixture):
             self.assertEqual(block.who.text(), LABELS[name] + " · 독립 의견")
             self.assertTrue(block.head.peek.isVisible())  # the folded line follows what it does
         self.assertEqual([b.head.peek.text() for b in blocks.values()],
-                         ["└ Running pytest", "└ Running 1 shell command…\n  $ pytest", "└ Running (pytest)"])
+                         ["· Running pytest", "· Running 1 shell command… · $ pytest", "· Running (pytest)"])
         for name, block in blocks.items():
             with self.subTest(name):
                 block.head.head.click()
@@ -411,7 +482,7 @@ class Look(DesktopFixture):
                 p.handle("draft", {"provider": name, "helper": name, "text": "My opinion so f"})
                 self.assertEqual(self.inside(block), ["model-" + name + " · high", read, "I read it.", done, "My opinion so f"])
                 block.head.head.click()
-                self.assertEqual(block.head.peek.text(), "└ My opinion so f")
+                self.assertEqual(block.head.peek.text(), "· My opinion so f")
                 block.head.head.click()
                 self.feed(p, name, "My opinion so far.", helper=name)
                 self.assertEqual(self.inside(block)[-1], "My opinion so far.")

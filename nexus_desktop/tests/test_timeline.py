@@ -234,18 +234,18 @@ class Timeline(DesktopFixture):
 
     def test_a_running_command_shows_the_end_of_its_output_only_while_it_runs(self):
         for provider, live, hint, over in (("codex", "Running build all", "", "Ran 2 commands"),
-                                           ("claude", "Running 2 shell commands…", "$ build all\n  ", "Ran 2 shell commands"),
+                                           ("claude", "Running 2 shell commands…", "$ build all · ", "Ran 2 shell commands"),
                                            ("agy", "Running (build all)", "", "Ran 2 commands (+1 · build all)")):
             with self.subTest(provider):
                 w = self.launch(provider)
                 work = self.feed(provider, steps.Step("a", "command", "one", "ok", "old"),
                                  steps.Step("b", "command", "build all", output="1\n2\n3\n4\n5"))
                 group = work.lines["b"]
-                self.assertEqual(self.shown(group), [live, "└ " + hint + "3\n  4\n  5"])
+                self.assertEqual(self.shown(group), [live, "· " + hint + "3 · 4 · 5"])
                 group.head.click()
                 QTest.qWait(20)
                 self.assertFalse(group.peek.isVisible())  # the line inside shows it now
-                self.assertEqual(group.rows["b"].peek.text(), "└ " + hint + "3\n  4\n  5")
+                self.assertEqual(group.rows["b"].peek.text(), "· 3 · 4 · 5")
                 group.head.click()
                 self.feed(provider, steps.Step("b", "command", "build all", "ok", output="1\n2\n3\n4\n5"))
                 self.assertEqual(self.shown(group), [over])
@@ -392,7 +392,7 @@ class Timeline(DesktopFixture):
         self.wait(lambda: any(h.steps for h in w.chat.helpers.values()))
         helper = next(iter(w.chat.helpers.values()))
         self.assertIn(helper, self.order())
-        self.assertEqual((helper.who.text(), helper.head.peek.text()), ("Claude · 코드 작성", "└ Reading 1 file…\n  app.py"))
+        self.assertEqual((helper.who.text(), helper.head.peek.text()), ("Claude · 코드 작성", "· Reading 1 file… · app.py"))
         self.assertRegex(helper.head.note.text(), r"^\(\d+s\)$")
         helper.head.head.click()
         self.assertTrue(helper.rows.isVisible())
@@ -426,13 +426,13 @@ class Timeline(DesktopFixture):
         first, second = [x for x in self.order() if isinstance(x, HelperWork)]
         self.assertEqual((len(first.steps), len(second.steps)), (3, 3))
         first.act("asking")
-        self.assertEqual(first.head.peek.text(), "└ 승인 대기 중")
+        self.assertEqual(first.head.peek.text(), "· 승인 대기 중")
         first.act("read")
-        self.assertEqual(first.head.peek.text(), "└ 승인 대기 중")
+        self.assertEqual(first.head.peek.text(), "· 승인 대기 중")
         first.act("working")
-        self.assertEqual(first.head.peek.text(), "└ Ran 1 shell command")
+        self.assertEqual(first.head.peek.text(), "· Ran 1 shell command")
         first.add(steps.Step("s9", "command", "next").snapshot())
-        self.assertEqual(first.head.peek.text(), "└ Running 1 shell command…\n  $ next")
+        self.assertEqual(first.head.peek.text(), "· Running 1 shell command… · $ next")
         QTest.qWait(20)
         chat.end_helper("h2", {"ok": False, "elapsed": 65, "reason": "사용 한도", "files": 2})
         limit = providers.ADVICE["quota"]
@@ -479,7 +479,7 @@ class Timeline(DesktopFixture):
         for widget in (line, helper):
             self.addCleanup(widget.deleteLater)
         self.addCleanup(activate, "ko")
-        for lang, who, waits in (("ko", "Claude · 코드 작성", "└ 차례 대기 중"), ("en", "Claude · Write code", "└ Waiting its turn")):
+        for lang, who, waits in (("ko", "Claude · 코드 작성", "· 차례 대기 중"), ("en", "Claude · Write code", "· Waiting its turn")):
             activate(lang)
             retranslate(line)
             retranslate(helper)

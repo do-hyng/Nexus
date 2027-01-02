@@ -8,13 +8,13 @@
 
 **한 대화에서 Codex, Claude Code, Antigravity를 바꿔 쓰고 일을 나눠 맡기세요.**
 
-<a href="https://github.com/do-hyng/Nexus/releases/download/v0.7.1/Nexus-v0.7.1-Setup.msi"><img src="docs/images/windows.ko.svg" height="50" alt="Windows 설치판" /></a> &nbsp; <a href="https://github.com/do-hyng/Nexus/releases/download/v0.7.1/Nexus-v0.7.1-portable-x64.zip"><img src="docs/images/portable.ko.svg" height="50" alt="무설치 ZIP" /></a>
+<a href="https://github.com/do-hyng/Nexus/releases/download/v0.7.2/Nexus-v0.7.2-Setup.msi"><img src="docs/images/windows.ko.svg" height="50" alt="Windows 설치판" /></a> &nbsp; <a href="https://github.com/do-hyng/Nexus/releases/download/v0.7.2/Nexus-v0.7.2-portable-x64.zip"><img src="docs/images/portable.ko.svg" height="50" alt="무설치 ZIP" /></a>
 
-Windows x64 · 영어·한국어 지원 · 코드 서명 없음 · [SHA-256](https://github.com/do-hyng/Nexus/releases/download/v0.7.1/SHA256SUMS.txt)
+Windows x64 · 영어·한국어 지원 · 코드 서명 없음 · [SHA-256](https://github.com/do-hyng/Nexus/releases/download/v0.7.2/SHA256SUMS.txt)
 
-[![Nexus v0.7.1](docs/images/version.svg)](https://github.com/do-hyng/Nexus/releases/latest) [![Windows CI](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml) [![설치와 사용만 허용](docs/images/usage.svg)](LICENSE.md)
+[![Nexus v0.7.2](docs/images/version.svg)](https://github.com/do-hyng/Nexus/releases/latest) [![Windows CI](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/do-hyng/Nexus/actions/workflows/ci.yml) [![설치와 사용만 허용](docs/images/usage.svg)](LICENSE.md)
 
-**[주요 기능](#nexus에서-할-수-있는-일) · [처음 시작하기](#처음-시작하기) · [작동 원리](#작동-원리) · [AI 바꿔 쓰기](#ai-바꿔-쓰기) · [사용 가이드](nexus_desktop/README.ko.md) · [출시 안내](docs/releases/v0.7.1.md)**
+**[주요 기능](#nexus에서-할-수-있는-일) · [처음 시작하기](#처음-시작하기) · [작동 원리](#작동-원리) · [AI 바꿔 쓰기](#ai-바꿔-쓰기) · [사용 가이드](nexus_desktop/README.ko.md) · [출시 안내](docs/releases/v0.7.2.md)**
 
 </div>
 
@@ -184,7 +184,7 @@ Nexus 도우미는 Codex 1개, Claude Code 1개, Antigravity 2개까지 동시�
 | **자동** (기본) | 각 클라이언트가 언제 물어볼지 판단합니다. 파일 삭제도 묻지 않고 진행할 수 있습니다. |
 | **직접 승인** | 공식 클라이언트가 확인을 요청하는 작업을 직접 승인하거나 거부합니다. |
 | **읽기 전용** | 파일을 읽고 답하거나 계획을 세웁니다. 파일은 수정하지 않습니다. |
-| **전체 허용** | 별도 확인을 거쳐 켜면 작업 폴더 밖에서도 추가 승인 없이 명령을 실행하고 파일을 바꿀 수 있습니다. |
+| **전체 허용** | 별도 확인을 거쳐 켜면 작업 폴더 밖에서도 명령을 실행하고 파일을 바꿀 수 있습니다. 일부 작업은 추가 승인을 요청할 수 있습니다. |
 
 서비스별 승인 방식은 [권한 안내](nexus_desktop/README.ko.md#권한)에서 확인하세요.
 

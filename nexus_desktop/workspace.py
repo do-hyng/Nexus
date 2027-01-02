@@ -12,6 +12,7 @@ from PySide6.QtGui import QColor, QDesktopServices, QPainter, QPixmap, QRegion, 
 from PySide6.QtWidgets import (
     QApplication, QFileDialog, QFrame, QGraphicsOpacityEffect, QLabel, QLineEdit, QMainWindow, QMenu, QSizePolicy, QStackedWidget, QWidget,
 )
+from shiboken6 import isValid
 
 from nexus_desktop.locales.interface import bind, joined, tagged, ui
 from nexus_terminal import team
@@ -455,9 +456,9 @@ class ConversationView(QWidget):
         self.composer.provider.activated.connect(lambda _: self.model_picked())
         self.composer.effort.activated.connect(lambda _: self.model_picked())
         self.composer.editor.layout_changed.connect(self.fit_header)
-        for popup in (self.composer.model_list, self.composer.permission_list):  # they are used from the input
-            popup.opened.connect(self.show_input)
-            popup.closed.connect(self.swap_input)
+        for selector in (self.composer.model_list, self.composer.permission_list):  # they are used from the input
+            selector.opened.connect(self.show_input)
+            selector.closed.connect(self.swap_input)
         self.swap = QTimer(self)
         self.swap.setSingleShot(True)
         self.swap.timeout.connect(self.swap_input)
@@ -629,8 +630,9 @@ class ConversationView(QWidget):
 
     def show_waiting(self):
         m = self.routing()
-        self.queue.hold(m.held, preferences(self.cfg)["font_size"])
+        self.queue.hold(m.listed, preferences(self.cfg)["font_size"])
         self.composer.editor.holding = m.can_recall
+        self.composer.editor.follow(m.ahead)
 
     def take_back(self, *, abort=False):
         self.apply_message(*self.routing().recall(abort=abort))
@@ -850,9 +852,13 @@ class ConversationView(QWidget):
         if panel:
             self.swap.stop()
             self.composer.show_input(True)
-            if not self.closing:
+            if self.closing:
+                panel.editor.forget(panel.editor.captures)
+            else:
                 focused = self.host.focusWidget() in (panel, panel.editor)
-                self.composer.editor.append_reply(panel.editor.take(), focused)
+                unsent = panel.editor.take(sent=False)
+                self.composer.editor.captures |= panel.editor.captures  # a screenshot moves along with the words
+                self.composer.editor.append_reply(unsent, focused)
                 if focused:
                     self.composer.editor.setFocus()
             panel.hide()
@@ -946,7 +952,8 @@ class ConversationView(QWidget):
     def fold_turn(self, seconds, ended=None):
         """Codex ends a turn with one line for everything on the way to its answer. Nobody's reading place moves."""
         start, self.turn_start = self.turn_start, None
-        at = self.thread_body.indexOf(start) + 1 if start else 0
+        # Without the request there is no telling where the turn began. The answer still follows, only unfolded.
+        at = self.thread_body.indexOf(start) + 1 if start and isValid(start) else 0
         if not at or not self.follow:
             return
         panels = [self.thread_body.itemAt(i).widget() for i in range(at, self.thread_body.count() - 2)]
@@ -1130,6 +1137,10 @@ class ConversationView(QWidget):
         self.thread_body.removeWidget(panel)
         panel.hide()
         panel.deleteLater()
+        for number in [n for n, start in self.starts.items() if start is panel]:
+            del self.starts[number]
+        if self.turn_start is panel:  # the user took this request back. A retry goes on with the one before it.
+            self.turn_start = next(reversed(self.starts.values()), None)
         for i in range(at, self.thread_body.count() - 2):  # the next one may have to say its name now
             later = self.thread_body.itemAt(i).widget()
             if isinstance(later, Voice) and later.speaker:

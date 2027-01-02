@@ -60,6 +60,7 @@ class Plan:
     completed: str = ""  # public answers from an interrupted attempt, also when full history is off
     completed_at: list[list[int]] = field(default_factory=list)  # exchanges before each answer and its saved length
     meeting: dict | None = None  # resolved participants and completed, public meeting contributions on retry
+    full_inputs: list[bool] = field(default_factory=list)  # desktop history setting for the request and each addition
 
     @property
     def waiting(self):
@@ -77,7 +78,7 @@ class Plan:
             stage["owed"] = outbox.lasting(stage["owed"])
             if not stage["owed"]:
                 stage.pop("owed")
-        for optional in ("dialog", "stop_reason", "spent", "progress", "added", "completed", "completed_at", "meeting"):
+        for optional in ("dialog", "stop_reason", "spent", "progress", "added", "completed", "completed_at", "meeting", "full_inputs"):
             if not data[optional]:
                 data.pop(optional)
         if self.sizes is None:

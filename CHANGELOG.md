@@ -2,6 +2,43 @@
 
 [Releases and downloads](https://github.com/do-hyng/Nexus/releases) · [Release procedure](docs/RELEASING.md)
 
+## [v0.7.2](docs/releases/v0.7.2.md) · 2027-01-03
+
+- Nexus attaches only pictures that you drop, paste or copy from a Nexus message. Before, text that looked like a picture reference could attach a file: a number typed again after you removed the picture, pasted text or a quote from another AI. You can still edit a message with pictures and copy it.
+- Picture numbers match what you see. Waiting messages that are sent together count on from one to the next, and a picture whose file is missing no longer shifts the others.
+- Nexus deletes a pasted screenshot that you never send from the temporary folder, unless you copied it.
+- In chats from v0.7.0 and v0.7.1, pictures now appear as text with their path, and **Retry interrupted step** doesn’t attach them. Add them to a new message if the AI needs them.
+- **Save full chat history** now applies to each attempt. If you turn it off before a retry, earlier records stay in place. Nexus saves only recovery excerpts of new messages and answers. Retrying again or reopening the chat no longer restores the full text or unselected options to the completed record.
+- If you stop a new message with **Esc** while Nexus prepares it and then choose **Retry interrupted step**, the answer from Codex appears right away. Before, it appeared only after you reopened the chat.
+- In **Assemble**, the overall result now uses the verdict on the last line of each verification report, the same one shown for each AI. Before, an earlier verdict quoted in a report could turn a pass into a reported problem. A report without a clear verdict at the end counts as inconclusive.
+- A helper’s report always appears, even after more than 60 progress messages. Antigravity tool updates no longer repeat earlier progress.
+- File names, searches and command previews now stay on the same line as the current step. Progress updates no longer push the text below them up and down. Expand a step to see the details.
+- When Codex or Antigravity runs several commands at once, the folded line names one that is still running. PowerShell commands from Claude Code are labeled `PowerShell` instead of `Bash`.
+- If Antigravity as the main AI asks to read or search one ordinary file outside the folder, **Auto** and **Full access** now allow it. Nexus still asks about folders, program data, protected files and requests it can’t identify. It checks link targets and recognizes credentials such as `id_rsa` and `credentials.json`. **Read-only** denies requests for these files.
+- Antigravity can search a document for words such as `.env` in a **Read-only** chat. Before, Nexus took the words for a file name and the turn ended without an answer. Nexus also recognizes protected files when a request adds dots or spaces to the end of the name.
+- **Ask for approval** doesn’t cover every read. Codex in every role, and Antigravity as a research or review helper or in **Assemble**, don’t tell Nexus which file they are about to read, so no request appears. This hasn’t changed, and the guide now explains it. Settings also says that Codex reads outside the folder without asking.
+- A message waiting above the message box shows only your text. The guide no longer says that its AI and permission appear there.
+
+<details>
+<summary>한국어</summary>
+
+- 창에 끌어다 놓거나 붙여 넣은 그림과 Nexus 메시지에서 복사한 그림만 첨부합니다. 전에는 그림 표기처럼 보이는 글만으로도 파일이 첨부될 수 있었습니다. 그림을 지운 뒤 번호를 다시 입력하거나, 글을 붙여 넣거나, 다른 AI가 인용한 경우입니다. 그림이 든 메시지를 고치고 복사하는 기능은 그대로입니다.
+- 그림 번호가 화면에 보이는 번호와 같습니다. 함께 보내는 대기 메시지는 번호를 이어서 매기고, 파일이 없어진 그림이 있어도 나머지 번호가 밀리지 않습니다.
+- 붙여 넣고 보내지 않은 캡처는 임시 폴더에서 지웁니다. 복사한 캡처는 지우지 않습니다.
+- v0.7.0과 v0.7.1에서 만든 대화의 그림은 이제 경로가 적힌 글로 보이고, **중단된 단계 다시 시도**를 골라도 첨부되지 않습니다. AI에게 필요하면 새 메시지에 다시 넣으세요.
+- **앱에서 전체 대화 보관**을 시도마다 따로 적용합니다. 재시도 전에 끄면 기존 기록은 그대로 두고 새 메시지와 답변은 복구용으로 요약합니다. 다시 시도하거나 대화를 다시 열어도 완료된 기록에 긴 메시지 원문이나 선택하지 않은 보기가 되살아나지 않습니다.
+- Nexus가 준비 중인 새 메시지를 **Esc**로 멈춘 뒤 **중단된 단계 다시 시도**를 고르면 Codex의 답변이 바로 보입니다. 전에는 대화를 다시 열어야 보였습니다.
+- **Assemble**의 종합 결과는 각 검증 보고의 마지막 줄에 적힌 판정을 따릅니다. AI마다 표시되는 판정과 같습니다. 전에는 보고에 인용한 이전 판정 때문에 통과한 결과가 문제 발견으로 바뀔 수 있었습니다. 마지막 줄에 분명한 판정이 없으면 불확실로 처리합니다.
+- 도우미가 진행 메시지를 60개 넘게 보내도 최종 보고가 보입니다. Antigravity가 도구 상태를 알릴 때 이전 진행 글이 반복되던 문제도 고쳤습니다.
+- 파일명, 검색어, 명령과 출력 미리보기를 현재 작업과 같은 줄에 표시합니다. 진행 상황이 바뀌어도 아래 글이 위아래로 밀리지 않습니다. 작업을 펼치면 자세한 내용을 볼 수 있습니다.
+- Codex나 Antigravity가 여러 명령을 동시에 실행하면 접힌 줄에 아직 실행 중인 명령이 나옵니다. Claude Code의 PowerShell 명령은 `Bash`가 아니라 `PowerShell`로 표시합니다.
+- 메인 AI로 쓰는 Antigravity가 폴더 밖의 일반 파일 하나를 읽거나 그 안에서 검색하려고 물으면 **자동**과 **전체 허용**에서는 Nexus가 허용합니다. 폴더 전체, 프로그램 자료, 보호된 파일, 내용을 확인할 수 없는 요청은 계속 사용자에게 묻습니다. 링크 대상도 확인하며 `id_rsa`, `credentials.json` 같은 인증 파일은 **읽기 전용**에서 거부합니다.
+- **읽기 전용** 대화에서 Antigravity가 문서 안의 `.env` 같은 글자를 검색할 수 있습니다. 전에는 Nexus가 검색어를 파일 이름으로 오해해서 답 없이 끝났습니다. 보호하는 파일은 요청에서 이름 끝에 점이나 공백을 붙여도 알아봅니다.
+- **직접 승인**이 모든 읽기를 묻지는 않습니다. Codex는 모든 역할에서, Antigravity는 조사·검토 도우미나 **Assemble**에서 어떤 파일을 읽을지 Nexus에 알리지 않아 승인 요청이 나타나지 않습니다. 이 동작은 전과 같고 이제 가이드에서 설명합니다. 설정에도 Codex가 폴더 밖을 묻지 않고 읽는다고 적었습니다.
+- 입력창 위에서 기다리는 메시지에는 입력한 글만 보입니다. AI와 권한도 함께 표시된다는 가이드 문장을 뺐습니다.
+
+</details>
+
 ## [v0.7.1](docs/releases/v0.7.1.md) · 2027-01-02
 
 - In **Assemble** and as a review helper, Claude Code can read files outside the chat’s folder, like Codex and a main AI. Before, Nexus refused this without asking, so only some of the AIs saw the folder you named.

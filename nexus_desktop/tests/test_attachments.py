@@ -1,4 +1,5 @@
 """Files reach a message by dropping or pasting them: a picture as [Image #1], anything else as its path."""
+import json
 from pathlib import Path
 from unittest.mock import patch
 
@@ -7,6 +8,7 @@ from PySide6.QtGui import QColor, QImage, QTextCursor
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QPushButton
 
+from nexus_desktop import widgets
 from nexus_desktop.engine import edit_preferences
 from nexus_desktop.tests.test_desktop import DesktopFixture
 from nexus_desktop.tests.test_helpers import CODE
@@ -33,7 +35,7 @@ def place(editor, at, anchor=None):
     editor.setTextCursor(cursor)
 
 
-class Attachments(DesktopFixture):
+class Pictures(DesktopFixture):
     def setUp(self):
         super().setUp()
         self.shot = picture(self.project / "화면 캡처 1.png")
@@ -45,6 +47,13 @@ class Attachments(DesktopFixture):
         """The pictures each message to this AI carried, as the offline client opened them."""
         return [[(p[0], p[1]) for p in c["pictures"]] for c in self.calls(name)[since:] if "pictures" in c]
 
+    def shutdown(self):
+        super().shutdown()
+        for call in self.calls():  # an AI that knew the seal of a picture could send one itself
+            self.assertNotRegex(json.dumps(call, ensure_ascii=False), r"\(<[^<>]+> '[0-9a-f]+'\)")
+
+
+class Attachments(Pictures):
     def test_every_kind_of_file_stands_where_the_caret_is(self):
         w = self.launch()
         editor = w.composer.editor
@@ -60,15 +69,17 @@ class Attachments(DesktopFixture):
         self.assertNotIn("private words", editor.toPlainText())
         self.assertFalse(w.notice.isVisible())
 
-    def test_pictures_count_up_in_the_order_they_stand_when_sent(self):
+    def test_a_picture_is_sent_with_the_number_on_the_screen(self):
         editor = Editor()
         editor.attach([str(self.shot), str(self.other)])
         place(editor, 0)
         editor.attach([str(self.other)])
         self.assertEqual(editor.toPlainText(), "[Image #2] [Image #1] [Image #2] ")
         second, first = self.other.as_posix(), self.shot.as_posix()
-        self.assertEqual(editor.committed(), f"[Image #1](<{second}>) [Image #2](<{first}>) [Image #1](<{second}>) ")
-        self.assertEqual(editor.take(), f"[Image #1](<{second}>) [Image #2](<{first}>) [Image #1](<{second}>) ")
+        message = editor.committed()
+        self.assertEqual(images.pictures(message), [(2, second), (1, first), (2, second)])
+        self.assertEqual(images.shown(message), editor.toPlainText())
+        self.assertEqual(editor.take(), message)
         self.assertEqual((editor.toPlainText(), editor.pictures), ("", {}))
         editor.setPlainText("[Image #7] is only what the user typed")
         self.assertEqual(editor.committed(), "[Image #7] is only what the user typed")
@@ -82,15 +93,18 @@ class Attachments(DesktopFixture):
         self.assertEqual(editor.toPlainText(), "[Image #1] ")
         kept = Path(editor.pictures[1])
         self.assertEqual((kept.parent, images.kind(kept)), (self.tmp, "image/png"))  # the temporary folder of the test
-        copied = QMimeData()  # Explorer offers the address and the text of a file at the same time
-        copied.setUrls([QUrl.fromLocalFile(str(self.notes))])
-        copied.setText(self.notes.as_uri())
-        editor.insertFromMimeData(copied)
+        explorer = QMimeData()  # it offers the address and the text of a file at the same time
+        explorer.setUrls([QUrl.fromLocalFile(str(self.notes))])
+        explorer.setText(self.notes.as_uri())
+        editor.insertFromMimeData(explorer)
         self.assertEqual(editor.toPlainText(), f'[Image #1] "{self.notes}" ')
         editor.take()
-        earlier = QMimeData()
-        earlier.setText(f"Compare [Image #1](<{self.other.as_posix()}>) with it")
-        editor.insertFromMimeData(earlier)
+        elsewhere = QMimeData()  # the same characters from anywhere else are only text
+        elsewhere.setText(f"Compare [Image #1](<{self.other.as_posix()}>) with it")
+        editor.insertFromMimeData(elsewhere)
+        self.assertEqual((editor.toPlainText(), editor.pictures), (elsewhere.text(), {}))
+        editor.take()
+        editor.insertFromMimeData(widgets.copied(f"Compare {images.sealed(1, self.other)} with it"))
         self.assertEqual(editor.toPlainText(), "Compare [Image #1] with it")
         self.assertEqual(editor.pictures, {1: self.other.as_posix()})
         cells = QMimeData()  # a spreadsheet offers a picture of its cells beside the text
@@ -212,6 +226,32 @@ class Attachments(DesktopFixture):
                 self.assertIn(f"[Image #1: {self.shot.as_posix()}]", prompt)
                 w.close()
 
+    def test_early_and_busy_pictures_count_together_until_the_task_ends(self):
+        self.state(agy={"wait_for_release": True})
+        w = self.launch("agy")
+        self.send("First", provider="agy")
+        editor = w.composer.editor
+        rows = ["[Image #1] left", "[Image #2] right", "[Image #3] use #3", "[Image #1] left again"]
+        third = picture(self.tmp / "third.png", "#20A040")
+        try:
+            for index, file in enumerate((self.shot, self.other, third, self.shot)):
+                if index == 2:
+                    self.assertEqual([row.view.toPlainText() for row in w.chat.queue.held], rows[:2])
+                    self.wait(lambda: w.accept and not w.adding and self.turns("agy"))
+                self.drop(file)
+                QTest.keyClicks(editor, rows[index].split("] ")[1])
+                self.assertEqual(editor.toPlainText(), rows[index])
+                self.enter()
+            self.wait(lambda: not w.adding)
+        finally:
+            (self.bin / "release").touch()
+        self.idle()
+        self.assertIn("\n\n".join(rows), self.turns("agy")[-1]["prompt"])
+        self.assertEqual(self.seen("agy"), [[(f"[Image #{n}]", file.as_posix())
+                                             for n, file in enumerate((self.shot, self.other, third), 1)]])
+        self.drop(third)
+        self.assertEqual(editor.toPlainText(), "[Image #1] ")
+
     def test_a_picture_added_during_the_task_reaches_the_same_ai(self):
         for who in PROVIDERS:
             with self.subTest(who=who):
@@ -316,8 +356,8 @@ class Attachments(DesktopFixture):
         self.assertEqual(band.view.toPlainText(), "[Image #1] now")
         with patch("nexus_desktop.widgets.QApplication.clipboard") as board:
             band.findChild(QPushButton).click()
-        copied = QMimeData()
-        copied.setText(board.return_value.setText.call_args.args[0])
+        copied = board.return_value.setMimeData.call_args.args[0]
+        self.assertEqual(copied.text(), f"[Image #1](<{self.shot.as_posix()}>) now")  # another program can find the file as well
         w.composer.editor.insertFromMimeData(copied)
         self.assertEqual((w.composer.editor.toPlainText(), len(w.composer.editor.attached())), ("[Image #1] now", 1))
 

@@ -38,6 +38,7 @@ class Step:
     items: list = field(default_factory=list)  # a plan: [state, text]
     count: int = 0  # lines read. The text itself is neither shown nor stored.
     seconds: float = 0
+    tool: str = ""  # the shell, where a client has more than one and names it
     multiple_files = False  # a failed read may mix the contents of one file with errors for another
 
     def snapshot(self):
@@ -62,7 +63,7 @@ def restored(raw):
     try:
         step = Step(**raw)
         valid = (step.kind in KINDS and step.state in STATES and isinstance(step.title, str) and isinstance(step.output, str)
-                 and all(len(r) == 3 and isinstance(r[2], str) for r in step.diff)
+                 and isinstance(step.tool, str) and all(len(r) == 3 and isinstance(r[2], str) for r in step.diff)
                  and all(len(r) == 2 and isinstance(r[1], str) for r in step.items))
     except (TypeError, AttributeError):
         return None
@@ -390,7 +391,7 @@ class Steps:
             self.open[ident] = step
             self.show(step)
         elif name in ("Bash", "PowerShell"):
-            self.start(ident, COMMAND, _argument(args, "command"))
+            self.start(ident, COMMAND, _argument(args, "command"), tool=name)
         elif name in ("WebSearch", "WebFetch"):
             self.start(ident, WEB, _argument(args, "query", "url"))
         else:

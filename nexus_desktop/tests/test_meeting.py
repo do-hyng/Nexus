@@ -1,16 +1,36 @@
 """Exercise the same chat and three CLI protocols as a desktop meeting."""
 from dataclasses import replace
+from types import SimpleNamespace
+from unittest import TestCase
 from unittest.mock import patch
 
 from nexus_desktop import meeting
 from nexus_desktop.timeline import meeting_text
 from nexus_desktop.tests.test_desktop import DesktopFixture
 from nexus_desktop.engine import Archive
+from nexus_desktop.locales.interface import activate, language
 from nexus_terminal.config import PROVIDERS
 from nexus_terminal import team
 
 
 class Meeting(DesktopFixture):
+    def checked(self, **said):
+        """One request with a change. A check runs in a new process and ends the way it is asked to, like every other step."""
+        verify = meeting.Conference.verify
+
+        def check(panel, result):
+            self.state(**{p: {"text": text} for p, text in said.items()})
+            return verify(panel, result)
+
+        self.state(**{p: {"text": "fixed\nREPLY: none"} for p in PROVIDERS})
+        w = self.launch(*PROVIDERS)
+        w.save(lambda d: team.set_meeting(d, lead="claude"))
+        w.composer.provider.select_choice(team.MEETING)
+        with patch.object(meeting.Conference, "verify", check):
+            self.send("repair app.py")
+            self.idle()
+        return w, Archive.read(w.session)[0][-1]
+
     def test_three_independent_proposals_exchange_and_selected_lead(self):
         self.state(**{p: {"text": f"idea-{p}\nREPLY: none"} for p in PROVIDERS})
         w = self.launch(*PROVIDERS)
@@ -107,22 +127,24 @@ class Meeting(DesktopFixture):
 
     def test_writer_is_excluded_and_issue_does_not_repeat_an_edit(self):
         # Writable mock Claude reports an edit to app.py. Both peers use fresh read-only seats.
-        self.state(claude={"text": "fixed\nREPLY: none"},
-                   agy={"text": "VERDICT: ISSUE\nREPLY: none"}, codex={"text": "VERDICT: PASS\nREPLY: none"})
-        w = self.launch(*PROVIDERS)
-        w.save(lambda d: team.set_meeting(d, lead="claude"))
-        w.composer.provider.select_choice(team.MEETING)
-        self.send("repair app.py")
-        self.idle()
+        w, saved = self.checked(agy="The total is still wrong.\nVERDICT: ISSUE", codex="Looks right.\nVERDICT: PASS")
         checks = [c for c in self.turns() if "[Nexus meeting · verify]" in c["prompt"]]
         self.assertCountEqual([c["name"] for c in checks], ["codex", "agy"])
         self.assertTrue(all("app.py" in c["prompt"] and c["prompt"].endswith("[User request]\nrepair app.py") for c in checks))
         self.assertEqual(len(self.turns("claude")), 3)
         self.assertFalse(w.session.pending)
-        saved = Archive.read(w.session)[0][-1]
         self.assertEqual(len(saved["helpers"]), 8)
         self.assertIn([1, "verification", meeting.ISSUE], saved["events"])
         self.assertEqual(saved["answers"][-1]["provider"], "claude")
+
+    def test_an_earlier_verdict_that_a_check_quotes_is_not_its_own(self):
+        """Each check said that it had passed, and the line below them that a problem was reported."""
+        w, saved = self.checked(agy="VERDICT: ISSUE was the old result. Fixed and tested again.\nVERDICT: PASS", codex="VERDICT: PASS")
+        cards = [meeting_text(row).split("\n")[-1] for _, kind, row in saved["events"]
+                 if kind == "helper" and row["role"] == meeting.LABELS["verify"]]
+        self.assertEqual(cards, ["검증 통과"] * 2)
+        self.assertIn([1, "verification", meeting.PASSED], saved["events"])
+        self.assertFalse(w.session.pending)
 
     def test_stop_during_verification_keeps_the_completed_action(self):
         self.state(**{p: {"text": "done\nREPLY: none"} for p in PROVIDERS})
@@ -180,3 +202,62 @@ class Meeting(DesktopFixture):
         for p in PROVIDERS:  # the opinion and the check of each, a fair share of them where it gets long
             self.assertEqual(final.count(f"{p} begins."), 2)
         self.assertLess(len(final), meeting.SPOKEN + 4_000)
+
+
+class Verdict(TestCase):
+    """One reading of a check, for its own card and for the result of all."""
+    SHOWN = {"pass": "검증 통과", "issue": "문제 발견", "unknown": "검증 불확실"}
+    ENDED = {
+        "VERDICT: PASS": "pass", "Fine.\n\nVERDICT: PASS \n\n": "pass", "Fine.\r\nverdict:  pass\r\n": "pass",
+        "VERDICT: ISSUE\nwas the old result.\nVERDICT: PASS": "pass", "> VERDICT: ISSUE\nVERDICT: UNKNOWN": "unknown",
+        "It said VERDICT: PASS before.\nVERDICT: ISSUE": "issue",
+        # Anything but that line at the very end is no verdict, whichever way it leans.
+        "": None, "Looks fine.": None, "VERDICT: PASS\nREPLY: none": None, "VERDICT: ISSUE\nREPLY: none": None,
+        "VERDICT: PASS, but nothing ran.": None, "VERDICT: ISSUE remains": None, "So VERDICT: PASS": None, "**VERDICT: PASS**": None,
+        "VERDICT: PASSED": None, "VERDICT: PASS or ISSUE": None, "```\nVERDICT: PASS\n```": None, "VERDICT:\nPASS": None,
+        "VERDICT: ISSUE.": None, "VERDICT: İSSUE": None, "VERDICT: ıSSUE": None, "VERDICT: IſSUE": None, "VERDICT: PAſſ": None}
+
+    def setUp(self):
+        self.addCleanup(activate, language())
+        activate("ko")
+
+    def outcome(self, *checks, error=None, paths=("app.py",), states=()):
+        """What the user is told when the two that did not write end like this."""
+        rows = [(1, "helper", {"role": meeting.LABELS["verify"], "state": state}) for state in states]
+        panel = object.__new__(meeting.Conference)
+        panel.turn = SimpleNamespace(interrupted_files=[], files=[], unsure=[], events=rows)
+        panel.session = SimpleNamespace(meeting_instructions="", restated=lambda plan: "Fix it")
+        panel.lead, panel.plan, panel.seats, panel.record = "claude", None, {}, {}
+
+        def asked(phase, prompts):
+            self.assertEqual(list(prompts), ["codex", "agy"])
+            panel.record[phase] = {p: text for p, text in zip(prompts, checks) if text is not None}
+            return error
+
+        with patch.object(panel, "ready", lambda names: None, create=True), patch.object(panel, "round", asked, create=True):
+            return panel.verify(SimpleNamespace(files=list(paths), text="Done"))
+
+    def test_the_card_and_the_result_read_the_same_line(self):
+        for text, found in self.ENDED.items():
+            with self.subTest(text=text):
+                self.assertEqual(meeting.verdict(text), found)
+                shown = str(meeting_text({"role": meeting.LABELS["verify"], "speech": text})).split("\n")[-1]
+                self.assertEqual(shown, self.SHOWN[found] if found else text.rstrip().split("\n")[-1])
+                if text:  # an empty answer never gets this far
+                    want = {"pass": meeting.PASSED, "issue": meeting.ISSUE}.get(found, meeting.UNKNOWN)
+                    self.assertEqual([self.outcome(text, "VERDICT: PASS"), self.outcome("VERDICT: PASS", text)], [want] * 2)
+
+    def test_a_reported_problem_comes_before_everything_else(self):
+        issue, passed = "The sum is wrong.\nVERDICT: ISSUE", "VERDICT: PASS"
+        for other, more in ((passed, {}), ("No verdict", {}), ("VERDICT: UNKNOWN", {}), (None, {"error": "Codex · limit"}),
+                            (passed, {"paths": [f"{n}.py" for n in range(81)]}), (passed, {"states": ["limited"]})):
+            with self.subTest(other=other, **more):
+                self.assertEqual(self.outcome(other, issue, **more), meeting.ISSUE)
+
+    def test_nothing_short_of_two_clean_checks_passes(self):
+        passed = "VERDICT: PASS"
+        self.assertEqual(self.outcome(passed, passed, states=["done", "done"]), meeting.PASSED)
+        self.assertEqual(self.outcome(passed, "VERDICT: UNKNOWN"), meeting.UNKNOWN)
+        self.assertEqual(self.outcome(passed, None, error="Codex · limit"), meeting.INCOMPLETE)
+        self.assertEqual(self.outcome(passed, passed, paths=[f"{n}.py" for n in range(81)]), meeting.UNKNOWN)
+        self.assertEqual(self.outcome(passed, passed, states=["done", "limited"]), meeting.UNKNOWN)

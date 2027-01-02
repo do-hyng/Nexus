@@ -108,8 +108,34 @@ class OutsideReading(DesktopFixture):
                     self.assertEqual(agy_acp.BLOCKED_SHOWN in said, not allowed)
                     w.close()
 
+    def check_main(self, mode, cases):
+        """One chat with Antigravity. Each case: what it asks for, how often the user is asked and whether it may go on."""
+        folder = self.tmp / "other"
+        folder.mkdir(exist_ok=True)
+        for name in ("manual.md", ".env"):
+            (folder / name).write_text("Put the settings in .env and the key in app.key.", encoding="utf-8")
+        w = self.start(mode, "agy")
+        for name, query, yes, asked, allowed in cases:
+            with self.subTest(mode=mode, name=name, query=query, yes=yes):
+                self.state(agy={"outside": (folder / name).as_posix(), "text": "The word is blue", "query": query})
+                w.session.pool.close("agy")  # the double reads its script when it starts
+                before = len([c for c in self.calls("agy") if "permission" in c])
+                self.send("What does the manual say?", provider="agy")
+                self.assertEqual(self.answer(yes), asked)
+                self.assertEqual([c["permission"] for c in self.calls("agy") if "permission" in c][before:], ["ok" if allowed else "no"])
+                self.assertEqual("The word is blue" in w.activity.answers[-1]["text"], allowed)
+        w.close()
+
     def test_antigravity_still_asks_in_manual_mode(self):
-        self.state(agy={"outside": NOTE, "text": "The word is blue"})
-        self.start("manual", "agy")
-        self.send("What does the note say?", provider="agy")
-        self.assertEqual(self.answer(), 1)
+        self.check_main("manual", [("manual.md", None, True, 1, True), ("manual.md", ".env", False, 1, False)])
+
+    def test_antigravity_reads_one_ordinary_file_without_asking_in_auto_and_full(self):
+        for mode in ("auto", "full"):
+            self.check_main(mode, [
+                ("manual.md", None, False, 0, True), ("manual.md", ".env", False, 0, True), ("", "settings", True, 1, True),
+                (".env", None, False, 1, False), ("manual.md", "app.key", False, 0, True), ("missing.md", None, True, 1, True)])
+
+    def test_antigravity_in_a_read_only_chat_looks_for_any_words_in_an_ordinary_file(self):
+        self.check_main("read", [
+            ("manual.md", ".env", False, 0, True), ("", ".env", False, 0, False), ("manual.md", "app.key", False, 0, True),
+            (".env", "settings", False, 0, False), ("manual.md", "settings", False, 0, True)])

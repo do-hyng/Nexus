@@ -224,6 +224,7 @@ def unpack(data: dict):
         raw = job["plan"]
         plan = Plan(**{**raw, "stages": [Stage(**st) for st in raw["stages"]]})
         plan.completed_at = job.get("completed_at", [])
+        plan.full_inputs = job.get("full_inputs", [])
         index = job["index"]
         if (not isinstance(plan.request, str) or not isinstance(index, int)
                 or not 0 <= index < len(plan.stages) <= 128 or not isinstance(job["results"], list)
@@ -249,6 +250,8 @@ def unpack(data: dict):
         if (not isinstance(plan.dialog, list) or not isinstance(plan.stop_reason, str) or not isinstance(plan.spent, list)
                 or not isinstance(plan.completed, str)
                 or not isinstance(plan.completed_at, list)
+                or not isinstance(plan.full_inputs, list) or any(type(flag) is not bool for flag in plan.full_inputs)
+                or len(plan.full_inputs) > len(plan.added) + 1
                 or any(not isinstance(pair, list) or len(pair) != 2 or any(type(n) is not int or n < 0 for n in pair)
                        for pair in plan.completed_at)
                 or not isinstance(plan.added, list) or any(type(n) is not int or n < 0 for n in plan.added)
@@ -449,8 +452,9 @@ class Journal:
             plan, i, results = pending
             job = {"plan": plan.to_dict(), "index": i, "results": results}
             # Older versions can still open the job and display its combined excerpt.
-            if plan.completed_at:
-                job["completed_at"] = job["plan"].pop("completed_at")
+            for field in ("completed_at", "full_inputs"):
+                if field in job["plan"]:
+                    job[field] = job["plan"].pop(field)
         # An older client must refuse a nested session instead of running in its parent.
         body = seal({"v": 2 if self.output else 1, "output": self.output,
                      "scope": self.scope, "id": self.sid, "history": history, "job": job,

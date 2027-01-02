@@ -136,6 +136,114 @@ def _words(value):
             yield from _words(item)
 
 
+# Where a request names the one file it is about. Other searches name a folder, or a pattern for the names of files.
+_PLACE = {"read": ("Path", "AbsolutePath", "path", "file_path"), "search": ("SearchPath",)}
+# Auto and full access still ask about hidden files. A read-only chat can read ordinary project settings.
+_HIDDEN = re.compile(rf"/(?!{providers._SAMPLE.pattern}$)\.", re.I)
+_PROGRAM_DATA = re.compile(r"(?:^|/)(?:appdata(?!/local/temp(?:/|$))|programdata)(?:/|$)")
+_LOGINS = {".ssh", ".aws", ".gnupg", ".azure", ".kube", ".netrc", "_netrc", ".npmrc", ".pypirc",
+           ".git-credentials", "credentials", "credentials.json", ".credentials.json", "auth.json", "token.json", "tokens.json",
+           "oauth_creds.json", "application_default_credentials.json", "service-account.json", "service_account.json"}
+
+
+def _sensitive(path):
+    """Windows ignores trailing spaces and dots in names, including names in the middle of a path."""
+    parts = [part.rstrip(". ") for part in re.split(r"[\\/:]+", str(path).strip().casefold())]
+    return (providers.secret(path) or _PROGRAM_DATA.search("/".join(parts))
+            or any(part in _LOGINS or part.startswith(("id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"))
+                   or part.endswith((".p12", ".pfx", ".kdbx", ".ppk")) for part in parts))
+
+
+def _resolved(path, cwd=None):
+    """Resolve a local path. Read-only also accepts relative names and missing files."""
+    path = _local(path)
+    if not isinstance(path, str) or not path.strip() or _sensitive(path):
+        return None
+    place = Path(path)
+    if ":" in path[len(place.drive):]:
+        return None
+    if not place.is_absolute():
+        if cwd is None or place.anchor:
+            return None
+        place = Path(cwd) / place
+    if place.drive.startswith("\\\\"):
+        return None  # even looking up a network file would contact another computer
+    try:
+        try:
+            real = place.resolve(strict=True)
+        except FileNotFoundError:
+            if cwd is None:
+                return None
+            real = place.resolve()
+    except (OSError, ValueError, RuntimeError):
+        return None
+    return None if real.drive.startswith("\\\\") or _sensitive(real) else real
+
+
+def _file(path):
+    """The real path of one ordinary file. A folder, a missing file, a secret and another computer are none."""
+    try:
+        real = _resolved(path)
+        return real if real and not _HIDDEN.search(real.as_posix()) and real.is_file() else None
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
+def _target(kind, raw, locations):
+    """The one ordinary file that a read or a text search is about. None if the request names more or Nexus can't tell."""
+    fields, places = _PLACE.get(kind, ()), locations or []
+    paths = [raw[k] for k in fields if k in raw]
+    # The client can add notes for the user to any action. Every other text or list could name something else.
+    texts = ("toolAction", "toolSummary") + (("Query",) if kind == "search" else ())
+    other = [v for k, v in raw.items() if k not in fields and not (k in texts and isinstance(v, str))]
+    if not paths or any(v and isinstance(v, (str, list, dict)) for v in other) or not isinstance(places, list):
+        return None
+    if kind == "search" and not (isinstance(raw.get("Query"), str) and raw["Query"].strip()):
+        return None  # without words to look for it is no text search
+    paths += [p.get("path") if isinstance(p, dict) and p.keys() <= {"path", "line"} else None for p in places]
+    files = set(map(_file, paths))
+    return files.pop() if len(files) == 1 else None
+
+
+def _readable(call, cwd):
+    """A read-only request can name several files or folders, also through links."""
+    raw = call.get("rawInput") or {}
+    if not isinstance(raw, dict):
+        raw = {"Path": raw}
+    if any(k in raw for k in ("command", "CommandLine", "commandLine")):
+        return False
+    for key, value in (*raw.items(), ("locations", call.get("locations"))):
+        if key in ("Query", "Pattern", "Includes", "Excludes", "Reason", "toolAction", "toolSummary"):
+            continue  # check names in these fields but don't look up search terms or descriptions on disk
+        if key in _PLACE["read"] + _PLACE["search"] and not isinstance(value, str):
+            return False
+        if any(_resolved(word, cwd) is None for word in _words(value)):
+            return False
+    return True
+
+
+# The fields of an ordinary call. With the messages before a request Nexus keeps their type and its own mark for a call on the screen.
+# A refused call has another mark, which is not listed here, so the user decides again.
+_CALL = {"toolCallId", "title", "name", "kind", "status", "rawInput", "locations"}
+_TOLD = _CALL | {"sessionUpdate", "_shown"}
+
+
+def _settled(worker, params, told, current, file):
+    """Whether the mode of the chat already answers this request: it reads one file outside the folder and nothing else.
+
+    A hook of the client can insist on the user's own answer, whatever the mode. So a request stays with the user if it
+    offers no lasting choice, or if it holds anything that Nexus doesn't know. The same goes for what the client told
+    about the call before, because the request can leave that out or replace it."""
+    raw = current["rawInput"]
+    before = told.get("rawInput") or raw
+    parts = (params, {"sessionId", "toolCall", "options"}), (params["toolCall"], _CALL), (told, _TOLD)
+    return (not file.is_relative_to(os.path.realpath(worker.cwd))
+            and any(option["kind"] == "allow_always" for option in params["options"])
+            and all(k in known or v in (None, "", [], {}) for part, known in parts for k, v in part.items())
+            and isinstance(before, dict) and _target(current["kind"], before, told.get("locations")) == file
+            and not any(value is True for value in (*raw.values(), *before.values())))
+
+
 def _permission(worker, clock, params, pending) -> tuple[dict, bool | None]:
     """Return the one-shot wire response and the user's decision, if anyone was asked."""
     if not worker.interactive or not worker.remote or params.get("sessionId") != worker.remote:
@@ -173,9 +281,18 @@ def _permission(worker, clock, params, pending) -> tuple[dict, bool | None]:
                 "delete": "write", "move": "write", "fetch": "network"}.get(kind)
     commands = [raw[k] for k in ("command", "CommandLine", "commandLine") if k in raw]
     if category == "read" and worker.reads:
-        # The client ends its turn without an answer once a request is declined.
-        refused = commands or any(map(providers.secret, _words([raw, current.get("locations")])))
-        return (denied, None) if refused else (_outcome(choices["allow_once"]), True)
+        file = _target(kind, raw, current.get("locations"))
+        # The words to look for in one ordinary file are only text. Anywhere else they can name a file.
+        named = {k: v for k, v in raw.items() if not file or k != "Query"}
+        refused = commands or any(map(_sensitive, _words([named, current.get("locations")])))
+        if not worker.stage.write:
+            # The permission request can leave out or replace earlier paths and locations.
+            if (refused or not file and not _readable(current, worker.cwd)
+                    or old and old != current and not _readable(old, worker.cwd)):
+                return denied, None
+            return _outcome(choices["allow_once"]), True
+        if file and not refused and _settled(worker, params, old, current, file):
+            return _outcome(choices["allow_once"]), True
     if not category or not approvals.can_prompt(worker.stage):
         return denied, None
     if category != "read" and not worker.stage.write or category == "network" and not worker.stage.web:
@@ -735,10 +852,11 @@ class Antigravity:
                 return
         # Progress it wrote before somebody or a rule said no is not an answer.
         col.declined = bool(col.success and col.denials and not col.text[col.denied_at:].strip())
-        seen = col.published
-        if col.success and col.published and col.text[col.published:].strip():
+        # A failed helper's report must carry its last progress to the lead even if the window showed it.
+        seen = 0 if col.declined and getattr(w.stage, "kind", None) in ("code", "docs") else col.published
+        if col.success and seen and col.text[seen:].strip():
             # Do not send the same progress text back in a subsequent handoff.
-            col.text, seen = col.text[col.published:], 0
+            col.text, seen = col.text[seen:], 0
         col.usage = {**usage, **({"unmeasured": 1} if col.delegated else {})}  # it does not say what they used
         col.tokens()
         if col.declined:

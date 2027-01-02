@@ -657,6 +657,12 @@ _SAMPLE = re.compile(r"\.env\.(example|sample|template|dist)", re.I)
 _BULKY = {"node_modules", ".venv", "venv", "__pycache__", ".tox", ".cache"}
 
 
+def secret(path) -> bool:
+    """Repository data and secret files, wherever they are."""
+    parts = re.split(r"[\\/:]+", str(path).strip().casefold())
+    return ".git" in parts or any(_SECRET.fullmatch(part) and not _SAMPLE.fullmatch(part) for part in parts)
+
+
 def secret_paths(cwd, seconds=2.0, room=14_000) -> list[str]:
     """Repository data and secret files, nearest first.
 
@@ -728,7 +734,7 @@ def agy_settings(cwd, *, write, web, serve=()) -> dict:
 
 
 def build(provider: str, exe: list[str], *, model: str | None, effort: str | None, write: bool, web: bool,
-          cwd: str, prompt: str) -> tuple[list[str], bytes, bool]:
+          cwd: str, prompt: str, reads: bool = False) -> tuple[list[str], bytes, bool]:
     """Return (argv, stdin payload, keep stdin open). The prompt never appears in argv."""
     if provider == "codex":
         # User config is skipped so that custom endpoints and extra servers cannot
@@ -754,8 +760,9 @@ def build(provider: str, exe: list[str], *, model: str | None, effort: str | Non
                       "--permission-mode", "acceptEdits" if write else "manual",
                       "--permission-prompts", "none", "--disable-slash-commands", "--strict-mcp-config",
                       "--tools", ",".join(tools), "--disallowedTools", ",".join(blocked)]
-        if web:
-            argv += ["--allowedTools", "WebSearch,WebFetch"]
+        allowed = (["Read", "Glob", "Grep"] if reads else []) + (["WebSearch", "WebFetch"] if web else [])
+        if allowed:  # without a rule the client asks about every file outside the folder
+            argv += ["--allowedTools", ",".join(allowed)]
         argv += ["--settings", json.dumps(claude_settings())]
         if model:
             argv += ["--model", model]

@@ -76,7 +76,6 @@ TEXT = {
     "auto": "Matching request approved",
     "pending": "Waiting for approval",
     "draft": "Draft your next message",
-    "pendingTip": "Respond to this request before sending a message.",
     "declineError": "The request could not be shown, so the action was denied.",
     "cancel": "Cancel",
     "retry": "Interrupted task",

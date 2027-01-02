@@ -976,6 +976,16 @@ def run_live():
             emit({"type": "control_request", "request_id": "approval-t", "session_id": sid, "request": {
                 "subtype": "can_use_tool", "tool_name": tool, "tool_use_id": "call-t", "input": STATE.get("input", {})}})
             log(permission=incoming.get(timeout=HOLD)["response"]["response"]["behavior"])
+        reading = ""
+        if NAME == "claude" and STATE.get("outside"):  # a file beside the folder, as Claude Code 2.1.358 handles it
+            given = lambda flag: ARGS[ARGS.index(flag) + 1] if flag in ARGS else ""
+            reading = "allow" if claude_mode in ("auto", "plan", "bypassPermissions") or "Read" in given("--allowedTools").split(",") else "deny"
+            asks = reading == "deny" and given("--permission-prompts") == "host"
+            if asks:
+                emit({"type": "control_request", "request_id": "outside-1", "session_id": sid, "request": {
+                    "subtype": "can_use_tool", "tool_name": "Read", "tool_use_id": "read-1", "input": {"file_path": STATE["outside"]}}})
+                reading = incoming.get(timeout=HOLD)["response"]["response"]["behavior"]
+            log(reading=reading, asked=asks)
         if MODE == "elicit":
             emit({"method": "mcpServer/elicitation/request", "id": "elicit-1", "params": {
                 **context, "serverName": "calendar", "mode": "form", "message": "Allow calendar to run create?",
@@ -1118,6 +1128,8 @@ def run_live():
                 emit({"type": "rate_limit_event", "rate_limit_info": info})
             refused = MODE == "ask" and answer["behavior"] == "deny"
             denied = [{"tool_name": "Bash", "tool_input": {"command": "npm test"}}] if MODE == "denied" or refused else []
+            if reading == "deny":
+                denied = [{"tool_name": "Read", "tool_input": {"file_path": STATE["outside"]}}]
             if not denied and claude_writes and MODE not in ("desktop-copy", "workspace-test", "model-action"):
                 wrote("app.py", model, sid)
             # The real client reports a running total of the whole conversation here, with its subagents.
@@ -1383,10 +1395,11 @@ def run_acp():
                     continue
                 update("tool_call_update", status="in_progress", **shown)
                 update("tool_call_update", status="completed", **shown)
-            if MODE in ("ask", "foreign", "always"):
+            if MODE in ("ask", "foreign", "always") or STATE.get("outside"):  # outside the folder it also asks to read
                 ident = str(uuid.uuid4())
                 counted(150)
-                update("tool_call", toolCallId=ident, kind="execute", rawInput={"CommandLine": "Get-Date"})
+                update("tool_call", toolCallId=ident, **({"kind": "read", "rawInput": {"Path": STATE["outside"]}} if STATE.get("outside")
+                                                          else {"kind": "execute", "rawInput": {"CommandLine": "Get-Date"}}))
                 choices = [{"kind": "allow_always", "optionId": "all", "name": "Remember"},
                            {"kind": "reject_once", "optionId": "no", "name": "Reject"}]
                 if MODE != "always":

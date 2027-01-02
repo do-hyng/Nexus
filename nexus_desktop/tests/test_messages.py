@@ -50,12 +50,7 @@ class Decisions(TestCase):
             expected = keys(m)
             actual = tuple(m.route(text, hurry) for text, hurry in (("x", False), ("x", True), ("", True)))
             self.assertEqual(actual, expected, key)
-            self.assertEqual(m.can_hurry, "handover" in expected)
             self.assertEqual(m.can_recall, bool(m.waiting and not (m.approval or m.phase == "stopping")))
-            self.assertEqual(m.hint() in ("handover", "access", "compact"), "handover" in expected)
-            self.assertEqual(m.hint() == "compact", "handover" in expected and m.compact and m.same)
-            if m.phase == "running" and m.approval:
-                self.assertEqual(m.hint(permission=True), "permission")
             if m.phase in ("running", "planning", "queued") and not m.closing:
                 self.assertEqual(m.route("/permissions", command=True), "command")
             if m.waiting:
@@ -185,7 +180,6 @@ class Decisions(TestCase):
         m = Messages(phase="running")
         for hurry, text in product((False, True), ("", "/permissions")):
             m.question = True
-            self.assertEqual(m.hint(), "")
             self.assertEqual(m.enter(text, hurry, command=True), ("command", text))
         m.question, m.same = False, False
         self.assertEqual(m.enter("A")[0], "wait")

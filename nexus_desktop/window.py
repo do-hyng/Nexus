@@ -85,7 +85,6 @@ class Conversation(ConversationView):
         self.active_id = None
         self.state = "idle"
         self.ignore_plan = self.compacting = False
-        self.permission_changed = False
         self.awaiting_stage = False
         self.caption = ""
         self.unread = False
@@ -273,7 +272,6 @@ class Conversation(ConversationView):
         self.tell()
         self.ignore_plan = False
         self.messages.begin()
-        self.permission_changed = False
         # What this task runs with. A later pick is for the next message, and a retry keeps the first choice.
         self.sent_choice = (options.get("provider"), options.get("model")), options.get("effort")
         self.sent_roles = self.session.pin_roles(self.cfg)
@@ -534,11 +532,9 @@ class Conversation(ConversationView):
                 if self.host.launch(self, text, waited=True):
                     return True
                 self.give_back(text)
-                self.adjust_hint()
         elif action == "return":
             self.show_waiting()
             self.give_back(text)
-            self.adjust_hint()
         elif action == "add":
             self.show_waiting()
             self.add(text, held=not entered)
@@ -546,7 +542,6 @@ class Conversation(ConversationView):
             if text:
                 self.composer.editor.take()
             self.show_waiting()
-            self.adjust_hint()
             self.bottom()
             if action == "handover":
                 self.stop()
@@ -1344,15 +1339,10 @@ class Window(Workspace):
         if changed:
             for chat in self.conversations():
                 chat.show_waiting()
-                chat.adjust_hint()
-        else:
-            self.adjust_hint()
         return True
 
     def access_changed(self):
         self.session.checking = None
-        if self.state in ("planning", "queued"):
-            self.chat.permission_changed = True
         self.clear_permissions()
         self.chat.run_job(self.session.close_clients, lambda value, error: self.tell(error) if error else None)
 

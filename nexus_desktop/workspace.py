@@ -440,7 +440,6 @@ class ConversationView(QWidget):
         self.starts = {}  # the request of each turn
         self.permission_grants = {}
         self.composer = Composer()
-        self.hint = self.composer.hint
         self.composer.submitted.connect(self.host.submit)
         self.composer.editor.hurried.connect(self.host.submit_now)
         self.composer.editor.recalled.connect(self.take_back)
@@ -473,7 +472,7 @@ class ConversationView(QWidget):
         self.about = About()
         foot.addWidget(self.about)
         self.deletion = DeletionNotice()
-        self.deletion.dismissed.connect(self.show_footer)
+        self.deletion.dismissed.connect(self.fit_header)
         foot.addWidget(self.deletion)
         self.lower_index = work.count()
         work.addWidget(self.footer, 5)
@@ -545,7 +544,6 @@ class ConversationView(QWidget):
             self.note_choice("effort", effort)
         self.keep_choices()
         self.show_waiting()
-        self.adjust_hint()
 
     def note_choice(self, kind, value):
         """Leave a line about a changed setting. It is stored with the chat and never sent."""
@@ -629,12 +627,6 @@ class ConversationView(QWidget):
             return True  # keep it separate until the next plan can verify the selection
         return target != self.retry_target
 
-    def next_client(self):
-        access = self.session.next_access or self.session.access
-        name = self.composer.provider.service()
-        mode = access.override or self.composer.access.currentData() or "auto"
-        return joined([LABELS.get(name, ui("자동")), ui(modes.ACCESS_NAMES[mode])])
-
     def show_waiting(self):
         m = self.routing()
         self.queue.hold(m.held, preferences(self.cfg)["font_size"])
@@ -678,7 +670,6 @@ class ConversationView(QWidget):
     def refresh_access(self):
         self.composer.access.populate(modes.mode_for(self), modes.default_for(self))
         self.show_waiting()
-        self.adjust_hint()
 
     def can_choose_access(self):
         return (not self.closing and not self.host.updating and not self.retired
@@ -703,10 +694,6 @@ class ConversationView(QWidget):
             part.setVisible(room >= 68)
 
         self.about.setVisible(room >= 190 and self.thread_area.isHidden() and self.deletion.isHidden())
-
-    def show_footer(self):
-        self.hint.setVisible(not self.thread_area.isHidden())
-        self.fit_header()
 
     def chat_end(self):
         """The end of the conversation, or the start of a request too tall to fit."""
@@ -772,7 +759,7 @@ class ConversationView(QWidget):
         self.start.setVisible(not enabled)
         self.thread_area.setVisible(enabled)
         self.fit_width()
-        self.show_footer()
+        self.fit_header()
         self.place_progress(enabled)
         if not enabled:
             self.clear_question()
@@ -1245,7 +1232,6 @@ class ConversationView(QWidget):
         self.show_waiting()
         if self.prompt is not None:
             self.composer.editor.setPlaceholderText(strings(self.cfg)("draft"))
-        self.adjust_hint()
         self.arrange()
 
     def refresh_efforts(self, *, switched=False, restore=None):
@@ -1253,46 +1239,6 @@ class ConversationView(QWidget):
         self.composer.effort.populate(self.cfg, self.host.catalogs, self.composer.provider.choice(),
                                       switched=switched, restore=restore)
         self.arrange()
-
-    def adjust_hint(self):
-        key = "Enter" if preferences(self.cfg)["send_key"] == "enter" else "Ctrl + Enter"
-        upcoming = self.session.access_change
-        kind = self.routing().hint(changed=self.permission_changed, other=self.other_model(),
-                                   permission=bool(upcoming))
-        if kind == "busy":
-            tip = ui("지금 입력하고 잠시 후에 보내세요.")
-        elif kind == "reauthorized":
-            tip = ui("이 권한은 아직 시작하지 않은 요청에도 적용돼요.")
-        elif kind == "permission":
-            tip = ui("다음 메시지부터 {mode} 권한을 사용해요. 진행 중인 작업의 권한은 유지돼요.",
-                     mode=ui(modes.ACCESS_NAMES[upcoming.override]))
-        elif kind == "approval":
-            tip = strings(self.cfg)("pendingTip")
-        elif kind == "different":
-            tip = (ui("메인 AI와 도우미 설정은 다음 작업부터 적용됩니다.") if self.changed_roles() else
-                   ui("바꾼 모델과 추론은 이 작업이 끝난 뒤 보내는 메시지부터 적용돼요."))
-        elif kind == "folder":
-            tip = ui("이 폴더의 앞 작업이 끝나면 시작합니다.")
-        elif kind == "access":
-            mode = ui(modes.ACCESS_NAMES[upcoming.override])
-            tip = (ui("다음 메시지는 {mode} 권한으로 이어서 시작해요 · Ctrl+Enter로 지금 시작", mode=mode) if key == "Enter" else
-                   ui("다음 메시지는 {mode} 권한으로 이어서 시작해요 · 한 번 더 누르면 지금 시작", mode=mode))
-        elif kind == "compact":
-            tip = (ui("Enter로 압축이 끝나면 보내기 · Ctrl+Enter로 지금 시작") if key == "Enter" else
-                   ui("Ctrl+Enter로 압축이 끝나면 보내기 · 한 번 더 누르면 지금 시작"))
-        elif kind == "queue":
-            tip = ui("{key}로 {client} 차례에 예약", key=key, client=self.next_client())
-        elif kind == "handover":
-            tip = (ui("Enter로 {client} 차례에 예약 · Ctrl+Enter로 지금 넘기기", client=self.next_client())
-                   if key == "Enter" else
-                   ui("Ctrl+Enter로 {client} 차례에 예약 · 한 번 더 누르면 지금 넘기기", client=self.next_client()))
-        else:
-            tip = ""
-        if self.composer.surface.isHidden():  # only what is about the choices below
-            tip = tip * (kind in ("permission", "approval", "different"))
-        elif self.routing().can_recall:
-            tip = joined([part for part in (tip, ui("↑로 대기 중인 메시지 되돌리기")) if part])
-        self.hint.set_full(tip)
 
     def show_deletion(self, count):
         # Only the first screen has room below the input. In a conversation the input must not move for it.
@@ -1361,7 +1307,6 @@ class Workspace(QMainWindow):
     show_deletion = active("show_deletion")
     refresh_access = active("refresh_access")
     refresh_efforts = active("refresh_efforts")
-    adjust_hint = active("adjust_hint")
     request_permission = active("request_permission")
     clear_permissions = active("clear_permissions")
     clear_task = active("clear_task")

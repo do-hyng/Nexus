@@ -29,9 +29,9 @@ class Protocol(TestCase):
         mocked = patch.object(acp, "base_dir", return_value=self.data)
         mocked.start()
         self.addCleanup(mocked.stop)
-        self.stage = SimpleNamespace(write=True, web=False, kind="code",
+        self.stage = SimpleNamespace(provider="agy", write=True, web=False, kind="code",
                                      model="gemini-9-pro-xhigh", effort="xhigh")
-        self.w = SimpleNamespace(stage=self.stage, remote="a", cwd=".", interactive=True, pipe=Mock())
+        self.w = SimpleNamespace(stage=self.stage, remote="a", cwd=".", interactive=True, pipe=Mock(), reads=False)
         self.clock = Mock()
         self.clock.ask.return_value = True
         self.adapter = acp.Antigravity(self.w)
@@ -226,6 +226,29 @@ class Protocol(TestCase):
         self.stage.kind = "review"
         self.assertEqual(self.decision(pending=read), "no")
         self.clock.ask.assert_called_once()
+
+    def test_free_reading_allows_a_read_and_nothing_else(self):
+        self.w.reads, self.stage.write = True, False
+        for kind in ("question", "research", "review"):
+            self.stage.kind = kind
+            for change, expected in (
+                    ({"kind": "read", "rawInput": {"AbsolutePath": "D:/other/note.txt"}}, "yes"),
+                    ({"kind": "search", "rawInput": {"Query": "word", "SearchPath": "D:/other"}}, "yes"),
+                    ({"kind": "read", "rawInput": {"AbsolutePath": "D:/other/.env.example"}}, "yes"),
+                    ({"kind": "read", "rawInput": {"AbsolutePath": "D:/other/.env"}}, "no"),
+                    ({"kind": "read", "rawInput": {"AbsolutePath": "file:///D:/other/.git/config"}}, "no"),
+                    ({"kind": "read", "rawInput": {"AbsolutePath": "D:\\other\\.ENV::$DATA"}}, "no"),
+                    ({"kind": "read", "rawInput": {"Paths": ["D:/other/note.txt", "D:/other/server.pem"]}}, "no"),
+                    ({"kind": "read", "rawInput": {"Files": [{"Path": "D:/other/.env.local"}]}}, "no"),
+                    ({"kind": "read", "rawInput": {"AbsolutePath": "note.txt"}, "locations": [{"path": "D:/other/.env"}]}, "no"),
+                    ({"kind": "read", "rawInput": {"CommandLine": "Get-Content D:/other/note.txt"}}, "no"),
+                    ({"kind": "read", "rawInput": {"AbsolutePath": "note.txt", "command": "Get-Date"}}, "no"),
+                    ({"kind": "edit", "rawInput": {"TargetFile": "D:/other/note.txt"}}, "no"),
+                    ({"kind": "execute", "rawInput": {"CommandLine": "Get-Date"}}, "no"),
+                    ({"kind": "fetch", "rawInput": {"url": "https://example.test"}}, "no")):
+                with self.subTest(role=kind, change=change):
+                    self.assertEqual(self.decision(pending={"b": change}), expected)
+        self.clock.ask.assert_not_called()
 
     def test_duplicate_id_and_cancelled_prompt_cannot_approve_a_second_time(self):
         col = providers.Collector("agy")

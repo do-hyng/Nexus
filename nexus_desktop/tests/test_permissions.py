@@ -119,7 +119,7 @@ class Permissions(td.DesktopFixture):
         self.select_access("manual")
         self.assertEqual(modes.mode_for(w), "auto")
         self.assertEqual(active.session.next_access.override, "manual")
-        self.assertIn("다음 메시지", w.hint.text())
+        self.assert_no_hint()
         self.assertIs(w.prompt, prompt)
         self.assertFalse([r for r in self.calls() if "permission" in r])
         w.new()
@@ -360,7 +360,7 @@ class Permissions(td.DesktopFixture):
         clock.ask.return_value = True
         worker = SimpleNamespace(
             interactive=True,
-            stage=SimpleNamespace(kind="question", write=False, web=False),
+            stage=SimpleNamespace(provider="codex", kind="question", write=False, web=False),
             cwd=str(self.project),
             remote="one",
         )

@@ -146,14 +146,13 @@ class ChatChoices(ChoiceFixture):
         c.provider.select_choice(("claude", model))
         choose(c.effort, "low")
         c.effort.activated.emit(c.effort.currentIndex())
-        self.assertIn("Claude · 자동 차례에 예약", w.hint.text())
+        self.assert_no_hint()
         self.assertEqual(w.state, "running")
         (self.bin / "release").touch()
         self.idle()
         # The task that was running finished with what it began with, and its record says so.
         self.assertEqual(w.activity.answers[-1]["provider"], "codex")
         self.assertEqual(Archive.read(w.session)[0][-1]["chat_model"], ["codex", "gpt-top"])
-        self.assertNotIn("예약", w.hint.text())
         self.assertEqual((c.provider.choice(), c.effort.currentData()), (("claude", model), "low"))
         sid = w.active_id
         self.restart().restore(sid)

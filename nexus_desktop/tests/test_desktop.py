@@ -11,7 +11,7 @@ from unittest import mock
 from PySide6.QtCore import QMimeData, QPointF, Qt, QUrl
 from PySide6.QtGui import QDragEnterEvent, QDropEvent
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QDialog
+from PySide6.QtWidgets import QApplication, QDialog, QLabel
 
 from nexus_terminal.config import ConfigStore, PROVIDERS
 from nexus_terminal import team
@@ -185,6 +185,11 @@ class DesktopFixture(Base):
         session.journal.links.clear()
         return Path(session.workdir)
 
+    def assert_no_hint(self, chat=None):
+        """Below the input there are only the selectors, whatever the chat is doing."""
+        controls = (chat or self.win.chat).composer.controls
+        self.assertEqual([x.text() for x in controls.findChildren(QLabel) if x.isVisibleTo(controls) and x.text()], [])
+
     def inline(self, kind):
         self.wait(lambda: isinstance(self.win.prompt, kind))
         card = self.win.prompt
@@ -227,7 +232,7 @@ class Desktop(DesktopFixture):
         self.assertTrue(w.start.isVisible())
         self.assertFalse(hasattr(w, "status_button"))
         self.assertIsNone(w.composer.provider.currentData())
-        self.assertFalse(w.hint.isVisible())
+        self.assert_no_hint()
         self.assertTrue(w.usage_button.isVisible())
         self.assertEqual(w.usage.heading.text(), "No services connected")
         self.assertEqual(w.composer.provider.currentText(), "Nexus")

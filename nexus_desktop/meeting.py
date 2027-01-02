@@ -144,6 +144,7 @@ class Conference:
                     return providers.LABELS[name] + " · " + reason
                 self.status[name] = status
             seat = self.seats[name] = Seat(name, self.session.journal)
+            self.session.peer_rights(seat.pool, name)
             if reason := seat.pool.incompatibility(self.status[name], self.stage(name, "proposal")):
                 return providers.LABELS[name] + " · " + reason
         return None

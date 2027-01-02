@@ -411,7 +411,7 @@ class RecentTests(td.DesktopFixture):
         self.assertEqual(w.active_id,self.one)
         self.assertEqual(w.session.journal.sid,self.one)
         self.assertTrue(w.deletion.isVisible())
-        self.assertTrue(w.hint.isVisible())
+        self.assert_no_hint()
         self.assertTrue(w.notice.isVisible())
         self.assertEqual(w.notice_label.text(), "열린 대화에 남아 있는 경고")
         self.assertEqual(editor.toPlainText(),"임시 입력")

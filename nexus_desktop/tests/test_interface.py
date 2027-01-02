@@ -83,7 +83,7 @@ class Interface(td.DesktopFixture):
             self.assertTrue(w.chat.about.isVisible())
             for word in words:
                 self.assertIn(word, w.chat.about.text())
-            self.assertEqual(w.hint.text(), "")
+            self.assert_no_hint()
             dialog = Settings(w)
             for place in (w.nav, dialog):
                 self.assertFalse([q.text() for q in place.findChildren(QLabel) if __version__ in q.text()])
@@ -99,7 +99,7 @@ class Interface(td.DesktopFixture):
         self.send("Hello")
         self.idle()
         self.assertFalse(w.chat.about.isVisible())
-        self.assertEqual(w.hint.text(), "")
+        self.assert_no_hint()
 
     def test_a_clicked_link_keeps_no_box(self):
         w = self.launch(*PROVIDERS)
@@ -396,7 +396,7 @@ class Interface(td.DesktopFixture):
                     if not w.nav.isHidden():
                         self.assertReachable(w.fresh, w.search, w.create_group, w.settings_button)
                     self.assertTrue(w.title.isVisible() and w.emblem.isVisible())
-                    self.assertFalse(w.hint.isVisible())
+                    self.assert_no_hint()
                     self.assertFalse(w.usage.isVisible())
                     self.assertLess(self.region(w.usage_button).right(), self.region(w.roles_button).left())
                     self.assertAlmostEqual(c.width(), min(COLUMN, w.pages.width() - 2 * PAD), delta=1)

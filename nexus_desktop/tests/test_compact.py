@@ -343,7 +343,7 @@ class Compact(ChoiceFixture):
                 w.composer.editor.setPlainText("Two")
                 w.submit()
                 self.assert_waits(w.chat.queue.held[-1])
-                self.assertIn("압축이 끝나면 보내기", w.hint.text())
+                self.assert_no_hint()
                 self.wait(lambda: any(t["prompt"] == "Two" for t in self.turns(name)))
                 self.idle()
                 self.assertEqual(len(self.compacted(name)), 1)

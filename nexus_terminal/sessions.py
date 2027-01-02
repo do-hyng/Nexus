@@ -38,8 +38,38 @@ def workspace_lock(path) -> Path:
     return Path(tempfile.gettempdir()) / "nexus-terminal-locks" / (digest(path_key(path))[:24] + ".lock")
 
 
+def _enter_project(held, lock, timeout):
+    """Allow peers at this exact root. Remember overlaps even after a shorter run exits."""
+    stamp = lock.with_suffix(".join")
+    token = uuid.uuid4().bytes
+    with file_lock(stamp, timeout) as gate:
+        try:
+            with file_lock(lock, 0):
+                alone = True
+        except TimeoutError:
+            alone = False
+        held.enter_context(file_lock(lock, timeout, shared=True))
+        # Only the first byte is locked. The marker contains no path, prompt or chat ID.
+        gate.seek(1)
+        gate.truncate()
+        gate.write(token)
+        gate.flush()
+
+    def overlapping():
+        if not alone:
+            return True
+        try:
+            with stamp.open("rb") as src:
+                src.seek(1)
+                return src.read(17) != token
+        except OSError:
+            return True
+
+    return overlapping
+
+
 @contextlib.contextmanager
-def writing(path, timeout=0.3):
+def writing(path, timeout=0.3, *, shared=False):
     """Hold a project folder for changes, also against another window that works above or below it.
 
     Projects beside each other stay independent: each writer leaves a mark at the folders
@@ -48,7 +78,12 @@ def writing(path, timeout=0.3):
     """
     folder = Path(path_key(path))
     with contextlib.ExitStack() as held:
-        held.enter_context(file_lock(workspace_lock(folder), timeout))
+        own = workspace_lock(folder)
+        overlapping = None
+        if shared:
+            overlapping = _enter_project(held, own, timeout)
+        else:
+            held.enter_context(file_lock(own, timeout))
         for above in folder.parents:
             for n in range(32):
                 try:
@@ -58,12 +93,11 @@ def writing(path, timeout=0.3):
                     continue
             else:
                 raise TimeoutError(str(above))
-        own = workspace_lock(folder)
         for lock in (*map(workspace_lock, folder.parents), *own.parent.glob(own.stem + ".in*")):
             if lock.exists():
                 with file_lock(lock, timeout):
                     pass
-        yield
+        yield overlapping
 
 
 def _dpapi(data: bytes, encrypt: bool) -> bytes:

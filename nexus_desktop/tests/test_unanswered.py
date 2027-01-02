@@ -163,7 +163,7 @@ class Unanswered(DesktopFixture):
                 words.append("Which pages?")
             words.append(w.chat.inquiry.request.labels[1])
             self.send("Waiting instruction")
-            self.assertTrue(w.chat.waiting)
+            self.assertTrue(w.chat.messages.waiting)
             if end == "stop":
                 QTest.keyClick(w.composer.editor, Qt.Key.Key_Escape)
             elif end in ("withdraw", "limit"):

@@ -18,7 +18,8 @@ class TitleAndFinal(Answers):
                 self.state(**{name: {"text": f"<{tag}>Notes</{tag}>\nDone"}})
                 w = self.begin()
                 first = self.ask(name, "Write notes in English")
-                rule = first if name == "agy" else self.connections(name)[-1]["rules"]
+                self.assertEqual(first, "Write notes in English")
+                rule = self.connections(name)[-1]["rules"]
                 self.assertEqual(self.shown(f"<{tag}>"), 0)
                 second = self.ask(name, "Continue")
                 self.assertEqual(second, "Continue")
@@ -56,7 +57,7 @@ class TitleAndFinal(Answers):
                 self.ask(name, "Start a site")
                 self.send("Write the page", provider=name)
                 self.wait(lambda: w.chat.draft_panel)
-                draft = w.chat.draft_panel[1].view.toPlainText()
+                draft = w.chat.draft_panel.view.toPlainText()
                 (self.bin / "release").touch()
                 self.idle()
                 (self.bin / "release").unlink()

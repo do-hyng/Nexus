@@ -1,4 +1,5 @@
 """Exercise the same local search through the three main clients and their real desktop adapters."""
+from nexus_desktop import room
 from nexus_desktop.engine import Archive, edit_preferences
 from nexus_desktop.tests.test_desktop import DesktopFixture
 from nexus_desktop.tests.test_provider_events import read_file
@@ -80,29 +81,29 @@ class RecallChat(DesktopFixture):
                            "then": {"text": "The menu is green."}})
         self.ask("codex", "Update the design.")
         original = [c["report"] for c in self.calls("codex") if "handoff" in c][1]
-        self.assertIn("at the same time: app.py.", original)
+        self.assertIn("at the same time, so a change may have been lost: app.py.", original)
         self.assertIn("The cyan tile is complete.", self.turns("claude")[1]["prompt"])
         self.state(agy={"handoffs": [search, {"recall": {"query": "menu is green"}}]})
         prompt = self.ask("agy", "Review the earlier design.")["prompt"]
         live, = self.searches("codex")
         past, clean = self.searches("agy")
         for text in (live, past, prompt, self.turns("claude")[1]["prompt"]):
-            self.assertIn("Recheck concurrently changed files", text)
+            self.assertIn("at the same time", text)
             self.assertEqual(text.count("The cyan tile is complete."), text is not prompt)  # the summary says who did what
         self.assertIn("The menu is green.", clean)
-        self.assertNotIn("Recheck concurrently changed files", clean)
+        self.assertNotIn("at the same time", clean)
 
     def test_a_limited_report_can_also_need_a_file_check(self):
-        from nexus_desktop import handover, room
+        from nexus_desktop import handover
 
         body = {"reports": [{"provider": "codex", "state": "limited", "concurrent": True,
                              "text": "before " * 200 + "late finding"}]}
         result = room.recall({"query": "late finding"}, [(1, body)])
         self.assertIn("Limited by permissions", result)
-        self.assertIn("Recheck concurrently changed files", result)
+        self.assertIn(room.RECHECK, result)
         context = handover.snapshot("", {}, body)
         self.assertIn('"state": "limited"', context)
-        self.assertIn("Recheck concurrently changed files", context)
+        self.assertIn(room.RECHECK, context)
 
     def test_codex(self):
         self.check_main("codex", "claude")

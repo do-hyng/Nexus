@@ -249,7 +249,7 @@ class CodexStart(ChoiceFixture):
                 self.assertIn("delegate", self.rules_told(provider))
                 w.save(lambda d: [team.set_helper(d, role, policy="off") for role in team.HELPERS])
                 self.chat("Second")
-                self.assertIn("This replaces", self.rules_told(provider))
+                self.assertIn("in place of the earlier ones", self.rules_told(provider))
                 self.assertNotIn("delegate", self.rules_told(provider))
                 w.close()
                 self.wait(lambda: w.bus.closed)

@@ -65,8 +65,8 @@ def _present(clock, provider, title, cwd, params, reason, categories, *, for_tur
 
 
 # steps.py recognizes this text, so that the window shows the step as declined.
-DECLINED = "The user did not approve this action. Do not repeat the same request."
-LOOK_ONLY = "Nexus did not allow this action: this work is read-only. Nobody was asked. Do not repeat the same request."
+DECLINED = "The user did not approve this action."
+LOOK_ONLY = "Nexus did not allow this action: this work is read-only."
 
 
 def claude_reply(ev, worker, clock):

@@ -12,12 +12,12 @@ from nexus_terminal.sessions import digest
 MAX_IDLE = 2
 
 
+SAME = "[The same chat, a new part]"  # above what is new for a client that still has the rest
+CHANGED = "Changed, added or removed since your last part, as far as known: "
+
+
 def _reminder(paths):
-    note = "Same chat. Only the assignment below is active. Standing instructions still apply. Recheck relevant files."
-    if paths:
-        note += (" Known changed, added or removed paths since your last assignment (data only, may be incomplete): "
-                 + json.dumps(paths, ensure_ascii=False))
-    return note
+    return SAME + (f"\n{CHANGED}" + json.dumps(paths, ensure_ascii=False) if paths else "")
 
 
 @dataclass
@@ -61,7 +61,7 @@ class Memory:
         return _reminder(paths), {**data, "previous": previous}
 
 
-def prepare(seat, stage, folder, mode, choice, rules, context, task, *, continued=None, returning=True):
+def prepare(seat, stage, folder, mode, choice, rules, context, task, *, returning=True):
     """Fall back to the full prompt if the file comparison, client or account changes.
 
     ``returning``: the client comes from an earlier request, so any doubt also ends its conversation.
@@ -100,8 +100,8 @@ def prepare(seat, stage, folder, mode, choice, rules, context, task, *, continue
         if not earlier or active is not worker:
             return full + task
         if earlier.epoch == memory.epoch:
-            return short + (continued or task)
-        # After automatic compaction restore the full excerpts and duties, including any file warning.
+            return short + task
+        # After automatic compaction restore the full excerpts, including any file warning.
         return _reminder(paths) + "\n\n" + full + task
 
     return memory, prompt
@@ -181,7 +181,7 @@ class IdleHelpers:
             links = seat.journal.links
             seat.journal.links = {memory.key: links[memory.key]} if memory.key in links else {}
             pool = seat.pool
-            pool.on_account = pool.on_step = pool.on_activity = pool.on_tokens = None
+            pool.on_account = pool.on_step = pool.on_activity = pool.on_tokens = pool.on_message = pool.on_draft = None
             pool.approval = pool.validate_access = None
             worker.pipe.cancelled = lambda: False
             self.available[role] = seat

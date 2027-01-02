@@ -56,9 +56,7 @@ def verify(exe):
         try:
             deadline = time.monotonic() + 45
             while time.monotonic() < deadline and proc.poll() is None:
-                hwnd = next(
-                    (h for h, t in windows(proc.pid).items() if project.name in t and "Nexus" in t), None
-                )
+                hwnd = next((h for h, t in windows(proc.pid).items() if t == "Nexus"), None)
                 if hwnd:
                     break
                 time.sleep(0.2)

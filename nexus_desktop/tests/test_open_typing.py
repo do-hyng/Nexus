@@ -4,7 +4,7 @@ from unittest.mock import patch
 from PySide6.QtCore import QCoreApplication
 from PySide6.QtGui import QGuiApplication, QInputMethodEvent
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QDialog, QMessageBox
+from PySide6.QtWidgets import QDialog
 
 from nexus_desktop.engine import Archive
 from nexus_desktop.tests import test_typing
@@ -92,7 +92,7 @@ class OpenTyping(DesktopFixture):
         sid = w.active_id
         editor = self.compose()
         self.dialog.reset_mock()
-        self.dialog.return_value = QMessageBox.StandardButton.No
+        self.dialog.return_value = False
         w.new()
         self.idle()
         self.dialog.assert_called_once()

@@ -2,12 +2,9 @@
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from nexus_desktop.commands import PermissionPicker
-from nexus_desktop.permission_ui import FullWarning
 from nexus_desktop.tests import test_typing
 from nexus_desktop.tests.test_desktop import DesktopFixture
 from nexus_desktop.tests.test_model_access import choose
-from nexus_desktop.tests.test_recent import intercept
 from nexus_terminal.tests.test_nexus_terminal import cleanup_test_folder
 
 
@@ -34,6 +31,7 @@ class StartDialogs(DesktopFixture):
 
     def test_close_cancels_a_writer_before_the_folder_becomes_free(self):
         w = self.launch("codex", "agy")
+        self.private_folder()
         first = w.chat
         release = self.pause(first.session, "execute_gui")
         self.send("First", provider="codex")
@@ -50,33 +48,59 @@ class StartDialogs(DesktopFixture):
         self.dialog.assert_not_called()
         self.assertFalse(self.turns())
 
-    def test_permission_dialog_finishes_before_prepared_task_starts(self):
+    def test_a_permission_choice_finishes_before_the_prepared_task_starts(self):
         folder = TemporaryDirectory(dir=Path(__file__).resolve().parents[2], prefix=".nexus-permission-test-")
         self.addCleanup(cleanup_test_folder, folder)
         self.project = Path(folder.name)
-        for full in (False, True):
-            with self.subTest(full=full):
+        for full, where in ((False, "command"), (True, "command"), (True, "selector")):
+            with self.subTest(full=full, where=where):
                 w = self.launch("codex")
                 release = self.pause(w.session, "prepare")
                 self.send("First", provider="codex")
                 job = w.bus.counter
                 during = []
 
-                def approve(box):
+                def prepared():
                     release.set()
                     self.wait(lambda: job not in w.bus.callbacks)
                     during.append(w.state)
-                    (box.allow if full else box.options["read"]).click()
-                    return box.result()
 
-                if full:
-                    with intercept(FullWarning, approve, "settings"):
-                        choose(w.composer.access, "full")
+                rows = w.composer.permission_list
+                if where == "selector":
+                    choose(w.composer.access, "full")
                 else:
-                    with intercept(PermissionPicker, approve):
-                        w.open_permissions()
+                    w.open_permissions()
+                    if full:
+                        rows.rows["full"].click()
+                prepared()
+                rows.rows[rows.YES if full else "read"].click()
                 self.idle()
                 self.assertEqual(during, ["planning"])
                 self.assertEqual(self.connections()[-1]["scope"], "danger-full-access" if full else "read-only")
+                w.close()
+                self.wait(lambda: w.bus.closed)
+
+    def test_stopping_or_leaving_while_the_list_is_open_starts_or_returns_the_task_once(self):
+        for how in ("stop", "escape", "other chat"):
+            with self.subTest(how):
+                w = self.launch("codex")
+                before = len(self.turns("codex"))
+                release = self.pause(w.session, "prepare")
+                self.send("Task " + how, provider="codex")
+                page, job = w.chat, w.bus.counter
+                w.open_permissions()
+                release.set()
+                self.wait(lambda: job not in w.bus.callbacks)
+                self.assertEqual(page.state, "planning")
+                if how == "stop":
+                    w.stop()
+                    self.idle()
+                    self.assertEqual(w.composer.editor.toPlainText(), "Task stop")
+                    self.assertEqual(len(self.turns("codex")), before)
+                else:
+                    page.composer.permission_list.hide() if how == "escape" else w.new()
+                    self.wait(lambda: page.state == "idle")
+                    self.assertEqual([t["prompt"].count("Task " + how) for t in self.turns("codex")[before:]], [1])
+                    self.assertEqual(page.composer.editor.toPlainText(), "")
                 w.close()
                 self.wait(lambda: w.bus.closed)

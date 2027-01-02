@@ -1,4 +1,4 @@
-"""Only an unanswered question belongs below the waiting message."""
+"""Where a question stands: right above its choices while it is open, and above its answer from then on."""
 from itertools import product
 from unittest.mock import patch
 
@@ -28,10 +28,13 @@ class QuestionPosition(DesktopFixture):
             with patch("nexus_desktop.widgets.QApplication.clipboard") as board:
                 self.mouse(button)
             with self.subTest(provider=name, stage=stage, question=request.text):
-                self.assertEqual(body.raw, request.text if stage == "open" else request.display())
+                # Without an answer the options still matter. Before it, the list below shows them.
+                open_end = stage == "stopped" or stage == "reopened" and request is second
+                self.assertEqual(body.raw, request.display() if open_end else request.text)
                 board.return_value.setText.assert_called_once_with(request.display())
 
-        for name in ("codex", "claude"):
+        second = None
+        for name in ("codex", "claude", "agy"):
             self.state(**{name: {"mode": "native_question"}})
             w = self.launch(name, language="en")
             self.activate_window()
@@ -45,7 +48,7 @@ class QuestionPosition(DesktopFixture):
             second = p.inquiry.request
             check(first, "answered")
             check(second, "open")
-            QTest.keyClick(w.windowHandle(), Qt.Key.Key_Escape)
+            w.stop()
             self.idle()
             check(second, "stopped")
             w.new()
@@ -57,14 +60,15 @@ class QuestionPosition(DesktopFixture):
             w.close()
             self.wait(lambda: w.bus.closed)
 
-    def check_order(self, text):
-        words = ["Design a site", "Which style?", "Indigo", "Which pages?", "Gallery",
-                 "Extra request 1.", "Finished pages"]
+    def check_order(self, text, typed=False):
+        """The window shows a message where the client got it. Another AI reads the words in the order they were typed."""
+        words = ["Design a site", "Which style?", "Indigo", "Which pages?", "Gallery", "Finished pages"]
+        words.insert(1 if typed else 5, "Extra request 1.")
         self.assertEqual([text.count(word) for word in words], [1] * len(words), text)
         self.assertEqual(sorted(words, key=text.index), words)
 
     def test_both_questions_stay_readable_above_their_choices(self):
-        self.state(claude={"mode": "native_question", "text": "Finished pages", "await_addition_at": [1]})
+        self.state(claude={"mode": "native_question", "text": "Finished pages", "await_addition_at": [1], "wait_for_release": True})
         w = self.launch("claude", language="en")
         self.activate_window()
         for size, lines in product(((935, 630), (1200, 800)), (1, 6, 40)):
@@ -72,31 +76,35 @@ class QuestionPosition(DesktopFixture):
             w.new()
             self.idle()
             p = w.chat
+            before, release = len(self.turns()), self.bin / "release"
             p.composer.editor.setPlainText("Design a site")
-            self.mouse(p.composer.send)
-            self.wait(lambda: p.inquiry)
             self.mouse(p.composer.editor)
+            QTest.keyClick(w.windowHandle(), Qt.Key.Key_Return)
+            self.wait(lambda: len(self.turns()) > before and p.accept)
             p.composer.editor.setPlainText("\n".join(f"Extra request {n + 1}." for n in range(lines)))
             QTest.keyClick(w.windowHandle(), Qt.Key.Key_Return)
+            release.touch()
             for n, answer in enumerate(("Indigo", "Gallery"), 1):
                 self.wait(lambda: p.inquiry and p.inquiry.current == n)
                 settle()
                 with self.subTest(size=size, lines=lines, question=n):
-                    body = p.choices.body
+                    body, top = p.asked_in.body, lambda w: w.mapTo(p, QPoint()).y()
                     cursor = QTextCursor(body.document())
                     cursor.movePosition(QTextCursor.MoveOperation.End)
                     line = body.cursorRect(cursor)
                     self.assertTrue(body.viewport().visibleRegion().boundingRect().contains(line))
-                    self.assertLess(p.waiting.mapTo(p, QPoint(0, p.waiting.height())).y(),
-                                    body.mapTo(p, QPoint()).y())
+                    self.assertLessEqual(top(p.thread_area) + p.thread_area.height(), top(p.choices))
+                    self.assertTrue(p.queue.isVisible())
+                    self.assertLessEqual(top(p.choices) + p.choices.height(), top(p.queue))
                 self.mouse(p.choices.editor)
                 QTest.keyClicks(p.choices.editor, answer)
-                self.mouse(p.choices.send)
+                QTest.keyClick(p.choices.editor, Qt.Key.Key_Return, Qt.KeyboardModifier.ControlModifier)
             self.idle()
+            release.unlink()
             settle()
             self.check_order(test_waiting.Waiting.shown(self))
             turn, = Archive.read(w.session)[0]
-            self.check_order("\n".join(text for _, text in room.messages(turn)))
+            self.check_order("\n".join(text for _, text in room.messages(turn)), typed=True)
             sid = w.active_id
             w.new()
             self.idle()

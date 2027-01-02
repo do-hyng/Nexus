@@ -71,7 +71,7 @@ class ModelPicker(DesktopFixture):
                 panel.rows[None].click()
                 self.assertEqual(p.choice(), first)
                 self.assertEqual(list(panel.rows), [(None, None), team.MEETING])
-                self.assertEqual([item.title.full for item in panel.rows.values()], ["기본", "회의"])
+                self.assertEqual([item.title.full for item in panel.rows.values()], ["Auto", "Assemble"])
                 panel.rows[None, None].click()
                 self.assertEqual(p.choice(), (None, None))
                 self.assertTrue(panel.isHidden())
@@ -79,24 +79,33 @@ class ModelPicker(DesktopFixture):
         self.assertFalse(w.active_id or self.turns())
 
     def test_model_list_replaces_slash_suggestions_above_the_editor(self):
+        def marks(item):
+            return [q.text() for q in item.findChildren(QLabel) if q.text() in ("✓", "↵", "›")]
+
         w = self.launch_picker("claude")
         c, p = w.composer, self.picker
         w.resize(938, 635)
         c.editor.setPlainText("/")
         QTest.qWait(50)
         original = c.commands.geometry()
+        for cmd, item in c.commands.rows.items():
+            self.assertEqual(marks(item), ["›"] if cmd in ("/permissions", "/model") else [], cmd)  # only where a list follows
         c.commands.rows["/model"].click()
         QTest.qWait(50)
         panel = c.model_list
         self.assertEqual(panel.width(), original.width())
         self.assertLess(panel.geometry().bottom(), c.surface.y())
         self.assertIsNone(p.menu)
+        for item in panel.rows.values():
+            self.assertEqual(marks(item), ["›"])
         QTest.keyClick(c.editor, Qt.Key.Key_Down)
         self.assertEqual(panel.selected, "claude")
         QTest.keyClick(c.editor, Qt.Key.Key_Return)
-        self.assertEqual(panel.service, "claude")
+        self.assertEqual(panel.page, "claude")
+        for item in panel.rows.values():
+            self.assertEqual(marks(item), [])
         QTest.keyClick(c.editor, Qt.Key.Key_Left)
-        self.assertIs(panel.service, panel.ROOT)
+        self.assertIs(panel.page, panel.ROOT)
         self.assertEqual(panel.selected, "claude")
         QTest.keyClick(c.editor, Qt.Key.Key_Right)
         QTest.keyClick(c.editor, Qt.Key.Key_Return)
@@ -135,19 +144,19 @@ class ModelPicker(DesktopFixture):
         w.save(lambda cfg: edit_preferences(cfg, language="en"))
         c = w.composer
         c.editor.setPlainText("/model")
-        c.send.click()
+        QTest.keyClick(c.editor, Qt.Key.Key_Return)
         panel = c.model_list
-        self.assertIn("Default / Meeting", panel.rows[None].accessibleName())
+        self.assertIn("Auto / Assemble", panel.rows[None].accessibleName())
         QTest.keyClick(c.editor, Qt.Key.Key_Down)
         QTest.keyClick(c.editor, Qt.Key.Key_Return, Qt.KeyboardModifier.ControlModifier)
-        self.assertEqual(panel.service, "codex")
+        self.assertEqual(panel.page, "codex")
         QTest.keyClick(c.editor, Qt.Key.Key_Left)
         hurried = []
         c.editor.hurried.connect(lambda: hurried.append(True))
         QTest.keyClick(c.editor, Qt.Key.Key_Enter,
                        Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.KeypadModifier)
         self.assertEqual(hurried, [])
-        self.assertEqual(panel.service, "codex")
+        self.assertEqual(panel.page, "codex")
         QTest.keyClick(c.editor, Qt.Key.Key_Escape)
         self.assertTrue(panel.isHidden())
         self.assertEqual(c.provider.choice(), (None, None))
@@ -184,10 +193,10 @@ class ModelPicker(DesktopFixture):
         self.assertEqual(picked, [(team.MEETING, None)])
         self.assertEqual(w.shown_choice(w.chat), {"model": "meeting"})
         self.assertTrue(c.effort.isHidden())
-        self.assertEqual((p.currentText(), p.service()), ("Nexus · 회의", "claude"))
+        self.assertEqual((p.currentText(), p.service()), ("Nexus · Assemble", "claude"))
         w.duties.prepare()
         shown = [x.text() for x in w.duties.findChildren(QLabel) if x.isVisibleTo(w.duties)]
-        for name in ("회의 메인", "Codex", "Claude", "Antigravity", "Low"):
+        for name in ("메인", "Codex", "Claude", "Antigravity", "Low"):
             self.assertEqual(shown.count(name), 1)
         self.assertEqual(shown.count("참여 AI"), 2)
         self.assertNotIn("High", shown)
@@ -199,7 +208,8 @@ class ModelPicker(DesktopFixture):
         QTest.keyClick(c.editor, Qt.Key.Key_Return)
         QTest.keyClick(c.editor, Qt.Key.Key_Right)
         self.assertEqual(panel.selected, team.MEETING)
-        self.assertEqual(panel.rows[team.MEETING].mark.text(), "✓")
+        self.assertTrue(panel.rows[team.MEETING].isChecked())
+        self.assertNotIn("✓", [q.text() for q in panel.rows[team.MEETING].findChildren(QLabel)])
         QTest.keyClick(c.editor, Qt.Key.Key_Home)
         QTest.keyClick(c.editor, Qt.Key.Key_Return)
         self.assertEqual(w.chat.model_choice(), ((None, None), "high"))
@@ -251,16 +261,16 @@ class ModelPicker(DesktopFixture):
         p.showPopup()
         sub = self.hover("Nexus")
         default, meeting = sub.actions()
-        self.assertEqual([default.text(), meeting.text()], ["기본", "회의"])
+        self.assertEqual([default.text(), meeting.text()], ["Auto", "Assemble"])
         self.assertTrue(default.isChecked())
         w.save(lambda cfg: edit_preferences(cfg, language="en"))
-        self.assertEqual([default.text(), meeting.text()], ["Default", "Meeting"])
+        self.assertEqual([default.text(), meeting.text()], ["Auto", "Assemble"])
         self.click(sub, meeting)
-        self.assertEqual((p.choice(), p.currentText()), (team.MEETING, "Nexus · Meeting"))
+        self.assertEqual((p.choice(), p.currentText()), (team.MEETING, "Nexus · Assemble"))
         w.duties.prepare()
         shown = [x.text() for x in w.duties.findChildren(QLabel) if x.isVisibleTo(w.duties)]
         self.assertEqual(shown.count("Off"), 2)
-        self.assertIn("Change in Settings → Nexus → Meeting", shown)
+        self.assertIn("Click to change", shown)
         self.send("Keep this draft")
         self.assertEqual(w.composer.editor.toPlainText(), "Keep this draft")
         self.assertTrue(w.notice.isVisible())

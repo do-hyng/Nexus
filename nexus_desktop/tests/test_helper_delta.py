@@ -60,7 +60,7 @@ class HelperDelta(TestCase):
         _, data = excerpt(2, {1: first}, second, seen)
         self.assertEqual(data["previous"], [{"turn": 1, "later_user": "Again"}])
 
-    def test_compaction_before_dispatch_restores_full_rules_and_keeps_file_warning(self):
+    def test_compaction_before_dispatch_restores_the_excerpts_and_keeps_the_file_warning(self):
         worker = SimpleNamespace(identity="verified", login="one", context_epoch=0)
         pool = SimpleNamespace(hot={"claude": worker}, link_key=lambda _: "role-key")
         first = {"request": "Old task"}
@@ -72,19 +72,19 @@ class HelperDelta(TestCase):
                                      shorten, role="code", number=2)
         with (patch.object(helpers.changes, "capture", return_value=object()),
               patch.object(helpers.changes, "since", return_value=("updated.md",))):
-            current, get = helpers.prepare(seat, stage, "", "auto", {}, "", context, "Full duty", continued="Brief duty")
-        self.assertIn("Brief duty", get())
+            current, get = helpers.prepare(seat, stage, "", "auto", {}, "", context, "The part")
+        self.assertIn("The part", get())
         self.assertNotIn("Old task", get())
         worker.context_epoch += 1
         text = get()
-        for word in ("Keep original wording.", "Old task", "Full duty", "updated.md"):
+        for word in ("Keep original wording.", "Old task", "The part", "updated.md"):
             self.assertIn(word, text)
         self.assertEqual(current.epoch, 1)
         pool.hot["claude"] = SimpleNamespace(context_epoch=0)
-        self.assertIn("Full duty", get())
-        self.assertNotIn("Brief duty", get())
+        self.assertIn("Old task", get())
+        self.assertNotIn(helpers.SAME, get())
         pool.hot.clear()  # forced close during dispatch
-        self.assertIn("Full duty", get())
+        self.assertIn("Old task", get())
 
     def test_a_later_part_of_one_request_hears_a_correction_and_reports_but_no_known_turn(self):
         prior = {1: {"request": "Old task", "answers": [{"text": "Old answer"}]}}
@@ -103,8 +103,8 @@ class HelperDelta(TestCase):
                                      shorten, role="code", number=2)
         with (patch.object(helpers.changes, "capture", return_value=object()),
               patch.object(helpers.changes, "since", return_value=paths)):
-            return helpers.prepare(seat, SimpleNamespace(provider="claude", kind="code"), "", "auto", {}, "", context, "Full duty",
-                                   continued="Brief duty", **more)
+            return helpers.prepare(seat, SimpleNamespace(provider="claude", kind="code"), "", "auto", {}, "", context, "The part",
+                                   **more)
 
     def test_doubt_ends_the_conversation_only_of_a_client_from_an_earlier_request(self):
         for returning in (True, False):
@@ -119,7 +119,7 @@ class HelperDelta(TestCase):
                     self.assertEqual((pool.close.called, seat.journal.links), (ended, {} if ended else {"role-key": {}}))
                     # Without this mark a replaced client may resume its conversation, as it could within one request before.
                     self.assertIs(seat.journal.borrowed, worker if returning and not ended else None)
-                    self.assertEqual("Brief duty" in get(), paths is not None)
+                    self.assertEqual(helpers.SAME in get(), paths is not None)
                     self.assertEqual("Keep original wording." in get(), paths is None)
 
     def test_a_replaced_client_counts_its_own_compactions(self):
@@ -128,8 +128,8 @@ class HelperDelta(TestCase):
         seat = SimpleNamespace(memory=None, pool=pool, journal=SimpleNamespace(borrowed=None))
         current, get = self.prepared(seat, returning=False)
         pool.hot["claude"] = client = SimpleNamespace(identity="verified", login="one", context_epoch=0)
-        self.assertIn("Full duty", get())
+        self.assertIn("Old task", get())
         seat.memory, client.context_epoch = current, 1
         _, get = self.prepared(seat, returning=False)
-        for word in ("Keep original wording.", "Full duty"):
+        for word in ("Keep original wording.", "Old task", "The part"):
             self.assertIn(word, get())

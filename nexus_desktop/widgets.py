@@ -2,29 +2,47 @@
 from __future__ import annotations
 
 import math
+import os
+from pathlib import Path
 import re
+import tempfile
+import time
+import uuid
 
-from PySide6.QtCore import QEvent, QPoint, QRect, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import (QColor, QCursor, QDesktopServices, QFont, QFontMetricsF, QTextBlockFormat, QTextCharFormat, QTextCursor,
-                           QTextDocument, QTextFormat, QTextFrameFormat, QTextOption)
-from PySide6.QtWidgets import (QApplication, QFrame, QGraphicsDropShadowEffect, QGridLayout, QLineEdit, QMenu,
-                               QPlainTextEdit, QSizePolicy, QTextBrowser, QTextEdit, QMessageBox)
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import (QColor, QCursor, QDesktopServices, QFont, QFontMetricsF, QImage, QPainter, QTextBlockFormat, QTextCharFormat,
+                           QTextCursor, QTextDocument, QTextFormat, QTextFrameFormat, QTextLayout, QTextOption)
+from PySide6.QtWidgets import (QApplication, QFrame, QLineEdit, QMenu,
+                               QPlainTextEdit, QScrollArea, QSizePolicy, QTextBrowser, QTextEdit, QWidget)
 from nexus_desktop.locales.interface import bind, duration, joined, ui
-from nexus_terminal import providers, team
+from nexus_terminal import images, providers, team
 from .engine import effort_label, effort_routes, main_choice, model_options, model_title, strings
 from . import links, modes
-from .commands import CommandMenu, ModelList, permission_description
+from .commands import CommandMenu, ModelList, PermissionList, permission_description
 from .details import Details, token_pair
 from nexus_terminal.providers import LABELS
 from nexus_terminal.config import PROVIDERS
-from nexus_terminal.textutil import trim_message
-from .visuals import (C, Combo, Elided, SubMenu, box, button, frame, icon, label, popup, restyle,
-                      row, service_label, symbol_icon)
+from . import phrases
+from .visuals import (C, EDGE, GUTTER, Combo, Elided, Mark, Page, Question, SubMenu, box, button, frame, icon, label, popup, restyle, row,
+                      service_label, symbol_icon, tone)
+
+
+PAUSE = 1.  # seconds without a key
 
 
 def typing_in(field):
     return (isinstance(field, (QLineEdit, QPlainTextEdit, QTextEdit))
             and field.isVisible() and field.isEnabled() and not field.isReadOnly())
+
+
+def tallest_line(font):
+    """(ascent, height) of a line in Hangul, whose font often stands taller than the one for Latin."""
+    layout = QTextLayout("가", font)
+    layout.beginLayout()
+    line = layout.createLine()
+    line.setLeadingIncluded(True)
+    layout.endLayout()
+    return line.ascent(), line.height()
 
 
 class Editor(QPlainTextEdit):
@@ -53,6 +71,12 @@ class Editor(QPlainTextEdit):
         self.document().documentLayout().documentSizeChanged.connect(self.layout_changed)
         self.setViewportMargins(3, 0, 3, 0)
         self.composing = False
+        self.typed_at = 0.  # the last key
+        self.pictures = {}  # the file behind each [Image #1]
+        self.paths = []  # other attached files, as they stand in the text
+        self.caret = 0
+        self.textChanged.connect(self.mark_attached)
+        self.cursorPositionChanged.connect(self.step_over)
         self.textChanged.connect(self.content_changed)
         self.adapt()
 
@@ -72,19 +96,143 @@ class Editor(QPlainTextEdit):
     def empty(self):
         return not self.composing and self.document().isEmpty()
 
+    def resting(self):
+        """For how many seconds the user must not type on before this counts as a pause."""
+        return max(0., self.typed_at + PAUSE - time.monotonic())
+
+    def at_edge(self, lower):
+        """Whether the caret is in the last line, or with ``lower`` False in the first one."""
+        cursor = self.textCursor()
+        block, line = cursor.block(), cursor.block().layout().lineForTextPosition(cursor.positionInBlock())
+        if lower:
+            return not block.next().isValid() and line.lineNumber() == block.layout().lineCount() - 1
+        return not block.previous().isValid() and line.lineNumber() == 0
+
     def committed(self):
+        """What is sent: the text with the file behind each picture. They count up in the order they stand."""
         if self.composing:
             QApplication.inputMethod().reset()  # Windows commits the pending syllable here.
-        return self.toPlainText()
+        order = []
+
+        def file(found):
+            path = self.pictures.get(int(found[1]))
+            if not path:
+                return found[0]
+            if path not in order:
+                order.append(path)
+            return images.mark(order.index(path) + 1, path)
+
+        return re.sub(r"\[Image #(\d+)\]", file, self.toPlainText())
 
     def take(self):
         text = self.committed()
         self.clear()
+        self.pictures.clear()
         return text
+
+    def returned(self, text):
+        """Words that come back with the files they were sent with."""
+        self.paths += [found for found in links.PATH.findall(text) if found not in self.paths]
+        return images.MARK.sub(lambda found: self.picture(found[2]), text)
+
+    def picture(self, path):
+        number = next((n for n, known in self.pictures.items() if known == path), max(self.pictures, default=0) + 1)
+        self.pictures[number] = path
+        return f"[Image #{number}]"
+
+    def attach(self, files):
+        """A picture stands as [Image #1] and any other file as its path, like in the command lines of the AIs."""
+        for name in files:
+            path = os.path.normpath(name)
+            if os.path.splitext(path)[1].lower() in images.SUFFIXES and images.kind(path):
+                words = self.picture(Path(path).as_posix())
+            else:
+                words = f'"{path}"' if re.search(r"\s", path) else path
+                if words not in self.paths:
+                    self.paths.append(words)
+            cursor = self.textCursor()
+            before = self.document().characterAt(cursor.selectionStart() - 1) if cursor.selectionStart() else " "
+            self.insertPlainText(("" if before.isspace() else " ") + words + " ")
+        self.setFocus()
+
+    def attached(self):
+        """Where the attached files stand. Each of them counts as one character."""
+        names = [f"[Image #{number}]" for number in self.pictures] + self.paths
+        if not names:
+            return []
+        text, out = self.toPlainText(), []
+        for found in re.finditer("|".join(map(re.escape, sorted(names, key=len, reverse=True))), text):
+            start = links.width(text[:found.start()])
+            out.append((start, start + links.width(found[0])))
+        return out
+
+    def mark_attached(self):
+        ink, marks = QTextCharFormat(), []
+        ink.setForeground(QColor(C.link))
+        for start, end in self.attached():
+            mark = QTextEdit.ExtraSelection()
+            mark.cursor, mark.format = QTextCursor(self.document()), ink
+            mark.cursor.setPosition(start)
+            mark.cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
+            marks.append(mark)
+        self.setExtraSelections(marks)
+
+    def step_over(self):
+        """The caret passes an attached file in one step, and a selection takes all of it."""
+        cursor = self.textCursor()
+        at, anchor = cursor.position(), cursor.anchor()
+        pressed = QApplication.mouseButtons() & Qt.MouseButton.LeftButton
+        for start, end in self.attached():
+            if start < anchor < end:
+                anchor = start if at > anchor else end if at < anchor else anchor
+            if start < at < end:
+                if not pressed:
+                    right = at > self.caret  # on in the direction of the key, which also gives a selected file free again
+                else:
+                    right = at > cursor.anchor() if cursor.hasSelection() else 2 * at > start + end
+                at = end if right else start
+                if not cursor.hasSelection():
+                    anchor = at
+        self.caret = at
+        if (at, anchor) != (cursor.position(), cursor.anchor()):
+            cursor.setPosition(anchor)
+            cursor.setPosition(at, QTextCursor.MoveMode.KeepAnchor)
+            self.setTextCursor(cursor)
+
+    def remove_attached(self, forward):
+        """Deleting one character of an attached file deletes the file, with the space that was set after it."""
+        cursor = self.textCursor()
+        at, text = cursor.position(), self.document()
+        for start, end in [] if cursor.hasSelection() else self.attached():
+            after = end + (text.characterAt(end) == " ")
+            if at == start if forward else at in (end, after):
+                cursor.setPosition(start)
+                cursor.setPosition(after if forward else at, QTextCursor.MoveMode.KeepAnchor)
+                cursor.removeSelectedText()
+                return True
+        return False
+
+    def canInsertFromMimeData(self, source):
+        return source.hasImage() or super().canInsertFromMimeData(source)
+
+    def insertFromMimeData(self, source):
+        """Pasting a file or a screenshot attaches it, the same as dropping it."""
+        files = [url.toLocalFile() for url in source.urls() if url.isLocalFile()]
+        if not files and source.hasImage() and not source.hasText():
+            picture = Path(tempfile.gettempdir()) / f"nexus-image-{uuid.uuid4().hex[:12]}.png"
+            if QImage(source.imageData()).save(str(picture)):
+                files = [str(picture)]
+        if files:
+            self.attach(files)
+        elif images.MARK.search(source.text()):
+            self.insertPlainText(self.returned(source.text()))  # an earlier message, copied with its button
+        elif source.hasText():
+            super().insertFromMimeData(source)
 
     def append_reply(self, text, follow):
         if not text:
             return
+        text = self.returned(text)
         anchor, position = self.textCursor().anchor(), self.textCursor().position()
         cursor = QTextCursor(self.document())
         cursor.movePosition(QTextCursor.MoveOperation.End)
@@ -97,6 +245,7 @@ class Editor(QPlainTextEdit):
     def give_back(self, text):
         if not text:
             return
+        text = self.returned(text)
         doc = self.document()
         if self.empty:
             doc.setPlainText(text)  # Undo should only remove what the user types next.
@@ -117,20 +266,22 @@ class Editor(QPlainTextEdit):
         self.selectAll()
         self.insertPlainText(name)
 
-    def attach(self, text):
-        self.appendPlainText(text)
-        self.moveCursor(QTextCursor.MoveOperation.End)
-        self.setFocus()
-
     def adapt(self):
-        # Use Qt's shaped lines. Hangul, Latin and emoji can have different heights.
-        # The last block already includes the bottom document margin.
+        """Every line gets the room of the tallest letters. Nothing around the input moves when Hangul follows Latin."""
         doc = self.document()
+        ascent, tall = tallest_line(doc.defaultFont())
         height = doc.documentMargin() + 1
         block = doc.firstBlock()
         while block.isValid() and height < self.height_limit:
-            height += self.blockBoundingRect(block).height()
-            block = block.next()
+            own = self.blockBoundingRect(block).height()  # the last block includes the bottom document margin
+            following = block.next()
+            height += max(own, block.lineCount() * tall + (0 if following.isValid() else doc.documentMargin()))
+            block = following
+        first, margins = doc.firstBlock().layout(), self.viewportMargins()
+        lower = max(0, round(ascent - first.lineAt(0).ascent())) if first.lineCount() else 0  # the baseline stays as well
+        if margins.top() != lower:
+            margins.setTop(lower)
+            self.setViewportMargins(margins)
         policy = (Qt.ScrollBarPolicy.ScrollBarAsNeeded if height >= self.height_limit
                   else Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         if self.verticalScrollBarPolicy() != policy:
@@ -153,6 +304,8 @@ class Editor(QPlainTextEdit):
     def changeEvent(self, event):
         # Applying a theme can change fonts several times. Wait for the final
         # wrap before restoring the line within the top paragraph.
+        if event.type() == QEvent.Type.StyleChange and hasattr(self, "paths"):
+            self.mark_attached()  # in the colors of the new theme
         if event.type() == QEvent.Type.FontChange and self.reading is None and self.verticalScrollBar().value():
             top = self.firstVisibleBlock()
             self.reading = (top, self.verticalScrollBar().value() - top.firstLineNumber())
@@ -169,6 +322,7 @@ class Editor(QPlainTextEdit):
 
     def inputMethodEvent(self, event):
         before = self.composing
+        self.typed_at = time.monotonic()
         self.composing = bool(event.preeditString())
         super().inputMethodEvent(event)
         if before != self.composing:
@@ -176,17 +330,23 @@ class Editor(QPlainTextEdit):
         self.layout_changed.emit()
 
     def keyPressEvent(self, e):
+        self.typed_at = time.monotonic()
         if not self.composing and e.key() in (Qt.Key.Key_Enter, Qt.Key.Key_Return):
             ctrl = bool(e.modifiers() & Qt.KeyboardModifier.ControlModifier)
             if not e.modifiers() & (Qt.KeyboardModifier.ShiftModifier | Qt.KeyboardModifier.AltModifier):
                 if self.key == "enter" or ctrl:
                     if not e.isAutoRepeat():
+                        self.typed_at = 0.  # whoever sends has finished
                         now = ctrl and (self.key == "enter" or not self.has_text)
                         (self.hurried if now else self.submitted).emit()
                     e.accept()
                     return
         if self.holding and e.key() == Qt.Key.Key_Up and self.empty:
             self.recalled.emit()
+            e.accept()
+            return
+        if (not self.composing and e.key() in (Qt.Key.Key_Backspace, Qt.Key.Key_Delete)
+                and self.remove_attached(e.key() == Qt.Key.Key_Delete)):
             e.accept()
             return
         super().keyPressEvent(e)
@@ -223,6 +383,10 @@ class ChatModel(Combo):
             return self.meeting_lead
         return self.currentData() or self.main
 
+    def color(self):
+        """A model picked directly has the color of its service. The Nexus modes have their own."""
+        return tone((self.service() if team.direct_choice(*self.choice()) else "nexus") + "_text")
+
     def describe(self):
         self.fit_label(242)
 
@@ -242,7 +406,7 @@ class ChatModel(Combo):
         self.main = main = main_choice(cfg)[0]
         self.meeting_lead = team.meeting_choice(cfg)["lead"]
         items = [(None, None, f"Nexus · {LABELS[main]}" if main else "Nexus"),
-                 (*team.MEETING, "Nexus · " + ui("회의"))]
+                 (*team.MEETING, f"Nexus · {team.MODES[team.MEETING]}")]
         for provider in PROVIDERS:
             settings = cfg["providers"][provider]
             if not settings["enabled"]:
@@ -293,7 +457,7 @@ class ChatModel(Combo):
     def available(self, service):
         """The same filtered choices for the bottom selector and /model."""
         if service is None:
-            return {(None, None): ui("기본"), team.MEETING: ui("회의")}
+            return dict(team.MODES)
         choices = {}
         for i in range(self.count()):
             if self.itemData(i) != service or self.itemData(i, self.UNAVAILABLE):
@@ -431,6 +595,8 @@ class ChatEffort(Combo):
 class ChatPermissions(Combo):
     """The compact selector and slash menu operate on the same live session."""
 
+    opening = Signal()
+
     def __init__(self):
         super().__init__([], None, True)
 
@@ -456,6 +622,10 @@ class ChatPermissions(Combo):
         self.ensurePolished()
         self.setFixedWidth(self.sizeHint().width())
 
+    def showPopup(self):
+        self.opening.emit()
+        super().showPopup()
+
     def keyPressEvent(self, event):
         if event.key() in (Qt.Key.Key_Up, Qt.Key.Key_Down, Qt.Key.Key_Space,
                            Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_F4):
@@ -466,10 +636,40 @@ class ChatPermissions(Combo):
         super().keyPressEvent(event)
 
 
+class PromptMark(QWidget):
+    """The sign beside the first line of a text: the prompt before the user's words, or the dot of an AI in its color."""
+
+    def __init__(self, view, dot="", width=GUTTER):
+        super().__init__()
+        self.view, self.dot = view, dot
+        self.setFixedWidth(width)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+
+    def paintEvent(self, event):
+        document = self.view.document()
+        block = document.firstBlock()
+        if not block.layout().lineCount():
+            return
+        # A long input scrolls below its mark.
+        line, font = block.layout().lineAt(0), document.defaultFont()
+        base = (document.documentLayout().blockBoundingRect(block).top() or document.documentMargin()) + line.y() + line.ascent()
+        base += self.view.viewport().y()
+        painter = QPainter(self)
+        if self.dot:
+            size = font.pixelSize() / 2
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(tone(self.dot)))
+            painter.drawEllipse(QRectF(0, base - (QFontMetricsF(font).capHeight() + size) / 2, size, size))
+        else:
+            painter.setFont(font)
+            painter.setPen(QColor(C.muted))
+            painter.drawText(QPointF(0, base), ">")
+
+
 class Composer(QFrame):
+    """The input as a command line shows it: a prompt mark and one line that grows with the text."""
     submitted = Signal()
-    stopped = Signal()
-    choose = Signal()
     service_change = Signal()
 
     def __init__(self):
@@ -478,16 +678,11 @@ class Composer(QFrame):
         layout = box(self, spacing=4)
         self.surface = frame("composer")
         layout.addWidget(self.surface)
-        self.grid = QGridLayout(self.surface)
-        self.grid.setContentsMargins(6, 6, 6, 6)
-        self.grid.setSpacing(4)
-        self.grid.setColumnStretch(1, 1)
-        self.expanded = False
-        self.add = button("", "attach", "plus", ui("프로젝트 파일 경로 첨부"), 20, "text")
-        self.add.setFixedSize(36, 36)
-        self.add.clicked.connect(self.choose)
-        self.grid.addWidget(self.add, 1, 0)
+        line = row(self.surface, (EDGE, 4, EDGE, 4))
         self.editor = Editor()
+        self.mark = PromptMark(self.editor, width=GUTTER - 6)  # the editor has margins of its own
+        line.addWidget(self.mark)
+        line.addWidget(self.editor, 1)
         self.commands = CommandMenu(self.editor)
         layout.insertWidget(0, self.commands)
         self.surface.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
@@ -495,24 +690,16 @@ class Composer(QFrame):
         self.editor.submitted.connect(self.submitted)
         self.editor.focused.connect(self.highlight)
         self.editor.setPlaceholderText(ui("원하는 작업을 입력하세요"))
-        self.grid.addWidget(self.editor, 1, 1)
-        self.send = button("", "send", "arrow", ui("요청 보내기"), 19)
-        self.send.setFixedSize(36, 36)
-        self.send.setFocusPolicy(Qt.FocusPolicy.TabFocus)  # Mouse clicks leave the caret in the editor.
-        self._send_held = False
-        self.send.installEventFilter(self)
-        self.send.clicked.connect(self.activate_action)
-        self.grid.addWidget(self.send, 1, 2)
-        shadow = QGraphicsDropShadowEffect(self.surface)
-        shadow.setBlurRadius(18)
-        shadow.setOffset(0, 2)
-        shadow.setColor(QColor(0, 0, 0, 18))
-        self.surface.setGraphicsEffect(shadow)
 
         self.controls = frame("composerControls")
         layout.addWidget(self.controls)
-        tools = row(self.controls, (5, 0, 5, 0), 4)
-        tools.addStretch()
+        tools = row(self.controls, (EDGE, 0, 0, 0), 4)
+        self.hint = Elided("", "small")  # one line, so that the input keeps its room in a narrow window
+        policy = self.hint.sizePolicy()
+        policy.setRetainSizeWhenHidden(True)  # it keeps the choices at the right
+        self.hint.setSizePolicy(policy)
+        self.hint.hide()
+        tools.addWidget(self.hint, 1)
         self.provider = ChatModel()
         self.model_list = ModelList(self.editor, self.provider)
         layout.insertWidget(0, self.model_list)
@@ -521,84 +708,37 @@ class Composer(QFrame):
         self.effort = ChatEffort()
         tools.addWidget(self.effort)
         self.access = ChatPermissions()
+        self.permission_list = PermissionList(self.editor, self.access)
+        layout.insertWidget(0, self.permission_list)
         tools.addWidget(self.access)
 
         # Reflow after Qt lays out wrapping and IME preedit text, without changing focus.
         self.reflow = QTimer(self)
         self.reflow.setSingleShot(True)
-        self.reflow.timeout.connect(self.fit_editor)
-        self.editor.textChanged.connect(self.schedule_reflow)
-        self.editor.layout_changed.connect(self.schedule_reflow)
+        self.reflow.timeout.connect(self.editor.adapt)
+        self.editor.textChanged.connect(self.reflow.start)
+        self.editor.layout_changed.connect(self.reflow.start)
 
-    def schedule_reflow(self):
-        self.reflow.start()
-
-    def fit_editor(self):
-        self.editor.adapt()
-        doc = self.editor.document()
-        paragraph = doc.firstBlock().layout()
-        expanded = doc.blockCount() > 1 or paragraph.lineCount() > 1
-        if not expanded and self.expanded and paragraph.lineCount():
-            # A wrapped line may fit once the buttons move down. Only collapse when
-            # the same text would also fit between them, or it would keep oscillating.
-            space = self.editor.viewport().width() - 2 * doc.documentMargin() - 2
-            for control in (self.add, self.send):
-                if not control.isHidden():
-                    space -= control.width() + self.grid.horizontalSpacing()
-            expanded = paragraph.lineAt(0).horizontalAdvance() > space
-        if expanded == self.expanded:
-            return
-        self.expanded = expanded
-        self.grid.removeWidget(self.editor)
-        if expanded:
-            self.grid.addWidget(self.editor, 0, 0, 1, 3)
-        else:
-            self.grid.addWidget(self.editor, 1, 1)
-        self.surface.setProperty("expanded", expanded)
-        restyle(self.surface)
+    def show_input(self, shown):
+        """A question of an AI takes the place of the input. What was typed there stays."""
+        self.surface.setVisible(shown)
+        for popup in (self.commands, self.model_list, self.permission_list):
+            popup.hide()
+        if shown:
+            self.commands.refresh()
 
     def highlight(self, focused):
         self.surface.setProperty("active", focused)
         restyle(self.surface)
 
-    def eventFilter(self, watched, event):
-        if watched is self.send:
-            kind = event.type()
-            if kind in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonRelease):
-                if event.button() == Qt.MouseButton.LeftButton:
-                    self._send_held = kind == QEvent.Type.MouseButtonPress and self.send.isEnabled()
-            elif kind == QEvent.Type.MouseMove and not self._send_held and event.buttons() & Qt.MouseButton.LeftButton:
-                # Qt re-arms a held button on movement, even after setDown(False).
-                return True
-        return super().eventFilter(watched, event)
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.StyleChange and hasattr(self, "mark"):
+            self.mark.update()
 
-    def activate_action(self):
-        self.editor.setFocus()
-        # Enter in the editor always submits. Only an explicit Stop click cancels.
-        if self.send.property("symbol") == "stop":
-            self.stopped.emit()
-        else:
-            self.submitted.emit()
-
-    def enable_run(self, routing):
-        self.schedule_reflow()
-        state = routing.phase
-        self.editor.setPlaceholderText(ui("작업 중 반영할 내용을 입력하세요") if state == "running" else ui("원하는 작업을 입력하세요"))
-        stop = routing.button() == "stop"
-        symbol = "stop" if stop else "arrow"
-        changed = self.send.property("symbol") != symbol
-        if changed or not routing.button_enabled:
-            self._send_held = False
-            self.send.setDown(False)
-        if changed:
-            self.send.setProperty("symbol", symbol)
-            self.send.setIcon(symbol_icon(self.send))
-        self.send.setEnabled(routing.button_enabled)
-        if stop:
-            tip = ui("작업 중단 및 기록 저장 중") if state == "stopping" else ui("현재 작업 중단")
-        else:
-            tip = ui("요청 보내기 · 현재 권한으로 바로 실행")
-        bind(self.send, "accessibleName", tip)
+    def describe(self, phase):
+        self.reflow.start()
+        self.editor.setPlaceholderText(ui("작업 중 반영할 내용을 입력하세요") if phase == "running" else ui("원하는 작업을 입력하세요"))
 
 
 CODE_FONTS = ["Cascadia Mono", "Consolas", "Noto Sans KR", "Malgun Gothic"]
@@ -633,8 +773,10 @@ def markdown(document, text):
         cursor = document.find(empty, cursor)
 
 
-def typeset(document, spacing, web=True):
-    """Open the Hangul line spacing and set links, code and tables apart. Copy still uses the original text."""
+def typeset(document, spacing, attached=None):
+    """Open the Hangul line spacing and set links, code and tables apart. Copy still uses the original text.
+
+    ``attached``: the files in the user's own words, where web addresses stay plain text."""
     cursor = QTextCursor(document)
     cursor.beginEditBlock()
     document.setIndentWidth(24)
@@ -687,7 +829,10 @@ def typeset(document, spacing, web=True):
                         size = links.width(href)
                     targets.append((part.position(), size, links.place_removed(href)))
                 pieces += 1
-            if web:
+            if attached is not None:
+                targets += [(start, size, address) for start, size, address in attached
+                            if block.contains(start)]
+            else:
                 known = [(start, start + size) for start, size, _ in targets]
                 for start, end, address in links.addresses(block.text()):
                     first, last = block.position() + start, block.position() + end
@@ -697,7 +842,7 @@ def typeset(document, spacing, web=True):
             ink = QTextCharFormat()
             ink.setFontFamilies(CODE_FONTS)
             if not code:
-                ink.setBackground(QColor(C.alt))
+                ink.setForeground(QColor(C.code))  # a color of its own, as in the command-line clients
             cursor.setPosition(start)
             cursor.setPosition(start + size, QTextCursor.MoveMode.KeepAnchor)
             cursor.mergeCharFormat(ink)
@@ -713,7 +858,8 @@ def typeset(document, spacing, web=True):
             ink = QTextCharFormat()
             ink.setForeground(QColor(C.link))
             ink.setFontUnderline(False)
-            ink.setFontWeight(QFont.Weight.DemiBold)
+            if attached is None:  # an attached file looks as it did in the input
+                ink.setFontWeight(QFont.Weight.DemiBold)
             ink.setAnchor(True)
             ink.setAnchorHref(address)
             cursor.setPosition(start)
@@ -767,6 +913,7 @@ class TextView(QTextBrowser):
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.anchorClicked.connect(self.follow)
         self.lit, self.released = None, False
+        self.faded = False
         self.update_text(size)
         self.document().documentLayout().documentSizeChanged.connect(self.height_for_text)
 
@@ -822,32 +969,31 @@ class TextView(QTextBrowser):
     def viewportEvent(self, event):
         return event.type() == QEvent.Type.ToolTip or super().viewportEvent(event)  # a link can bring its own
 
+    def fade(self, faded):
+        """Only the ink changes. Writing the text again would drop a selection in it."""
+        self.faded = faded
+        self.paint_text()
+
+    def paint_text(self):
+        ink = C.muted if self.faded else C.text
+        self.setStyleSheet(f"QTextBrowser {{color:{ink};background:transparent;font-size:{self.pixels}px;border:0;}}")
+
     def update_text(self, pixels):
-        self.setStyleSheet(f"QTextBrowser {{color:{C.text};background:transparent;font-size:{pixels}px;border:0;}}")
+        self.pixels = pixels
+        self.paint_text()
         font = self.font()
         font.setPixelSize(pixels)
         self.document().setDefaultFont(font)
-        self.natural = self.lit = None
+        self.lit = None
         self.setExtraSelections([])
         if self.user:
-            self.setPlainText(self.raw)
+            self.setPlainText(images.shown(self.raw))
+            typeset(self.document(), 135, list(links.files(self.raw)))
         else:
             markdown(self.document(), self.raw)
-        typeset(self.document(), 135 if self.user else 150, not self.user)
+            typeset(self.document(), 150)
         self.height_for_text()
         self.resized.emit()
-
-    def natural_width(self):
-        """Width the text would take without wrapping.
-
-        Measured from the font. A scratch QTextDocument here ran on every resize, and creating
-        one now and then crashed the process inside PySide.
-        """
-        if self.natural is None:
-            option, font = QTextOption(), QFontMetricsF(self.document().defaultFont())
-            widest = max(font.horizontalAdvance(line, option) for line in self.raw.split("\n"))
-            self.natural = math.ceil(widest + 2 * self.document().documentMargin()) + 2
-        return self.natural
 
     def loadResource(self, kind, url):
         return None
@@ -886,9 +1032,8 @@ class TextView(QTextBrowser):
             self.setTextCursor(cursor)
         if url.scheme() in ("http", "https") and url.host() and not url.userInfo():
             # An address on this PC is a page the user just had made. Others show where they lead first.
-            if url.host().lower() in links.HERE or QMessageBox.question(self, ui("외부 링크"), ui("브라우저에서 다음 주소를 열까요?\n") + url.toDisplayString(),
-                                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                                    QMessageBox.StandardButton.No) == QMessageBox.StandardButton.Yes:
+            if url.host().lower() in links.HERE or Question.ask(
+                    self, ui("외부 링크"), ui("브라우저에서 이 주소를 열까요?"), lines=[url.toDisplayString()], action=ui("열기")):
                 QDesktopServices.openUrl(url)
             return
         session = getattr(getattr(self.window(), "chat", None), "session", None)
@@ -935,78 +1080,184 @@ def copy_button(answer):
 
 
 class Request(QFrame):
-    """The user's words sit on the right in a bubble that is only as wide as needed."""
-    def __init__(self, answer, size):
+    """The user's words as a command line shows them: a band across the conversation behind a prompt mark.
+
+    The words are faded until the AI has the message."""
+    sending = place = None  # of a message that waits: how storing it goes, and its (turn, number) once that is known
+
+    def __init__(self, answer, size, *, waiting=False):
         super().__init__()
         self.setObjectName("message")
         whole = box(self, spacing=4)
-        lay = row(spacing=4)
-        whole.addLayout(lay)
-        lay.addStretch()
-        lay.addWidget(copy_button(answer), 0, Qt.AlignmentFlag.AlignBottom)
-        self.bubble = frame("bubble")
-        inside = box(self.bubble, (16, 10, 16, 3))  # The last line already carries its leading below.
+        self.band = frame("request")
+        line = row(self.band, (EDGE, 6, 6, 1))  # The last line already carries its leading below.
         self.view = TextView(answer.get("text", ""), size, True)
-        self.view.resized.connect(self.fit)
-        inside.addWidget(self.view)
-        lay.addWidget(self.bubble)
-        self.delivery = label("", "small")  # under the bubble, since these aren't the user's words
-        self.delivery.setAlignment(Qt.AlignmentFlag.AlignRight)
-        self.delivery.setContentsMargins(0, 0, 4, 0)
-        self.delivery.hide()
-        whole.addWidget(self.delivery)
+        mark = PromptMark(self.view)
+        self.view.resized.connect(mark.update)
+        line.addWidget(mark)
+        line.addWidget(self.view, 1)
+        line.addSpacing(8)
+        line.addWidget(copy_button(answer), 0, Qt.AlignmentFlag.AlignTop)
+        whole.addWidget(self.band)
+        self.problem = label("", "small")  # below the band, since these aren't the user's words
+        self.problem.setContentsMargins(EDGE + GUTTER, 0, 0, 0)
+        self.problem.hide()
+        whole.addWidget(self.problem)
+        self.waiting = False
+        if waiting:
+            self.set_waiting(True)
 
-    def set_delivery(self, note=""):
-        bind(self.delivery, "text", note)
-        self.delivery.setVisible(bool(note))
-
-    def fit(self):
-        limit = max(120, int(self.width() * .8) - 32)
-        self.bubble.setFixedWidth(min(limit, max(24, self.view.natural_width())) + 32)
-
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        self.fit()
-
-
-def update_message(provider, text, size):
-    """A public update reads like an answer, without a second answer footer."""
-    panel = frame("message")
-    layout = box(panel, 0, 4)
-    heading = row(spacing=8)
-    heading.addWidget(service_label(provider))
-    panel.status = label(ui("진행 상황"), "desc")
-    heading.addWidget(panel.status)
-    heading.addStretch()
-    layout.addLayout(heading)
-    panel.body = TextView(trim_message(text), size)
-    bind(panel.body, "accessibleName", ui("진행 상황"))
-    layout.addWidget(panel.body)
-    return panel
+    def set_waiting(self, waiting, problem=""):
+        """``problem`` is the only thing said in words: what the user has to know about a message that stays behind."""
+        bind(self.problem, "text", problem)
+        self.problem.setVisible(bool(problem))
+        if waiting == self.waiting:
+            return
+        self.waiting = waiting
+        bind(self.view, "accessibleDescription", ui("전달 대기 중") if waiting else "")
+        self.view.fade(waiting)
 
 
-def message(answer, size, user=False, folder=None, *, display=None):
+class Queue(QScrollArea):
+    """What the user sent and no AI has yet, right above the input in the order it was sent."""
+
+    def __init__(self):
+        super().__init__()
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setWidgetResizable(True)
+        self.setWidget(QWidget())
+        self.items = box(self.widget(), (0, 6, 0, 8), 4)
+        self.sent = []  # on their way
+        self.held = []  # the window sends these itself once it is their turn, so they come after the others
+        self.limit = 180
+        bar = self.verticalScrollBar()
+        bar.rangeChanged.connect(lambda _, end: bar.setValue(end))
+        self.hide()
+
+    def add(self, item):
+        self.items.insertWidget(len(self.sent), item)
+        self.sent.append(item)
+        self.show()
+
+    def hold(self, texts, size):
+        kept = []
+        for item in self.held:
+            if list(texts[len(kept):len(kept) + 1]) == [item.view.raw]:
+                kept.append(item)
+            else:
+                self.discard(item)
+        for text in texts[len(kept):]:
+            kept.append(Request({"text": text}, size, waiting=True))
+            self.items.addWidget(kept[-1])
+        self.held = kept
+        self.setVisible(bool(self.sent or self.held))
+
+    def take(self, item):
+        self.sent.remove(item)
+        self.items.removeWidget(item)
+        self.setVisible(bool(self.sent or self.held))
+        return item
+
+    def discard(self, item):
+        self.items.removeWidget(item)
+        item.hide()
+        item.deleteLater()
+
+    def clear(self):
+        for item in (*self.sent, *self.held):
+            self.discard(item)
+        self.sent, self.held = [], []
+        self.hide()
+
+    def sizeHint(self):
+        """As tall as its messages. Only a long list scrolls."""
+        return QSize(0, min(self.limit, self.items.sizeHint().height()))
+
+    minimumSizeHint = sizeHint
+
+    def eventFilter(self, watched, event):
+        done = super().eventFilter(watched, event)
+        if event.type() == QEvent.Type.LayoutRequest and watched is self.widget():
+            self.updateGeometry()
+        return done
+
+
+class Voice(QFrame):
+    """Something an AI says or does. Its name stands above only where somebody else came before (see name_speaker)."""
+
+    def __init__(self, provider, role=""):
+        super().__init__()
+        self.setObjectName("message")
+        self.speaker = provider, role
+        self.lay = box(self)
+        self.name = None
+
+    def show_name(self, shown):
+        if shown and self.name is None:
+            provider, role = self.speaker
+            self.name = service_label(provider, joined([LABELS.get(provider, "Nexus"), *([ui(role)] if role else [])]), "small")
+            self.name.setContentsMargins(EDGE + GUTTER, 0, 0, 2)
+            self.lay.insertWidget(0, self.name)
+        if self.name is not None:
+            self.name.setVisible(shown)
+
+
+class Reply(Voice):
+    """The words of an AI, as its own screen shows them: a dot beside the first line and no heading."""
+
+    def __init__(self, provider, body, role="", *, title="답변 본문"):
+        super().__init__(provider, role)
+        self.body = body
+        bind(body, "accessibleName", joined([LABELS.get(provider, "Nexus"), ui(title)]))
+        line = row(margin=(EDGE, 0, 6, 0))
+        self.mark = PromptMark(body, provider + "_text" if provider else "muted")
+        line.addWidget(self.mark)
+        line.addWidget(body, 1)
+        self.lay.addLayout(line)
+
+
+def message(answer, size, user=False, folder=None):
     if user:
         return Request(answer, size)
-    panel = frame("message")
-    lay = box(panel, 0, 4)
-    head = row(spacing=8)
+    words = answer.get("text", "")
+    if answer.get("asked") and not answer.get("unanswered") and type(answer.get("shown")) is int:
+        words = words[:answer["shown"]]  # a question that was answered
     writer = answer.get("author")
-    if not isinstance(writer, dict) or not isinstance(writer.get("provider"), str) or writer["provider"] not in PROVIDERS:
+    helped = isinstance(writer, dict) and isinstance(writer.get("provider"), str) and writer["provider"] in PROVIDERS
+    if not helped:
         writer = answer
     p = writer.get("provider")
-    head.addWidget(service_label(p))
-    head.addWidget(label(ui(writer.get("role", "답변")), "desc"))
-    head.addStretch()
-    lay.addLayout(head)
-    panel.body = TextView(answer.get("text", "") if display is None else display, size)
-    lay.addWidget(panel.body)
+    # Who answers is clear. What else a helper or Nexus itself puts here has to say what it is.
+    panel = Reply(p, TextView(words, size), writer.get("role", "") if helped or not p else "")
+    panel.complete = bool(answer.get("asked"))  # stays in view when its turn folds, like the user's answer to it
     if answer.get("denials"):
-        lay.addWidget(label(ui("도구 실행이 거부된 기록이 있어요. 해당 요청은 상세에서 확인하세요."), "warning", True))
-    foot = row(spacing=2)
+        refused = label(ui("도구 실행이 거부된 기록이 있어요. 해당 요청은 상세에서 확인하세요."), "navWarn", True)
+        refused.setContentsMargins(EDGE + GUTTER, 2, 6, 0)
+        panel.lay.addWidget(refused)
+    details = [str(v) for v in (writer.get("model"), writer.get("effort")) if v]
+    elapsed = answer.get("elapsed")
+    star = p == "claude" and not helped and elapsed is not None
+    if star:
+        details.insert(0, phrases.finished(elapsed))
+    elif elapsed is not None:
+        details.append(duration(elapsed))
+    if pair := token_pair([answer]):
+        details.append(pair)
+    stats = providers.cache_stats(p, answer.get("usage") or {})
+    if stats:
+        details.append(ui("캐시 {percent:.1f}%", percent=stats["percent"]))
+    foot = row(margin=(EDGE, 2, 6, 0))
+    sign = Mark()
+    sign.show_sign("star" if star else "")
+    foot.addWidget(sign)
+    foot.addWidget(Elided(joined(details), "small", fit=True))
+    foot.addSpacing(4)
     foot.addWidget(copy_button(answer))
     if folder and p in PROVIDERS:
-        show = button(ui("상세"), "flat", "info", ui("단계별 시간과 사용량, 파일 변경 보기"), 15, "muted")
+        show = button(ui("상세"), "quiet", "info", ui("단계별 시간과 사용량, 파일 변경 보기"), 15, "muted")
         show.setFixedHeight(28)
         def open_stage():
             dialog = Details(panel, answer, folder)
@@ -1014,16 +1265,6 @@ def message(answer, size, user=False, folder=None, *, display=None):
             dialog.deleteLater()
         show.clicked.connect(open_stage)
         foot.addWidget(show)
-    details = [str(v) for v in (writer.get("model"), writer.get("effort")) if v]
-    elapsed = answer.get("elapsed")
-    if elapsed is not None:
-        details.append(duration(elapsed))
-    if pair := token_pair([answer]):
-        details.append(pair)
-    stats = providers.cache_stats(p, answer.get("usage") or {})
-    if stats:
-        details.append(ui("캐시 {percent:.1f}%", percent=stats["percent"]))
-    foot.addSpacing(6)
-    foot.addWidget(Elided(joined(details, "   "), "small"), 1)
-    lay.addLayout(foot)
+    foot.addStretch()
+    panel.lay.addLayout(foot)
     return panel

@@ -1,21 +1,26 @@
-"""Only progress belongs in a collapsed list, even before a correction or a disconnect."""
+"""Only progress folds away at the end of a turn, even before a correction or a disconnect. A whole answer stays."""
 from PySide6.QtCore import QCoreApplication
 from PySide6.QtWidgets import QLabel
 
 from nexus_desktop import room
 from nexus_desktop.locales.interface import ui
+from nexus_terminal.providers import LABELS
 from nexus_desktop.tests.test_finished_answers import Answers, MAINS
 from nexus_desktop.tests.test_timeline import said
 from nexus_desktop.tests.test_title_and_final import message
-from nexus_desktop.timeline import Notes
+from nexus_desktop.timeline import TurnFold
 from nexus_desktop.widgets import TextView
 
 
 class AnswerDisplay(Answers):
     def visible_answers(self):
+        return self.texts("답변 본문")
+
+    def texts(self, kind):
+        """What can be seen of one kind, by the name a screen reader says."""
         chat = self.win.thread_view
         return [v.toPlainText() for v in chat.findChildren(TextView)
-                if v.isVisibleTo(chat) and v.accessibleName() == ui("답변 본문")]
+                if v.isVisibleTo(chat) and v.accessibleName().endswith(" · " + ui(kind))]
 
     def test_the_first_answer_after_progress_survives_disconnect_or_a_correction(self):
         first, second = "Migration succeeded.", "Checks passed."
@@ -35,11 +40,13 @@ class AnswerDisplay(Answers):
                 with self.subTest(correction=correction, reopen=reopen):
                     self.assertEqual(self.visible_answers(), [first, second] if correction else [first])
                     self.assertEqual(self.shown(first), 1)
-                    folds = w.thread_view.findChildren(Notes)
-                    self.assertEqual(len(folds), int(reopen and count > 3))
+                    folds = w.thread_view.findChildren(TurnFold)
+                    self.assertEqual(len(folds), int(correction))  # a turn that broke off shows all it did
+                    self.assertEqual(self.texts("진행 상황"), [] if folds else updates)
                     if folds:
-                        folds[0].head.head.click()
-                        self.assertEqual([v.toPlainText() for v in folds[0].findChildren(TextView)], updates)
+                        folds[0].head.click()
+                        self.assertEqual(self.texts("진행 상황"), updates)
+                        self.assertEqual(self.visible_answers(), [first, second])
             self.assertEqual(self.ask("claude").count(first), 1)
             self.win.close()
 
@@ -52,6 +59,6 @@ class AnswerDisplay(Answers):
             list(w.draw_turns([{"request": "Count", "events": events, "answers": []}]))
         QCoreApplication.processEvents()
         self.assertEqual(self.visible_answers(), ["One", "Two"] * len(MAINS))
-        labels = [label.text() for label in w.thread_view.findChildren(QLabel)]
-        self.assertEqual(labels.count(ui("진행 상황")), len(MAINS))
-        self.assertEqual(labels.count(ui("답변")), 2 * len(MAINS))
+        self.assertEqual(self.texts("진행 상황"), ["Reading"] * len(MAINS))
+        names = [label.text() for label in w.thread_view.findChildren(QLabel) if label.objectName() == "small" and label.isVisibleTo(w.thread_view)]
+        self.assertEqual([n for n in names if n in LABELS.values()], [LABELS[main] for main in MAINS])  # each is named once, also across a helper

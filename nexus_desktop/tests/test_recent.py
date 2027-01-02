@@ -3,7 +3,7 @@ import time
 from unittest.mock import patch
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QDialog, QMenu, QMessageBox, QPushButton, QScrollArea
+from PySide6.QtWidgets import QDialog, QLabel, QMenu, QPushButton, QScrollArea
 
 from nexus_desktop.tests import test_desktop as td
 from nexus_desktop.tests.test_library import seed
@@ -11,7 +11,7 @@ from nexus_desktop.engine import Archive
 from nexus_desktop.library import Library
 from nexus_desktop.organize import DeleteDialog, GroupDialog, RenameDialog
 from nexus_desktop.outputs import Candidate, MISSING, MODIFIED, Preview, Removal
-from nexus_desktop.visuals import PathText
+from nexus_desktop.visuals import PathText, Question
 from nexus_terminal.config import ConfigError
 from nexus_terminal.providers import Result
 from nexus_terminal.sessions import seal
@@ -22,6 +22,8 @@ def intercept(cls, run, module="window"):
     class TestWidget(cls):
         def exec(self, *args):
             return run(self, *args)
+    if cls is Question:
+        TestWidget.ask = td.ASK  # the fixture answers every question itself
     return patch("nexus_desktop." + module + "." + cls.__name__, TestWidget)
 
 
@@ -178,7 +180,7 @@ class RecentTests(td.DesktopFixture):
         self.assertEqual(w.active_id,self.one)
         self.assertEqual(w.recents.records[self.two]["group"],gid)
         self.assertIsNone(w.recents.records[self.one]["group"])
-        with intercept(QMessageBox, lambda _: QMessageBox.StandardButton.Yes):
+        with intercept(Question, lambda _: True):
             w.conversation_action("dissolve",gid)
             self.idle()
         self.assertEqual(w.organization.groups,{})
@@ -255,7 +257,7 @@ class RecentTests(td.DesktopFixture):
             checks = {file.name:check for file,check in dlg.checks.items()}
             dlg.pick_all.click()
             self.assertEqual(set(dlg.selected()), {"demo.exe","source.py","guide.md"})
-            with intercept(QMessageBox,lambda _:QMessageBox.StandardButton.No,"organize"):
+            with intercept(Question,lambda _:False,"organize"):
                 dlg.apply.click()
                 self.assertNotEqual(dlg.result(),QDialog.DialogCode.Accepted)
             checks["guide.md"].click()
@@ -336,19 +338,21 @@ class RecentTests(td.DesktopFixture):
         self.assertEqual(dialog.selected(), eligible)
 
         def decline(question):
-            self.assertIs(question.defaultButton(), question.button(QMessageBox.StandardButton.No))
-            self.assertIn("274개", question.text())
-            self.assertIn("273개", question.informativeText())
-            self.assertIn(outside.name, question.informativeText())
-            self.assertIn("작업 폴더 밖", question.informativeText())
-            self.assertEqual(set(question.detailedText().splitlines()), set(eligible) - {local.name})
-            return QMessageBox.StandardButton.No
+            self.assertTrue(question.cancel.isDefault() and not question.apply.isDefault())
+            asked, detail = [item.text() for item in question.findChildren(QLabel)]
+            self.assertIn("274개", asked)
+            self.assertIn("273개", detail)
+            self.assertIn("작업 폴더 밖", detail)
+            names = [item.toPlainText() for item in question.lines.findChildren(PathText)]
+            self.assertEqual(names[0], outside.name)
+            self.assertEqual(set(names), set(eligible) - {local.name})
+            return False
 
-        with intercept(QMessageBox, decline, "organize"):
+        with intercept(Question, decline, "organize"):
             dialog.apply.click()
         self.assertTrue(dialog.isVisible())
         self.assertEqual(dialog.selected(), eligible)
-        with intercept(QMessageBox, lambda _: QMessageBox.StandardButton.Yes, "organize"):
+        with intercept(Question, lambda _: True, "organize"):
             dialog.apply.click()
         self.assertEqual(dialog.result(), QDialog.DialogCode.Accepted)
         self.assertEqual(dialog.selected(), eligible)
@@ -407,7 +411,7 @@ class RecentTests(td.DesktopFixture):
         self.assertEqual(w.active_id,self.one)
         self.assertEqual(w.session.journal.sid,self.one)
         self.assertTrue(w.deletion.isVisible())
-        self.assertFalse(w.hint.isVisible())
+        self.assertTrue(w.hint.isVisible())
         self.assertTrue(w.notice.isVisible())
         self.assertEqual(w.notice_label.text(), "열린 대화에 남아 있는 경고")
         self.assertEqual(editor.toPlainText(),"임시 입력")

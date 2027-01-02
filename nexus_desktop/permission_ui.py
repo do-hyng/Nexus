@@ -11,7 +11,7 @@ from nexus_desktop.locales.interface import ui
 from nexus_terminal.providers import LABELS
 from .engine import strings
 from .permission_text import explain
-from .visuals import Dialog, Page, label, button, frame, row, box, scroll, pic, service_label
+from .visuals import label, button, row, box, pic, service_label
 
 
 class ApprovalText(QTextEdit):
@@ -165,7 +165,6 @@ class ToolPrompt(InlinePrompt):
         self.body.addWidget(self.details)
         actions = row(spacing=8)
         actions.addWidget(self.no)
-        actions.addStretch()
         self.repeat = button(t("repeat"), "outline")
         self.repeat.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         self.repeat.installEventFilter(self)
@@ -178,6 +177,7 @@ class ToolPrompt(InlinePrompt):
         if req.for_turn:
             self.yes.setText(t("turn"))
         actions.addWidget(self.yes)
+        actions.addStretch()
         self.body.addLayout(actions)
         self.body.addWidget(self.reach)
 
@@ -200,75 +200,7 @@ class RetryPrompt(InlinePrompt):
         self.no.setText(t("cancel"))
         self.no.setAccessibleName(t("cancel"))
         self.yes.setText(t("confirmRetry"))
-        actions.addStretch()
         actions.addWidget(self.no)
         actions.addWidget(self.yes)
+        actions.addStretch()
         self.body.addLayout(actions)
-
-
-class FullWarning(Dialog):
-    def __init__(self, owner, *, persistent=False):
-        super().__init__(owner)
-        self.confirmed = False
-        self.setWindowTitle(ui("전체 허용 경고"))
-        self.setMinimumSize(464, 314)
-        self.resize(555, min(426, owner.screen().availableGeometry().height() - 65))
-        body = box(self, (26, 22, 26, 20), 14)
-        title = row(spacing=10)
-        title.addWidget(pic("shield", 22, "bad"))
-        heading = ui("전체 허용을 기본값으로 설정할까요?" if persistent else "이 대화에서 전체 허용을 켤까요?")
-        title.addWidget(label(heading, "title", True), 1)
-        body.addLayout(title)
-        content = Page()
-        details = box(content, (0, 1, 6, 2), 13)
-        details.addWidget(
-            label(
-                ui("메인 AI와 도우미는 추가 확인 없이 다음 작업을 할 수 있습니다."),
-                "strong",
-                True,
-            )
-        )
-        panel = frame()
-        risks = box(panel, 16, 9)
-        for warning in (
-            ui("작업 폴더 밖의 개인 파일 읽기, 덮어쓰기와 삭제"),
-            ui("프로그램 또는 셸 명령 실행, 네트워크 전송"),
-            ui("신뢰할 수 없는 파일의 지시에 따른 예기치 않은 변경"),
-        ):
-            risks.addWidget(label("•  " + warning, "bad", True))
-        details.addWidget(panel)
-        details.addWidget(label(ui("작업 폴더") + "   " + owner.session.cwd, "desc", True))
-        details.addWidget(
-            label(
-                ui("이 프로젝트의 새 대화와 권한을 따로 고르지 않은 대화에 적용됩니다. 설정에서 변경할 때까지 유지됩니다."
-                   if persistent else "이 대화에만 적용됩니다. 권한을 바꿀 때까지 이 대화에 저장되며, 앱을 다시 열어도 유지됩니다."),
-                "desc",
-                True,
-            )
-        )
-        details.addWidget(label(ui("Windows와 서비스의 제한은 유지됩니다."), "desc", True))
-        details.addStretch()
-        body.addWidget(scroll(content), 1)
-        buttons = row(spacing=9)
-        buttons.addWidget(label(ui("Enter로 허용 · Esc로 취소"), "muted", True), 1)
-        self.cancel = button(ui("취소"), "outline")
-        self.cancel.clicked.connect(self.reject)
-        buttons.addWidget(self.cancel)
-        self.allow = button(ui("기본값으로 설정" if persistent else "전체 허용 켜기"), "danger")
-        self.allow.clicked.connect(self.confirm)
-        buttons.addWidget(self.allow)
-        body.addLayout(buttons)
-        self.allow.setFocus()
-
-    def confirm(self):
-        self.confirmed = True
-        self.accept()
-
-    def keyPressEvent(self, event):
-        # Holding Enter to select Full access must not also approve the warning.
-        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
-            event.accept()
-            if not event.isAutoRepeat() and not (event.modifiers() & ~Qt.KeyboardModifier.KeypadModifier):
-                (self.cancel if self.focusWidget() is self.cancel else self.allow).click()
-            return
-        super().keyPressEvent(event)

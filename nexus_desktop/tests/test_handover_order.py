@@ -29,7 +29,7 @@ class Takeover(replies.Answers):
                         self.wait(ready.is_set)
                         self.send(replies.SECOND)
                         self.wait(lambda: not w.adding)
-                        self.assertEqual(test_waiting.Waiting.shown(self).count(replies.SECOND), 1)
+                        self.assertEqual(self.shown(replies.SECOND), 1)
                     finally:
                         release.set()
                     self.idle()

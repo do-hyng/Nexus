@@ -1,15 +1,16 @@
 """Native workspace layout. No web server or embedded browser."""
 from __future__ import annotations
 
+import ctypes
+import math
 from pathlib import Path
 import threading
 import time
 
-from PySide6.QtCore import QEasingCurve, QEvent, QPropertyAnimation, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QDesktopServices, QShortcut
+from PySide6.QtCore import QEasingCurve, QEvent, QPoint, QPropertyAnimation, Qt, QTimer, QUrl, QVariantAnimation, Signal
+from PySide6.QtGui import QColor, QDesktopServices, QPainter, QPixmap, QRegion, QShortcut
 from PySide6.QtWidgets import (
-    QApplication, QFileDialog, QFrame, QGraphicsOpacityEffect, QLabel, QLineEdit, QMainWindow, QMessageBox,
-    QMenu, QSizePolicy, QStackedWidget, QWidget,
+    QApplication, QFileDialog, QFrame, QGraphicsOpacityEffect, QLabel, QLineEdit, QMainWindow, QMenu, QSizePolicy, QStackedWidget, QWidget,
 )
 
 from nexus_desktop.locales.interface import bind, joined, tagged, ui
@@ -18,26 +19,31 @@ from nexus_terminal.config import ConfigError
 from nexus_terminal.planner import PlanError
 from nexus_terminal.providers import LABELS
 from nexus_terminal.sessions import InvalidRecord
-from nexus_terminal.steps import PLAN
-from nexus_terminal.textutil import one_line
-from . import __version__
+from nexus_terminal.steps import COMMAND, EDIT, PLAN, READ, RUNNING, SEARCH, THINK, WEB
+from nexus_terminal.textutil import one_line, trim_message
+from . import __version__, phrases
 from .locales.notifications import notice
 from . import modes
 from .messages import Messages
 from .question_ui import ChoicePanel
-from .visuals import (C, ActivityRing, Elided, box, button, fit_window, frame, icon, label, line, pic, popup, row, scroll, service_label,
-                      set_role, tint_titlebar, tone, wipe)
+from .visuals import (C, EDGE, GUTTER, ActivityRing, Elided, Mark, box, button, fit_window, frame, icon, label, line, pic, popup, restyle, row,
+                      scroll, service_label, set_role, tint_titlebar, tone, wipe)
 from .engine import Archive, effort_label, preferences, same_choice, strings
 from .recent import RecentList
-from .timeline import ACTIONS, FEW, Draft, HelperWork, Notes, PlanView, Work
+from .timeline import Draft, HelperWork, PlanView, TurnFold, Work
 from .details import Activity
-from .widgets import Composer, Request, message, typing_in, update_message
+from .widgets import Composer, Queue, Reply, Request, TextView, Voice, message, typing_in
 from .usage_panel import UsagePanel
 from .role_panel import RolePanel
+from .settings import AGENTS
 
 CENTER = Qt.AlignmentFlag.AlignHCenter
 HOME = "https://github.com/do-hyng/Nexus"
 SAVE_AGAIN = 5_000  # ms until a choice that could not be stored is written once more
+PAD = 16  # the margin of a chat on the left, on the right and below
+COLUMN = 730  # the first screen stays in the middle, and a conversation takes the whole page
+# What Antigravity names beside its star while a step runs.
+DOING = {READ: "read", SEARCH: "read", EDIT: "write", COMMAND: "command", WEB: "web"}
 
 
 class About(QLabel):
@@ -252,6 +258,72 @@ class DeletionNotice(QFrame):
 
 
 
+def animated():
+    """Windows has a switch for animations."""
+    shown = ctypes.c_int(1)
+    if hasattr(ctypes, "windll"):
+        ctypes.windll.user32.SystemParametersInfoW(0x1042, 0, ctypes.byref(shown), 0)  # SPI_GETCLIENTAREAANIMATION
+    return bool(shown.value)
+
+
+class Opening(QWidget):
+    """The first message opens the conversation. The input slides from the middle down to its place and widens on the way,
+    and above it the conversation comes up through the greeting. Made before anything moves."""
+    TIME = 450
+
+    def __init__(self, page):
+        super().__init__(page)
+        self.page = page
+        place, scale = page.composer.geometry(), self.devicePixelRatioF()
+        self.side, self.below = place.x(), page.height() - PAD - place.y() - place.height()
+        self.corner = page.start.pos()
+        self.greeting = QPixmap(page.start.size() * scale)
+        self.greeting.setDevicePixelRatio(scale)
+        self.greeting.fill(Qt.GlobalColor.transparent)
+        page.start.render(self.greeting, QPoint(), QRegion(), QWidget.RenderFlag.DrawChildren)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.hide()
+        self.way = QVariantAnimation(self)
+        self.way.setDuration(self.TIME)
+        self.way.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self.way.setStartValue(0.0)
+        self.way.setEndValue(1.0)
+        self.way.valueChanged.connect(self.move_on)
+        self.way.finished.connect(self.finish)
+
+    def begin(self):
+        self.page.opening = self
+        self.move_on(0.0)
+        self.show()
+        self.raise_()
+        self.way.start()
+
+    def move_on(self, done):
+        page = self.page
+        page.set_side(round(PAD + (self.side - PAD) * (1 - done)))
+        page.footer.setFixedHeight(round(self.below * (1 - done)))
+        page.layout().activate()
+        self.setGeometry(page.thread_area.geometry())
+        self.update()
+
+    def paintEvent(self, event):
+        painter, done = QPainter(self), self.way.currentValue()
+        painter.setOpacity(1 - done)
+        painter.fillRect(self.rect(), QColor(C.page))
+        painter.setOpacity(max(0, 1 - 2 * done))  # gone before the conversation can be read through it
+        painter.drawPixmap(self.corner - self.pos(), self.greeting)
+
+    def finish(self):
+        """At the end, or earlier when the message comes back."""
+        self.way.stop()
+        self.page.opening = None
+        self.page.fit_width()
+        self.page.footer.setMinimumHeight(0)
+        self.page.footer.setMaximumHeight(16_777_215)
+        self.hide()
+        self.deleteLater()
+
+
 class Transcript(QWidget):
     pressed = Signal()
 
@@ -270,18 +342,20 @@ class ConversationView(QWidget):
     """The transcript, editor, permission prompts and progress belong to one chat."""
 
     def build_chat(self):
-        work = box(self, (22, 0, 22, 0))
+        whole = box(self)
         self.activity = Activity()
 
         self.thread_view = Transcript()
-        self.thread_body = box(self.thread_view, (0, 16, 8, 16), 26)
+        self.thread_body = box(self.thread_view, PAD, 14)
         self.end_thread()
         self.thread_area = scroll(self.thread_view)
         # Only a press that reached the background should focus the scroll area.
         self.thread_area.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         self.thread_view.pressed.connect(self.thread_area.setFocus)
         self.thread_area.hide()
-        work.addWidget(self.thread_area, 1)
+        whole.addWidget(self.thread_area, 1)
+        self.work = work = box(margin=(PAD, 0, PAD, PAD))
+        whole.addLayout(work)
         self.jump = button(ui(" 최신 메시지"), "link", "down", ui("맨 아래로 이동"))
         self.jump.hide()
         work.addWidget(self.jump, 0, CENTER)
@@ -295,9 +369,9 @@ class ConversationView(QWidget):
         self.placing = False
         bar.valueChanged.connect(self.scroll_position)
         bar.rangeChanged.connect(self.keep_place)
+        bar.installEventFilter(self)
 
         self.start = QWidget()
-        self.start.setMaximumWidth(730)
         self.start.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         intro = box(self.start)
         intro.addStretch()
@@ -310,12 +384,11 @@ class ConversationView(QWidget):
         heading.addStretch()
         intro.addLayout(heading)
         intro.addSpacing(18)
-        self.work = work
+        self.opening = None
         self.start_index = work.count()
-        self.centered(work, self.start, 4)
+        work.addWidget(self.start, 4)
         self.notice = frame("alert")
         self.notice_sid = None
-        self.notice.setMaximumWidth(730)
         error = row(self.notice, (15, 7, 7, 7), 6)
         self.notice_label = label("", "alertText", True)
         self.notice_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
@@ -324,12 +397,11 @@ class ConversationView(QWidget):
         dismiss.clicked.connect(lambda: self.tell())
         error.addWidget(dismiss)
         self.notice.hide()
-        self.centered(work, self.notice)
+        work.addWidget(self.notice)
         work.addSpacing(6)
         self.progress = QWidget()
-        self.progress.setMaximumWidth(730)
-        live = box(self.progress, (6, 2, 2, 8), 6)
-        status = row(spacing=8)
+        live = box(self.progress, (EDGE, 0, 6, 0), 4)
+        status = row()
         live.addLayout(status)
         self.plan_view = PlanView()
         self.plan_view.hide()
@@ -337,43 +409,44 @@ class ConversationView(QWidget):
         self.helpers = {}
         self.phase_icon = ActivityRing()
         status.addWidget(self.phase_icon)
-        self.phase = Elided("", "accent")
-        status.addWidget(self.phase, 1)
+        self.phase = Elided("", "accent", fit=True)
+        status.addWidget(self.phase)
         self.elapsed = label("", "muted")
+        self.elapsed.setContentsMargins(5, 0, 0, 0)
         status.addWidget(self.elapsed)
-        self.interrupt_hint = label(ui("Esc로 중단"), "muted")
-        status.addWidget(self.interrupt_hint)
-        self.live_step = None
+        status.addStretch()
+        self.live_step = self.turn_start = None
+        self.client = ""
+        self.new_status(turn=True)
         self.work_panel = self.plan_step = self.draft_panel = None
         self.works = []
-        self.last_event_at = 0.
         self.choices = None
         self.resume = button(ui("중단된 단계 다시 시도"), "outline", "play", ui("중단된 작업 이어서 실행"), 14)
         self.resume.clicked.connect(self.retry)
         self.resume.hide()
         work.addWidget(self.resume, 0, CENTER)
         self.progress.hide()
-        self.home_slot = self.centered(work, self.progress)
+        self.home_slot = box()
+        self.home_slot.addWidget(self.progress)
+        work.addLayout(self.home_slot)
         self.prompt = None
         self.stage_updates = []
-        self.kept = self.sent_choice = self.seen_choice = self.waiting = None
+        self.kept = self.sent_choice = self.seen_choice = None
         self.sent_roles = None
         self.repair = ()
         self.retry_target = None
         self.messages = Messages()
-        self.followups = {}
-        self.undelivered = {}
-        self.received = set()
+        self.received = set()  # follow-ups that the running task has taken, by their number in the inbox
+        self.starts = {}  # the request of each turn
         self.permission_grants = {}
         self.composer = Composer()
-        self.composer.setMaximumWidth(730)
+        self.hint = self.composer.hint
         self.composer.submitted.connect(self.host.submit)
         self.composer.editor.hurried.connect(self.host.submit_now)
         self.composer.editor.recalled.connect(self.take_back)
         self.composer.access.activated.connect(self.host.select_session_access)
+        self.composer.permission_list.picked.connect(self.host.set_session_access)
         self.composer.commands.requested.connect(self.host.run_command)
-        self.composer.stopped.connect(self.stop)
-        self.composer.choose.connect(self.host.attach)
         self.composer.provider.opening.connect(self.host.refresh_catalogs)
         self.composer.effort.opening.connect(self.host.refresh_catalogs)
         self.composer.provider.refreshed.connect(self.refresh_efforts)
@@ -383,53 +456,42 @@ class ConversationView(QWidget):
         self.composer.provider.activated.connect(lambda _: self.model_picked())
         self.composer.effort.activated.connect(lambda _: self.model_picked())
         self.composer.editor.layout_changed.connect(self.fit_header)
-        self.answer_slot = row()
-        self.answer_slot.addStretch(1)
-        self.answer_slot.addStretch(1)
+        for popup in (self.composer.model_list, self.composer.permission_list):  # they are used from the input
+            popup.opened.connect(self.show_input)
+            popup.closed.connect(self.swap_input)
+        self.swap = QTimer(self)
+        self.swap.setSingleShot(True)
+        self.swap.timeout.connect(self.swap_input)
+        self.answer_slot = box()
         work.addLayout(self.answer_slot)
-        self.centered(work, self.composer)
+        self.queue = Queue()
+        work.addWidget(self.queue)
+        work.addWidget(self.composer)
         self.footer = QWidget()
-        self.footer.setMaximumWidth(730)
-        foot = box(self.footer, (0, 8, 0, 10))
-        self.hint = label("", "small")
-        self.hint.hide()
-        foot.addWidget(self.hint, 0, CENTER)
+        foot = box(self.footer)
         foot.addStretch()
         self.about = About()
-        self.about.setContentsMargins(0, 0, 0, 8)
         foot.addWidget(self.about)
         self.deletion = DeletionNotice()
         self.deletion.dismissed.connect(self.show_footer)
         foot.addWidget(self.deletion)
         self.lower_index = work.count()
-        self.centered(work, self.footer, 5)
+        work.addWidget(self.footer, 5)
 
-    @staticmethod
-    def centered(layout, widget, stretch=0):
-        band = row()
-        band.addStretch(1)
-        band.addWidget(widget, 10000)
-        band.addStretch(1)
-        layout.addLayout(band, stretch)
-        return band
+    def eventFilter(self, watched, event):
+        """The scroll bar lies in the right margin. Text keeps its width when it comes and goes."""
+        if event.type() in (QEvent.Type.Show, QEvent.Type.Hide):
+            shown = watched.isVisibleTo(self.thread_area)  # also true while another chat is open
+            self.thread_body.setContentsMargins(PAD, PAD, PAD - min(PAD, watched.sizeHint().width()) * shown, PAD)
+        return False
 
     def end_thread(self):
         """A decision always comes last, even if more messages arrive while it is open."""
-        self.thread_slot = row()
-        self.thread_slot.addStretch(1)
-        self.thread_slot.addStretch(1)
         end = box(spacing=self.thread_body.spacing())
         self.thread_body.addLayout(end)
-        end.addLayout(self.thread_slot)
-        self.pending_slot = box()
-        self.pending_rows = {}
-        end.addLayout(self.pending_slot)
-        self.waiting_slot, self.question_slot, self.card_slot = row(), row(), row()
-        for slot in (self.waiting_slot, self.question_slot, self.card_slot):
-            slot.addStretch(1)
-            slot.addStretch(1)
+        self.thread_slot, self.question_slot, self.card_slot = slots = [box() for _ in range(3)]
+        for slot in slots:
             end.addLayout(slot)
-        self.waiting = None
         self.thread_body.addStretch()
 
     def place_progress(self, inside):
@@ -438,8 +500,7 @@ class ConversationView(QWidget):
         if target.indexOf(self.progress) < 0:
             # Explicit removal invalidates PySide's old QWidgetItem before Qt can reuse its address.
             source.removeWidget(self.progress)
-            target.insertWidget(1, self.progress, 10000)
-        self.progress.setMaximumWidth(740 if inside else 730)
+            target.addWidget(self.progress)
 
     @property
     def cfg(self):
@@ -458,14 +519,15 @@ class ConversationView(QWidget):
         if (not self.foreground or self.closing or QApplication.activePopupWidget()
                 or QApplication.activeModalWidget() or self.host.screens.currentIndex() != 0):
             return
-        editor = self.composer.editor
         field = self.host.focusWidget()
-        if not navigate and typing_in(field) and not (asking and field is editor and editor.empty):
+        if not navigate and typing_in(field) and not (asking and field is self.composer.editor):
             return
-        if self.choices and editor.empty:
-            self.choices.focus_field()
-        else:
-            (fallback or editor).setFocus()
+        (fallback or self.field).setFocus()
+
+    @property
+    def field(self):
+        """Where the keys belong: to the input, or to the question in its place."""
+        return self.choices.target() if self.choices and self.composer.surface.isHidden() else self.composer.editor
 
     def arrange(self):
         if self.foreground:
@@ -507,7 +569,7 @@ class ConversationView(QWidget):
         elif kind == "account":
             text = ui("로그인한 계정이 바뀌어 지금 계정으로 이어 갑니다.")
         elif kind == "compact":
-            self.compacted_marker()
+            self.compacted_marker(value)
             return
         else:
             return
@@ -567,47 +629,16 @@ class ConversationView(QWidget):
             return True  # keep it separate until the next plan can verify the selection
         return target != self.retry_target
 
-    def next_client(self, *, task=False):
-        access = self.session.access if task else self.session.next_access or self.session.access
+    def next_client(self):
+        access = self.session.next_access or self.session.access
         name = self.composer.provider.service()
-        if task and self.sent_choice:
-            name = self.task_service
         mode = access.override or self.composer.access.currentData() or "auto"
-        if task and self.state == "running":
-            mode = self.session.planned_mode or mode
         return joined([LABELS.get(name, ui("자동")), ui(modes.ACCESS_NAMES[mode])])
 
     def show_waiting(self):
         m = self.routing()
-        if self.waiting and self.waiting.text != m.waiting:
-            self.waiting_slot.removeWidget(self.waiting)
-            self.waiting.hide()
-            self.waiting.deleteLater()
-            self.waiting = None
+        self.queue.hold(m.held, preferences(self.cfg)["font_size"])
         self.composer.editor.holding = m.can_recall
-        if not m.waiting:
-            return
-        if self.waiting is None:
-            self.waiting = Request({"text": m.waiting}, preferences(self.cfg)["font_size"])
-            self.waiting.text = m.waiting
-            self.waiting.setMaximumWidth(740)
-            self.waiting_slot.insertWidget(1, self.waiting, 10000)
-        self.waiting.early = m.early
-        line = m.line()
-        client = self.next_client(task=m.for_task)
-        if line == "returning":
-            note = ui("입력창으로 되돌리는 중")
-        elif line == "pending":
-            note = ui("{client} 전달 대기 중", client=client)
-        elif line == "early":
-            note = joined([client, ui("준비되면 이 작업에 함께 전달 · ↑ 되돌리기")])
-        elif line == "waiting":
-            note = ui("{client} 전달 대기 중 · ↑ 되돌리기", client=client)
-        elif line == "compact":
-            note = joined([client, ui("압축이 끝나면 전송 · Ctrl+Enter 지금 시작 · ↑ 되돌리기")])
-        else:
-            note = ui("{client} 차례 대기 중 · Ctrl+Enter 지금 넘기기 · ↑ 되돌리기", client=client)
-        self.waiting.set_delivery(note)
 
     def take_back(self, *, abort=False):
         self.apply_message(*self.routing().recall(abort=abort))
@@ -655,14 +686,15 @@ class ConversationView(QWidget):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        if self.choices or self.prompt:
-            self.fit_editors()
+        if not self.opening:
+            self.fit_width()
+        self.fit_editors()
         self.fit_header()  # The window resizes first, while this page still has its old height.
 
     def fit_header(self):
         if not hasattr(self, "about"):
             return
-        room = self.height() - self.composer.minimumSizeHint().height() - 126
+        room = self.height() - self.composer.minimumSizeHint().height() - 84
         if not self.notice.isHidden():
             room -= min(150, self.notice.sizeHint().height())
         if not self.progress.isHidden():
@@ -673,7 +705,7 @@ class ConversationView(QWidget):
         self.about.setVisible(room >= 190 and self.thread_area.isHidden() and self.deletion.isHidden())
 
     def show_footer(self):
-        self.hint.setVisible(not self.thread_area.isHidden() and self.deletion.isHidden())
+        self.hint.setVisible(not self.thread_area.isHidden())
         self.fit_header()
 
     def chat_end(self):
@@ -726,14 +758,21 @@ class ConversationView(QWidget):
         self.follow = True
         self.keep_place()
 
+    def set_side(self, margin):
+        self.work.setContentsMargins(margin, 0, margin, PAD)
+
+    def fit_width(self):
+        self.set_side(max(PAD, (self.width() - COLUMN) // 2) if self.thread_area.isHidden() else PAD)
+
     def show_chat(self, enabled):
+        if self.opening:
+            self.opening.finish()
         self.work.setStretch(self.start_index, 0 if enabled else 4)
         self.work.setStretch(self.lower_index, 0 if enabled else 5)
         self.start.setVisible(not enabled)
         self.thread_area.setVisible(enabled)
+        self.fit_width()
         self.show_footer()
-        for part in (self.composer, self.notice, self.footer):
-            part.setMaximumWidth(760 if enabled else 730)
         self.place_progress(enabled)
         if not enabled:
             self.clear_question()
@@ -741,17 +780,14 @@ class ConversationView(QWidget):
             self.jump.hide()
             self.inside, self.follow = 0, True
             self.works.clear()
-            self.undelivered.clear()
-            self.work_panel = self.draft_panel = None
+            self.queue.clear()
+            self.starts.clear()
+            self.work_panel = self.draft_panel = self.turn_start = None
             wipe(self.thread_body)
             self.end_thread()
 
-    def append_message(self, content, user=False, *, delivery=None):
-        panel = message(content, preferences(self.cfg)["font_size"], user, self.session.workdir)
-        if delivery:
-            self.undelivered[delivery] = panel
-            panel.set_delivery(ui("다음 메시지에 함께 전달"))
-        return self.append_panel(panel)
+    def append_message(self, content, user=False):
+        return self.append_panel(message(content, preferences(self.cfg)["font_size"], user, self.session.workdir))
 
     @property
     def inquiry(self):
@@ -759,14 +795,17 @@ class ConversationView(QWidget):
 
     def fit_editors(self):
         # Share the space left after the conversation, choices and controls.
-        limit, options = 180, 16_777_215
+        limit, options, waiting = 180, 16_777_215, self.height() // 4
         if self.prompt:
             # Give the request priority, keeping room for one option and the editors.
             extra = max(0, self.height() - 580)
             options = 60 + extra // 2
             limit = min(180, 48 + extra // 4)
+            waiting = extra // 4
         elif self.choices:
             limit = min(180, max(48, (self.height() - 470) // 2))
+        self.queue.limit = max(60, waiting)
+        self.queue.updateGeometry()
         if self.choices:
             self.choices.options.setMaximumHeight(options)
         for editor in (self.composer.editor, self.choices.editor if self.choices else None):
@@ -774,30 +813,58 @@ class ConversationView(QWidget):
                 editor.height_limit = limit
                 editor.adapt()
 
+    def show_input(self):
+        if self.composer.surface.isHidden():
+            self.composer.show_input(True)
+            self.refresh_controls()
+
+    def swap_input(self, *, now=False):
+        """The list of answers takes the place of the input once nobody writes there. A key on its way must not answer."""
+        composer = self.composer
+        if (not self.choices or composer.surface.isHidden()
+                or any(not popup.isHidden() for popup in (composer.model_list, composer.permission_list))):
+            return
+        wait = 0 if now else composer.editor.resting() or not composer.commands.isHidden()
+        if wait:
+            self.swap.start(math.ceil(wait * 1000))
+            return
+        focused = self.host.focusWidget() is composer.editor
+        if focused:
+            self.choices.target().setFocus()  # before the input goes, or Qt would look for a place of its own
+        composer.show_input(False)
+        self.refresh_controls()
+        self.keep_place()
+        self.focus_editor(asking=True)
+
     def show_question(self, ticket):
         size = preferences(self.cfg)["font_size"]
-        question = message(ticket.question, size, folder=self.session.workdir, display=ticket.request.text)
+        question = message(ticket.question, size, folder=self.session.workdir)
         if self.thread_area.isHidden():
             self.show_chat(True)
-        question.setMaximumWidth(740)
-        self.question_slot.insertWidget(1, question, 10000)
+        self.question_slot.addWidget(question)
+        self.name_speaker(question, self.thread_body.count() - 2)
         self.work_panel = None
+        self.asked_in = question
         if self.choices is None:
-            self.choices = ChoicePanel(self.composer.editor, self.messages)
+            self.choices = ChoicePanel()
             self.choices.submitted.connect(self.answer_inquiry)
-            self.answer_slot.insertWidget(1, self.choices, 10000)
+            self.choices.wanted.connect(lambda: self.swap_input(now=True))
+            self.answer_slot.addWidget(self.choices)
             self.fit_editors()
-        self.choices.ask(ticket, question.body)
+        self.choices.ask(ticket)
         self.choices.show()
-        self.focus_editor(asking=True)
+        if self.composer.surface.isHidden():
+            self.focus_editor(asking=True)
+        else:
+            self.swap_input()
 
     def clear_question(self):
         panel, self.choices = self.choices, None
         if panel:
-            self.composer.editor.removeEventFilter(panel)
-            self.composer.editor.content_changed.disconnect(panel.refresh)
+            self.swap.stop()
+            self.composer.show_input(True)
             if not self.closing:
-                focused = self.host.focusWidget() is panel.editor
+                focused = self.host.focusWidget() in (panel, panel.editor)
                 self.composer.editor.append_reply(panel.editor.take(), focused)
                 if focused:
                     self.composer.editor.setFocus()
@@ -816,13 +883,14 @@ class ConversationView(QWidget):
             return
         if self.state not in ("running", "stopping"):  # stopping still tells how the open steps ended
             return
-        self.last_event_at = time.monotonic()
         if step["kind"] == PLAN:
             self.plan_step = data
             self.plan_view.show_items(step["items"])
             self.plan_view.show()
             return
-        self.add_step(data)
+        self.follow_step(step)
+        if step["kind"] != THINK or step["state"] != RUNNING:  # the line with the star says that it thinks
+            self.add_step(data)
 
     def add_step(self, data, *, folded=False):
         step = data["step"]
@@ -833,7 +901,7 @@ class ConversationView(QWidget):
         if not work:
             work = self.work_panel
             if not work or work.provider != data["provider"]:
-                work = Work(data["provider"], folded=folded)
+                work = Work(data["provider"], folded=folded, size=preferences(self.cfg)["font_size"])
                 self.append_work(work)
         work.add(step)
 
@@ -850,19 +918,16 @@ class ConversationView(QWidget):
             return
         if self.state != "running" or self.inquiry:
             return
-        self.last_event_at = time.monotonic()
         if not self.draft_panel:
-            panel = Draft(provider, preferences(self.cfg)["font_size"])
             work = self.work_panel
-            self.draft_panel = self.append_panel(panel), panel
+            self.draft_panel = self.append_panel(Draft(provider, preferences(self.cfg)["font_size"]))
             self.work_panel = work  # unfinished text does not split the steps around it
-        self.draft_panel[1].show_text(text)
+        self.draft_panel.show_text(text)
 
     def clear_draft(self):
         if self.draft_panel:
-            band, _ = self.draft_panel
-            self.draft_panel = None
-            self.remove_panel(band)
+            panel, self.draft_panel = self.draft_panel, None
+            self.remove_panel(panel)
 
     def settle_work(self):
         """The turn is over: put its plan with its steps and fold what is long."""
@@ -879,67 +944,102 @@ class ConversationView(QWidget):
     def show_update(self, provider, text):
         if self.live_step and self.state == "running" and not self.prompt and not self.inquiry:
             self.running_step(self.live_step)
-        panel = update_message(provider, text, preferences(self.cfg)["font_size"])
-        if self.draft_panel:
-            (band, draft), self.draft_panel = self.draft_panel, None
-            panel.setMaximumWidth(draft.maximumWidth())
-            band.removeWidget(draft)
-            band.insertWidget(1, panel, 10000)
-            draft.hide()
-            draft.deleteLater()
-            self.work_panel = None
-            return band
-        return self.append_panel(panel)
+        panel = Reply(provider, TextView(trim_message(text), preferences(self.cfg)["font_size"]), title="진행 상황")
+        draft, self.draft_panel = self.draft_panel, None
+        self.append_panel(panel, self.thread_body.indexOf(draft) if draft else None)
+        if draft:
+            self.remove_panel(draft)
+        return panel
 
-    def complete_update(self, band):
-        panel = band.itemAt(1).widget()
-        bind(panel.status, "text", ui("답변"))
-        bind(panel.body, "accessibleName", ui("답변 본문"))
+    def complete_update(self, panel):
+        """A whole answer, although the turn goes on after it. It stays in view when the turn folds."""
+        panel.complete = True
+        bind(panel.body, "accessibleName", joined([LABELS[panel.speaker[0]], ui("답변 본문")]))
 
-    def show_updates(self, provider, texts, *, answered=False):
-        """A few stay readable where they were. Many in a row open on request, like in the clients themselves."""
-        if not answered and len(texts) > FEW:
-            size = preferences(self.cfg)["font_size"]
-            notes = Notes(provider, texts, lambda text: update_message(provider, text, size))
-            notes.head.head.pressed.connect(self.stay)  # what somebody opens keeps its place
-            self.append_panel(notes)
-        else:
-            for text in texts:
-                band = self.show_update(provider, text)
-                if answered:
-                    self.complete_update(band)
+    def fold_turn(self, seconds, ended=None):
+        """Codex ends a turn with one line for everything on the way to its answer. Nobody's reading place moves."""
+        start, self.turn_start = self.turn_start, None
+        at = self.thread_body.indexOf(start) + 1 if start else 0
+        if not at or not self.follow:
+            return
+        panels = [self.thread_body.itemAt(i).widget() for i in range(at, self.thread_body.count() - 2)]
+        panels = [p for p in panels if isinstance(p, Voice) and p.speaker == ("codex", "") and not getattr(p, "complete", False)]
+        if panels:
+            first = self.thread_body.indexOf(panels[0])
+            line, fold = TurnFold("codex", panels, seconds, ended), Voice("codex")
+            line.head.pressed.connect(self.stay)  # what somebody opens keeps its place
+            fold.lay.addWidget(line)
+            self.append_panel(fold, first)
+            self.name_speaker(panels[0], first + 1)
 
     def stay(self):
         self.follow = False
 
-    def set_phase(self, description):
+    # The line with the star ------------------------------------------------
+    def new_status(self, *, turn=False):
+        """Claude Code picks one word for a turn. Codex and Antigravity name their last thought or step."""
+        if turn:
+            self.verb = phrases.verb()
+        self.heading = self.doing = self.thought = ""
+
+    def set_phase(self, description, *, client=""):
+        """``client``: whose words these are. Time and tokens beside them are in its words too."""
+        before, self.client = self.client, client
+        service = "claude" if client == "claude" else None
+        if self.phase.property("service") != service:
+            self.phase.setProperty("service", service)
+            restyle(self.phase)
         self.phase.set_full(description)
+        if client != before and self.clock.isActive():
+            self.display_elapsed(time.monotonic())  # both halves of the line change together
+
+    def client_phase(self, provider):
+        """A client says this from the moment it has a message."""
+        self.phase_icon.set_service(provider)
+        self.set_phase(phrases.status(provider, self.verb, self.heading, self.doing), client=provider)
 
     def running_step(self, step):
         self.live_step = step
-        self.phase_icon.set_service(step.provider)
-        self.last_event_at = time.monotonic()
-        self.set_phase(ui("{client} · {role}", client=LABELS[step.provider], role=ui(step.role)))
+        self.client_phase(step.provider)
+
+    def follow_step(self, step):
+        """A thought or a step of the main AI changes the words beside the star."""
+        if not self.live_step:
+            return
+        provider, running = self.live_step.provider, step["state"] == RUNNING
+        if step["kind"] == THINK:
+            title = phrases.heading(provider, step["output"])
+            self.heading = title or self.heading if provider == "codex" else title if running else ""
+            self.thought = "thinking" if running else f"thought for {phrases.duration(step['seconds'])}"
+            self.doing = ""
+        else:
+            self.thought, self.doing = "", DOING.get(step["kind"], "") if running else ""
+            if provider != "codex":
+                self.heading = ""
+        if self.state == "running" and not self.prompt and not self.inquiry:
+            self.running_step(self.live_step)
+            self.display_elapsed(time.monotonic())
 
     def helper_work(self, ident, provider, role, using=""):
         """Each helper has one block in the conversation, from its start to its end."""
         if ident not in self.helpers:
-            work = self.helpers[ident] = HelperWork(provider, role, using)
             self.clear_draft()
-            work.band = self.append_panel(work)
+            self.helpers[ident] = self.append_panel(HelperWork(provider, role, preferences(self.cfg)["font_size"]))
+        if using:  # the main AI may have picked it, so say what works here
+            self.helpers[ident].works_with(using)
         return self.helpers[ident]
 
-    def end_helper(self, ident, outcome):
+    def end_helper(self, ident, outcome, echo=0):
         """The block stays where it is. A helper that never started leaves nothing behind."""
         work = self.helpers.pop(ident, None)
         if not work:
             return
         if outcome:
-            work.finish(outcome)
-        elif work.steps:
+            work.finish(outcome, echo)
+        elif work.items:
             work.finish({"ok": False, "elapsed": time.monotonic() - (work.since or time.monotonic())})
         else:
-            self.remove_panel(work.band)
+            self.remove_panel(work)
 
     def drop_helpers(self):
         for ident in tuple(self.helpers):
@@ -953,27 +1053,6 @@ class ConversationView(QWidget):
         else:
             self.running_step(self.live_step)
 
-    def show_live_activity(self, provider, action, helper=None):
-        """Only a safe tool category is shown. No commands, arguments or internal thoughts."""
-        if helper:
-            if helper in self.helpers:
-                self.helpers[helper].act(action)
-            return
-        if (self.state != "running" or self.prompt or self.inquiry or not self.live_step
-                or provider != self.live_step.provider):
-            return
-        if action in ACTIONS:
-            self.set_phase(ui("{client} · {role}", client=LABELS[provider], role=ui(ACTIONS[action])))
-            self.last_event_at = time.monotonic()
-
-    def check_activity(self, now):
-        """A quiet client changes only the status line. Never invent chat messages."""
-        if (self.state == "running" and self.live_step and not self.prompt and not self.inquiry and not self.helpers
-                and now - self.last_event_at >= 60):
-            status = ui("{client} · 응답 대기 중", client=LABELS[self.live_step.provider])
-            if self.phase.full != status:
-                self.set_phase(status)
-
     def settle_updates(self, *, echo=0):
         """``echo``: how many of the last messages the answer repeats."""
         self.settle_work()
@@ -983,93 +1062,92 @@ class ConversationView(QWidget):
             self.remove_panel(panel)
         self.stage_updates.clear()
 
-    def pending_message(self, sending, text):
-        item = Request({"text": text}, preferences(self.cfg)["font_size"])
-        item.set_delivery(ui("{client} 전달 대기 중", client=self.next_client(task=True)))
-        item.before_question = self.question_at if self.inquiry else None
-        self.pending_rows[sending] = item
-        self.pending_slot.addWidget(item)
-        if self.follow:
-            QTimer.singleShot(0, self.keep_place)
-
-    def take_pending(self, sending):
-        item = self.pending_rows.pop(sending)
-        self.pending_slot.removeWidget(item)
+    def enqueue(self, text, *, sending=None, place=None):
+        """A message the user has sent stays at the input until the AI has it."""
+        item = Request({"text": text}, preferences(self.cfg)["font_size"], waiting=True)
+        item.sending, item.place = sending, place
+        self.queue.add(item)
         return item
 
-    def followup(self, number, text, *, received=False):
-        """Put a message in the thread once, when the worker places it in the record."""
-        if number in self.received or number in self.followups:
-            return
-        sending = next((s for s in self.pending_rows if s.number == number), None)
-        if sending:
-            item = self.take_pending(sending)
-            at = item.before_question if received else None
-            if at is not None:
-                if self.inquiry:
-                    self.question_at += 1
-                for other in self.pending_rows.values():
-                    if other.before_question is not None:
-                        other.before_question += 1
-        else:
-            item = Request({"text": text}, preferences(self.cfg)["font_size"])
-            at = None
-        self.append_panel(item, at)
-        self.followups[number] = item
-        if received:
-            self.received.add(number)
-        if self.state == "idle":
-            if place := self.session.turn.positions.get(number):
-                self.undelivered[place] = item
-            item.set_delivery(ui("다음 메시지에 함께 전달"))
-        else:
-            item.set_delivery(ui("추가 요청 접수") if received else ui("전달 대기 중"))
+    def deliver(self, waiting, positions):
+        """Move what the AI has by now into the conversation. ``waiting``: the places it still lacks."""
+        for item in list(self.queue.sent):
+            item.place = item.place or positions.get(item.sending.number)
+            if item.place and item.place not in waiting:
+                self.queue.take(item).set_waiting(False)
+                # What an earlier task left behind went out in front of the next request.
+                after, work = self.starts.get(item.place[0] + 1), self.work_panel
+                self.append_panel(item, self.thread_body.indexOf(after) if after else None)
+                if after:
+                    self.work_panel = work
 
-    def stopped_marker(self, reason=""):
-        self.app_line(ui("작업 중단") if reason else ui("응답 중지됨"), reason)
+    def stay_behind(self, item):
+        """This message will not reach an AI any more."""
+        self.queue.take(item).set_waiting(True, ui("전송 중지됨"))
+        self.append_panel(item)
 
-    def compacted_marker(self):
-        self.app_line(ui("대화를 압축했습니다"), ui("AI가 지금까지의 대화를 요약해 기억합니다. 화면의 기록은 그대로입니다."))
+    def stopped_marker(self, reason="", provider=None):
+        """A stop is worded by the client that worked. Only an interruption of another kind needs its reason."""
+        if reason:
+            self.app_line(ui("작업 중단"), reason, color="warn")
+        else:
+            self.app_line(phrases.stopped(provider), color="bad")
+
+    def compacted_marker(self, provider):
+        self.app_line(phrases.compacted(provider), ui("AI가 지금까지의 대화를 요약해 기억합니다. 화면의 기록은 그대로입니다."))
 
     def unanswered_marker(self):
-        self.app_line(ui("답변 없이 끝남"), ui("AI가 답을 남기지 않고 마쳤습니다. 바뀐 파일이 있을 수 있으니 확인한 뒤 다시 물어보세요."))
+        self.app_line(ui("답변 없이 끝남"), ui("AI가 답을 남기지 않고 마쳤습니다. 바뀐 파일이 있을 수 있으니 확인한 뒤 다시 물어보세요."), color="warn")
 
-    def app_line(self, text, detail=""):
-        """A line from Nexus itself, not from an AI."""
+    def app_line(self, text, detail="", *, color="muted"):
+        """A line about the conversation, not from an AI."""
         panel = frame("message")
-        body = box(panel, 0, 6)
-        heading = row(spacing=8)
-        heading.addWidget(label("Nexus", "strong"))
-        heading.addWidget(label(text, "muted"))
-        heading.addStretch()
-        body.addLayout(heading)
-        if detail:
-            body.addWidget(label(detail, "desc", True))
+        body = box(panel, spacing=1)
+        for words, sign in ((text, "dot"), (detail, "")):
+            if words:
+                line = row(margin=(EDGE, 0, 6, 0))
+                mark = Mark()
+                mark.show_sign(sign, color)
+                mark.setFixedHeight(18)
+                line.addWidget(mark, 0, Qt.AlignmentFlag.AlignTop)
+                line.addWidget(label(words, "muted" if sign else "small", True), 1)
+                body.addLayout(line)
         self.append_panel(panel)
 
     def append_panel(self, panel, at=None):
         if self.thread_area.isHidden():
             self.show_chat(True)
-        panel.setMaximumWidth(740)
-        band = row()
-        band.addStretch(1)
-        band.addWidget(panel, 10000)
-        band.addStretch(1)
-        self.thread_body.insertLayout(self.thread_body.count()-2 if at is None else at, band)
+        at = self.thread_body.count() - 2 if at is None else at
+        self.thread_body.insertWidget(at, panel)
+        self.name_speaker(panel, at)
         self.work_panel = None  # later steps start below this message
         if self.follow:
             QTimer.singleShot(0, self.keep_place)
-        return band
+        return panel
 
-    def undo_submission(self, band, draft):
+    def name_speaker(self, panel, at):
+        """Name an AI only where somebody else spoke before it. ``at``: the place of the panel in the conversation."""
+        if not isinstance(panel, Voice) or panel.speaker is None:
+            return
+        earlier = (self.thread_body.itemAt(i).widget() for i in range(at - 1, -1, -1))
+        before = next((p.speaker for p in earlier if isinstance(p, Voice) and p.speaker), None)
+        panel.show_name(before != panel.speaker)
+
+    def undo_submission(self, panel, draft):
         """Failed local checks must leave the original request editable and unsent."""
-        self.remove_panel(band)
+        self.remove_panel(panel)
         self.give_back(draft)
 
-    def remove_panel(self, band):
-        self.thread_body.removeItem(band)
-        wipe(band)
-        band.deleteLater()
+    def remove_panel(self, panel):
+        at = self.thread_body.indexOf(panel)
+        self.thread_body.removeWidget(panel)
+        panel.hide()
+        panel.deleteLater()
+        for i in range(at, self.thread_body.count() - 2):  # the next one may have to say its name now
+            later = self.thread_body.itemAt(i).widget()
+            if isinstance(later, Voice) and later.speaker:
+                self.name_speaker(later, i)
+                break
         if self.thread_body.count() == 2 and not self.active_id:
             self.show_chat(False)
 
@@ -1083,15 +1161,13 @@ class ConversationView(QWidget):
         if self.thread_area.isHidden():
             self.show_chat(True)
         self.bottom()
-        card.setMaximumWidth(740)
-        self.card_slot.insertWidget(1, card, 10000)
+        self.card_slot.addWidget(card)
 
         def finish(allowed):
             if self.prompt is not card:
                 return
             self.prompt = None
             self.inside = 0
-            self.last_event_at = time.monotonic()
             self.card_slot.removeWidget(card)
             card.hide()
             card.deleteLater()
@@ -1120,9 +1196,11 @@ class ConversationView(QWidget):
                        if k in ("command", "read", "write", "network")) or tagged("ask")
         receipt = frame("message")
         bind(receipt, "accessibleName", tagged("ask"))
-        line_ = row(receipt, spacing=8)
-        line_.addWidget(pic("shield", 16, "muted"))
+        line_ = row(receipt, (EDGE, 0, 6, 0))
+        line_.addWidget(pic("shield", 14, "muted"))
+        line_.addSpacing(GUTTER - 14)
         line_.addWidget(service_label(provider, role="muted"))
+        line_.addSpacing(8)
         def caption(result):
             return tagged("decision", scope=scope.translated(), result=tagged(result))
         status = label(caption(outcome), "muted", True)
@@ -1143,15 +1221,15 @@ class ConversationView(QWidget):
         allow = self.can_navigate()
         if self.foreground:
             self.host.refresh_navigation()
-        self.composer.enable_run(self.routing())
+        self.composer.describe(self.state)
         for ctrl in (self.composer.provider, self.composer.effort, self.composer.access):
             ctrl.setEnabled(self.can_choose_access())  # during a task they are for the message after it
-        self.footer.setMinimumHeight(0 if self.choices and self.prompt else 58)
         self.fit_editors()
         if self.choices:
             # Keep the decision buttons and the question above the fixed panel.
             self.thread_area.setMinimumHeight(170 if self.prompt else 100)
             self.choices.active = self.prompt is None and self.state == "running"
+            self.choices.waits = not self.composer.surface.isHidden()
             self.choices.editor.key = self.composer.editor.key
             pixels = preferences(self.cfg)["font_size"]
             if self.choices.editor.font().pixelSize() != pixels:
@@ -1162,8 +1240,8 @@ class ConversationView(QWidget):
         self.progress.setVisible(self.state != "idle" and self.choices is None)
         self.phase_icon.set_state(self.state in ("planning", "running", "organizing", "loading"),
                                   self.prompt is not None or self.state == "queued")
-        self.interrupt_hint.setVisible(self.state in ("running", "planning", "queued") and self.prompt is None)
-        self.composer.add.setEnabled(self.state not in ("loading", "organizing") and self.prompt is None)
+        if self.state != "idle":
+            self.display_elapsed(time.monotonic())
         self.show_waiting()
         if self.prompt is not None:
             self.composer.editor.setPlaceholderText(strings(self.cfg)("draft"))
@@ -1171,8 +1249,10 @@ class ConversationView(QWidget):
         self.arrange()
 
     def refresh_efforts(self, *, switched=False, restore=None):
+        """What depends on the model shown below the message box."""
         self.composer.effort.populate(self.cfg, self.host.catalogs, self.composer.provider.choice(),
                                       switched=switched, restore=restore)
+        self.arrange()
 
     def adjust_hint(self):
         key = "Enter" if preferences(self.cfg)["send_key"] == "enter" else "Ctrl + Enter"
@@ -1193,12 +1273,13 @@ class ConversationView(QWidget):
                    ui("바꾼 모델과 추론은 이 작업이 끝난 뒤 보내는 메시지부터 적용돼요."))
         elif kind == "folder":
             tip = ui("이 폴더의 앞 작업이 끝나면 시작합니다.")
-        elif kind == "follow":
-            tip = ui("{key}로 추가 요청 보내기", key=key)
         elif kind == "access":
             mode = ui(modes.ACCESS_NAMES[upcoming.override])
             tip = (ui("다음 메시지는 {mode} 권한으로 이어서 시작해요 · Ctrl+Enter로 지금 시작", mode=mode) if key == "Enter" else
                    ui("다음 메시지는 {mode} 권한으로 이어서 시작해요 · 한 번 더 누르면 지금 시작", mode=mode))
+        elif kind == "compact":
+            tip = (ui("Enter로 압축이 끝나면 보내기 · Ctrl+Enter로 지금 시작") if key == "Enter" else
+                   ui("Ctrl+Enter로 압축이 끝나면 보내기 · 한 번 더 누르면 지금 시작"))
         elif kind == "queue":
             tip = ui("{key}로 {client} 차례에 예약", key=key, client=self.next_client())
         elif kind == "handover":
@@ -1207,10 +1288,15 @@ class ConversationView(QWidget):
                    ui("Ctrl+Enter로 {client} 차례에 예약 · 한 번 더 누르면 지금 넘기기", client=self.next_client()))
         else:
             tip = ""
-        self.hint.setText(tip)
+        if self.composer.surface.isHidden():  # only what is about the choices below
+            tip = tip * (kind in ("permission", "approval", "different"))
+        elif self.routing().can_recall:
+            tip = joined([part for part in (tip, ui("↑로 대기 중인 메시지 되돌리기")) if part])
+        self.hint.set_full(tip)
 
     def show_deletion(self, count):
-        self.hint.hide()
+        # Only the first screen has room below the input. In a conversation the input must not move for it.
+        (self.footer.layout() if self.thread_area.isHidden() else self.answer_slot).addWidget(self.deletion)
         self.about.hide()
         message = ui("대화만 삭제했습니다. 파일은 유지됩니다.")
         if count:
@@ -1267,11 +1353,9 @@ class Workspace(QMainWindow):
     phase = active("phase")
     elapsed = active("elapsed")
     progress = active("progress")
-    followups = active("followups")
     append_message = active("append_message")
     set_state = active("set_state")
     show_chat = active("show_chat")
-    followup = active("followup")
     tell = active("tell")
     refresh_controls = active("refresh_controls")
     show_deletion = active("show_deletion")
@@ -1312,6 +1396,7 @@ class Workspace(QMainWindow):
 
     def build(self, folder):
         self.setWindowTitle("Nexus")
+        self.setAcceptDrops(True)
         fit_window(self)
         root = frame("page")
         self.screens = QStackedWidget()  # The chat screen, with the settings above it while they are open.
@@ -1331,7 +1416,7 @@ class Workspace(QMainWindow):
         right.addWidget(self.pages, 1)
         self.usage, self.duties = UsagePanel(self), RolePanel(self)
         self.usage.attach(self.usage_button)
-        self.duties.attach(self.roles_button)
+        self.duties.attach(self.roles_button, lambda: self.open_settings(AGENTS))
         self.chat = self.create_chat(folder)
         self.pages.addWidget(self.chat)
         self.keys = []
@@ -1415,10 +1500,11 @@ class Workspace(QMainWindow):
         self.down.setFixedSize(22, 26)
         self.down.clicked.connect(self.project_menu)
         h.addWidget(self.down)
-        h.addStretch()
+        self.sharing = Elided("", "muted")
+        h.addWidget(self.sharing, 1)
         self.usage_button = button(ui(" 사용량"), "flat", "gauge", ui("사용량과 남은 한도 보기"), 16)
         h.addWidget(self.usage_button)
-        self.roles_button = button(ui(" 메인 AI"), "flat", "branch", ui("역할 분담 보기"), 16)
+        self.roles_button = button(ui(" AI 세팅"), "flat", "branch", ui("AI 세팅 변경"), 16)
         h.addWidget(self.roles_button)
         layout.addWidget(header)
 
@@ -1428,7 +1514,6 @@ class Workspace(QMainWindow):
         short = self.project.fontMetrics().elidedText(path.name or str(path), Qt.TextElideMode.ElideMiddle, 190)
         self.project.setText(" " + short.replace("&", "&&"))
         self.project.setAccessibleDescription(self.session.workdir)
-        self.setWindowTitle(f"{path.name or path}  ·  Nexus")
 
     def project_menu(self):
         if not self.can_switch():
@@ -1440,12 +1525,8 @@ class Workspace(QMainWindow):
         if self.session.workdir != self.session.cwd:
             output = menu.addAction(icon("folder"), ui("이 대화의 결과물 폴더 열기"))
         menu.addSeparator()
-        pick = menu.addAction(icon("folder"), ui("다른 폴더 선택…"))
+        pick = menu.addAction(icon("folder"), ui("다른 폴더 또는 Git 워크트리 선택…"))
         explore = menu.addAction(icon("open"), ui("탐색기에서 열기"))
-        recent = [p for p in preferences(self.cfg)["recent"] if p != self.session.cwd]
-        if recent:
-            menu.addSeparator()
-        old = {menu.addAction(path.replace("&", "&&")): path for path in recent}
         selected = menu.exec(self.project.mapToGlobal(self.project.rect().bottomLeft()))
         if output is not None and selected is output:
             from nexus_terminal.workspace import check
@@ -1459,8 +1540,6 @@ class Workspace(QMainWindow):
             self.pick_project()
         if selected is explore:
             QDesktopServices.openUrl(QUrl.fromLocalFile(self.session.cwd))
-        if selected in old:
-            self.new(folder=old[selected])
         menu.deleteLater()
 
     def pick_project(self):
@@ -1469,32 +1548,20 @@ class Workspace(QMainWindow):
             if folder:
                 self.new(folder=folder)
 
-    def attach(self):
-        editor = self.composer.editor
-        full=modes.mode_for(self)=="full"
-        files, _ = QFileDialog.getOpenFileNames(self, ui("참고할 파일 선택") if full else ui("참고할 프로젝트 파일 선택"), self.session.workdir)
-        if not files:
-            return
-        try:
-            base = Path(self.session.workdir).resolve()
-            paths=[]
-            for name in files:
-                path=Path(name).resolve(strict=True)
-                if not path.is_file():
-                    raise ValueError
-                if path.is_relative_to(base):
-                    paths.append(str(path.relative_to(base)))
-                elif full:
-                    paths.append(str(path))
-                else:
-                    self.tell(ui("작업 폴더 안에 있는 파일만 선택해 주세요. 외부 파일은 요청에 경로를 직접 적을 수 있습니다."))
-                    return
-        except (OSError, ValueError, RuntimeError):
-            self.tell(ui("파일이 이동됐거나 읽을 수 없습니다. 작업 폴더와 경로를 확인해 주세요."))
-            return
-        # Keep new instructions on their own line, even when they end in a
-        # filename. A blank line terminates the localized attachment list.
-        editor.attach(ui("참고 파일 경로\n") + "\n".join(paths) + "\n\n")
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasUrls() or event.mimeData().hasImage():
+            event.acceptProposedAction()
+            self.composer.highlight(True)
+
+    def dragLeaveEvent(self, event):
+        self.composer.highlight(self.composer.editor.hasFocus())
+
+    def dropEvent(self, event):
+        event.acceptProposedAction()
+        self.activateWindow()
+        field = self.chat.field
+        (field if typing_in(field) else self.composer.editor).insertFromMimeData(event.mimeData())
+        field.setFocus()
 
     def draw_list(self):
         query = self.search.text()
@@ -1522,7 +1589,9 @@ class Workspace(QMainWindow):
     def arrange(self):
         self.nav.setVisible(self.want_nav)
         small = self.width() - (self.nav.width() if not self.nav.isHidden() else 0) < 715
-        self.roles_button.setText(ui(" 메인 AI") if not small else "")
+        self.roles_button.setText(ui(" AI 세팅") if not small else "")
+        # These settings say who works in the Nexus modes. A model picked directly works alone.
+        self.roles_button.setVisible(not team.direct_choice(*self.chat.composer.provider.choice()))
         self.chat.fit_header()
 
     def keyPressEvent(self, event):
@@ -1531,9 +1600,10 @@ class Workspace(QMainWindow):
             self.prompt.reject()
             return
         if (event.key() == Qt.Key.Key_Escape and not event.isAutoRepeat() and not event.modifiers()
-                and not self.composer.editor.composing and self.state in ("running", "queued", "planning")):
+                and not getattr(self.focusWidget(), "composing", False) and self.state in ("running", "queued", "planning")):
             event.accept()
-            self.stop()
+            if not (self.chat.choices and self.chat.composer.surface.isHidden() and self.chat.choices.leave()):
+                self.stop()
             return
         super().keyPressEvent(event)
 
@@ -1544,6 +1614,8 @@ class Workspace(QMainWindow):
 
     def refresh_navigation(self):
         allow = self.can_navigate()
+        self.sharing.set_full(ui("같은 폴더에서 병렬 작업 중 · 같은 파일 편집 주의")
+                              if self.writers.sharing(self.chat) else "")
         free = allow and not self.has_work()
         self.usage.manage.setEnabled(free)
         for ctrl in (self.fresh, self.recents, self.project, self.down):

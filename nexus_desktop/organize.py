@@ -6,14 +6,14 @@ from pathlib import Path
 from PySide6.QtCore import Qt, QRectF, QSize, QSignalBlocker
 from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import (
-    QCheckBox, QLineEdit, QMessageBox, QRadioButton,
+    QCheckBox, QLineEdit, QRadioButton,
 )
 from nexus_desktop.locales.interface import count_ui, ui
 from nexus_desktop.locales.notifications import notice
 from nexus_terminal.config import ConfigError
 from .library import title_of
 from .outputs import MISSING, OBSERVED
-from .visuals import C, Dialog, KeyboardFocus, Page, PathText, box, button, draw_art, file_label, frame, label, line, pic, row, scroll
+from .visuals import C, Dialog, KeyboardFocus, Page, PathText, Question, box, button, draw_art, file_label, frame, label, line, pic, row, scroll
 
 
 class Check(KeyboardFocus, QCheckBox):
@@ -334,21 +334,13 @@ class DeleteDialog(Dialog):
         if extra:
             extra.sort(key=lambda e: not e.external)
             outside = sum(e.external for e in extra)
-            question = QMessageBox(self)
-            question.setWindowTitle(ui("선택한 파일 확인"))
-            question.setTextFormat(Qt.TextFormat.PlainText)
-            question.setText(count_ui(len(selected), "대화를 삭제하고 선택한 파일 1개를 휴지통으로 이동할까요?",
-                                      "대화를 삭제하고 선택한 파일 {num}개를 휴지통으로 이동할까요?"))
             detail = count_ui(len(extra), "직접 확인이 필요한 파일 1개가 포함됩니다.", "직접 확인이 필요한 파일 {num}개가 포함됩니다.")
             if outside:
                 detail += count_ui(outside, " 이 중 1개는 작업 폴더 밖에 저장한 사본입니다.", " 이 중 {num}개는 작업 폴더 밖에 저장한 사본입니다.")
-            names = [item.name for item in extra]
-            question.setInformativeText(detail + "\n\n" + "\n".join(names[:4]) +
-                                        (ui("\n외 {num}개", num=len(names) - 4) if len(names) > 4 else ""))
-            if len(names) > 4:
-                question.setDetailedText("\n".join(names))
-            question.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
-            question.setDefaultButton(QMessageBox.StandardButton.No)
-            if question.exec() != QMessageBox.StandardButton.Yes:
+            if not Question.ask(
+                    self, ui("선택한 파일 확인"),
+                    count_ui(len(selected), "대화를 삭제하고 선택한 파일 1개를 휴지통으로 이동할까요?",
+                             "대화를 삭제하고 선택한 파일 {num}개를 휴지통으로 이동할까요?"),
+                    detail, lines=[item.name for item in extra], action=ui("삭제하고 이동"), danger=True):
                 return
         super().accept()

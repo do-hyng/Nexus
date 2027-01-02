@@ -6,33 +6,44 @@ from unittest.mock import patch
 from PySide6.QtCore import QEvent, Qt
 from PySide6.QtGui import QKeyEvent
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QLabel
+from PySide6.QtWidgets import QApplication, QLabel
 
 from nexus_desktop import modes
-from nexus_desktop.commands import PermissionPicker, matches
+from nexus_desktop.commands import matches
 from nexus_desktop.engine import edit_preferences
-from nexus_desktop.permission_ui import FullWarning, ToolPrompt
+from nexus_desktop.permission_ui import ToolPrompt
 from nexus_desktop.settings import ACCESS, Settings
 from nexus_desktop.tests import test_desktop as td
 from nexus_desktop.tests.test_library import seed
-from nexus_desktop.tests.test_recent import intercept
 from nexus_terminal.config import ConfigStore
 
 
 class CommandTests(td.DesktopFixture):
+    def rows(self, text="/permissions"):
+        """Open the list as a command does. It takes the place of the command menu, without a window of its own."""
+        w = self.win
+        w.composer.editor.setPlainText(text)
+        w.submit()
+        rows = w.composer.permission_list
+        self.assertTrue(rows.isVisible())
+        self.assertFalse(w.composer.commands.isVisible() or QApplication.activeModalWidget())
+        self.assertEqual(w.composer.editor.toPlainText(), "")
+        self.assertEqual(list(rows.rows), ["auto", "manual", "read", "full"])
+        return rows
+
     def pick(self, mode, text="/permissions"):
-        def choose(box):
-            self.assertEqual(list(box.options), ["auto", "manual", "read", "full"])
-            self.assertEqual(box.current, modes.mode_for(self.win))
-            box.options[mode].click()
-            return box.result()
-        with intercept(PermissionPicker, choose):
-            self.win.composer.editor.setPlainText(text)
-            self.win.submit()
+        rows = self.rows(text)
+        self.assertEqual(rows.selected, modes.mode_for(self.win))
+        rows.rows[mode].click()
+        if mode == "full":
+            rows.rows[rows.YES].click()
+        self.assertFalse(rows.isVisible())
         self.idle()
-        self.assertEqual(self.win.composer.editor.toPlainText(), "")
 
     def test_localized_menu_uses_one_english_command_and_every_session_mode(self):
+        # Full access rejects AppData, where the default Windows fixture lives.
+        self.project = Path(self.enterContext(TemporaryDirectory(dir=Path(__file__).resolve().parents[2],
+                                                                 prefix=".nexus-permission-test-")))
         w = self.launch(language="en")
         editor, menu = w.composer.editor, w.composer.commands
         self.assertFalse(menu.isVisible())
@@ -48,25 +59,34 @@ class CommandTests(td.DesktopFixture):
             title = "Choose Nexus or a model" if lang == "en" else "Nexus 또는 모델 선택"
             self.assertIn(title, menu.rows["/model"].accessibleName())
 
-            def check(box):
-                box.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
-                box.show()
-                QTest.qWait(30)
-                self.assertEqual(len(box.options), 4)
-                self.assertIn(first, box.options["manual"].accessibleName())
-                self.assertEqual([m for m, btn in box.options.items() if btn.isChecked()], ["auto"])
-                self.assertIs(box.focusWidget(), box.options["auto"])
-                self.assertTrue(all(btn.isVisible() for btn in box.options.values()))
-                for btn in box.options.values():
-                    self.assertTrue(btn.accessibleDescription())
-                    self.assertTrue(all(btn.rect().contains(lab.geometry()) for lab in btn.findChildren(QLabel)))
-                QTest.keyClick(box, Qt.Key.Key_Escape)
-                seen.append(lang)
-                return box.result()
-
-            with intercept(PermissionPicker, check):
-                QTest.mouseClick(menu.rows["/permissions"], Qt.MouseButton.LeftButton)
-            self.assertFalse(menu.isVisible())
+            QTest.mouseClick(menu.rows["/permissions"], Qt.MouseButton.LeftButton)
+            rows = w.composer.permission_list
+            self.assertTrue(rows.isVisible() and not menu.isVisible())
+            self.assertFalse(QApplication.activeModalWidget())
+            self.assertEqual(list(rows.rows), ["auto", "manual", "read", "full"])
+            self.assertIn(first, rows.rows["manual"].accessibleName())
+            self.assertEqual([m for m, item in rows.rows.items() if item.isChecked()], ["auto"])
+            self.assertEqual([bool(item.accessibleDescription()) for item in rows.rows.values()], [True, False, False, False])
+            self.assert_focus(editor)
+            QTest.qWait(30)
+            for page in (rows.ROOT, "full"):  # the second one asks about full access
+                if page == "full":
+                    rows.rows["full"].click()
+                    QTest.qWait(30)
+                texts = [lab.text() for lab in rows.findChildren(QLabel) if lab.isVisible()]
+                if lang == "en":
+                    self.assertNotRegex(" ".join(texts), "[가-힣]")
+                for item in rows.rows.values():
+                    self.assertTrue(item.isVisible() and item.detail.text())
+                    for lab in item.findChildren(QLabel):
+                        self.assertTrue(item.rect().contains(lab.geometry()), lab.text())
+                        self.assertGreaterEqual(lab.height(), lab.fontMetrics().height(), lab.text())
+                    self.assertTrue(rows.area.viewport().rect().contains(
+                        item.geometry().translated(item.parentWidget().pos())), item.title.text())
+            for _ in range(2):
+                QTest.keyClick(editor, Qt.Key.Key_Escape)
+            self.assertFalse(rows.isVisible() or menu.isVisible())
+            seen.append(lang)
         self.assertEqual(seen, ["en", "ko"])
         self.assertEqual(modes.mode_for(w), "auto")
         self.assertFalse(w.active_id or self.turns())
@@ -82,16 +102,13 @@ class CommandTests(td.DesktopFixture):
         QTest.keyClick(editor, Qt.Key.Key_Tab)
         self.assertEqual(editor.toPlainText(), "/permissions")
 
-        def choose(box):
-            box.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
-            box.show()
-            QTest.keyClick(box.options["auto"], Qt.Key.Key_Down)
-            self.assertIs(box.focusWidget(), box.options["manual"])
-            QTest.keyClick(box.focusWidget(), Qt.Key.Key_Return)
-            return box.result()
-
-        with intercept(PermissionPicker, choose):
-            QTest.keyClick(editor, Qt.Key.Key_Return)
+        QTest.keyClick(editor, Qt.Key.Key_Return)
+        rows = w.composer.permission_list
+        self.assertEqual(rows.selected, "auto")
+        QTest.keyClick(editor, Qt.Key.Key_Down)
+        self.assertEqual(rows.selected, "manual")
+        QTest.keyClick(editor, Qt.Key.Key_Return)
+        self.assertFalse(rows.isVisible())
         self.idle()
         self.assertEqual(modes.mode_for(w), "manual")
         self.assertEqual(w.composer.access.currentData(), "manual")
@@ -128,25 +145,18 @@ class CommandTests(td.DesktopFixture):
             self.idle()
             self.assertEqual(editor.toPlainText(), "Start here")
 
-        def click_cancel(box):
-            self.assertEqual(combo.currentData(), "manual")
-            box.cancel.click()
-            return box.result()
-
-        def click_allow(box):
-            self.assertEqual(combo.currentData(), "manual")
-            self.assertTrue(box.allow.isEnabled())
-            box.allow.click()
-            return box.result()
-
         self.wait(lambda: w.session.checking and w.session.checking[-1].done())
         select("manual")
-        with intercept(FullWarning, click_cancel, "settings"):
+        rows = w.composer.permission_list
+        for answer in (rows.NO, rows.YES):  # the selector asks with the same list as the command, without a window of its own
             select("full")
-        self.assertEqual(combo.currentData(), "manual")
-        self.assertEqual(modes.mode_for(w), "manual")
-        with intercept(FullWarning, click_allow, "settings"):
-            select("full")
+            self.assertEqual((rows.isVisible(), rows.page, list(rows.rows), rows.selected), (True, "full", [rows.YES, rows.NO], rows.YES))
+            self.assertTrue(rows.warning.isVisible())
+            self.assertFalse(QApplication.activeModalWidget() or self.dialog.called)
+            self.assertEqual((combo.currentData(), modes.mode_for(w)), ("manual", "manual"))
+            rows.rows[answer].click()
+            self.assertEqual((rows.isVisible(), modes.mode_for(w)), (False, "full" if answer == rows.YES else "manual"))
+        self.assertEqual(editor.toPlainText(), "Start here")
         self.assertTrue(combo.property("fullAccess"))
         self.assertEqual(modes.mode_for(w), "full")
         self.assertEqual(modes.default_for(w), "auto")
@@ -177,7 +187,7 @@ class CommandTests(td.DesktopFixture):
         self.assertEqual(w.composer.access.currentData(), "auto")
         self.assertFalse(self.turns())
 
-    def test_numeric_full_needs_confirmation_and_exact_command_never_goes_to_ai(self):
+    def test_full_access_needs_a_yes_of_its_own_and_the_command_never_goes_to_an_ai(self):
         # Full access rejects AppData, where the default Windows fixture lives.
         folder = self.enterContext(TemporaryDirectory(dir=Path(__file__).resolve().parents[2],
                                                       prefix=".nexus-permission-test-"))
@@ -186,39 +196,63 @@ class CommandTests(td.DesktopFixture):
         editor = w.composer.editor
         editor.setPlainText("/permissions")
         QTest.keyClick(editor, Qt.Key.Key_Escape)
+        QTest.keyClick(editor, Qt.Key.Key_Return)
+        rows = w.composer.permission_list
 
-        def digit(box):
-            QTest.keyClick(box, Qt.Key.Key_4)
-            return box.result()
+        def question():
+            self.assertEqual((rows.page, list(rows.rows), rows.selected), ("full", [rows.YES, rows.NO], rows.YES))
+            self.assertTrue(rows.warning.isVisible())
+            self.assertEqual(modes.mode_for(w), "auto")
 
-        def cancel(box):
-            self.assertTrue(box.allow.isEnabled())
-            self.assertFalse(hasattr(box, "check"))
-            QTest.keyClick(box, Qt.Key.Key_Escape)
-            return box.result()
+        def root():
+            self.assertEqual((rows.page, rows.selected), (rows.ROOT, "full"))
+            self.assertFalse(rows.warning.isVisible())
 
-        with intercept(PermissionPicker, digit), intercept(FullWarning, cancel, "settings"):
-            w.composer.send.click()
-        self.assertFalse(editor.toPlainText())
+        held = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Return, Qt.KeyboardModifier.NoModifier, "\r", True, 1)
+        QTest.keyClick(editor, Qt.Key.Key_End)
+        for leave in ("escape", "no", "left"):
+            with self.subTest(leave):
+                QTest.keyClick(editor, Qt.Key.Key_Return)
+                td.QT.sendEvent(editor, held)  # the key that opened the question must not answer it too
+                question()
+                if leave == "no":
+                    QTest.keyClick(editor, Qt.Key.Key_Down)
+                    self.assertEqual(rows.selected, rows.NO)
+                QTest.keyClick(editor, {"escape": Qt.Key.Key_Escape, "no": Qt.Key.Key_Return, "left": Qt.Key.Key_Left}[leave])
+                root()
+        QTest.keyClick(editor, Qt.Key.Key_Escape)
+        self.assertFalse(rows.isVisible() or editor.toPlainText())
         self.assertEqual(modes.mode_for(w), "auto")
-
-        def confirm(box):
-            QTest.keyClick(box.allow, Qt.Key.Key_Return)
-            return box.result()
 
         # A different folder at the same path must not inherit the confirmation.
         path, stamp = modes.folder_info(self.project)
         changed = [stamp[0], stamp[1] + 1, *stamp[2:]]
-        with intercept(FullWarning, confirm, "settings"), patch.object(
-                modes, "folder_info", side_effect=[(path, stamp), (path, changed)]):
+        with patch.object(modes, "folder_info", side_effect=[(path, stamp), (path, changed)]):
             self.pick("full")
         self.assertEqual(modes.mode_for(w), "auto")
-        with intercept(FullWarning, confirm, "settings"):
-            self.pick("full")
+        # The page that was open before must not pass on its approval to a folder opened since.
+        self.rows().rows["full"].click()
+        question()
+        rows.hide()
+        self.assertEqual(modes.mode_for(w), "auto")
+        self.pick("full")
         self.assertEqual(modes.mode_for(w), "full")
+        self.assertTrue(w.composer.access.property("fullAccess"))
         stored = ConfigStore(self.config).load()
         self.assertEqual(modes.access_mode(stored, self.project, w.session.journal.scope), "auto")
         self.pick("auto")
+        self.assertEqual(modes.mode_for(w), "auto")
+        self.assertFalse(self.turns())
+
+    def test_the_list_gives_way_to_the_selector_below_and_to_typing(self):
+        w = self.launch("codex")
+        rows = self.rows()
+        w.composer.access.opening.emit()
+        self.assertFalse(rows.isVisible())
+        rows = self.rows()
+        QTest.keyClicks(w.composer.editor, "text")
+        self.assertFalse(rows.isVisible())
+        self.assertEqual(w.composer.editor.toPlainText(), "text")
         self.assertEqual(modes.mode_for(w), "auto")
         self.assertFalse(self.turns())
 
@@ -230,15 +264,12 @@ class CommandTests(td.DesktopFixture):
         card = w.prompt
         try:
             for by_key, mode in ((True, "read"), (False, "auto")):
-                def choose(box):
-                    box.options[mode].click()
-                    return box.result()
-                with intercept(PermissionPicker, choose):
-                    QTest.keyClicks(w.composer.editor, "/permissions")
-                    if by_key:
-                        QTest.keyClick(w.composer.editor, Qt.Key.Key_Return)
-                    else:
-                        w.composer.commands.rows["/permissions"].click()
+                QTest.keyClicks(w.composer.editor, "/permissions")
+                if by_key:
+                    QTest.keyClick(w.composer.editor, Qt.Key.Key_Return)
+                else:
+                    w.composer.commands.rows["/permissions"].click()
+                w.composer.permission_list.rows[mode].click()
                 self.assertEqual(w.composer.editor.toPlainText(), "")
                 self.assertIs(w.prompt, card)
                 self.assertEqual(w.session.next_access.override, mode)
@@ -249,16 +280,11 @@ class CommandTests(td.DesktopFixture):
 
     def test_slash_in_a_running_chat_is_local_and_defers_until_the_boundary(self):
         w = self.launch("claude")
-        def select_read(box):
-            self.assertFalse(box.settings.isEnabled())
-            box.options["read"].click()
-            return box.result()
-        with patch.object(w.chat, "add") as add, intercept(PermissionPicker, select_read):
+        with patch.object(w.chat, "add") as add:
             w.state, w.accept, w.active_id = "running", True, "test"
             w.session.planned_mode = modes.mode_for(w)
             try:
-                w.composer.editor.setPlainText("/permissions")
-                w.submit()
+                self.rows().rows["read"].click()
                 self.assertEqual(modes.mode_for(w), "auto")
                 self.assertEqual(w.session.next_access.override, "read")
                 self.assertIn("다음 메시지", w.hint.text())
@@ -274,41 +300,62 @@ class CommandTests(td.DesktopFixture):
             finally:
                 w.state, w.accept, w.active_id = "idle", False, None
 
-    def test_full_warning_only_responds_to_a_fresh_press_in_both_languages(self):
-        w = self.launch()
+    def test_the_list_from_the_selector_closes_on_every_refusal_and_never_answers_itself(self):
+        folder = self.enterContext(TemporaryDirectory(dir=Path(__file__).resolve().parents[2], prefix=".nexus-permission-test-"))
+        self.project = Path(folder)
+        w = self.launch("codex")
+        editor, combo, rows = w.composer.editor, w.composer.access, w.composer.permission_list
+        held = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Return, Qt.KeyboardModifier.NoModifier, "\r", True, 1)
         for language in ("ko", "en"):
             w.save(lambda cfg: edit_preferences(cfg, language=language))
-            for persistent in (False, True):
-                box = FullWarning(w, persistent=persistent)
-                box.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
-                box.show()
-                QTest.qWait(15)
-                self.assertIs(box.focusWidget(), box.allow)
-                self.assertFalse(hasattr(box, "check"))
-                self.assertTrue(box.allow.isEnabled())
-                labels = " ".join(lab.text() for lab in box.findChildren(QLabel))
-                if language == "en":
-                    self.assertNotRegex(labels, "[가-힣]" if "내 프로젝트" not in labels else "세션|위험|기본값")
-                    self.assertIn("chats without their own choice" if persistent else "Only for this chat", labels)
-                else:
-                    self.assertIn("따로 고르지 않은 대화" if persistent else "이 대화에만", labels)
-                held = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Return, Qt.KeyboardModifier.NoModifier,
-                                 "\r", True, 1)
-                td.QT.sendEvent(box.allow, held)
-                QTest.keyClick(box.allow, Qt.Key.Key_Return, Qt.KeyboardModifier.ControlModifier)
-                self.assertFalse(box.confirmed)
-                self.assertTrue(box.isVisible())
-                QTest.keyClick(box.allow, Qt.Key.Key_Enter, Qt.KeyboardModifier.KeypadModifier)
-                self.assertTrue(box.confirmed)
-                self.assertFalse(box.isVisible())
-                box.deleteLater()
-        box = FullWarning(w)
-        box.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
-        box.show()
-        box.cancel.setFocus()
-        QTest.keyClick(box.cancel, Qt.Key.Key_Return)
-        self.assertFalse(box.isVisible() or box.confirmed)
-        box.deleteLater()
+            for leave in ("escape", "no", "left", "back", "another mode"):
+                with self.subTest(language=language, leave=leave):
+                    combo.pick("full")
+                    combo.activated.emit(combo.currentIndex())
+                    self.assertEqual((rows.page, rows.selected, combo.currentData()), ("full", rows.YES, "auto"))
+                    words = " ".join(x.text() for x in rows.findChildren(QLabel) if x.isVisible())
+                    self.assertIn("데이터가 사라지거나 유출" if language == "ko" else "data loss, leaks", words)
+                    td.QT.sendEvent(editor, held)  # the key that picked the row must not answer it too
+                    self.assertTrue(rows.isVisible())
+                    if leave == "back":
+                        rows.back.click()
+                    elif leave == "no":
+                        rows.rows[rows.NO].click()
+                    elif leave == "another mode":
+                        combo.opening.emit()
+                    else:
+                        QTest.keyClick(editor, Qt.Key.Key_Escape if leave == "escape" else Qt.Key.Key_Left)
+                    self.assertEqual((rows.isVisible(), modes.mode_for(w), combo.currentData()), (False, "auto", "auto"))
+        self.rows().rows["full"].click()  # opened by the command, it goes back to its own first page
+        rows.rows[rows.NO].click()
+        self.assertEqual((rows.isVisible(), rows.page), (True, rows.ROOT))
+        self.assertFalse(self.turns())
+
+    def test_full_access_as_the_default_asks_in_the_same_words(self):
+        folder = self.enterContext(TemporaryDirectory(dir=Path(__file__).resolve().parents[2], prefix=".nexus-permission-test-"))
+        self.project = Path(folder)
+        w = self.launch("codex")
+        for language, scope, words in (("ko", "따로 고르지 않은 대화", "데이터가 사라지거나 유출"), ("en", "without their own choice", "data loss, leaks")):
+            w.save(lambda cfg: edit_preferences(cfg, language=language))
+            for answer in (False, True):
+                with self.subTest(language=language, answer=answer):
+                    settings = Settings(w, ACCESS)
+                    self.dialog.reset_mock()
+                    self.dialog.return_value = answer
+                    settings.tool_mode.pick("full")
+                    settings.tool_mode.activated.emit(settings.tool_mode.currentIndex())
+                    self.idle()
+                    self.dialog.assert_called_once()
+                    text = str(self.dialog.call_args.args[3])
+                    self.assertIn(scope, text)
+                    self.assertIn(words, text)
+                    self.assertEqual(self.dialog.call_args.kwargs["lines"], [w.session.cwd])
+                    self.assertEqual(modes.default_for(w), "full" if answer else "auto")
+                    self.assertEqual(settings.tool_mode.currentData(), "full" if answer else "auto")
+                    settings.tool_mode.pick("auto")
+                    settings.tool_mode.activated.emit(settings.tool_mode.currentIndex())
+                    self.idle()
+                    settings.close()
 
     def test_a_chat_keeps_its_mode_and_never_passes_it_on(self):
         w = self.launch("codex")

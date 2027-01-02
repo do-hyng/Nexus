@@ -11,10 +11,9 @@ from nexus_terminal.sessions import path_key, workspace_lock, writing
 
 
 class ProjectLeases:
-    """Only private output directories in this window can share a parent lease.
+    """Legacy private output directories in this window share one exclusive parent lease.
 
-    Each output still has its own exclusive lock in Session.execute. A standalone
-    another window or a deletion cannot enter while a writer is live.
+    Each output keeps its own exclusive lock. A direct edit or a deletion must wait.
     """
 
     def __init__(self):
@@ -47,14 +46,20 @@ class ProjectLeases:
 class Write:
     page: object
     target: Path
-    start: Callable
+    start: Callable | None
+    shared: bool = False
 
     def conflicts(self, other):
+        if self.shared and other.shared and self.target == other.target:
+            return False
         return self.target.is_relative_to(other.target) or other.target.is_relative_to(self.target)
 
 
 class Writers:
-    """GUI thread only. A queued direct edit keeps its place ahead of later writers."""
+    """GUI thread only. Only direct chats editing the same project can share a target.
+
+    A pending exclusive or nested job keeps its place ahead of later overlapping writers.
+    """
 
     def __init__(self):
         self.active = {}
@@ -69,11 +74,16 @@ class Writers:
         self.active[page] = job
         return True
 
-    def submit(self, page, target, start):
-        job = Write(page, Path(path_key(target)), start)
+    def submit(self, page, target, start, *, shared=False):
+        job = Write(page, Path(path_key(target)), start, shared)
         self.pending.append(job)
         self.drain()
         return page in self.active
+
+    def sharing(self, page):
+        job = self.active.get(page)
+        return bool(job and job.shared and any(
+            peer is not job and peer.shared and peer.target == job.target for peer in self.active.values()))
 
     def finish(self, page, *, closing=False):
         self.active.pop(page, None)

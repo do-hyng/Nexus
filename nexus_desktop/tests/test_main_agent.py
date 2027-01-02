@@ -38,7 +38,7 @@ class Choices(DesktopFixture):
         self.assertEqual(team.available(cfg, enabled, "codex"),
                          {"code": (("claude",), "auto"), "docs": (("agy",), "auto"),
                           "research": (("agy",), "auto"), "review": (("claude", "agy", "codex"), "auto")})
-        self.assertNotIn("assign", team.rules(cfg, enabled, "codex"))
+        self.assertNotIn("always", team.rules(cfg, enabled, "codex"))
         for main in enabled:
             self.assertEqual([t["name"] for t in team.tools(cfg, enabled, main)], ["delegate", "collect"])
         cfg["parallel"] = False  # Antigravity ends a call after three minutes, so it still needs a way to wait on
@@ -52,12 +52,12 @@ class Choices(DesktopFixture):
         team.set_helper(cfg, "code", provider="claude", policy="always")
         team.set_helper(cfg, "docs", provider="agy", policy="always")
         rules = team.rules(cfg, enabled, "codex")
-        self.assertRegex(rules, r"helper: docs \(.*Never do it yourself.*comes before")
-        self.assertRegex(rules, r"switched off now: code \(.*ask whether you may")
-        self.assertIn("ask whether you may do it instead", team.instead(cfg, "code"))
+        self.assertRegex(rules, r"to a helper: docs \(.*however small, and never do it yourself")
+        self.assertRegex(rules, r"is off now: code \(.*ask the user before you do it yourself")
+        self.assertIn("ask the user before you do it yourself", team.instead(cfg, "code"))
         self.assertEqual(team.missing(cfg, enabled, "codex"), {"code": ("claude", "always")})
         team.set_helper(cfg, "code", policy="auto")
-        self.assertNotIn("switched off", team.rules(cfg, enabled, "codex"))
+        self.assertNotIn("off now", team.rules(cfg, enabled, "codex"))
         self.assertEqual(team.instead(cfg, "code"), "Do this part yourself and mention it in your answer.")
         self.assertEqual(team.instead(self.configured(), "review"), "Do this part yourself.")
         team.set_helper(cfg, "code", policy="off")
@@ -72,7 +72,7 @@ class Choices(DesktopFixture):
             self.send(text, provider="codex")
             self.idle()
         self.assertEqual(said, ["코드 작성 역할을 맡긴 Claude이(가) 꺼져 있습니다. 이 일은 메인 AI가 먼저 물어보고 합니다."])
-        self.assertIn("switched off now: code", self.connections()[-1]["rules"])
+        self.assertIn("is off now: code (", self.connections()[-1]["rules"])
 
     def test_disabled_services_never_become_helpers(self):
         cfg = self.configured("codex")
@@ -91,8 +91,8 @@ class Choices(DesktopFixture):
             tool = team.tools(cfg, enabled, main)[0]
             roles = tool["inputSchema"]["properties"]["parts"]["items"]["properties"]["role"]["enum"]
             later = main == "codex"  # its conversation keeps this definition, so it names what can be switched on later
-            self.assertEqual(("code" in roles, "- code: " in tool["description"], "(switched off now)" in tool["description"]), (later,) * 3)
-            self.assertNotIn("(docs, code", team.rules(cfg, enabled, main))
+            self.assertEqual(("code" in roles, "- code: " in tool["description"]), (later,) * 2)
+            self.assertNotRegex(team.rules(cfg, enabled, main), r"\bcode:|\bcode,|, code")  # the rules name only what is on
         cfg["main"] = {"provider": "nobody", "model": "--flag", "effort": 3}
         cfg["helpers"] = {"docs": ["bad"], "code": {"policy": "sometimes", "provider": 7}}
         self.assertEqual(team.main_choice(cfg), {"provider": None, "model": None, "effort": None})
@@ -341,7 +341,7 @@ class Delegation(DesktopFixture):
             self.assertIn("파서를 추가했습니다.", done["report"])
             turn = self.turns(helper)[before]
             self.assertIn(CODE["task"], turn["prompt"])
-            excerpt, _, assigned = turn["prompt"].partition("You are taking one part")
+            excerpt, _, assigned = turn["prompt"].partition("[Your part]")
             self.assertIn("설정 기능 만들어줘", excerpt)
             self.assertNotIn("설정 기능 만들어줘", assigned)
             self.assertEqual([a["provider"] for a in w.activity.answers], [helper, main])
@@ -453,7 +453,7 @@ class Delegation(DesktopFixture):
         self.assertEqual([c["connect"] for c in self.connections()], ["thread/start"])
         (role, text), = told()[0]
         self.assertEqual(role, "developer")
-        self.assertIn("assign this work to a helper: code (", text)
+        self.assertIn("always gives this work to a helper: code (", text)
         self.send("이어서 해줘")
         self.idle()
         self.assertEqual(len(told()), 1)  # once is enough
@@ -461,7 +461,7 @@ class Delegation(DesktopFixture):
         self.send("이제 직접 해도 돼")
         self.idle()
         self.assertEqual(len(told()), 2)
-        self.assertIn("No work is assigned", told()[1][0][1])
+        self.assertIn("No work always goes to a helper any more", told()[1][0][1])
         self.assertEqual(len({t["sid"] for t in self.turns("codex")}), 1)
         self.assertEqual(len({t["pid"] for t in self.turns("codex")}), 1)
 
@@ -511,7 +511,7 @@ class Delegation(DesktopFixture):
         self.idle()
         told = [c["injected"] for c in self.calls("codex") if "injected" in c]
         self.assertEqual(len(told), 2)
-        self.assertIn("No work is assigned", told[1][0][1])
+        self.assertIn("No work always goes to a helper any more", told[1][0][1])
 
     def test_an_older_codex_that_cannot_be_told_still_goes_on(self):
         w = self.launch("codex")
@@ -583,7 +583,7 @@ class Delegation(DesktopFixture):
         self.send("설정 기능 만들어줘")
         self.idle()
         turn, = self.turns("claude")  # nobody writes in a read-only chat, so the first one was not started
-        self.assertIn("find the problems", turn["prompt"])
+        self.assertEqual([a["role"] for a in w.activity.answers][:1], [team.HELPERS["review"]])
         args = turn["args"]
         self.assertEqual(args[args.index("--permission-mode") + 1], "manual")
         self.assertNotIn("Write", args[args.index("--tools") + 1])
@@ -680,8 +680,6 @@ class Pages(DesktopFixture):
         pane.main_agent.boxes["provider"].pick("claude")
         pane.main_agent.pick("provider")
         self.assertEqual(team.main_choice(w.store.load())["provider"], "claude")
-        self.assertIn("Nexus", pane.main_note.text())
-        self.assertIn("Claude", pane.main_note.text())
         self.assertEqual(w.composer.provider.choice(), ("codex", "gpt-top"))
         policy, picker, _ = pane.roles["code"]
         policy.pick("off")

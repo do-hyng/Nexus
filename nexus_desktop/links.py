@@ -7,10 +7,18 @@ import re
 import subprocess
 from urllib.parse import unquote
 
+from PySide6.QtCore import QUrl
+
+from nexus_terminal import images
+
 # Markdown leaves out addresses without a dot, such as http://localhost:3000, and those set as code.
 # Hangul can start a path or query part. After a host or page name it often belongs to the sentence.
 ADDRESS = re.compile(r"https?://(?:(?<=[가-힣])\d+[가-힣]|[^\s<>()\[\]\"'`|가-힣]|(?<=[/=?&#_+~가-힣-])[가-힣])+", re.I)
 _PLACE = re.compile(r"(#[^\\/]*|:\d+(:\d+)?(-\d+)?)$")  # app.py#L12, app.py:12
+
+
+# A path the user typed or dropped. One with a space stands in quotation marks.
+PATH = re.compile(r'"[A-Za-z]:[\\/][^"\n]+"|(?<![\w/\\])[A-Za-z]:[\\/][^\s"<>|*?]+')
 
 
 # Only these are offered to open. Everything else, such as programs and scripts, is just shown in its folder.
@@ -38,6 +46,26 @@ def addresses(text):
         if len(address) > len("https://"):
             start = width(text[:found.start()])
             yield start, start + width(address), address
+
+
+def files(text):
+    """Every picture and path in the user's own words as they are shown: where Qt finds it, and the address of the file."""
+    at, out = 0, []
+    for found in images.MARK.finditer(text):
+        before, name = text[at:found.start()], images.shown(found[0])
+        out.append((before, None))
+        out.append((name, found[2]))
+        at = found.end()
+    out.append((text[at:], None))
+    start = 0
+    for words, path in out:
+        if path:
+            yield start, width(words), QUrl.fromLocalFile(path).toString(QUrl.ComponentFormattingOption.FullyEncoded)
+        else:
+            for found in PATH.finditer(words):
+                yield (start + width(words[:found.start()]), width(found[0]),
+                       QUrl.fromLocalFile(found[0].strip('"')).toString(QUrl.ComponentFormattingOption.FullyEncoded))
+        start += width(words)
 
 
 def _fixed(path):

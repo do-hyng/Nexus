@@ -14,18 +14,19 @@ from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QLabel
 
-from nexus_desktop import engine, handover, room
+from nexus_desktop import handover, phrases, room
 from nexus_desktop.details import Details
 from nexus_desktop.engine import Archive, edit_preferences
 from nexus_desktop.locales.interface import activate
-from nexus_desktop.timeline import HelperWork, summary
+from nexus_desktop.timeline import HelperWork
 from nexus_terminal import agy_acp, app, codex_rpc, config, inquiries, outbox, planner, providers, team, transport, workers
 from nexus_terminal.bridge import Bridge, Call
-from nexus_terminal.config import ConfigError
+from nexus_terminal.config import PROVIDERS, ConfigError
 from nexus_terminal.crew import Crew, Job
 from nexus_terminal.sessions import Journal, seal, unseal
 
 from nexus_desktop.tests.test_desktop import DesktopFixture
+from nexus_desktop.tests.test_question_geometry import settle
 
 CODE = {"role": "code", "task": "Add a parser.", "files": ["app.py"]}
 DOCS = {"role": "docs", "task": "Update the guide.", "files": ["guide.md"]}
@@ -57,7 +58,7 @@ class Chat(DesktopFixture):
             QTest.keyClicks(editor, second)
         else:
             QTest.keyClick(editor, Qt.Key.Key_Space)
-        QTest.keyClick(editor, Qt.Key.Key_Return)
+        QTest.keyClick(editor, Qt.Key.Key_Return, Qt.KeyboardModifier.ControlModifier)
 
 
 class Conversation(Chat):
@@ -72,7 +73,7 @@ class Conversation(Chat):
     # --- order ---------------------------------------------------------------
     def sent_just_before_the_question(self, provider, mode, history):
         """The message is stored, but the engine has not looked for new ones when the question comes."""
-        name = "codex_message" if mode == "async_question" else "claude_reply" if provider == "claude" else "codex_reply"
+        name = "codex_message" if mode == "async_question" else provider + "_reply"
         real, here, sent = getattr(inquiries, name), threading.Event(), threading.Event()
 
         def late(event, *args):
@@ -82,7 +83,7 @@ class Conversation(Chat):
             return real(event, *args)
 
         self.state(**{provider: {"mode": mode}})
-        w = self.launch("codex", "claude")
+        w = self.launch("codex", "claude", "agy")
         w.save(lambda c: edit_preferences(c, history=history))
         with mock.patch.object(inquiries, name, late):
             try:
@@ -132,12 +133,12 @@ class Conversation(Chat):
                 self.send("Choose the pages", provider=main)
                 self.wait(lambda: w.chat.inquiry)
                 self.send("Keep the logo")
-                self.assertTrue(w.chat.waiting.early)
+                self.assertTrue(w.chat.messages.early)
                 w.chat.choices.rows[1][0].click()
                 self.wait(lambda: w.chat.inquiry and w.chat.inquiry.current == 2)
-                self.assertEqual(w.chat.waiting.text, "Keep the logo")
+                self.assertEqual(w.chat.messages.waiting, "Keep the logo")
                 QTest.keyClicks(w.chat.choices.editor, "Gallery")
-                QTest.keyClick(w.chat.choices.editor, Qt.Key.Key_Return)
+                QTest.keyClick(w.chat.choices.editor, Qt.Key.Key_Return, Qt.KeyboardModifier.ControlModifier)
                 self.idle()
                 self.assertEqual(self.additions(main)[before:], ["Keep the logo"])
                 check(Waiting.shown(self))
@@ -157,7 +158,7 @@ class Conversation(Chat):
                 w.close()
 
     def test_a_client_that_waits_for_the_answer_hears_which_one_is_newer(self):
-        for provider in ("codex", "claude"):
+        for provider in ("codex", "claude", "agy"):
             with self.subTest(provider):
                 extra, asked = len(self.additions(provider)), len(self.turns(provider))
                 w = self.sent_just_before_the_question(provider, "native_question", True)
@@ -169,7 +170,7 @@ class Conversation(Chat):
 
     def held_back(self, provider="codex", mode="native_question"):
         """The user sends a message, but storing it takes until after the question was answered."""
-        real, gate, name = Journal.enqueue, threading.Event(), "claude_reply" if provider == "claude" else "codex_reply"
+        real, gate, name = Journal.enqueue, threading.Event(), provider + "_reply"
         self.addCleanup(gate.set)
 
         def slow(journal, *args):
@@ -185,7 +186,7 @@ class Conversation(Chat):
             return ask(event, *args)
 
         self.state(**{provider: {"mode": mode}})
-        w = self.launch("codex", "claude")
+        w = self.launch("codex", "claude", "agy")
         with mock.patch.object(Journal, "enqueue", slow), mock.patch.object(inquiries, name, late):
             self.send("Help with choices", provider=provider)
             self.wait(lambda: here.is_set() and w.accept)
@@ -200,11 +201,11 @@ class Conversation(Chat):
         return w
 
     def test_the_order_does_not_depend_on_how_long_storing_takes(self):
-        for provider in ("codex", "claude"):
+        for provider in ("codex", "claude", "agy"):
             with self.subTest(provider):
                 self.check_order(self.held_back(provider), provider)
 
-    def test_a_message_on_its_way_while_the_question_is_shown_stays_before_the_answer(self):
+    def test_a_message_on_its_way_while_the_question_is_shown_is_older_than_the_answer(self):
         real, gate = Journal.enqueue, threading.Event()
         self.addCleanup(gate.set)
         self.state(codex={"mode": "native_question"})
@@ -223,9 +224,10 @@ class Conversation(Chat):
             QTest.keyClick(w.chat.choices.target(), Qt.Key.Key_Return)
             self.idle()
         from nexus_desktop.tests.test_waiting import Waiting
-        live = Waiting.shown(self)
-        self.assertLess(live.index("Make it plain"), live.index("Bold"), live)
-        self.check_order(w, "codex")
+        settle()
+        live, words = Waiting.shown(self), ["Which style?", "Bold", "Which pages?", "Gallery", "Make it plain"]
+        self.assertEqual(sorted(words, key=live.index), words, live)  # the chat shows it where the client got it
+        self.check_order(w, "codex")  # and the other AIs read when the user sent it
 
     def test_a_draft_is_no_answer_and_stays_visible(self):
         self.state(codex={"mode": "native_question", "delay": .5})
@@ -260,14 +262,16 @@ class Conversation(Chat):
 
     # --- answers survive a stop, once ------------------------------------------
     def test_a_stop_in_the_same_moment_as_the_answer_keeps_it(self):
-        for provider, mode in (("codex", "native_question"), ("codex", "async_question"), ("claude", "native_question")):
+        for provider, mode in (("codex", "native_question"), ("codex", "async_question"), ("claude", "native_question"),
+                               ("agy", "native_question")):
             with self.subTest(provider=provider, mode=mode):
                 self.state(**{provider: {"mode": mode}})
                 w = self.launch(provider)
                 self.send("Help with choices", provider=provider)
                 self.wait(lambda: w.chat.inquiry is not None)
-                for key in (Qt.Key.Key_Down, Qt.Key.Key_Return, Qt.Key.Key_Escape):  # nothing runs in between
+                for key in (Qt.Key.Key_Down, Qt.Key.Key_Return):  # nothing runs in between
                     QTest.keyClick(w.chat.choices.target(), key)
+                w.stop()
                 self.idle()
                 self.state()
                 self.send("Continue", provider=provider)
@@ -362,7 +366,8 @@ class Conversation(Chat):
         w.close()
 
     def test_an_answer_that_arrived_is_not_sent_again(self):
-        for provider, mode in (("codex", "async_question"), ("codex", "native_question"), ("claude", "native_question")):
+        for provider, mode in (("codex", "async_question"), ("codex", "native_question"), ("claude", "native_question"),
+                               ("agy", "native_question")):
             with self.subTest(provider=provider, mode=mode):
                 self.state(**{provider: {"mode": mode}})
                 w = self.launch(provider)
@@ -386,8 +391,8 @@ class Conversation(Chat):
             self.send("해줘", provider="claude")
             self.idle()
         declined = self.handoffs()[0]["report"]
-        self.assertIn("The user declined this hand-off. Do not repeat it.", declined)
-        self.assertIn("ask whether you may do it instead", declined)
+        self.assertIn("The user declined this hand-off.", declined)
+        self.assertIn("ask the user before you do it yourself", declined)
         self.assertFalse(self.turns("codex")[:-1])
 
     def test_a_subagent_of_the_main_ai_cannot_hand_work_over(self):
@@ -399,12 +404,12 @@ class Conversation(Chat):
         refused, allowed = [c["child"] for c in self.calls("claude") if "child" in c]
         body = refused["hookSpecificOutput"]
         self.assertEqual(body["permissionDecision"], "deny")
-        self.assertIn("main agent has to hand it over", body["permissionDecisionReason"])
-        self.assertIn("code (", body["permissionDecisionReason"])
+        self.assertIn("always gives to a helper: code (", body["permissionDecisionReason"])
+        self.assertIn("Leave that to the main agent", body["permissionDecisionReason"])
         self.assertEqual(allowed, {})
         self.assertTrue(self.handoffs()[-1]["handoff"])  # the main AI's own call and its turn went on
         self.assertIn("작업 완료", w.activity.summary)
-        self.assertNotIn("unless", team.not_yours(()))
+        self.assertNotIn("except", team.not_yours(()))
 
     # --- Antigravity as the main AI ---------------------------------------------
     def test_antigravity_uses_helpers_in_a_read_only_chat(self):
@@ -482,7 +487,8 @@ class Conversation(Chat):
         self.send("코드 만들어줘", provider="agy")
         self.idle()
         made = [c for c in self.calls("agy") if "connect" in c][-1]
-        self.assertIn("Do not start on it", made["rules"])
+        self.assertIn("is off now: code (", made["rules"])
+        self.assertIn("ask the user before you do it yourself", made["rules"])
         self.assertEqual(made["tools"], ["recall"])
         # Once the user takes that back, the conversation has to hear it. The client would keep the old rules.
         w.save(lambda d: team.set_helper(d, "code", policy="off"))
@@ -490,7 +496,7 @@ class Conversation(Chat):
             self.send("계속")
             self.idle()
             w.session.pool.close()
-            self.assertIn("This replaces what they said before", self.rules_told("agy"))
+            self.assertIn("Current Nexus settings, in place of the earlier ones.", self.rules_told("agy"))
             self.assertNotIn("delegate", self.rules_told("agy"))
         self.assertEqual([len(t["blocks"]) for t in self.turns("agy")], [1, 2, 1])
 
@@ -510,16 +516,16 @@ class Conversation(Chat):
         self.assertIn("확인해 볼게요.", answer["report"])
         event = next(e[2] for e in Archive.read(w.session)[0][-1]["events"] if e[1] == "helper")
         self.assertEqual((event["ok"], event["state"]), (False, "failed"))
-        self.assertTrue(any(q.text().startswith("끝내지 못함") for q in w.thread_view.findChildren(QLabel)))
+        self.assertTrue(any(q.text() == "Failed" for q in w.thread_view.findChildren(QLabel)))
 
     def test_every_outcome_of_a_helper_has_its_own_word(self):
         activate("ko")
-        for state, ok, word in (("done", True, "완료"), ("limited", True, "일부 제한"), ("failed", False, "끝내지 못함"),
-                                ("stopped", False, "중지됨"), (None, True, "완료"), (None, False, "중지됨")):
+        for state, ok, word, note in (("done", True, "Done", "(1s)"), ("limited", True, "Done", "(partly blocked · 1s)"), ("failed", False, "Failed", "(1s)"),
+                                      ("stopped", False, "Interrupted", "(1s)"), (None, True, "Done", "(1s)"), (None, False, "Interrupted", "(1s)")):
             with self.subTest(state=state, ok=ok):
                 line = HelperWork("codex", "검토")
                 line.finish({"ok": ok, "elapsed": 1.0, **({"state": state} if state else {})})
-                self.assertEqual(line.head.verb.text(), word)
+                self.assertEqual((line.head.verb.text(), line.head.note.text()), (word, note))
                 line.deleteLater()
 
     def test_an_unknown_share_of_subagents_is_said(self):
@@ -571,14 +577,12 @@ class Receipts(Chat):
                     self.send(text, provider=who)
                     self.idle()
                 heard = [turn["prompt"] for turn in self.turns(who)[before:]]
-                if who == "agy":  # it takes no standing instructions, so the first message asks for a title
-                    heard[0] = heard[0].removesuffix(f"\n\n[Nexus]\n{engine.TITLE}")
                 self.assertEqual(heard, words)
                 w.close()
 
     def test_a_retry_never_makes_an_older_word_the_newest(self):
         """The message was sent just before the question came up. The client showed the answer, then broke off."""
-        for who, reply in (("codex", "codex_reply"), ("claude", "claude_reply")):
+        for who, reply in (("codex", "codex_reply"), ("claude", "claude_reply"), ("agy", "agy_reply")):
             with self.subTest(who):
                 started, gate = threading.Event(), threading.Event()
                 asked, arrived = getattr(inquiries, reply), transport.Clock.arrived
@@ -595,7 +599,7 @@ class Receipts(Chat):
                         raise transport.Interrupted("timeout")
 
                 self.state(**{who: {"mode": "native_question"}})
-                w = self.launch("codex", "claude")
+                w = self.launch("codex", "claude", "agy")
                 with mock.patch.object(inquiries, reply, slow), mock.patch.object(transport.Clock, "arrived", cut):
                     try:
                         self.send("Set the style.", provider=who)
@@ -1019,7 +1023,8 @@ class Limits(Chat):
             self.idle()
         steps = [e[2]["step"] for e in Archive.read(w.session)[0][-1]["events"] if e[1] == "step"]
         self.assertEqual([(s["kind"], s["state"]) for s in steps if s["kind"] == "command"], [("command", "denied")])
-        self.assertNotIn("명령", summary(steps))
+        for provider in PROVIDERS:
+            self.assertNotIn("Ran", phrases.done(provider, steps) + phrases.one(provider, steps[-1])[0])
 
     def test_every_notice_about_a_service_that_is_off_is_shown(self):
         def setup(data):
@@ -1135,13 +1140,13 @@ class Reports(unittest.TestCase):
         cfg = {"providers": {p: {"enabled": True} for p in ("codex", "claude", "agy")}}
         team.set_helper(cfg, "code", provider="codex", policy="always")
         said = team.instead_of(cfg, ["code", "docs", "docs"])
-        self.assertIn("code: The user always assigns", said)
+        self.assertIn("code: The user always gives this work to a helper", said)
         self.assertIn("docs: Do this part yourself", said)
         self.assertEqual(team.instead_of(cfg, ["review"]), "Do this part yourself.")
-        self.assertIn("ask whether", team.unaided(team.always(cfg)))
+        self.assertIn("ask the user before", team.unaided(team.always(cfg)))
         self.assertEqual(team.unaided(()), "Do this part yourself.")
         rules = team.rules(cfg, ["codex", "claude", "agy"], "claude")
-        self.assertIn("busy (never for code)", rules)
+        self.assertRegex(rules, r"always gives this work to a helper: code \([^;]*\)\. .*never do it yourself")
 
     def test_a_failed_start_leaves_no_server_behind(self):
         stage = planner.Stage("대화", "chat", "agy", "gemini-9-pro-high", "high", write=True, web=True)
@@ -1150,14 +1155,6 @@ class Reports(unittest.TestCase):
               mock.patch.object(Bridge, "close", autospec=True, side_effect=Bridge.close) as closed, self.assertRaises(OSError)):
             workers.Worker(stage, ".", ["agy"], {}, True, lead=lead)
         self.assertEqual(closed.call_count, 1)
-
-    def test_research_may_read_with_commands_but_not_change_anything(self):
-        stage = planner.Stage("조사", "research", "codex", "m", "low", web=True)
-        text = team.helper_prompt(stage, {"task": "t", "files": []}, ".")
-        self.assertNotIn("or run commands", text)
-        self.assertIn("only to find and read", text)
-        self.assertIn("You are read-only.", text)
-
 
     def test_two_open_calls_get_one_report_once(self):
         made, got = self.crew(), []
@@ -1393,7 +1390,7 @@ class Reports(unittest.TestCase):
                 until(2)
                 self.assertEqual(ran, ["1. one\nFiles: a.py\n\n2. two\nFiles: b.py"])
                 self.assertEqual(str(got).count("THE REVIEW"), 1)
-                self.assertIn({"done": "Go on without another one", "failed": "ask whether you may do it", "running": "already at work"}[outcome],
+                self.assertIn({"done": "already had its review", "failed": "ask the user before you do it yourself", "running": "already at work"}[outcome],
                               got[-1])
                 made.finish()
 

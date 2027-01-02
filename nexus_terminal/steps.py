@@ -441,6 +441,8 @@ class Steps:
             return
         if args.get("ServerName") == "nexus" or re.search(r"[\\/]antigravity-cli[\\/]mcp[\\/]nexus[\\/]", str(args.get("Path") or "")):
             return  # a hand-off has a card of its own, and reading how to call it is no step
+        if "ask_question" in (call.get("name"), str(call.get("title")).removeprefix("Run ")):
+            return  # the window shows the question itself
         step = self.open.get(ident)
         if not step and (status in ("completed", "failed") or call.get("_refused")) and call.get("_shown"):
             return

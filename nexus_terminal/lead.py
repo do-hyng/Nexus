@@ -24,10 +24,10 @@ _TITLE = ("Nexus shows this conversation in a list. Begin your very first messag
 TITLE = _TITLE.format("nexus-title", "")
 AGY_TITLE = _TITLE.format("title", "in the user's language, ")
 # Claude's read-only mode is made for planning. Without this it may write a plan file and ask for approval instead of answering.
-READ_ONLY = ("This chat is read-only. Answer in the chat itself, also when you are asked for a plan. "
-             "Do not write a plan file or ask for a plan to be approved.")
+READ_ONLY = "This chat is read-only. Answer in the chat itself. There is no plan file and no plan to approve."
+_READ_ONLY = "This chat is read-only. Answer in the chat itself"  # every wording so far begins like this
 OURS = {"matcher": f"mcp__{SERVER}__.*", "hookCallbackIds": ["nexus-tools"]}
-WRITABLE = "This chat is not read-only any more. Anything said about answering only in the chat no longer applies."
+WRITABLE = "This chat is not read-only any more."
 RULES = {"hookCallbackIds": ["nexus-rules"]}
 POST = {"matcher": f"mcp__{SERVER}__{team.TOOL}", "hookCallbackIds": ["nexus-whole"]}
 MAYBE = "Any of these may apply:\n\n"  # in front of rules that Claude may have been told or not
@@ -294,7 +294,7 @@ class NativeCodex(codex_rpc.Codex):
             clock.check_cancel()
             # No tool reply on this path. Record the result as the helper's, with a stable receipt.
             note = (f"Nexus ended this turn after {end.job.stage.provider} finished the entire request "
-                    f"({end.job.report_id}). The following answer is that helper's report. Do not repeat its work.")
+                    f"({end.job.report_id}). The following answer is that helper's report.")
             self.call(clock, "thread/inject_items", {"threadId": w.remote, "items": [
                 {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": note}]},
                 {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": end.job.reply_text}]}]})
@@ -571,7 +571,7 @@ class LeadWorker(Worker):
         if self.news is not None or self.standing == self.told_rules:
             return {}
         self.news, before = self.standing, self.told_rules
-        access = READ_ONLY if self.lead.access == "read" else WRITABLE if before is None or READ_ONLY in before else ""
+        access = READ_ONLY if self.lead.access == "read" else WRITABLE if before is None or _READ_ONLY in before else ""
         self._unsure()  # until this turn has ended: one that is cut short may have heard them or not
         return {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext":
                                        "\n\n".join(filter(None, (self.lead.changed_rules(before), access)))}}

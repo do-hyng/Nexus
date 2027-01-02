@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 from functools import lru_cache
-from math import ceil
+from html import escape
+from math import ceil, cos, radians, sin
+import re
 import sys
 
 from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, QSize, QTimer, QVariantAnimation
@@ -15,7 +17,7 @@ from PySide6.QtWidgets import (QAbstractButton, QApplication, QComboBox, QDialog
                                QTextBrowser, QVBoxLayout, QWidget)
 
 from nexus_terminal.providers import LABELS
-from .locales.interface import bind
+from .locales.interface import bind, ui
 from .theme import C, sheet, tone
 
 MARK = """<svg xmlns="http://www.w3.org/2000/svg" width="96" height="96" viewBox="0 0 96 96">
@@ -66,7 +68,10 @@ PATHS = {
     "list": "M9 6h12M9 12h12M9 18h12M4 6h.1M4 12h.1M4 18h.1",
     "circle": "M18 12a6 6 0 1 1-12 0 6 6 0 1 1 12 0",
     "play": "M6 4v16l14-8Z",
+    "dot": "M20 12a8 8 0 1 1-16 0a8 8 0 1 1 16 0", "closed": "M7 4l12 8-12 8Z", "opened": "M4 7l8 12 8-12Z",
+    "todo": "M5 5h14v14H5Z", "active": "M5 5h14v14H5Z", "star": "M12 4v16M5 8l14 8M19 8L5 16",
 }
+FILLED = frozenset(("stop", "dot", "closed", "opened", "active"))
 
 
 @lru_cache(maxsize=350)
@@ -76,7 +81,7 @@ def art(name, size, color="", ratio=3):
         svg = MARK
     else:
         ink = color or "#545C73"
-        fill, stroke = (ink, "none") if name == "stop" else ("none", ink)
+        fill, stroke = (ink, "none") if name in FILLED else ("none", ink)
         svg = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">'
                f'<path fill="{fill}" stroke="{stroke}" stroke-width="1.8" stroke-linecap="round" '
                f'stroke-linejoin="round" d="{PATHS[name]}"/></svg>')
@@ -171,6 +176,85 @@ class Dialog(QDialog):
         super().showEvent(event)
 
 
+class Question(Dialog):
+    """One decision, or only a message. The buttons say what they do, Esc refuses, and a key held down decides nothing."""
+    WIDTH, LINES = 440, 168
+
+    def __init__(self, owner, title, question, text="", *, action="", lines=(), danger=False):
+        super().__init__(owner)
+        self.setWindowTitle(title)
+        layout = box(self, (26, 20, 26, 20), 8)
+        layout.addWidget(label(question, "head", True))
+        if text:
+            layout.addWidget(label(text, "desc", True))
+        self.lines = None
+        if lines:  # what it is about, word for word: a command, an address or files
+            panel = frame("soft")
+            inner = box(panel, (14, 10, 8, 10))
+            content = Page()
+            rows = box(content, spacing=4)
+            for item in lines:
+                rows.addWidget(PathText(item, "medium"))
+            self.lines = scroll(content)
+            inner.addWidget(self.lines)
+            layout.addSpacing(6)
+            layout.addWidget(panel)
+        layout.addSpacing(12)
+        controls = row(spacing=10)
+        controls.addStretch()
+        self.cancel = button(ui("취소") if action else ui("닫기"), "outline")
+        self.cancel.clicked.connect(self.reject)
+        controls.addWidget(self.cancel)
+        self.apply = button(action, "danger" if danger else "primary") if action else None
+        if self.apply:
+            self.apply.clicked.connect(self.accept)
+            controls.addWidget(self.apply)
+        layout.addLayout(controls)
+        first = self.cancel if danger or not action else self.apply  # what loses something needs its own step
+        first.setDefault(True)
+        first.setFocus()
+        for control in filter(None, (self.cancel, self.apply)):
+            control.installEventFilter(self)
+
+    def showEvent(self, event):
+        self.setFixedWidth(self.WIDTH)
+        self.ensurePolished()
+        if self.lines:
+            content, bar = self.lines.widget(), self.lines.verticalScrollBar().sizeHint().width()
+            for width in (self.WIDTH - 52 - 22, self.WIDTH - 52 - 22 - bar):  # the second one leaves room for the scroll bar
+                content.setFixedWidth(width)
+                content.layout().activate()
+                height = content.sizeHint().height()
+                if height <= self.LINES:
+                    break
+            content.setFixedHeight(height)  # the rows have no height of their own for the area to go by, so nothing would scroll
+            self.lines.setFixedHeight(min(height, self.LINES))
+            self.lines.parentWidget().layout().activate()
+        self.layout().activate()
+        self.setFixedHeight(self.layout().totalHeightForWidth(self.WIDTH))
+        super().showEvent(event)
+
+    def eventFilter(self, control, event):
+        return event.type() == QEvent.Type.KeyPress and event.isAutoRepeat() or super().eventFilter(control, event)
+
+    def keyPressEvent(self, event):
+        if event.isAutoRepeat():
+            event.accept()
+        else:
+            super().keyPressEvent(event)
+
+    @classmethod
+    def ask(cls, owner, title, question, text="", **more):
+        dialog = cls(owner, title, question, text, **more)
+        answer = dialog.exec() == QDialog.DialogCode.Accepted
+        dialog.deleteLater()
+        return answer
+
+    @classmethod
+    def tell(cls, owner, title, text="", *, head=""):
+        cls.ask(owner, title, head or title, text)
+
+
 def popup(w):
     """Rounded popup surfaces need a transparent native window behind them."""
     w.setWindowFlags(w.windowFlags() | Qt.WindowType.FramelessWindowHint | Qt.WindowType.NoDropShadowWindowHint)
@@ -222,17 +306,103 @@ class SubMenu(QMenu):
         self.move(target.topLeft())
 
 
+EDGE, GUTTER = 10, 20  # the space before a line of the conversation, and the column for its mark
+
+
+class Mark(QWidget):
+    """The sign before a line, as the clients draw it: a dot, which blinks while something runs, or an arrow to open more."""
+    SIZES = {"dot": 10, "closed": 9, "opened": 9}
+
+    def __init__(self, head=None):
+        super().__init__()
+        self.setFixedWidth(GUTTER)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.sign, self.color = "", "muted"
+        self.openable = self.opened = self.over = self.running = self.faint = False
+        self.timer = None  # most lines never blink
+        if head:
+            head.installEventFilter(self)
+
+    def show_sign(self, sign, color="muted", running=False):
+        self.sign, self.color, self.running = sign, color, running
+        self.sync()
+
+    def eventFilter(self, watched, event):
+        if event.type() in (QEvent.Type.Enter, QEvent.Type.Leave, QEvent.Type.FocusIn, QEvent.Type.FocusOut, QEvent.Type.Hide):
+            self.over = event.type() in (QEvent.Type.Enter, QEvent.Type.FocusIn)
+            self.update()
+        return False
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.sync()
+
+    def hideEvent(self, event):
+        super().hideEvent(event)
+        self.sync()
+
+    def sync(self):
+        if self.running and self.isVisible():
+            if not self.timer:
+                self.timer = QTimer(self)
+                self.timer.setInterval(600)
+                self.timer.timeout.connect(self.blink)
+            if not self.timer.isActive():
+                self.timer.start()
+        elif self.timer:
+            self.timer.stop()
+            self.faint = False
+        self.update()
+
+    def blink(self):
+        self.faint = not self.faint
+        self.update()
+
+    def paintEvent(self, event):
+        sign = self.sign
+        if self.openable and not self.running and (self.over or self.opened and sign != "dot"):
+            sign = "opened" if self.opened else "closed"
+        if sign:
+            painter = QPainter(self)
+            painter.setOpacity(.35 if self.faint else 1)
+            draw_art(painter, self.rect(), sign, self.SIZES.get(sign, 13), tone(self.color if sign == self.sign else "muted"),
+                     Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+
+
+class Counted(QLabel):
+    """Plain words with their numbers in bold, as Claude Code writes its summaries."""
+    def __init__(self, role):
+        super().__init__()
+        self.setObjectName(role)
+        self.words = ""
+        self.hide()  # an empty one takes no space
+
+    def text(self):
+        return self.words
+
+    def say(self, words, numbers=True):
+        words = str(words)
+        if words != self.words:
+            self.words = words
+            shown = re.sub(r"(?<![\w.])\d[\d,]*(?![\w.])", r"<b>\g<0></b>", escape(words)) if numbers else words
+            self.setTextFormat(Qt.TextFormat.RichText if numbers else Qt.TextFormat.PlainText)
+            self.setText(shown)
+            self.setVisible(bool(words))
+
+
 class ActivityRing(QWidget):
-    """Only animate the visible page. A decision freezes the ring on amber."""
+    """The star beside the status line. Only the visible page moves it. A decision freezes it as an amber dot."""
+    ARMS = (2.2, 3.4, 4.6, 5.6, 6, 5.6, 4.6, 3.4)
+
     def __init__(self):
         super().__init__()
-        self.setFixedSize(16, 16)
+        self.setFixedSize(GUTTER, 16)
         self.setProperty("artcolor", "muted")
         self.angle = 0
         self.service = None
         self.spinning = self.waiting = False
         self.timer = QTimer(self)
-        self.timer.setInterval(80)
+        self.timer.setInterval(120)
         self.timer.timeout.connect(self.advance)
 
     def set_service(self, provider):
@@ -260,25 +430,25 @@ class ActivityRing(QWidget):
         self.update()
 
     def advance(self):
-        self.angle = (self.angle + 24) % 360
+        self.angle = (self.angle + 1) % len(self.ARMS)
         self.update()
 
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.translate(QRectF(self.rect()).center())
+        painter.translate(5, self.height() / 2)
         if self.waiting:
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QColor(C.waiting))
             painter.drawEllipse(QPointF(), 4, 4)
             return
-        ring = QRectF(-5, -5, 10, 10)
-        painter.setPen(QPen(QColor(C.line), 1.8))
-        painter.drawEllipse(ring)
-        arc = QPen(QColor(tone(self.service, "muted")), 1.8)
-        arc.setCapStyle(Qt.PenCapStyle.RoundCap)
-        painter.setPen(arc)
-        painter.drawArc(ring, -self.angle * 16, 126 * 16 if self.spinning else 360 * 16)
+        ink = QPen(QColor(tone(self.service, "muted")), 1.6)
+        ink.setCapStyle(Qt.PenCapStyle.RoundCap)
+        painter.setPen(ink)
+        arm = self.ARMS[self.angle] if self.spinning else 5
+        for turn in (90, 30, 150):
+            end = QPointF(arm * cos(radians(turn)), arm * sin(radians(turn)))
+            painter.drawLine(-end, end)
 
 
 class Elided(QLabel):
@@ -287,13 +457,14 @@ class Elided(QLabel):
     SPEED = 30  # px per second
     WAIT = 400  # ms
 
-    def __init__(self, text="", role="normal", driver=None):
+    def __init__(self, text="", role="normal", driver=None, *, fit=False):
+        """``fit``: no wider than the text, so that something can follow it."""
         super().__init__()
-        self.offset, self.over = 0.0, False
+        self.offset, self.over, self.fitted = 0.0, False, fit
         self.wait = self.slide = None  # most lines never move
         self.setObjectName(role)
         self.setTextFormat(Qt.TextFormat.PlainText)
-        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.setSizePolicy(QSizePolicy.Policy.Maximum if fit else QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         if driver:  # a row moves its title while the pointer is anywhere on the row
             driver.installEventFilter(self)
         self.driven = bool(driver)
@@ -306,6 +477,10 @@ class Elided(QLabel):
         if shown != self.text():
             self.setText(shown)
             self.rewind()
+
+    def minimumSizeHint(self):
+        size = super().minimumSizeHint()
+        return QSize(0, size.height()) if self.fitted else size
 
     def hidden_width(self):
         self.ensurePolished()
@@ -586,12 +761,13 @@ class Combo(KeyboardFocus, QComboBox):
     INSET = 10
     RESERVED = 2 * INSET + GAP + ARROW
 
-    def __init__(self, items=(), selected=None, compact=False):
+    def __init__(self, items=(), selected=None, compact=False, *, cell=False):
+        """``compact`` stands below the message box, ``cell`` in a column of a table. Neither draws a border."""
         super().__init__()
-        self.compact = compact
+        self.compact, self.cell = compact, cell
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setMinimumHeight(32 if compact else 36)
-        self.setObjectName("compact" if compact else "option")
+        self.setMinimumHeight(32 if compact or cell else 36)
+        self.setObjectName("compact" if compact or cell else "option")
         if compact:
             self.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
         self.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
@@ -604,8 +780,8 @@ class Combo(KeyboardFocus, QComboBox):
     def display_text(self):
         return self.currentText()
 
-    def service(self):
-        """The service this selection belongs to, if the control is about services."""
+    def color(self):
+        """The color of this selection, if it has one of its own."""
         return None
 
     def warning_width(self):
@@ -616,6 +792,12 @@ class Combo(KeyboardFocus, QComboBox):
             return super().sizeHint()
         width = ceil(QFontMetricsF(self.font(), self).horizontalAdvance(self.display_text()))
         return QSize(width + self.RESERVED + self.warning_width(), self.minimumHeight())
+
+    def widest(self):
+        """The width at which every choice can be read in full."""
+        self.ensurePolished()
+        return self.RESERVED + max(ceil(QFontMetricsF(self.font(), self).horizontalAdvance(self.itemText(i)))
+                                   for i in range(self.count()))
 
     def fit_label(self, limit):
         self.ensurePolished()
@@ -659,14 +841,16 @@ class Combo(KeyboardFocus, QComboBox):
         text = metrics.elidedText(opt.currentText, Qt.TextElideMode.ElideRight,
                                   max(0, self.width() - self.RESERVED - leading))
         group = self.rect().adjusted(self.INSET, 0, -self.INSET, 0)
-        if self.compact:
-            # The warning, label and chevron are centered as one group.
+        if self.compact or self.cell:
+            # The warning, label and chevron are one group, centered or at the edge of the column.
             width = leading + metrics.horizontalAdvance(text) + self.GAP + self.ARROW
-            group = QStyle.alignedRect(self.layoutDirection(), center, QSize(width, self.height()), self.rect())
+            group = QStyle.alignedRect(self.layoutDirection(), center if self.compact else middle,
+                                       QSize(width, self.height()), self.rect() if self.compact else group)
         active = opt.state & (QStyle.StateFlag.State_MouseOver | QStyle.StateFlag.State_On)
-        color = C.bad if leading else C.sub if self.compact and not active else C.text
-        if self.service():
-            color = tone(self.service() + "_text")
+        # In a table the values the user has set stand out from those left on automatic.
+        quiet = self.compact or self.cell and self.currentData() is None
+        color = C.bad if leading else C.sub if quiet and not active else C.text
+        color = self.color() or color
         if leading:
             draw_art(p, group, "warning", metrics.height(), C.bad, middle)
         p.setPen(QColor(color if self.isEnabled() or leading else C.muted))
@@ -682,6 +866,10 @@ class Combo(KeyboardFocus, QComboBox):
 
 
 class Spin(QSpinBox):
+    def __init__(self):
+        super().__init__()
+        self.lineEdit().setTextMargins(8, 0, 0, 0)  # the style gives the field itself no padding
+
     def paintEvent(self, event):
         super().paintEvent(event)
         p = QPainter(self)

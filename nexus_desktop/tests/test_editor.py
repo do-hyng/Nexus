@@ -3,10 +3,11 @@ from itertools import product
 from unittest import TestCase
 from unittest.mock import patch
 
-from PySide6.QtCore import QPoint, Qt
-from PySide6.QtGui import QInputMethodEvent, QTextCursor
+from PySide6.QtCore import QEvent, QPoint, Qt
+from PySide6.QtGui import QInputMethodEvent, QKeyEvent, QTextCursor
 from PySide6.QtTest import QTest
 
+from nexus_desktop.engine import edit_preferences
 from nexus_desktop.tests import test_typing
 from nexus_desktop.tests.test_desktop import DesktopFixture, QT
 from nexus_desktop.widgets import Editor
@@ -75,39 +76,70 @@ class Editing(TestCase):
             self.assertEqual(editor.toPlainText(), "Use red\n\nNewblue" if follow else "Use blue\n\nNew")
 
 
+class LineHeight(DesktopFixture):
+    def measure(self):
+        """Where the conversation ends and where the input and its first line stand."""
+        p = self.win.chat
+        for _ in range(6):
+            QT.processEvents()
+        field = p.composer.editor
+        line = field.document().firstBlock().layout().lineAt(0)
+        top = field.blockBoundingGeometry(field.document().firstBlock()).translated(field.contentOffset()).top()
+        baseline = field.viewport().mapTo(p, QPoint()).y() + top + line.y() + line.ascent()
+        return p.thread_area.height(), field.mapTo(p, QPoint()).y(), field.height(), round(baseline)
+
+    def test_nothing_moves_when_the_user_changes_the_script(self):
+        """The font for Hangul can stand taller than the one for Latin. The first syllable pushed the conversation up."""
+        for size in (13, 15, 21):
+            w = self.launch("codex", language="en")
+            w.save(lambda d, size=size: edit_preferences(d, font_size=size))
+            w.chat.show_chat(True)
+            field = w.composer.editor
+            for before in ("", "one\n", "one\n\ub458\n"):
+                field.setPlainText(before)
+                expected = self.measure()
+                for text in ("a", "!@#", "\uac00", "a\uac00", "\uac00a!"):
+                    with self.subTest(size=size, before=before, text=text):
+                        field.setPlainText(before + text)
+                        self.assertEqual(self.measure(), expected)
+                with self.subTest(size=size, before=before, composing=True):
+                    field.setPlainText(before)
+                    field.moveCursor(QTextCursor.MoveOperation.End)
+                    compose(field, "\u3131")  # the first key of a syllable that is not finished yet
+                    self.assertEqual(self.measure(), expected)
+                    compose(field, "", "\uac00")
+                    self.assertEqual(self.measure(), expected)
+            field.clear()
+            w.close()
+
+
 class FocusAndDraft(DesktopFixture):
-    def test_holding_stop_until_completion_never_sends_the_draft(self):
+    def test_holding_escape_until_completion_never_loses_or_sends_the_draft(self):
         for name in ("codex", "claude", "agy"):
             with self.subTest(name=name):
                 w = self.launch(name)
                 gate = test_typing.Typing.pause(self, w.session, "execute_gui")
                 self.send("First task", provider=name)
                 self.wait(lambda: w.state == "running")
-                editor, button = w.composer.editor, w.composer.send
+                editor = w.composer.editor
                 QTest.keyClicks(editor, "Unsent draft")
-                handle, left = w.windowHandle(), Qt.MouseButton.LeftButton
-                center = button.mapTo(w, button.rect().center())
-                QTest.mousePress(handle, left, pos=center)
-                try:
-                    gate.set()
-                    self.assertTrue(button.isDown())
-                    self.assertEqual(button.property("symbol"), "stop")
-                    self.idle()
-                    self.assertEqual(button.property("symbol"), "arrow")
-                    # Qt normally allows dragging a held button back into its hit area.
-                    center = button.mapTo(w, button.rect().center()) + QPoint(1, 0)
-                    QTest.mouseMove(handle, center)
-                finally:
-                    QTest.mouseRelease(handle, left, pos=center)
+                before = len(self.turns(name))
+
+                def hold():
+                    QT.sendEvent(editor, QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier, "", True))
+
+                self.escape()
+                self.assertEqual(w.state, "stopping")
+                hold()
+                gate.set()
                 self.idle()
-                self.assertEqual(editor.toPlainText(), "Unsent draft")
-                self.assertEqual(len(self.turns(name)), 1)
-                QTest.mousePress(handle, left, pos=center)
-                QTest.mouseMove(handle, center + QPoint(40, 0))
-                QTest.mouseMove(handle, center)
-                QTest.mouseRelease(handle, left, pos=center)
+                hold()
+                self.escape()  # and once more, when nothing runs any longer
+                self.assertEqual((w.state, editor.toPlainText()), ("idle", "Unsent draft"))
+                self.assertEqual(len(self.turns(name)), before)
+                self.enter()
                 self.idle()
-                self.assertEqual(len(self.turns(name)), 2)
+                self.assertEqual(len(self.turns(name)), before + 1)
                 self.assertFalse(editor.toPlainText())
                 w.close()
 
@@ -129,7 +161,7 @@ class FocusAndDraft(DesktopFixture):
         self.wait(lambda: w.chat.inquiry and w.chat.inquiry.current == 2)
         field = w.chat.choices.editor
         QTest.keyClicks(field, "Gallery")
-        QTest.keyClick(field, Qt.Key.Key_Return)
+        QTest.keyClick(field, Qt.Key.Key_Return, Qt.KeyboardModifier.ControlModifier)
         self.idle()
         QTest.keyClicks(editor, "blue")
         self.assertEqual(editor.toPlainText(), "Use blue buttons")
@@ -137,24 +169,24 @@ class FocusAndDraft(DesktopFixture):
         editor.undo()
         self.assertEqual(editor.toPlainText(), "Use red buttons!")
 
-    def test_round_button_keeps_keyboard_in_input_in_the_folder_queue(self):
+    def test_the_keyboard_stays_in_the_input_in_the_folder_queue(self):
         self.state(codex={"mode": "ask"})
         w = self.launch("codex")
+        self.private_folder()
         self.send("Work on the project", provider="codex")
         self.wait(lambda: w.prompt)
         first = w.chat
         try:
             w.new()
             self.wait(lambda: w.state == "idle")
-            editor, button = w.composer.editor, w.composer.send
+            editor = w.composer.editor
             QTest.keyClicks(editor, "Draw a form")
-            center = button.mapTo(w, button.rect().center())
-            QTest.mouseClick(w.windowHandle(), Qt.MouseButton.LeftButton, pos=center)
+            self.enter()
             self.wait(lambda: w.state == "queued")
             self.assertIs(w.focusWidget(), editor)
             QTest.keyClicks(w.focusWidget(), "Keep ")
             self.assertEqual((editor.toPlainText(), w.state), ("Keep ", "queued"))
-            QTest.mouseClick(w.windowHandle(), Qt.MouseButton.LeftButton, pos=button.mapTo(w, button.rect().center()))
+            self.escape()
             self.assertIs(w.focusWidget(), editor)
             self.assertEqual(editor.toPlainText(), "Draw a form\n\nKeep ")
         finally:

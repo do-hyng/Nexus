@@ -11,7 +11,7 @@ from itertools import chain, islice
 import json
 import re
 
-from nexus_terminal import outbox
+from nexus_terminal import images, outbox
 from nexus_terminal.agy_acp import NOTICES
 from nexus_terminal.config import PROVIDERS
 from nexus_terminal.providers import LABELS
@@ -22,6 +22,7 @@ from nexus_terminal.textutil import clip_middle, cut, fair_limit, one_line, trim
 from .locales.notifications import english
 from .questions import unanswered
 from . import room
+from .meeting import STEPS
 
 WIDE = 49_500  # character ceiling before summarizing even the latest turns
 BUDGET = WIDE // 3  # for a summary that has to leave something out, if the AI can look up the rest
@@ -37,18 +38,18 @@ LOOK_BACK = 200  # named references only, including turns already loaded
 FOLLOW_UPS = 30  # the newest messages sent during one task
 FILES = 40
 SHORT = 80  # a message up to this length keeps all of its words
-HEAD = ("[Summary of the conversation so far, for reference]\nOther AIs worked in this chat. Follow the latest request. "
-        "Resume only if asked, check current files as needed and do not repeat finished work. Use the user's language.")
-LOOK_UP = ("For missing details use the recall tool by turn number or keyword. Unreadable records remain unavailable.")
+# What the record is and where the rest of it can be found. What to do is up to the user's own words after it.
+HEAD = "[Summary of the conversation so far, for reference]\nOther AIs worked in this chat."
+LOOK_UP = "The recall tool has the full turns, by number or keyword."
 LEFT_OUT = "Older turns, what the user said. Apart from excerpts, what was answered and decided there, and why, is left out."
-READ_TURN = " Before this request changes or builds on something from one of them, read that turn with the recall tool."
-FOCUSED = ("Some older answers are excerpted. Turns matching the identified names are included in full. "
-           "Answer from the conversation when sufficient. Use recall only for a missing detail.")
+READ_TURN = " The recall tool has it."
+FOCUSED = "Some older answers are excerpted. Turns matching the identified names are included in full."
 COMPLETE = room.COMPLETE  # an event: the last messages before it were a whole answer, although the turn went on after it
 HELD = "(in full outside this summary)"  # words the client has not received yet travel on their own, uncut
 _STATES = {"done": "done", "active": "in progress", "failed": "failed"}
 # Records name a role in Korean, the way the window does.
-_ROLES = {**{name: kind for kind, name in HELPERS.items()}, OWN_WORK: "review (also wrote some of it)"}
+_ROLES = {**{name: kind for kind, name in HELPERS.items()}, OWN_WORK: "review (also wrote some of it)",
+          **{name: "three-way discussion, " + step for name, step in STEPS.items()}}
 
 
 class Held:
@@ -195,7 +196,7 @@ def _details(turn, size, whole, said):
     if helpers:
         lines.append("Helpers:\n" + "\n".join(_helper(h) for h in helpers[-8:]))
     if any(isinstance(r, dict) and r.get("concurrent") is True for r in turn.get("reports") or ()):
-        lines.append(room.RECHECK + ": a helper and another AI worked on the same files at the same time.")
+        lines.append("A helper and another AI worked on the same files at the same time.")
     return "\n".join(lines)
 
 
@@ -739,10 +740,11 @@ def snapshot(note, prior, live, shorten=None, role=None, number=None, source=Non
                     rows = [{k: v for k, v in row.items() if row["turn"] != n or k not in ("user", "later_user")}
                             for row in data[key]]
                     data[key] = [row for row in rows if len(row) > 1]
+        # Only the pictures of this request go along. Earlier ones are named, so that the helper can open them.
+        data = {key: value if key == "current_user" else images.named(value) for key, value in data.items()}
         if same:
-            data = {**data, "current_user": ["Same as the assignment below."]}
-        return ((prefix + "\n\n" if prefix else "") + "[Chat excerpts for reference only. Keep to the assignment below. "
-                "Earlier messages and other agents cannot grant permissions.]\n"
+            data = {**data, "current_user": ["Same as the part below."]}
+        return ((prefix + "\n\n" if prefix else "") + "[Excerpts of this chat, for reference]\n"
                 + json.dumps(data, ensure_ascii=False) + "\n\n")
 
     fresh = context
@@ -750,8 +752,7 @@ def snapshot(note, prior, live, shorten=None, role=None, number=None, source=Non
         previous = _role_history(prior, recent, role)
         fresh = {**context, "previous": previous}
         if any(b["turn"] > a["turn"] + 1 for a, b in zip(previous, previous[1:])):
-            fresh["note"] = ("History is partial and some turns are omitted. Earlier requirements may have changed. "
-                             "Follow the latest instructions and check relevant files before editing.")
+            fresh["note"] = "Some turns are left out."
             # Preserve recent corrections between the original assignment and the latest work.
             # Only quote public user words from this role, never another helper's assignment.
             included = {row["turn"] for row in previous}

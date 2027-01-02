@@ -37,7 +37,7 @@ class RoleHandover(TestCase):
             self.assertEqual(rows[0]["user"], first["request"])
             self.assertEqual(rows[0]["later_user"], "Use rate 14 instead.")
             self.assertEqual(rows[-1]["user"], "Use 29 instead.")
-            self.assertIn("some turns are omitted", text)
+            self.assertIn("Some turns are left out", text)
             self.assertEqual(text.count("Apply 27."), 1)
             self.assertIn("Changed to 27.", text)
             self.assertIn("fees.py", text)

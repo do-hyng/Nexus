@@ -13,13 +13,22 @@ class Messages:
     question: bool = False  # a set of questions holds delivery until the last reply
     approval: bool = False
     closing: bool = False
-    waiting: str = ""
+    held: tuple[str, ...] = ()  # messages that wait here, in the order they were sent
     early: bool = False
     storing: str = ""
     stopped: bool = False
     retry: bool = False
     missed: bool = False
     handing_over: bool = False
+
+    @property
+    def waiting(self):
+        """All of them as the one text that starts the next task."""
+        return "\n\n".join(self.held)
+
+    @waiting.setter
+    def waiting(self, text):
+        self.held = (text,) if text else ()
 
     def begin(self):
         self.gate = "before"
@@ -41,13 +50,6 @@ class Messages:
     @property
     def can_hurry(self):
         return self.route("x", True) == "handover"
-
-    @property
-    def button_enabled(self):
-        return self.phase in ("idle", "running", "planning", "queued") and not self.closing
-
-    def button(self):
-        return "stop" if self.phase in ("planning", "queued", "running", "stopping") else "start"
 
     def route(self, text, hurry=False, *, command=False):
         """Also used to describe Enter and Ctrl+Enter without changing anything."""
@@ -93,19 +95,10 @@ class Messages:
         if route == "wait":
             if not self.can_hurry:
                 return "queue"
+            if self.compact and self.same and not other:
+                return "compact"
             return "access" if permission and not other else "handover"
-        return "follow" if route in ("early", "add") else ""
-
-    def line(self):
-        if self.phase == "stopping" and not self.handing_over:
-            return "returning"
-        if not self.can_recall:
-            return "pending"
-        if self.early and self.phase != "idle":
-            return "early"
-        if not self.can_hurry:
-            return "waiting"
-        return "compact" if self.compact and self.same else "handover"
+        return ""
 
     def enter(self, text, hurry=False, *, command=False):
         action = self.route(text, hurry, command=command)
@@ -118,10 +111,12 @@ class Messages:
         if action == "add":
             self.storing = text
         if action in ("early", "wait", "handover"):
-            total = "\n\n".join(filter(None, (self.waiting, text)))
-            if len(total) > MAX_REQUEST:
+            before = self.held
+            self.held = (*before, text) if text else before
+            if len(self.waiting) > MAX_REQUEST:
+                self.held = before
                 return "long", text
-            self.waiting, self.early = total, action == "early"
+            self.early = action == "early"
             self.missed = False
             self.handing_over = action == "handover"
         return action, text
@@ -137,13 +132,13 @@ class Messages:
     def stored(self, outcome, *, unfinished=False):
         text, self.storing = self.storing, ""
         if outcome != "saved":
-            total = "\n\n".join(filter(None, (text, self._take())))
+            self.held = (text, *self.held) if text else self.held
             if (outcome == "error" or self.closing or self.phase == "stopping"
                     or self.stopped or self.retry or unfinished or not self.same
-                    or len(total) > MAX_REQUEST):
-                return "return", total
+                    or len(self.waiting) > MAX_REQUEST):
+                return "return", self._take()
             # The inbox closed before the insert. Wait for the finish callback if it is still due.
-            self.waiting, self.missed = total, True
+            self.early, self.missed = False, True
             self.gate = "closed"
         return self.advance()
 
@@ -161,6 +156,8 @@ class Messages:
                     return ("return" if back else "start"), self._take()
             elif (self.gate == "open" and self.phase == "running" and self.early
                   and not self.question and not self.approval and not self.closing):
-                self.storing = self._take()
+                # One at a time, so that each stays a message of its own.
+                self.storing, *rest = self.held
+                self.held, self.early = tuple(rest), bool(rest)
                 return "add", self.storing
         return "keep", ""

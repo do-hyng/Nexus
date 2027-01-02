@@ -52,17 +52,14 @@ class Decisions(TestCase):
             self.assertEqual(actual, expected, key)
             self.assertEqual(m.can_hurry, "handover" in expected)
             self.assertEqual(m.can_recall, bool(m.waiting and not (m.approval or m.phase == "stopping")))
-            self.assertEqual(m.hint() in ("handover", "access"), "handover" in expected)
+            self.assertEqual(m.hint() in ("handover", "access", "compact"), "handover" in expected)
+            self.assertEqual(m.hint() == "compact", "handover" in expected and m.compact and m.same)
             if m.phase == "running" and m.approval:
                 self.assertEqual(m.hint(permission=True), "permission")
             if m.phase in ("running", "planning", "queued") and not m.closing:
                 self.assertEqual(m.route("/permissions", command=True), "command")
             if m.waiting:
-                self.assertEqual(m.line() in ("handover", "compact"), expected[2] == "handover")
-                self.assertEqual(m.line() in ("pending", "returning"), not m.can_recall)
-                self.assertEqual(m.line() == "returning", m.phase == "stopping" and not m.handing_over)
                 self.assertEqual(m.for_task, m.early or m.missed)
-            self.assertEqual(m.button() == "stop", m.phase in ("planning", "queued", "running", "stopping"))
             before = [s for s in (*m.storing.split("\n\n"), *m.waiting.split("\n\n")) if s]
 
             def step(event, text="", **changes):
@@ -188,7 +185,7 @@ class Decisions(TestCase):
         m = Messages(phase="running")
         for hurry, text in product((False, True), ("", "/permissions")):
             m.question = True
-            self.assertEqual(m.hint(), "follow")
+            self.assertEqual(m.hint(), "")
             self.assertEqual(m.enter(text, hurry, command=True), ("command", text))
         m.question, m.same = False, False
         self.assertEqual(m.enter("A")[0], "wait")

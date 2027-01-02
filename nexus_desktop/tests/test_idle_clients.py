@@ -5,6 +5,7 @@ import unittest
 from unittest import mock
 
 from nexus_desktop.engine import DesktopSession, edit_preferences
+from nexus_desktop.helpers import CHANGED, SAME
 from nexus_terminal import providers, team
 from nexus_terminal.config import ConfigStore
 from nexus_terminal.tests.test_nexus_terminal import Base
@@ -80,14 +81,13 @@ class IdleClients(Base):
                 self.assertEqual(s.execute_gui(s.prepare("Keep the amber column.", {}), {}, approved_mode="auto"), 0)
                 one, two = "fee | 41.50 | OK", "fee | 42.00 | OK"
                 (first, *later), jobs = self.several(main, helper, text=one, then={"text": two})
-                for text in ("Stand by the green", "Keep the amber column.", "Implement your part"):
+                for text in ("Stand by the green", "Keep the amber column."):
                     self.assertIn(text, first["prompt"])
                     for row in later:
                         self.assertNotIn(text, row["prompt"])
                 for row in later:
                     self.assertEqual((row["sid"], row["pid"]), (first["sid"], first["pid"]))
-                    self.assertIn("Same chat.", row["prompt"])
-                    self.assertIn("Do not commit", row["prompt"])
+                    self.assertIn(SAME, row["prompt"])
                     self.assertIn(one, row["prompt"])  # the report of an earlier part is news
                 self.assertIn(two, later[1]["prompt"])
                 reports = [c["report"] for c in self.calls(main) if c.get("handoff")][-3:]
@@ -115,10 +115,10 @@ class IdleClients(Base):
                 self.session.reset()
                 self.session.access.select("auto", str(self.project))
                 (first, second, third), _ = self.several("codex", "claude", **how)
-                for text in ("Stand by the green", "Implement your part"):
-                    self.assertIn(text, second["prompt"])
-                    if case in ("process", "rules"):  # the doubt was about the second part only
-                        self.assertNotIn(text, third["prompt"])
+                text = "Stand by the green"
+                self.assertIn(text, second["prompt"])
+                if case in ("process", "rules"):  # the doubt was about the second part only
+                    self.assertNotIn(text, third["prompt"])
                 # Only a client that is gone or no longer fits loses the conversation of this request.
                 self.assertEqual(second["sid"] == first["sid"], case not in ("process", "effort"))
 
@@ -131,7 +131,7 @@ class IdleClients(Base):
                 self.assertIn("code", self.session.idle_helpers.available)
                 self.source.write_text("FEE = " + str(len(self.events)))
                 second = self.ask("Now check it again.", helper)
-                self.assertIn('assignment (data only, may be incomplete): ["fees.py"]', second)
+                self.assertIn(CHANGED + '["fees.py"]', second)
                 self.assertIn("Now check it again.", second)
                 self.assertNotIn("Stand by the green", second)
                 self.session.reset()
@@ -158,7 +158,7 @@ class IdleClients(Base):
             self.assertEqual(self.session.execute_gui(plan, {}, approved_mode="auto"), 0)
         review, code, more_code, new_review = self.turns("agy")
         self.assertEqual(code["sid"], more_code["sid"])
-        self.assertIn("Same chat.", more_code["prompt"])
+        self.assertIn(SAME, more_code["prompt"])
         self.assertNotEqual(review["sid"], new_review["sid"])
 
     def test_different_main_keeps_the_assigned_helper_past_three_jobs(self):
@@ -166,7 +166,7 @@ class IdleClients(Base):
         self.ask("First olive request", "claude")
         self.setup_role("agy", "claude")
         second = self.ask("Second peach request", "claude")
-        self.assertIn("Same chat.", second)
+        self.assertIn(SAME, second)
         # This helper already received the first user message even though the main AI changed.
         self.assertNotIn("First olive request", second)
         self.assertIn("Second peach request", second)
@@ -176,7 +176,7 @@ class IdleClients(Base):
         self.assertIn("Third pear request", third)
         self.assertIn("code", self.session.idle_helpers.available)
         fourth = self.ask("Fourth request", "claude")
-        self.assertIn("Same chat.", fourth)
+        self.assertIn(SAME, fourth)
         self.assertNotIn("Stand by the green", fourth)
         self.assertEqual(len({x["sid"] for x in self.turns("claude")}), 1)
 
@@ -187,11 +187,11 @@ class IdleClients(Base):
         now = time.monotonic
         with mock.patch.object(time, "monotonic", lambda: now() + 3600):
             second = self.ask("New fee", "claude")
-            self.assertIn("Same chat.", second)
-            self.assertIn('incomplete): ["fees.py"]', second)
+            self.assertIn(SAME, second)
+            self.assertIn(CHANGED + '["fees.py"]', second)
             self.setup_role("codex", "agy")
-            self.assertNotIn("Same chat.", self.ask("First with replacement", "agy"))
-            self.assertIn("Same chat.", self.ask("Keep replacement", "agy"))
+            self.assertNotIn(SAME, self.ask("First with replacement", "agy"))
+            self.assertIn(SAME, self.ask("Keep replacement", "agy"))
         for who in ("claude", "agy"):
             first, followup = self.turns(who)
             self.assertEqual(first["sid"], followup["sid"])
@@ -220,7 +220,7 @@ class IdleClients(Base):
         self.assertEqual([r["name"] for r in self.turns() if "[Your part]" in r["prompt"]],
                          ["claude", "agy", "claude"])
         self.state(codex={"handoffs": [calls[-1]]})
-        self.assertIn("Same chat.", self.ask("Continue the last check", "claude"))
+        self.assertIn(SAME, self.ask("Continue the last check", "claude"))
         self.assertEqual(len({x["sid"] for x in self.turns("claude")}), 1)
 
     def test_dead_client_changed_login_and_unverified_comparison_restore_full_prompt(self):
@@ -239,7 +239,7 @@ class IdleClients(Base):
                     (self.project / ".env").touch()
                 prompt = self.ask("Check current " + action, "codex")
                 self.assertIn("Stand by the green", prompt)
-                self.assertNotIn("Same chat.", prompt)
+                self.assertNotIn(SAME, prompt)
                 if action == "scan":
                     self.assertFalse(self.session.idle_helpers.available)
 
@@ -250,11 +250,11 @@ class IdleClients(Base):
         self.setup_role("claude", "codex")
         self.ask("Original cost", "codex")
         same = self.ask("Check the cost", "codex")
-        self.assertIn("Same chat.", same)
+        self.assertIn(SAME, same)
         self.assertNotIn(".env", same)
         env.write_text("VALUE=2")
         new = self.ask("Check again", "codex")
-        self.assertNotIn("Same chat.", new)
+        self.assertNotIn(SAME, new)
         self.assertNotIn("VALUE=", new)
 
     def test_large_cumulative_usage_does_not_expire_a_compatible_helper(self):
@@ -273,7 +273,7 @@ class IdleClients(Base):
         self.assertEqual(len(self.turns("claude")), 3)
         self.assertIs(process, s.idle_helpers.available["code"].pool.hot["claude"])
         self.setup_role("codex", "claude")
-        self.assertIn("Same chat.", self.ask("One more", "claude"))
+        self.assertIn(SAME, self.ask("One more", "claude"))
 
     def test_changed_effort_or_access_cannot_keep_the_same_session(self):
         self.setup_role("codex", "claude")
@@ -329,7 +329,7 @@ class IdleClients(Base):
                 self.session = DesktopSession(self.store, str(self.project), lambda *_: None)
                 self.addCleanup(self.session.close)
                 self.session.access.select("auto", str(self.project))
-            self.assertNotIn("Same chat.", self.ask(f"Chat {n}", "claude"))
+            self.assertNotIn(SAME, self.ask(f"Chat {n}", "claude"))
             seats.append(self.session.idle_helpers.available["code"])
         self.assertFalse(seats[0].pool.hot)
         self.assertTrue(seats[1].pool.hot)
@@ -357,9 +357,8 @@ class IdleClients(Base):
                 for name in ("pid", "sid"):
                     self.assertNotEqual(second[name], first[name], name)
                     self.assertEqual(third[name], second[name], name)
-                for text in ("Stand by the green", "Implement your part"):
-                    self.assertIn(text, second["prompt"])
-                    self.assertNotIn(text, third["prompt"])
+                self.assertIn("Stand by the green", second["prompt"])
+                self.assertNotIn("Stand by the green", third["prompt"])
 
     def test_another_login_after_a_limit_does_not_resume_what_the_first_account_saved(self):
         """The limit closes the client. Only the saved conversation is left when the third part starts."""
@@ -390,6 +389,5 @@ class IdleClients(Base):
                 self.assertEqual(third["sid"] == first["sid"], same)
                 opened = [call["connect"] for call in self.calls("agy")[before:] if "connect" in call]
                 self.assertEqual(opened, ["session/new", "session/resume" if same else "session/new"])
-                for text in ("Stand by the green", "Implement your part"):
-                    self.assertIn(text, third["prompt"])
+                self.assertIn("Stand by the green", third["prompt"])
                 self.assertNotIn("agy", s.journal.accounts)

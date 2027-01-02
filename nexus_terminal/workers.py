@@ -10,7 +10,7 @@ from pathlib import Path
 import time
 import uuid
 
-from . import agy_acp, approvals, codex_rpc, compatibility, leftovers, outbox, planner, process, providers, team
+from . import agy_acp, approvals, codex_rpc, compatibility, images, leftovers, outbox, planner, process, providers, team
 from .bridge import Bridge
 from .config import ConfigError
 from .sessions import Journal, Superseded, digest, valid_id
@@ -320,8 +320,7 @@ class Worker:
                 **({"loose": self.loose} if self.loose else {}), **({"untitled": True} if self.untitled else {})}
 
     def follow(self, rows):
-        return outbox.words(rows, lambda text: "[Request added during the task]\nKeep your role and permissions. Do not repeat "
-                                               "earlier work. Apply the following and report the result.\n" + text)
+        return outbox.words(rows, lambda text: "[Request added during the task]\n" + text)
 
     def control(self, ev, clock):
         return approvals.claude_reply(ev, self, clock)
@@ -383,6 +382,9 @@ class Worker:
             uid = str(uuid.uuid4())
             outstanding.add(uid)
             clock.replied[uid] = batch
+            if images.MARK.search(content):
+                content = images.blocks(content, lambda kind, data: {
+                    "type": "image", "source": {"type": "base64", "media_type": kind, "data": data}})
             sent = self.pipe.send({"type": "user", "uuid": uid, "parent_tool_use_id": None,
                                    "message": {"role": "user", "content": content}})
             prompt_queued(self, sent)
@@ -530,7 +532,8 @@ class Worker:
 
     def _agy(self, prompt, clock, col):
         seen = False
-        sent = self.pipe.send({"event": "user", "message": {"content": prompt}})
+        # This interface takes words only. Antigravity opens a picture itself once it knows the file.
+        sent = self.pipe.send({"event": "user", "message": {"content": images.named(prompt)}})
         prompt_queued(self, sent)
         while not col.done and not col.fatal:
             clock.poll()

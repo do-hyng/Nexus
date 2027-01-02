@@ -8,17 +8,16 @@ from pathlib import Path
 import re
 import time
 
-from . import __version__, approvals, bridge, providers, steps, team
+from . import __version__, approvals, bridge, images, inquiries, providers, steps, team
 from .config import base_dir, file_lock
 from .sessions import digest, path_key
 from .textutil import trim_message
 from .transport import CannotResume, Interrupted, prompt_queued
 
 
-# On Windows the sandbox cannot start programs from the user's own folders, such as Python. Left alone,
-# the client tries several other ways first. Outside the sandbox the usual approval still applies.
-SANDBOX_HINT = ('If the sandbox refuses a command (for example "Access is denied"), request the same command outside the sandbox '
-                "right away instead of trying other ways first.")
+# Left alone, the client tries several other ways first.
+SANDBOX_HINT = ("The sandbox on this computer cannot start programs from the user's own folders, such as Python. Outside the sandbox "
+                "they start after the usual approval.")
 
 
 def _folder(*key):
@@ -117,6 +116,9 @@ DECLINED_SHOWN = "승인하지 않은 요청이 있어 여기서 멈췄습니다
 BLOCKED = "Antigravity ended here without an answer. One of its rules had blocked an action."
 BLOCKED_SHOWN = "답변 없이 끝났습니다. 규칙에 막힌 작업이 있었습니다. 이어서 할 일을 알려 주세요."
 NOTICES = {DECLINED: DECLINED_SHOWN, BLOCKED: BLOCKED_SHOWN}
+
+
+PERMISSION, QUESTION = "session/request_permission", "elicitation/create"  # what the client asks the user through us
 
 
 def _outcome(option=None):
@@ -258,6 +260,8 @@ _FIRST = "Later Nexus settings notes replace these rules.\n\n"
 
 
 class Antigravity:
+    pictures = False  # until the client says that it takes them
+
     def __init__(self, worker):
         self.worker = worker
         self.counter = 0
@@ -312,7 +316,7 @@ class Antigravity:
                 if not isinstance(body, dict):
                     raise Interrupted("unfinished", "Antigravity ACP 메시지를 확인하지 못했습니다.")
                 if rid is not None:
-                    if name == "session/request_permission" and body.get("sessionId") == w.remote:
+                    if name in (PERMISSION, QUESTION) and body.get("sessionId") == w.remote:
                         publish()
                     self.reply(rid, name, body, collector, pending, answered, clock)
                 elif name == "session/update" and collector is not None and body.get("sessionId") == w.remote:
@@ -360,6 +364,8 @@ class Antigravity:
                             self.context_used = used
                     tool = pending.get(str(update.get("toolCallId")))
                     self.confirm(tool, clock)
+                    if tool and tool.get("status") == "completed":
+                        clock.arrived(tool.get("toolCallId"))  # answers to its question
                     end = getattr(clock, "direct", None)
                     if (end and end.turn == self.counter and end.thread == w.remote and end.received and not end.stopped
                             and not collector.delegated and not collector.denials and not collector.fatal
@@ -415,7 +421,16 @@ class Antigravity:
     def reply(self, rid, name, body, collector, pending, answered, clock):
         w = self.worker
         reply = {"jsonrpc": "2.0", "id": rid}
-        if name != "session/request_permission":
+        if name == QUESTION:
+            reply["result"] = {"action": "decline"}  # the client goes on, as when the user skips it
+            if collector is not None and body.get("sessionId") == w.remote and approvals._valid_id(rid) and rid not in answered:
+                answered.add(rid)
+                try:
+                    reply["result"] = inquiries.agy_reply(body, clock)
+                except KeyboardInterrupt:
+                    w.pipe.send({**reply, "result": {"action": "cancel"}})
+                    raise
+        elif name != PERMISSION:
             # No host file IO, terminal, external auth or arbitrary client-side tools.
             reply["error"] = {"code": -32601, "message": "Unsupported client request"}
         elif collector is None or body.get("sessionId") != w.remote or not approvals._valid_id(rid) or rid in answered:
@@ -515,11 +530,13 @@ class Antigravity:
         w = self.worker
         if w.initialized:
             return
-        result = self.call(clock, "initialize", {"protocolVersion": 1, "clientCapabilities": {},
+        # Without this the client writes its questions as text and ends its turn. Nothing else tells it that someone can answer.
+        result = self.call(clock, "initialize", {"protocolVersion": 1, "clientCapabilities": {"elicitation": {"form": {}}},
                                                  "clientInfo": {"name": "Nexus", "version": __version__}})
         if type(result.get("protocolVersion")) is not int or result.get("protocolVersion") != 1:
             raise Interrupted("unfinished", "지원하지 않는 Antigravity ACP 버전입니다.")
         caps = result.get("agentCapabilities") or {}
+        self.pictures = (caps.get("promptCapabilities") or {}).get("image") is True
         try:
             self._session(clock, caps)
         except CannotResume:
@@ -538,7 +555,12 @@ class Antigravity:
         w = self.worker
         opts = {"cwd": w.cwd, "mcpServers": [w.bridge.entry()] if w.bridge else []}
         if w.lead and not w.remote:
-            w.began = _FIRST + w.lead.rules
+            from .lead import AGY_TITLE
+            # Empty is a known baseline. None means an older link with unknown rules.
+            w.began = _FIRST + w.lead.rules if w.lead.rules else ""
+            if w.untitled:
+                # Use the same startup channel as settings, never append to the user's message.
+                w.began = AGY_TITLE + "\n\n" + w.began
             w.told_rules, w.noted = w.lead.rules, digest(w.lead.rules)
         if w.lead and w.began:
             opts["_meta"] = {"antigravity": {"systemPrompt": {"append": w.began}}}
@@ -560,8 +582,9 @@ class Antigravity:
 
     def shortened(self):
         # Only the original system prompt is sure to survive a shorter conversation.
+        from .lead import AGY_TITLE
         w = self.worker
-        if w.began is None or w.noted != digest(w.began.removeprefix(_FIRST)):
+        if w.began is None or w.noted != digest(w.began.removeprefix(AGY_TITLE + "\n\n").removeprefix(_FIRST)):
             w.noted = None
 
     def prepare_rules(self, link, compact):
@@ -647,7 +670,8 @@ class Antigravity:
             return
         self.declined, self.counted = False, None
         self.notice = None  # where the text ends and the client says why it stopped
-        blocks = [{"type": "text", "text": prompt}]
+        blocks = (images.blocks(prompt, lambda kind, data: {"type": "image", "mimeType": kind, "data": data}) if self.pictures
+                  else [{"type": "text", "text": images.named(prompt)}])
         if self.note:
             blocks.insert(0, {"type": "text", "text": self.note})
             self.note = ""

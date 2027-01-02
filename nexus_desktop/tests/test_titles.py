@@ -79,7 +79,8 @@ class Naming(DesktopFixture):
                 self.idle()
                 self.assertEqual(self.turns(who)[-1]["prompt"], "다음 질문")
         self.assertIn(lead.TITLE, self.connections()[0]["rules"])
-        self.assertTrue(self.turns("agy")[0]["prompt"].startswith("음 그 있잖아 할 일 적는 페이지 하나만 만들어줘\n\n[Nexus]\n"))
+        self.assertEqual(self.turns("agy")[0]["prompt"], "음 그 있잖아 할 일 적는 페이지 하나만 만들어줘")
+        self.assertIn(lead.AGY_TITLE, self.connections("agy")[0]["append"])
 
     def test_only_the_first_message_of_a_conversation_loses_the_line(self):
         for who in PROVIDERS:

@@ -534,15 +534,13 @@ class Keys(DesktopFixture):
         self.wait(lambda: w.chat.inquiry and w.chat.choices)
         return w
 
-    def test_only_the_question_sends_the_answer_and_stop_stays_stop(self):
+    def test_only_the_question_sends_the_answer(self):
         w = self.ask()
         w.composer.editor.setPlainText("Draft")
-        self.assertEqual(w.composer.send.property("symbol"), "stop")
         w.chat.choices.rows[1][0].click()
         self.wait(lambda: w.chat.inquiry and w.chat.inquiry.current == 2)
         w.chat.choices.editor.setPlainText("내 답")
-        self.assertEqual(w.composer.send.property("symbol"), "stop")
-        w.chat.choices.send.click()
+        QTest.keyClick(w.focusWidget(), Qt.Key.Key_Return)
         self.idle()
         self.assertEqual(w.composer.editor.toPlainText(), "Draft")
         replies, = [c["input_replies"] for c in self.calls() if "input_replies" in c]
@@ -551,10 +549,13 @@ class Keys(DesktopFixture):
 
     def test_the_number_pad_works_like_the_other_keys(self):
         w = self.ask()
-        QTest.keyClick(w.chat.choices.target(), Qt.Key.Key_2, Qt.KeyboardModifier.KeypadModifier)
-        self.assertEqual(w.chat.choices.index, 1)
-        QTest.keyClick(w.chat.choices.target(), Qt.Key.Key_Enter, Qt.KeyboardModifier.KeypadModifier)
+        first = w.chat.inquiry
+        QTest.keyClick(w.focusWidget(), Qt.Key.Key_2, Qt.KeyboardModifier.KeypadModifier)
+        self.assertEqual(first.answer, ["Bold"])
         self.wait(lambda: w.chat.inquiry and w.chat.inquiry.current == 2)
+        second = w.chat.inquiry
+        QTest.keyClick(w.focusWidget(), Qt.Key.Key_Enter, Qt.KeyboardModifier.KeypadModifier)
+        self.assertEqual(second.answer, ["About"])
         w.stop()
         self.idle()
 

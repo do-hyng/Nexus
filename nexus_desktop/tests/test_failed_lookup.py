@@ -380,7 +380,7 @@ class RunningRetry(Lookups):
         QTest.keyClick(w.composer.editor, Qt.Key.Key_Return,
                        Qt.KeyboardModifier.ControlModifier if ctrl else Qt.KeyboardModifier.NoModifier)
         QTest.qWait(50)
-        self.assertEqual((chat.state, chat.waiting, chat.handing_over), ("running", None, False))
+        self.assertEqual((chat.state, chat.messages.waiting, chat.handing_over), ("running", "", False))
         self.idle()
         self.assertEqual({c["name"] for c in self.turns()}, {origin})
         self.assertIn("Also mention the second file", str(self.calls(origin)))

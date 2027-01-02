@@ -6,11 +6,11 @@ from unittest.mock import patch
 from PySide6.QtCore import QPoint, Qt, QUrl
 from PySide6.QtGui import QTextCursor
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtWidgets import QApplication
 
 from nexus_desktop import links
 from nexus_desktop.tests.test_desktop import DesktopFixture
-from nexus_desktop.visuals import C
+from nexus_desktop.visuals import C, Question
 from nexus_desktop.widgets import TextView
 
 
@@ -125,14 +125,14 @@ class Links(DesktopFixture):
     def test_a_web_link_asks_first_unless_it_is_this_pc(self):
         view = TextView("x", 15)
         with patch("nexus_desktop.widgets.QDesktopServices.openUrl") as opened, \
-                patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No) as asked:
+                patch.object(Question, "ask", return_value=False) as asked:
             for address in ("https://example.com/", "http://localhost.example.com/", "http://localhost@example.com/"):
                 view.follow(QUrl(address))
             self.assertEqual(asked.call_count, 2)
             opened.assert_not_called()
             view.follow(QUrl("http://localhost:5173/"))
             self.assertEqual((opened.call_count, asked.call_count), (1, 2))
-            asked.return_value = QMessageBox.StandardButton.Yes
+            asked.return_value = True
             view.follow(QUrl("https://example.com/"))
             self.assertEqual(opened.call_count, 2)
 

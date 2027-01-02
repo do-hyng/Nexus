@@ -11,7 +11,7 @@ from nexus_desktop.engine import Ticket, edit_preferences
 from nexus_desktop.tests.test_desktop import DesktopFixture, QT
 from nexus_desktop.tests.test_question_flow import question
 from nexus_desktop.tests.test_question_geometry import delete_request, settle
-from nexus_desktop.timeline import Notes
+from nexus_desktop.timeline import TurnFold
 from nexus_terminal.approvals import ToolRequest
 
 
@@ -76,7 +76,8 @@ class RequestScroll(DesktopFixture):
                 settle()
                 card = self.request(expanded=expanded)
                 try:
-                    self.assertGreater(card.height(), self.view.height())
+                    if expanded:
+                        self.assertGreater(card.height(), self.view.height())
                     for width in (1260, 1450):
                         if away:
                             self.bar.setValue(self.bar.maximum())
@@ -316,7 +317,7 @@ class RequestScroll(DesktopFixture):
         self.bar.setValue(self.bar.maximum() - 65)
         settle()
         # The range has shrunk under the pointer before the jump button disappears.
-        w.resize(935, 780)
+        w.resize(935, 735)
         self.assertEqual(self.bar.value(), self.bar.maximum())
         point = p.jump.mapTo(w, p.jump.rect().center())
         self.assertIs(w.childAt(point), p.jump)
@@ -373,9 +374,12 @@ class RequestScroll(DesktopFixture):
 
     def read_progress_after_deciding(self):
         p = self.page
-        p.show_updates("codex", [f"Checked file {n}." for n in range(9)])
+        p.turn_start = p.append_message({"text": "Check the files"}, True)
+        for n in range(9):
+            p.show_update("codex", f"Checked file {n}.")
+        p.fold_turn(35)
         settle()
-        head = p.thread_view.findChildren(Notes)[-1].head.head
+        head = p.thread_view.findChildren(TurnFold)[-1].head
         self.check_buttons()
         self.mouse(p.prompt.no)
         settle()

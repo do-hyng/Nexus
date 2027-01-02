@@ -5,12 +5,15 @@ from itertools import product
 from unittest.mock import patch
 
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QTextCursor
 from PySide6.QtTest import QTest
 
 from nexus_desktop import modes
 from nexus_desktop.engine import DesktopSession, edit_preferences
 from nexus_desktop.tests.test_desktop import DesktopFixture
 from nexus_desktop.tests.test_failed_lookup import PICKED
+from nexus_desktop.tests.test_interface import contrast
+from nexus_desktop.visuals import C
 from nexus_desktop.widgets import Request, TextView
 from nexus_terminal.config import ConfigError
 from nexus_terminal.providers import LABELS
@@ -75,26 +78,25 @@ class Waiting(DesktopFixture):
                 self.state()
                 if end == "ok":
                     self.type("/compact")
-                    self.assertIsNone(w.chat.waiting)
+                    self.assertFalse(w.chat.messages.waiting)
                     self.assertEqual(w.composer.editor.toPlainText(), "/compact")
                 self.type("    Next task")
                 self.assertEqual(w.composer.editor.toPlainText(), "")
-                self.assertEqual(w.chat.waiting.text, "    Next task")
+                self.assertEqual(w.chat.messages.waiting, "    Next task")
                 self.type("")  # another Enter without text must not send it twice
                 if end == "ok":
                     source = self.project / "Notes\u00a01.txt"
                     source.write_text("Private", encoding="utf-8")
-                    with patch("nexus_desktop.workspace.QFileDialog.getOpenFileNames", return_value=([str(source)], "")):
-                        w.attach()
+                    w.composer.editor.attach([str(source)])
                     self.type("")
-                    self.assertIn(source.name, w.chat.waiting.text)
-                expected = w.chat.waiting.text
+                    self.assertIn(source.name, w.chat.messages.waiting)
+                expected = w.chat.messages.waiting
                 if end == "stop":
                     w.stop()
             finally:
                 release.set()
                 self.idle()
-        self.assertIsNone(w.chat.waiting)
+        self.assertFalse(w.chat.messages.waiting)
         calls = self.turns(main)[before:]
         if end == "stop":
             self.assertEqual(len(calls), 1)
@@ -134,7 +136,7 @@ class Waiting(DesktopFixture):
                         self.type("One more thing")
                         self.assertTrue(w.adding)
                         self.type("")
-                        self.assertIsNone(w.chat.waiting)
+                        self.assertFalse(w.chat.messages.waiting)
                         if late:
                             finish.set()
                             self.wait(lambda: w.state == "idle")
@@ -147,7 +149,7 @@ class Waiting(DesktopFixture):
                 calls = self.turns(main)[before:]
                 self.assertEqual(len(calls), 2)
                 self.assertEqual(calls[-1]["prompt"], "One more thing")
-                self.assertIsNone(w.chat.waiting)
+                self.assertFalse(w.chat.messages.waiting)
                 self.assertEqual(w.composer.editor.toPlainText(), "")
                 w.close()
 
@@ -155,17 +157,16 @@ class Waiting(DesktopFixture):
         w = self.start(0, wait_for_release=True)
         self.type("제목을 바꿔줘")
         self.assertEqual((w.state, w.composer.editor.toPlainText(), self.turns("claude")), ("running", "", []))
-        self.wait(lambda: w.chat.waiting.isVisible())
-        self.assertEqual(w.chat.waiting.delivery.text(), "Claude · 자동 차례 대기 중 · Ctrl+Enter 지금 넘기기 · ↑ 되돌리기")
-        note, bubble = w.chat.waiting.delivery, w.chat.waiting.bubble
-        self.assertGreaterEqual(note.geometry().top(), bubble.geometry().bottom())
+        self.wait(lambda: w.chat.queue.held[0].isVisible())
+        self.assert_waits(w.chat.queue.held[-1])
+        self.assertEqual(w.hint.text(), "Enter로 Claude · 자동 차례에 예약 · Ctrl+Enter로 지금 넘기기 · ↑로 대기 중인 메시지 되돌리기")
         self.type("색도")
-        self.assertEqual(w.chat.waiting.text, "제목을 바꿔줘\n\n색도")
+        self.assertEqual(w.chat.messages.waiting, "제목을 바꿔줘\n\n색도")
         w.composer.editor.setPlainText("다음에 쓸 말")
         (self.bin / "release").touch()
         self.wait(lambda: self.turns("claude"))
         self.idle()
-        self.assertIsNone(w.chat.waiting)
+        self.assertFalse(w.chat.messages.waiting)
         self.assertEqual(w.composer.editor.toPlainText(), "다음에 쓸 말")
         prompt = self.turns("claude")[-1]["prompt"]
         self.assertIn("코덱스 결과", prompt)
@@ -176,6 +177,31 @@ class Waiting(DesktopFixture):
         shown = self.shown()
         self.assertLess(shown.index("코덱스 결과"), shown.index("제목을 바꿔줘"))
         self.assertEqual(shown.count("제목을 바꿔줘"), 1)
+        for item in w.thread_view.findChildren(Request):
+            self.assert_waits(item, False)
+
+    def test_what_waits_is_faded_in_both_themes_and_gets_its_ink_back_once_it_is_sent(self):
+        w = self.start(0, wait_for_release=True)
+        file = self.project / "plan.txt"
+        file.write_text("x", encoding="utf-8")
+        w.composer.editor.setPlainText("Look at ")
+        w.composer.editor.moveCursor(QTextCursor.MoveOperation.End)
+        self.drop(file)
+        self.enter()
+        item = w.chat.queue.held[0]
+        for name in ("light", "dark", "light"):
+            w.save(lambda d: edit_preferences(d, theme=name))
+            self.assert_waits(item)
+            self.assertIn(f"color:{C.muted};", item.view.styleSheet())
+            self.assertGreaterEqual(contrast(C.muted, C.request), 4.5)  # faded, and still easy to read
+        (self.bin / "release").touch()
+        self.wait(lambda: self.turns("claude"))
+        self.idle()
+        for name in ("dark", "light"):
+            w.save(lambda d: edit_preferences(d, theme=name))
+            for sent in w.thread_view.findChildren(Request):
+                self.assert_waits(sent, False)
+                self.assertIn(f"color:{C.text};", sent.view.styleSheet())
 
     def test_ctrl_enter_hands_it_over_now(self):
         for waits_first in (False, True):
@@ -197,7 +223,7 @@ class Waiting(DesktopFixture):
         w = self.start(30)
         w.save(lambda d: edit_preferences(d, send_key="ctrl"))
         self.type("이어서 해줘", modifier=CTRL)
-        self.assertEqual((w.state, w.chat.waiting.text), ("running", "이어서 해줘"))
+        self.assertEqual((w.state, w.chat.messages.waiting), ("running", "이어서 해줘"))
         self.type("", modifier=CTRL)
         self.wait(lambda: self.turns("claude") and w.state == "idle")
 
@@ -205,13 +231,13 @@ class Waiting(DesktopFixture):
         w = self.start(30)
         self.type("하나 더")
         self.type("", Qt.Key.Key_Up)
-        self.assertEqual((w.chat.waiting, w.composer.editor.toPlainText(), w.state), (None, "하나 더", "running"))
+        self.assertEqual((w.chat.queue.held, w.composer.editor.toPlainText(), w.state), ([], "하나 더", "running"))
         self.type("")
         w.composer.editor.setPlainText("쓰던 말")
         QTest.keyClick(w.composer.editor, Qt.Key.Key_Escape)
         self.idle()
         QTest.qWait(200)
-        self.assertEqual((w.state, w.chat.waiting), ("idle", None))
+        self.assertEqual((w.state, w.chat.queue.held), ("idle", []))
         self.assertEqual(w.composer.editor.toPlainText(), "하나 더\n\n쓰던 말")
         self.assertFalse(self.turns("claude"))
 
@@ -221,7 +247,7 @@ class Waiting(DesktopFixture):
         self.wait(lambda: self.turns("claude"))
         self.idle()
         self.assertEqual(self.order(), ["네가 이어서 해줘"])
-        self.assertIsNone(w.chat.waiting)
+        self.assertFalse(w.chat.messages.waiting)
 
     def test_the_same_model_still_gets_messages_during_the_task(self):
         for modifier in (Qt.KeyboardModifier.NoModifier, CTRL):
@@ -229,7 +255,7 @@ class Waiting(DesktopFixture):
                 w = self.start(1.5)
                 w.composer.provider.select_choice((None, None))
                 self.type("이것도", modifier=modifier)
-                self.assertIsNone(w.chat.waiting)
+                self.assertFalse(w.chat.messages.waiting)
                 self.idle()
                 self.assertFalse(self.turns("claude"))
                 self.assertIn("이것도", self.shown())
@@ -280,7 +306,7 @@ class Waiting(DesktopFixture):
                     self.type("", modifier=CTRL)
                     self.assertIsNotNone(w.prompt)
                     w.chat.take_back()
-                    self.assertEqual((w.state, w.chat.waiting.text, w.composer.editor.toPlainText()), ("running", "예약", ""))
+                    self.assertEqual((w.state, w.chat.messages.waiting, w.composer.editor.toPlainText()), ("running", "예약", ""))
                     w.stop()
                     self.idle()
                     self.assertEqual(w.composer.editor.toPlainText(), "예약")
@@ -288,11 +314,11 @@ class Waiting(DesktopFixture):
                 else:
                     w.chat.take_back()
                     self.assertEqual(w.composer.editor.toPlainText(), "예약")
-                    self.assertIsNone(w.chat.waiting)
+                    self.assertFalse(w.chat.messages.waiting)
                     self.assertIsNotNone(w.chat.inquiry)
                     if key == "ctrl":  # The first Ctrl+Enter queues the recalled text.
                         self.type("", modifier=CTRL)
-                        self.assertEqual((w.state, w.chat.waiting.text), ("running", "예약"))
+                        self.assertEqual((w.state, w.chat.messages.waiting), ("running", "예약"))
                     self.type("", modifier=CTRL)
                     self.idle()
                     self.assertEqual(len(self.turns("claude")), before + 1)
@@ -302,6 +328,7 @@ class Waiting(DesktopFixture):
     def test_stopping_while_the_folder_is_busy_returns_the_words(self):
         self.state(codex={"text": "a", "delay": 2.5}, claude={"text": "b"})
         w = self.launch("codex", "claude")
+        self.private_folder()
         self.send("앞 작업", provider="codex")
         self.wait(lambda: w.accept)
         first = w.chat
@@ -329,10 +356,10 @@ class Waiting(DesktopFixture):
         w = self.start(0, wait_for_release=True)
         self.type("먼저")
         w.composer.provider.select_choice((None, None))
-        self.assertIn("Codex · 자동 차례 대기 중", w.chat.waiting.delivery.text())
+        self.assert_waits(w.chat.queue.held[-1])
         self.assertIn("Codex · 자동 차례에 예약", w.hint.text())
         self.type("나중")
-        self.assertEqual(w.chat.waiting.text, "먼저\n\n나중")
+        self.assertEqual(w.chat.messages.waiting, "먼저\n\n나중")
         (self.bin / "release").touch()
         self.wait(lambda: len(self.turns("codex")) == 2)
         self.idle()
@@ -350,12 +377,12 @@ class Waiting(DesktopFixture):
         self.wait(lambda: w.accept)
         self.assertTrue(w.chat.reserves())
         self.type("클로드에게")
-        self.assertEqual(w.chat.waiting.text, "클로드에게")
+        self.assertEqual(w.chat.messages.waiting, "클로드에게")
         self.wait(lambda: self.turns("claude"))
         self.idle()
         self.assertEqual(self.order(), ["클로드에게"])
 
-    def test_the_waiting_line_names_both_the_next_ai_and_the_new_permission(self):
+    def test_the_hint_names_both_the_next_ai_and_the_new_permission(self):
         for current, other in zip(PICKED, ("claude", "agy", "codex")):
             with self.subTest(current=current):
                 self.state(**{current: {"delay": 15}})
@@ -365,13 +392,13 @@ class Waiting(DesktopFixture):
                 self.pick(other)
                 self.access("read")
                 self.type("Next")
-                lines = w.hint.text(), w.chat.waiting.delivery.text()
+                line = w.hint.text()
+                self.assert_waits(w.chat.queue.held[-1])
                 w.stop()
                 self.idle()
                 w.close()
-                for line in lines:
-                    self.assertIn(LABELS[other], line)
-                    self.assertIn("읽기 전용", line)
+                self.assertIn(LABELS[other], line)
+                self.assertIn("읽기 전용", line)
 
     def test_the_new_permission_goes_along_and_another_chat_stays_open(self):
         w = self.start()
@@ -406,8 +433,8 @@ class Waiting(DesktopFixture):
                 self.access("read")
                 self.assertIn("다음 메시지는 읽기 전용 권한으로", w.hint.text())
                 self.type("읽고 알려줘")
-                self.assertEqual(w.chat.waiting.delivery.text(), "Codex · 읽기 전용 차례 대기 중 · Ctrl+Enter 지금 넘기기 · ↑ 되돌리기")
-                self.assertFalse(w.followups)
+                self.assert_waits(w.chat.queue.held[-1])
+                self.assertFalse(w.chat.queue.sent)
                 if now:
                     self.state(codex={"text": "결과"})
                     self.type("", modifier=CTRL)
@@ -416,7 +443,7 @@ class Waiting(DesktopFixture):
                 self.wait(lambda: len(self.connections()) == before + 2)
                 self.idle()
                 self.assertEqual([c["scope"] for c in self.connections()[before:]], ["workspace-write", "read-only"])
-                self.assertEqual((w.session.journal.rounds, w.chat.waiting), (2, None))
+                self.assertEqual((w.session.journal.rounds, w.chat.queue.held), (2, []))
                 w.close()
 
     def test_the_same_permission_again_lets_messages_join(self):
@@ -427,7 +454,7 @@ class Waiting(DesktopFixture):
         self.access("read")
         self.access("auto")
         self.type("    이것도")
-        self.assertIsNone(w.chat.waiting)
+        self.assertFalse(w.chat.messages.waiting)
         self.idle()
         self.assertEqual(w.session.journal.rounds, 1)
         self.assertEqual([r["addition"] for r in self.calls("codex") if "addition" in r], ["    이것도"])
@@ -444,24 +471,26 @@ class Waiting(DesktopFixture):
                 self.wait(lambda: w.accept and len(self.turns(current)) > before)
                 self.type("Keep the blue page")
                 self.wait(lambda: w.received and not w.adding)
-                item = next(iter(w.followups.values()))
+                item, = w.chat.queue.sent
                 w.stop()
                 self.idle()
-                sid, receipt = w.active_id, item.delivery.text()
+                sid = w.active_id
+                self.assert_waits(item)
                 w.close()
                 self.wait(lambda: w.bus.closed)
                 w = self.launch()
                 w.restore(sid)
                 self.idle()
-                shown = [i for i in w.thread_view.findChildren(Request) if i.delivery.text()]
-                self.assertEqual(receipt, "다음 메시지에 함께 전달")
-                self.assertEqual([i.delivery.text() for i in shown], [receipt])
-                self.assertEqual(shown[0].view.toPlainText(), "Keep the blue page")
+                self.assertNotIn("Keep the blue page", self.shown())
+                shown, = w.chat.queue.sent
+                self.assertEqual(shown.view.toPlainText(), "Keep the blue page")
+                self.assert_waits(shown)
                 self.state(**{other: {"text": "Done"}})
                 self.send("Continue", provider=other)
                 self.idle()
                 self.assertEqual(self.turns(other)[-1]["prompt"].count("Keep the blue page"), 1)
-                self.assertFalse(shown[0].delivery.text())
+                self.assert_waits(shown, False)
+                self.assertTrue(w.thread_view.isAncestorOf(shown))
                 w.close()
 
     def test_a_message_the_stopped_task_never_got_goes_along_with_the_next(self):
@@ -477,18 +506,18 @@ class Waiting(DesktopFixture):
                     self.wait(lambda: w.accept and len(self.turns("codex")) > before)
                     with patch.object(DesktopSession, "_take", lambda *_, **__: []):
                         self.type("색은 파란색으로")
-                        self.wait(lambda: w.chat.pending_rows and not w.adding)
-                        item = next(iter(w.chat.pending_rows.values()))
+                        self.wait(lambda: w.chat.queue.sent and not w.adding)
+                        item, = w.chat.queue.sent
                         w.stop()
                         self.idle()
-                    self.assertEqual(item.delivery.text(), "다음 메시지에 함께 전달")
+                    self.assert_waits(item)
                     self.state(codex={"text": "a"}, claude={"text": "b"})
                     self.send("이어서", provider=who)
                     self.idle()
                     prompt = self.turns(who)[-1]["prompt"]
                     self.assertEqual(prompt.count("색은 파란색으로"), 1, prompt)
                     self.assertTrue(prompt.endswith("이어서"))
-                    self.assertFalse(item.delivery.text())
+                    self.assert_waits(item, False)
                     w.close()
 
     def test_a_model_that_is_gone_leaves_the_words_with_the_user(self):

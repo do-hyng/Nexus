@@ -13,6 +13,7 @@ from PySide6.QtTest import QTest
 from nexus_desktop import claude_quota, usage
 from nexus_desktop.tests import test_desktop as td
 from nexus_desktop.usage_panel import percentage
+from nexus_desktop.workspace import PAD
 from nexus_terminal import providers
 
 
@@ -432,8 +433,11 @@ class UsageInterface(td.DesktopFixture):
             self.assertEqual(original, w.composer.mapTo(w, QPoint()))
             self.assertEqual(position.x(), original.x())
             self.assertEqual(w.deletion.width(), w.composer.width())
-            self.assertGreaterEqual(position.y(), original.y() + w.composer.height())
-            self.assertEqual(position.y() + w.deletion.height(), w.height() - 10)
+            if chat:  # nothing is free below the input there
+                self.assertEqual(position.y() + w.deletion.height(), original.y())
+            else:
+                self.assertGreaterEqual(position.y(), original.y() + w.composer.height())
+                self.assertEqual(position.y() + w.deletion.height(), w.height() - PAD)
             self.assertEqual(w.deletion.message.objectName(), "bad")
             w.deletion.close_button.click()
             self.assertTrue(w.deletion.isHidden())

@@ -28,10 +28,15 @@ class QuestionKeyboard(DesktopFixture):
         QT.processEvents()
         w = self.win
         draft, panel = w.composer.editor, w.chat.choices
-        fields = [draft] + ([panel.editor] if panel and panel.editor.isVisible() else [])
-        self.assertIn(target, fields)
-        self.assertTrue(target.isVisible())
+        fields = [draft] + ([panel.editor] if panel else [])
         expected = {field: field.toPlainText() for field in fields}
+        if panel and target is panel:  # only options, so letters have nowhere to go
+            self.assert_focus(panel)
+            QTest.keyClicks(w.focusWidget(), "a b")
+            self.assertEqual({f: f.toPlainText() for f in fields}, expected)
+            return
+        self.assertIn(target, fields)
+        self.assertEqual([field.isVisible() for field in fields], [field is target for field in fields])
         for letter in "가나 2 abc":
             self.assert_focus(target)
             if letter.isascii():
@@ -65,6 +70,7 @@ class QuestionKeyboard(DesktopFixture):
                         w.switch_chat(p)
                         p.show_chat(False)
                         p.composer.editor.take()
+                        QT.processEvents()  # the input gets its height back before the next click
                         QT.sendPostedEvents(None, QEvent.Type.DeferredDelete)
 
     def transition(self, p, other, key, event, kind, by, words):
@@ -75,10 +81,11 @@ class QuestionKeyboard(DesktopFixture):
         else:
             draft.setFocus()
         QTest.keyClicks(draft, words)
+        draft.typed_at = 0.  # a while ago
         first = question(kind, 1, 2 if event == "next" else 1)
         p.handle("inquiry", first)
         panel = p.choices
-        target = panel.editor if first.request.custom and not words else draft
+        target = panel.target()
         if event == "withdrawn":
             p.end_inquiry()
             target = draft
@@ -111,70 +118,61 @@ class QuestionKeyboard(DesktopFixture):
                 QTest.keyClick(w.focusWidget(), K.Key_Escape)
             self.assertIsNone(w.settings)
         elif event in ("answer", "next"):
-            if by == "mouse" or kind == "fixed" and words:
-                # On a fixed question the keyboard edits a nonempty draft. Only a click can answer.
-                if kind != "free":
-                    self.mouse(panel.rows[1][0])
-                if kind == "several":
-                    self.assert_focus(panel.editor)
-                    QTest.keyClick(w.focusWidget(), K.Key_Return)
-                if kind == "free":
+            if kind == "free":
+                if by == "mouse":
                     self.mouse(panel.editor)
-                    QTest.keyClicks(w.focusWidget(), "Blue")
-                    self.mouse(panel.send)
+                QTest.keyClicks(w.focusWidget(), "Blue")
+            elif by == "mouse":
+                self.mouse(panel.rows[1][0])
             else:
-                if kind != "fixed" and words:
-                    QTest.keyClick(draft, K.Key_Tab)
-                if kind == "free":
-                    QTest.keyClicks(w.focusWidget(), "Blue")
-                else:
-                    QTest.keyClick(w.focusWidget(), K.Key_Down)
+                QTest.keyClick(w.focusWidget(), K.Key_Down)
+            if kind == "free" or kind == "several" or by == "key":
+                self.assert_focus(panel.target())
                 QTest.keyClick(w.focusWidget(), K.Key_Return, M.ControlModifier if key == "ctrl" else M.NoModifier)
             self.assertEqual(first.answer, ["Blue"])
             target = draft
             if event == "next":
                 p.handle("inquiry", question(kind, 2, 2))
-                if first.request.custom:
-                    target = panel.editor
+                target = panel.target()
         self.assertEqual(draft.toPlainText(), words)
         self.type_here(target)
 
     def test_search_keeps_focus_until_the_user_clicks_the_answer(self):
         p = self.begin()
         QTest.keyClicks(p.composer.editor, "Draft ")
+        p.composer.editor.typed_at = 0.  # a while ago
         self.mouse(self.win.search)
-        p.handle("inquiry", question("other"))
+        p.handle("inquiry", ticket := question("other"))
         panel = p.choices
         card = RetryPrompt(p, STAGE)
         p.present(card, lambda result: None)
         self.assert_focus(self.win.search)
         self.mouse(panel.editor)
         self.type_here(panel.editor)
-        self.assertFalse(panel.send.isEnabled())
+        QTest.keyClick(self.win.focusWidget(), K.Key_Return)
+        self.assertIsNone(ticket.answer)
         self.mouse(card.no)
         self.type_here(panel.editor)
-        self.mouse(panel.send)
+        QTest.keyClick(self.win.focusWidget(), K.Key_Return)
+        self.assertEqual(ticket.answer, ["가나 2 abc" * 2])
         self.type_here(p.composer.editor)
 
-    def test_click_between_options_or_send_and_continue_typing(self):
+    def test_click_anywhere_in_the_list_and_continue_typing(self):
         p = self.begin()
-        draft = p.composer.editor
-        for n, part in enumerate(("margin", "option", "arrow"), 1):
-            draft.setFocus()
-            p.handle("inquiry", question("other", n, 4))
+        for n, part in enumerate(("margin", "option", "hint"), 1):
+            p.handle("inquiry", ticket := question("other", n, 4))
             panel = p.choices
-            self.mouse(draft)
+            self.mouse(self.win.search)
             if part == "margin":
                 self.mouse(panel, QPoint(4, 4))
-            elif part == "option":
-                self.mouse(panel.rows[0][0])
             else:
-                self.mouse(panel.send)
-            self.type_here(panel.editor)
-            if part == "margin":
-                self.mouse(panel.send)
+                self.mouse(panel.rows[0][0] if part == "option" else panel.hint)
+            self.type_here(panel.editor)  # after an answer these words are for the next question
+            if part != "option":
+                QTest.keyClick(self.win.focusWidget(), K.Key_Return)
+            self.assertEqual(ticket.answer, [{"margin": "가나 2 abc", "option": "Red", "hint": "가나 2 abc" * 2}[part]])
             self.assertIsNone(p.inquiry)
         p.handle("inquiry", question("other", 4, 4))
-        self.assertEqual(p.choices.editor.toPlainText(), "가나 2 abc")
-        self.mouse(p.choices.send)
-        self.type_here(draft)
+        self.assertTrue(p.choices.editor.empty)
+        self.mouse(p.choices.rows[2][0])
+        self.type_here(p.composer.editor)

@@ -246,7 +246,7 @@ class NewFamilies(ChoiceFixture):
                     sid = self.chat(messages[i])
                     self.assertFalse(w.session.pending)
                 turns = self.turns(p)
-                self.assertEqual([t["prompt"].partition("\n\n[Nexus]")[0] for t in turns], messages)
+                self.assertEqual([t["prompt"] for t in turns], messages)
                 self.assertEqual([t["prompt"] for t in turns[1:]], messages[1:])
                 self.assertEqual(len({t["sid"] for t in turns}), 1)
                 self.assertFalse(any("injected" in c for c in self.calls(p)))

@@ -4,17 +4,16 @@ from __future__ import annotations
 import copy
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from itertools import groupby
 import uuid
 import subprocess
 import time
 
 from PySide6.QtCore import QEvent, Qt, QTimer, Signal, Slot
-from PySide6.QtWidgets import QApplication, QDialog, QMessageBox
+from PySide6.QtWidgets import QApplication, QDialog
 
 from nexus_desktop.locales.interface import activate, bind, count_ui, duration, joined, retranslate, ui
 from nexus_desktop.locales.notifications import notice
-from nexus_terminal import app, leftovers, planner, providers, scratch, team
+from nexus_terminal import app, images, inquiries, leftovers, planner, providers, scratch, team
 from nexus_terminal.lead import key_for as main_key
 from nexus_terminal.planner import COMPACT
 from nexus_terminal.config import EFFORT_NAME, PROVIDERS, ConfigError, ConfigStore
@@ -27,18 +26,18 @@ from .engine import (
     UNRECORDED, UNSAVED, Archive, DesktopSession, Dispatch, available_models, edit_preferences, model_used, preferences, save_folder,
     starting_folder, strings, ui_error,
 )
-from .commands import PermissionPicker, command_notice, command_word, compact_args, unsupported
+from .commands import command_notice, command_word, compact_args, unsupported
 from .details import CountUp
-from .settings import ACCESS, AGENTS, GUIDE, Settings, change_access_mode
-from . import modes, questions, room
+from .settings import AGENTS, GUIDE, Settings, change_access_mode
+from . import meeting, modes, phrases, questions, room
 from .permission_ui import ToolPrompt, RetryPrompt
 from .library import Library, SidebarState
 from .organize import DeleteDialog, GroupDialog, RenameDialog
 from .outputs import Removal, recycle
-from .visuals import apply_style, icon
+from .visuals import Question, apply_style, icon
 from .timeline import CodeView, HelperWork
 from .widgets import TextView
-from .workspace import SAVE_AGAIN, About, ChoiceWriter, ConversationView, Workspace
+from .workspace import SAVE_AGAIN, About, ChoiceWriter, ConversationView, Opening, Workspace, animated
 from .writers import Writers
 
 SLICE = .012  # seconds of drawing before the window answers again
@@ -55,16 +54,12 @@ def saved_words(text, short):
 @contextmanager
 def hold_starts(page):
     """A permission dialog can run callbacks. Apply the choice before launching ready work."""
-    if page.held_starts is not None:
-        yield
-        return
-    page.held_starts = held = []
+    page.holds += 1
     try:
         yield
     finally:
-        page.held_starts = None
-        for start in held:
-            start()
+        page.holds -= 1
+        page.start_held()
 
 
 class Conversation(ConversationView):
@@ -76,7 +71,7 @@ class Conversation(ConversationView):
         super().__init__(host.pages)
         self.host = host
         self.bus, self.store = host.bus, host.store
-        self.held_starts = None
+        self.holds, self.held_starts = 0, []
         self.lane = None
         self.retired = False
         self.saver = QTimer(self)
@@ -104,6 +99,8 @@ class Conversation(ConversationView):
         self.token_timer.timeout.connect(self.paint_stream_counts)
         self.build_chat()
         self.composer.editor.key = preferences(self.cfg)["send_key"]
+        # The list closes just before its choice is applied. What was ready starts after that.
+        self.composer.permission_list.closed.connect(self.start_held, Qt.ConnectionType.QueuedConnection)
         self.typing = False
         self.prepare_choice = QTimer(self, singleShot=True, interval=250)
         self.prepare_choice.timeout.connect(lambda: self.check_login(selected=True))
@@ -151,11 +148,22 @@ class Conversation(ConversationView):
             self.session.checking = name, time.monotonic(), folder, self.bus.info.submit(check)
             self.session.checking[-1].add_done_callback(ready)
 
+    @property
+    def choosing_access(self):
+        return bool(self.holds) or not self.composer.permission_list.isHidden()
+
     def defer_start(self, start):
-        if self.held_starts is None:
+        """Work that is ready waits for a permission choice that is open, in a dialog or in the list."""
+        if not self.choosing_access:
             return False
         self.held_starts.append(start)
         return True
+
+    def start_held(self):
+        if not self.choosing_access:
+            held, self.held_starts = self.held_starts, []
+            for start in held:
+                start()
 
     def start_early(self, job):
         if self.defer_start(lambda: self.start_early(job)):
@@ -264,7 +272,6 @@ class Conversation(ConversationView):
             self.session._catalogs.setdefault(name, entry)  # a new or reopened chat need not read the lists again
         self.tell()
         self.ignore_plan = False
-        self.task_service = self.composer.provider.service()
         self.messages.begin()
         self.permission_changed = False
         # What this task runs with. A later pick is for the next message, and a retry keeps the first choice.
@@ -353,7 +360,7 @@ class Conversation(ConversationView):
                 pane.notes.append(reason)
             else:
                 desc = ui("대화를 압축했습니다")
-                self.compacted_marker()
+                self.compacted_marker(stage.provider)
             pane.summary = joined((desc, duration(seconds)), "   ·   ")
             pane.live.clear()
             goes_on = over(waiting, compacted=not reason)
@@ -365,24 +372,31 @@ class Conversation(ConversationView):
         """``waited``: the message was held back until now, so the input may hold something newer."""
         self.begin_plan(options)
         if not self.active_id:
-            self.caption = one_line(public_text(text), 100)
+            self.caption = one_line(public_text(images.shown(text)), 100)
             self.parked_draft = False
         self.started_at = time.time()
+        client = self.composer.provider.service()
         if retry:
             stage = self.session.pending[0].stages[0]
             self.retry_target = stage.provider, stage.model, stage.effort
-            self.task_service = stage.provider
+            client = stage.provider
         picks, self.session.picks = self.session.picks, []
         # Only the new typed message is known here. A retry can send a different prompt.
         self.input_preview = CountUp((len(text.encode("utf-8", "replace")) + 3) // 4) if text and not retry else None
-        self.set_state("planning", ui("작업 준비 중"))
+        self.new_status(turn=True)
+        opening = Opening(self) if not retry and self.thread_area.isHidden() and self.isVisible() and animated() else None
+        self.set_state("planning", client=client)
         unknown = retry and self.session.journal.state == "uncertain"
         if not retry:
             if not waited:
                 self.bottom()
-            sent = self.append_message({"text": text}, True)
+            sent = self.turn_start = self.append_message({"text": text}, True)
+            # A paused task ends first, and counts as a turn of its own.
+            self.starts[self.session.journal.rounds + 1 + bool(self.session.pending)] = sent
             if not waited:
                 draft = self.composer.editor.take()
+            if opening:
+                opening.begin()
 
         def abort(error=""):
             self.session.picks = picks + self.session.picks
@@ -452,7 +466,7 @@ class Conversation(ConversationView):
                 selected = modes.mode_for(self)
                 if selected != mode:
                     self.host.writers.finish(self, closing=self.closing)
-                    self.set_state("planning", ui("작업 준비 중"))
+                    self.set_state("planning", client=client)
                     self.run_job(lambda: self.session.reauthorize(plan), renewed)
                     return
                 execute(plan, selected)
@@ -461,8 +475,9 @@ class Conversation(ConversationView):
             if not plan.writes:
                 begin()
                 return
-            # Schedule by the directory this conversation actually edits.
-            if not self.host.writers.submit(self, self.session.workdir, begin):
+            # Direct chats can share a project. Legacy private output folders stay exclusive.
+            shared = self.session.journal.output is None
+            if not self.host.writers.submit(self, self.session.workdir, begin, shared=shared):
                 self.unsend = abort
                 self.set_state("queued", ui("폴더 사용 대기 중"))
 
@@ -473,16 +488,14 @@ class Conversation(ConversationView):
                 if not retry and self.session.unclaimed is plan:
                     # The lease or a local check failed. Nothing was sent or queued for a retry.
                     self.session.unclaimed = None
-                    if self.waiting:
+                    if self.messages.waiting:
                         self.take_back(abort=True)
                     self.undo_submission(sent, text if waited else draft)
                 self.finished(code, error)
 
-            self.task_service = plan.stages[0].provider
             self.session.queued_picks, self.session.picks = self.session.picks, []
             self.session.cancel.clear()
             self.received.clear()
-            self.followups.clear()
             self.awaiting_stage = True
             self.activity.reset()
             for note in plan.notes:
@@ -494,7 +507,7 @@ class Conversation(ConversationView):
             else:
                 self.append_message({"role": ui("이어서 실행"), "text": ui("중단된 작업을 같은 대화에서 이어갑니다.")})
             self.stopped_reason = ""
-            self.set_state("running", ui("작업 시작 중"))
+            self.set_state("running", client=plan.stages[0].provider)
             self.focus_editor()
             self.run_job(lambda: self.session.execute_gui(
                 plan, options, retry, confirmed=unknown, approved_mode=mode, picks=picks), completed)
@@ -546,7 +559,7 @@ class Conversation(ConversationView):
         sending = self.session.submitting()
         if not held:
             self.composer.editor.take()
-        self.pending_message(sending, text)
+        item = self.enqueue(text, sending=sending)
         self.refresh_controls()
 
         def store():
@@ -568,13 +581,9 @@ class Conversation(ConversationView):
 
         def added(result, error):
             if error or result is None:
-                item = self.take_pending(sending)
-                item.hide()
-                item.deleteLater()
+                self.queue.discard(self.queue.take(item))
             else:
                 _, number, role = result
-                if self.state == "idle" and sending in self.pending_rows:
-                    self.followup(number, text)
                 self.activity.notes.append(ui("추가 요청 {number} · {role} 대기열에 저장", number=number, role=ui(role)))
             outcome = "error" if error else "closed" if result is None else "saved"
             self.apply_message(*self.routing().stored(outcome, unfinished=self.session.turn.unfinished))
@@ -588,12 +597,12 @@ class Conversation(ConversationView):
 
         self.bus.submit(store, added, info=True)
 
-    def end_inquiry(self, more=False):
+    def end_inquiry(self, *, answered=False, more=False):
         if self.inquiry:
-            # Return the question, including its options, to its original place in the transcript.
-            question = self.choices.body.parentWidget()
+            # Return the question to its original place in the transcript. Without an answer its options still matter.
+            question, self.asked_in = self.asked_in, None
             self.question_slot.removeWidget(question)
-            if self.inquiry.request.labels:
+            if self.inquiry.request.labels and not answered:
                 question.body.raw = self.inquiry.question["text"]
                 question.body.update_text(preferences(self.cfg)["font_size"])
             self.append_panel(question, self.question_at)
@@ -605,8 +614,10 @@ class Conversation(ConversationView):
 
     def stop(self):
         self.session.checking = None
+        self.composer.permission_list.hide()
         if self.state == "queued":
             self.ignore_plan = True
+            self.held_starts.clear()
             self.host.writers.finish(self, closing=self.closing)
             self.unsend()  # nothing was sent yet, so the words go back to the input
             return
@@ -624,7 +635,8 @@ class Conversation(ConversationView):
         if self.prompt is not None:
             self.prompt.reject()
 
-    def set_state(self, state, description=""):
+    def set_state(self, state, description="", *, client=""):
+        """``client``: this one has the turn, so its own words say what goes on."""
         opening = self.state in ("loading", "organizing")
         self.state = state
         if state in ("loading", "updating"):
@@ -660,7 +672,10 @@ class Conversation(ConversationView):
                 self.update_tokens()
                 if not self.token_timer.isActive():
                     self.token_timer.start()
-        self.set_phase(description)
+        if client:
+            self.client_phase(client)
+        else:
+            self.set_phase(description)
         self.refresh_controls()
         self.host.page_changed(self)
         if opening and state == "idle" and not self.closing:
@@ -725,20 +740,27 @@ class Conversation(ConversationView):
             self.update_tokens()
 
     def display_elapsed(self, now):
-        parts = [duration(now - self.launch_time)]
+        """What stands behind the words of the status line: in the client's own words while those are up."""
+        provider, seconds = self.client, now - self.launch_time
+        own = bool(provider)
+        parts = [phrases.duration(seconds) if own else duration(seconds)]
         if self.host.live_tokens:
             if self.input_preview and self.state in ("planning", "running"):
-                parts.append(ui("↑ {incoming} 토큰", incoming=f"≈{self.input_preview.shown:,}"))
-            elif self.state in ("running", "stopping") and not self.ignore_plan and (tokens := self.activity.running_tokens):
+                number = f"≈{self.input_preview.shown:,}"
+                parts.append(f"↑ {number} tokens" if own else ui("↑ {incoming} 토큰", incoming=number))
+            elif self.state in ("running", "stopping") and not self.ignore_plan and (tokens := self.activity.running_tokens(own)):
                 parts.append(tokens)
-        bind(self.elapsed, "text", joined(parts))
+        if provider == "claude" and self.thought:
+            parts.append(self.thought)
+        if self.state in ("running", "planning", "queued") and self.prompt is None:
+            parts.append(phrases.interrupt(provider) if own else ui("Esc로 중단"))
+        bind(self.elapsed, "text", joined(parts, " • " if provider == "codex" else " · ", "({})"))
 
     def tick(self):
         now = time.monotonic()
         self.display_elapsed(now)
-        for line in self.helpers.values():
-            line.tick(now)
-        self.check_activity(now)
+        for work in (*self.works, *self.helpers.values()):
+            work.tick(now)
 
     @Slot(str, object)
     def handle(self, event, data):
@@ -786,17 +808,12 @@ class Conversation(ConversationView):
             self.messages.gate = "before"
             if self.prompt is None:
                 self.bottom()
-            # The worker records an addition already in flight just before this question.
-            self.question_at = self.thread_body.count()-2
-            for item in self.pending_rows.values():
-                if item.before_question is None:
-                    item.before_question = self.question_at
+            self.question_at = self.thread_body.count() - 2
             self.show_question(data)
             self.refresh_controls()
             self.host.draw_list()
         elif event == "checkpoint":
-            for place in self.undelivered.keys() - data["undelivered"]:
-                self.undelivered.pop(place).set_delivery("")
+            self.deliver(data["undelivered"], data["positions"])
             first = not self.active_id
             self.active_id = data["sid"]
             if first:
@@ -807,6 +824,7 @@ class Conversation(ConversationView):
         elif event == "stage":
             self.awaiting_stage = False
             self.settle_updates()
+            self.new_status()
             step = data["stage"]
             if self.state == "running":
                 self.running_step(step)
@@ -837,7 +855,8 @@ class Conversation(ConversationView):
                 self.token_direction("input", data.get("helper"))
             elif data["action"] in ("compose_command", "compose_file"):
                 self.token_direction("output", data.get("helper"))
-            self.show_live_activity(data["provider"], data["action"], data.get("helper"))
+            if data.get("helper") in self.helpers:
+                self.helpers[data["helper"]].act(data["action"])
         elif event == "waiting":
             self.wait_for_helpers(data["idle"])
         elif event == "step":
@@ -849,15 +868,21 @@ class Conversation(ConversationView):
             self.show_step(data)
         elif event == "draft":
             if data["text"]:
-                self.token_direction("output")
-            self.show_draft(data["provider"], data["text"])
+                self.token_direction("output", data.get("helper"))
+            if not data.get("helper"):
+                self.show_draft(data["provider"], data["text"])
+            elif data["helper"] in self.helpers:
+                self.helpers[data["helper"]].show_draft(data["text"])
+        elif event == "said":
+            if data["helper"] in self.helpers:
+                self.helpers[data["helper"]].say(data["text"])
         elif event == "message":
             text = data["text"]
             if self.state in ("running", "stopping"):  # also the last words of an interrupted answer
                 self.stage_updates.append(self.show_update(data["provider"], text))
         elif event == room.COMPLETE:
-            for band in self.stage_updates[-data["messages"]:]:
-                self.complete_update(band)
+            for panel in self.stage_updates[-data["messages"]:]:
+                self.complete_update(panel)
         elif event == "result":
             self.input_preview = None
             self.accept = False
@@ -865,6 +890,8 @@ class Conversation(ConversationView):
             answer = data["answer"]
             self.settle_updates(echo=data.get("echo", 0))
             if answer["text"] or answer["denials"]:
+                if answer["provider"] == "codex" and answer["ok"]:
+                    self.fold_turn(answer["elapsed"], answer.get("ended"))
                 self.append_message(answer)
             if answer["files"]:
                 pane.notes.append(ui("변경 파일\n") + "\n".join(public_text(f) for f in answer["files"][:40]))
@@ -874,8 +901,7 @@ class Conversation(ConversationView):
             self.host.usage.sync()
         elif event == "accepted":
             self.token_direction("input")
-            for number, msg in zip(data["numbers"], data["messages"]):
-                self.followup(number, msg, received=True)
+            self.received.update(data["numbers"])
             pane.notes.append(count_ui(len(data["messages"]), "추가 요청 1건 반영 시작", "추가 요청 {num}건 반영 시작"))
         elif event == "progress":
             who = LABELS[data["provider"]] + " · " if data.get("provider") else ""
@@ -889,7 +915,7 @@ class Conversation(ConversationView):
         elif event == "verification":
             self.app_line(ui(data["text"]))
         elif event == "ended" and data["sid"] == self.active_id:
-            self.stopped_marker()
+            self.stopped_marker(provider=data["provider"])
         elif event == "stopped":
             reason = notice(redact(data["reason"]))
             if data["uncertain"]:
@@ -906,7 +932,7 @@ class Conversation(ConversationView):
                 self.helper_work(key, step.provider, step.role, model_used(step.model, step.effort)).show_state(data["state"])
             return
         answer = data.get("answer")
-        self.end_helper(key, answer and {**answer, "files": len(answer["files"])})
+        self.end_helper(key, answer and {**answer, "files": len(answer["files"])}, data.get("echo", 0))
         if not answer:
             pane.live.pop(key, None)
             self.update_tokens()
@@ -928,14 +954,21 @@ class Conversation(ConversationView):
         if not ticket.reply(values, self.session.sending):
             return
         self.tell()
-        self.choices.editor.take()
-        self.end_inquiry(more=ticket.current < ticket.count)
-        self.append_message({"text": "\n".join(values)}, True)
+        if ticket.request.custom:  # else they wait for the next question that takes them
+            self.choices.editor.take()
+        self.end_inquiry(answered=True, more=ticket.current < ticket.count)
+        self.show_answer("\n".join(values) or inquiries.SKIPPED)
         self.bottom()
         if self.live_step:
             self.running_step(self.live_step)
         self.refresh_controls()
         self.host.draw_list()
+
+    def show_answer(self, text):
+        if text == inquiries.SKIPPED:
+            self.app_line(text)
+        else:
+            self.append_message({"text": text}, True)
 
     def request_permission(self, ticket):
         if (self.closing or self.bus.closed or self.state != "running" or self.session.cancel.is_set()
@@ -943,7 +976,7 @@ class Conversation(ConversationView):
             if not ticket.event.is_set():
                 ticket.finish(False)
             return
-        prior = self.phase.full
+        prior, whose = self.phase.full, self.client
         t = strings(self.cfg)
         client = LABELS[ticket.request.provider]
         key = ticket.repeat_key
@@ -971,7 +1004,7 @@ class Conversation(ConversationView):
                     self.decision_receipt(ticket.request.provider, ticket.request.categories, outcome, remember)
                 self.activity.notes.append(client + " · " + t(outcome))
                 if self.state == "running":
-                    self.set_phase(prior)
+                    self.set_phase(prior, client=whose)
 
             self.present(card, answer)
         except Exception:
@@ -989,18 +1022,13 @@ class Conversation(ConversationView):
         if stopped := leftovers.take_spent():
             self.host.tidy_records(stopped)
         self.settle_updates()
-        waiting = self.session.undelivered()
-        for sending, item in list(self.pending_rows.items()):
-            if sending.is_set() and sending.number is not None:
-                self.followup(sending.number, item.view.toPlainText())
-        for number, item in self.followups.items():
-            place = self.session.turn.positions.get(number)
-            if place in waiting:
-                self.undelivered[place] = item
-                item.set_delivery(ui("다음 메시지에 함께 전달"))
-            else:
-                item.set_delivery("" if number in self.received else ui("전송 중지됨") if error else ui("다음 메시지에 함께 전달"))
-        self.followups.clear()
+        lost = self.active_id != self.session.journal.sid
+        if not lost:
+            self.deliver(self.session.undelivered(), self.session.turn.positions)
+        for item in list(self.queue.sent):
+            # One that is still being stored is decided there. Any other goes out with the next message.
+            if lost or error and not item.place and item.sending.is_set():
+                self.stay_behind(item)
         self.drop_helpers()
         seconds = time.monotonic()-self.launch_time
         pane = self.activity
@@ -1048,7 +1076,7 @@ class Conversation(ConversationView):
                     self.tell()
                 self.refresh_controls()
             self.host.reload_list()
-            if not self.foreground and not self.has_draft() and not self.waiting:
+            if not self.foreground and not self.has_draft() and not self.messages.waiting:
                 self.host.forget_chat(self)
 
         if self.session.unstored:
@@ -1079,7 +1107,7 @@ class Window(Workspace):
         self.bus.submit(scratch.sweep, lambda *_: None, info=True)
         self.writers = Writers()
         self.choice_writer = ChoiceWriter(self)
-        self.updating = self.closing = False
+        self.updating, self.closing = "", False  # which official client is being installed or updated
         self.states, self.catalogs = {}, {}
         self.fetching, self.login_procs, self.lookups = set(), {}, {}
         self.catalog_times = {}
@@ -1275,7 +1303,7 @@ class Window(Workspace):
                         if chat.busy:
                             chat.session.allow_roles(self.cfg)
         except ConfigError as exc:
-            QMessageBox.warning(self, ui("설정을 저장하지 못했습니다"), ui_error(exc))
+            Question.tell(self, ui("설정을 저장하지 못했습니다"), ui_error(exc))
             return False
         old, current = preferences(previous), preferences(self.cfg)
         if self.live_tokens != current["live_tokens"]:
@@ -1500,7 +1528,7 @@ class Window(Workspace):
                 cmd, cwd=self.session.cwd, env=providers.child_env(), shell=False,
                 creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0))
         except (OSError, providers.CliMissing) as exc:
-            QMessageBox.warning(self, ui("로그인 창을 열지 못했습니다"), ui_error(exc))
+            Question.tell(self, ui("로그인 창을 열지 못했습니다"), ui_error(exc))
             return
         self.forget_lookup(name)
         self.chat.run_job(lambda session=self.session: session.close_clients(name), self.show_error)
@@ -1517,23 +1545,30 @@ class Window(Workspace):
             self.login_clock.stop()
 
     def update_provider(self, name):
+        """Bring one official client up to date, or install it on a PC that has none. ``auto``: the daily update."""
         automatic = name == "auto"
         if self.updating or self.has_work() or self.login_procs:
             return
-        if not automatic:
-            if not self.enabled(name):
+        install = not automatic and not providers.installed(name)
+        title = ui("CLI 설치") if install else ui("CLI 업데이트")
+        if install:
+            if not Question.ask(self, title, ui("{client} CLI를 설치할까요?", client=LABELS[name]),
+                                ui("공식 설치 명령을 새 PowerShell 창에서 실행합니다."),
+                                lines=[providers.INSTALL[name][0]], action=ui("설치")):
                 return
-            if QMessageBox.question(self, ui("CLI 업데이트"), ui("{client} 공식 업데이트를 실행할까요?", client=LABELS[name]),
-                                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                                    QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+        elif not automatic:
+            state = self.states.get(name)
+            version = ui("현재 버전 {version}", version=state.version) if state and state.version else ""
+            if not Question.ask(self, title, ui("{client} CLI를 업데이트할까요?", client=LABELS[name]),
+                                " · ".join(filter(None, (version, ui("공식 업데이트를 새 창에서 실행합니다.")))), action=ui("업데이트")):
                 return
-        self.updating = True
-        self.set_state("updating", ui("CLI 업데이트 확인 중"))
+        self.updating = name
+        self.set_state("updating", ui("CLI 설치 중") if install else ui("CLI 업데이트 확인 중"))
         for p in PROVIDERS:
             self.providerChanged.emit(p)
 
         def finished(result, error):
-            self.updating = False
+            self.updating = ""
             self.set_state("idle")
             if self.closing:
                 return
@@ -1544,14 +1579,11 @@ class Window(Workspace):
             else:
                 self.forget_lookup(name)
                 self.refresh_provider(name)
-                if error or not result or result[0] in ("busy", "failed"):
-                    QMessageBox.warning(self, ui("업데이트"), error or (notice(result[1]) if result else ui("확인할 수 없습니다.")))
-                else:
-                    QMessageBox.information(self, ui("업데이트"), notice(result[1]))
+                Question.tell(self, title, error or (notice(result[1]) if result else ui("확인할 수 없습니다.")), head=LABELS[name] + " CLI")
             for p in PROVIDERS:
                 self.providerChanged.emit(p)
 
-        self.chat.run_job(lambda: self.session.maintain(name), finished)
+        self.chat.run_job(lambda: self.session.maintain(name, install=install), finished)
 
 
     def reload_list(self, auto=False):
@@ -1587,9 +1619,8 @@ class Window(Workspace):
     def confirm_draft(self):
         if self.has_work() or not self.chat.has_draft():
             return True
-        return QMessageBox.question(self, ui("전송하지 않은 요청"), ui("작성 중인 입력을 비우고 이동할까요?"),
-                                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                                    QMessageBox.StandardButton.No) == QMessageBox.StandardButton.Yes
+        return Question.ask(self, ui("전송하지 않은 요청"), ui("작성 중인 입력을 비우고 이동할까요?"),
+                            action=ui("비우고 이동"), danger=True)
 
     def update_library(self, change, message):
         if not self.can_navigate():
@@ -1658,16 +1689,9 @@ class Window(Workspace):
             elif action == "edit_group":
                 self.edit_group(key)
             elif action == "dissolve":
-                prompt = QMessageBox(self)
-                prompt.setWindowTitle(ui("그룹 해제"))
-                prompt.setTextFormat(Qt.TextFormat.PlainText)
-                prompt.setText(ui("‘{title}’ 그룹을 해제할까요?", title=group["title"]))
-                prompt.setInformativeText(ui("소속 대화와 고정 상태, 작업 파일은 유지됩니다."))
-                prompt.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
-                prompt.setDefaultButton(QMessageBox.StandardButton.No)
-                if prompt.exec() == QMessageBox.StandardButton.Yes:
+                if Question.ask(self, ui("그룹 해제"), ui("‘{title}’ 그룹을 해제할까요?", title=group["title"]),
+                                ui("소속 대화와 고정 상태, 작업 파일은 유지됩니다."), action=ui("그룹 해제")):
                     self.update_library(lambda lib, v: lib.change_group(key, version=v, dissolve=True), ui("그룹을 해제했습니다."))
-                prompt.deleteLater()
             return
         if action == "new_group":
             self.edit_group(selected=key)
@@ -1933,38 +1957,58 @@ class Window(Workspace):
     def draw_turns(self, turns):
         """One step per exchange, so that the caller can pause in between."""
         waiting = self.session.undelivered()
+        late = []  # what the client of one task never got went out in front of the next request
         for turn in turns:
-            number = 0
+            request, _, events = room.timeline(turn)
+            queued, delivered = ({n for rows in events for kind, n in rows if kind == mark and type(n) is int}
+                                 for mark in (room.QUEUED, room.DELIVERED))
+            number, coming = 0, {}
 
             def followup(text):
                 nonlocal number
                 number += 1  # replies to questions have positions too
                 place = turn.get("number"), number
-                self.append_message({"text": text}, True, delivery=place if place in waiting else None)
+                if number in delivered:
+                    coming[number] = text
+                elif place in waiting:
+                    self.chat.enqueue(text, place=place)
+                elif number in queued:
+                    late.append(text)
+                else:
+                    self.chat.show_answer(text)
 
             for picked in turn.get("picked") or ():
                 self.draw_event("picked", picked)
-            request, _, events = room.timeline(turn)
-            self.append_message({"text": saved_words(request, False)}, True)
+            for text in late:
+                self.append_message({"text": text}, True)
+            late.clear()
+            self.chat.turn_start = self.append_message({"text": saved_words(request, False)}, True)
+            self.chat.starts[turn.get("number")] = self.chat.turn_start
             for index, rows in enumerate(events):
                 finished = room.completed(rows)
-                entries = ((who, i in finished, text) for i, (who, text) in enumerate(rows))
-                for (provider, answered), group in groupby(entries, key=lambda event: event[:2]):
+                for i, (provider, text) in enumerate(rows):
                     if provider in PROVIDERS:
-                        self.chat.show_updates(provider, [public_text(text) for _, _, text in group], answered=answered)
+                        panel = self.chat.show_update(provider, public_text(text))
+                        if i in finished:
+                            self.chat.complete_update(panel)
                         yield
-                        continue
-                    for _, _, text in group:
-                        if provider:
-                            self.draw_event(provider, text)
-                        else:
-                            followup(saved_words(text, False))
+                    elif provider == room.DELIVERED and type(text) is int:
+                        delivered.discard(text)
+                        if text in coming:
+                            self.append_message({"text": coming.pop(text)}, True)
+                    elif provider:
+                        self.draw_event(provider, text)
+                    else:
+                        followup(saved_words(text, False))
                 if index < len(turn["answers"]):
                     answer = turn["answers"][index]
                     if answer.get("role") == "저장된 요약":
                         # A recovery summary may include completed answers from before the final one.
                         answer = {**answer, "text": public_text(questions.readable(answer["text"], short=True))}
                     if answer.get("text") or answer.get("denials"):
+                        if (index == len(turn["answers"]) - 1 and answer.get("provider") == "codex" and not turn.get("stopped")
+                                and answer.get("elapsed") is not None):
+                            self.chat.fold_turn(answer["elapsed"], answer.get("ended"))
                         self.append_message(answer)
             for work in self.chat.works:
                 work.unfold()
@@ -1982,9 +2026,9 @@ class Window(Workspace):
                             followup(saved_words(words, short=True))
                     if answer := room.answer_block(progress)[0]:
                         self.append_message({"role": ui("저장된 요약"), "text": public_text(planner.as_typed(answer))})
-                self.chat.stopped_marker(notice(turn.get("stop_reason", "")))
+                self.chat.stopped_marker(notice(turn.get("stop_reason", "")), turn.get("provider"))
             elif questions.compacted(turn):
-                self.chat.compacted_marker()
+                self.chat.compacted_marker(turn["answers"][-1].get("provider"))
             elif questions.unanswered(turn):
                 self.chat.unanswered_marker()
             for request, saved in turn.get("copies", []):  # written by versions before 0.2.0
@@ -1994,6 +2038,8 @@ class Window(Workspace):
             for line in turn.get("after") or ():
                 self.draw_event("picked", line)
             yield
+        for text in late:
+            self.append_message({"text": text}, True)
 
     def draw_event(self, provider, text):
         if provider == "verification" and isinstance(text, str):
@@ -2004,6 +2050,10 @@ class Window(Workspace):
               and (step := restored(text.get("step")))):
             self.chat.add_step({"provider": text.get("provider"), "role": str(text.get("role", "")),
                                 "helper": str(text.get("helper", "")), "step": step}, folded=True)
+        elif provider in ("begun", "said") and isinstance(text, dict) and text.get("provider") in PROVIDERS:
+            work = self.chat.helper_work(str(text.get("helper", "")), text["provider"], str(text.get("role", "")))
+            if isinstance(words := text.get("text"), str):
+                work.say(words)
         elif provider == "helper" and isinstance(text, dict) and text.get("provider") in PROVIDERS:
             ident = str(text.get("helper", ""))
             self.chat.helper_work(ident, text["provider"], str(text.get("role", "")),
@@ -2047,7 +2097,7 @@ class Window(Workspace):
         if self.prompt is not None or not self.can_navigate():
             return
         name = self.composer.provider.service()
-        focus = compact_args(self.composer.editor.toPlainText())
+        focus = compact_args(self.composer.editor.committed())
         if len(focus) + len(COMPACT) + 1 > planner.MAX_REQUEST:
             self.tell(ui("요청은 최대 {limit:,}자까지 입력할 수 있습니다.", limit=planner.MAX_REQUEST))
             return
@@ -2071,29 +2121,22 @@ class Window(Workspace):
 
     def select_session_access(self, index):
         mode = self.composer.access.itemData(index)
-        # Qt selects the row before emitting activated. Keep the old label until confirmed.
         if mode == "full":
+            # Qt selects the row before emitting activated. Keep the old label until confirmed.
             self.composer.access.pick(modes.mode_for(self))
+            self.composer.permission_list.open(self.session.cwd, full=True)
+        else:
+            self.set_session_access(mode)
+
+    def set_session_access(self, mode, approved=None):
         with hold_starts(self.chat):
-            if not self.chat.can_choose_access() or not change_access_mode(self, mode):
+            if not self.chat.can_choose_access() or not change_access_mode(self, mode, approved=approved):
                 self.refresh_access()
-        self.composer.editor.setFocus()
+        self.chat.field.setFocus()
 
     def open_permissions(self):
-        if not self.chat.can_choose_access():
-            return
-        journal = self.session.journal
-        picker = PermissionPicker(self)
-        with hold_starts(self.chat):
-            accepted = picker.exec() == QDialog.DialogCode.Accepted
-            choice = picker.mode
-            picker.deleteLater()
-            if accepted and journal is self.session.journal:
-                if choice == "settings":
-                    self.open_settings(ACCESS)
-                    return
-                change_access_mode(self, choice)
-        self.composer.editor.setFocus()
+        if self.chat.can_choose_access():
+            self.composer.permission_list.open(self.session.cwd)
 
     def submit(self, *, hurry=False):
         page = self.chat
@@ -2119,7 +2162,7 @@ class Window(Workspace):
         name = picker.service()
         if (provider, model) == team.MEETING:
             if not all(self.enabled(p) for p in PROVIDERS):
-                page.tell(ui("회의에는 세 서비스가 모두 필요합니다. 설정 → 서비스 연결을 확인하세요."))
+                page.tell(ui(meeting.REQUIRED))
                 return None
             return {"model": model}
         # Without a list nothing speaks against the choice. The planner reads one and checks it.

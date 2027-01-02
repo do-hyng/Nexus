@@ -3,17 +3,18 @@ from __future__ import annotations
 
 from unittest import mock
 
+from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QLabel, QPushButton
 
-from nexus_desktop import window
+from nexus_desktop import phrases, window
 from nexus_desktop.details import Details
 from nexus_desktop.engine import Archive, edit_preferences
 from nexus_desktop.locales.interface import activate, duration, language, retranslate
 from nexus_desktop.locales.notifications import notice
 from nexus_desktop.tests.test_desktop import DesktopFixture
 from nexus_desktop.theme import C
-from nexus_desktop.timeline import Bundle, CodeView, HelperWork, Notes, StepLine, Work, remark
+from nexus_desktop.timeline import Bundle, CodeView, HelperWork, StepLine, TurnFold, Work
 from nexus_desktop.widgets import TextView
 from nexus_terminal import providers, steps
 
@@ -58,9 +59,8 @@ class Timeline(DesktopFixture):
                 retranslate(w)
                 self.assertEqual([duration(n) for n in (0, 59.9, 60, 155.8, 3601)], expected)
                 self.assertEqual(notice("작업 중… 155초"), ("작업 중… " if lang == "ko" else "Working… ") + expected[3])
-                self.assertEqual(remark({"kind": steps.COMMAND, "state": steps.OK, "seconds": 155.8}), expected[3])
-                labels = [str(t.full) for t in w.thread_view.findChildren(QLabel) if hasattr(t, "full")]
-                self.assertIn(expected[3], labels)
+                self.assertEqual(phrases.remark("codex", {"kind": steps.COMMAND, "state": steps.OK, "seconds": 155.8}), "2m 35s")
+                self.assertIn(expected[3], [str(t.full) for t in w.thread_view.findChildren(QLabel) if hasattr(t, "full")])
                 dialog = Details(w, answer, str(self.project))
                 self.assertIn(expected[3], [t.text() for t in dialog.findChildren(QLabel)])
                 with mock.patch.object(QApplication, "clipboard") as board:
@@ -94,7 +94,7 @@ class Timeline(DesktopFixture):
                              {"both": ("failed", 1, ""), "single": ("failed", 1, "Missing file")})
             self.assertNotIn("Private file text", repr(Archive.read(w.session)))
 
-    def test_a_long_chat_arrives_in_parts_and_folds_its_updates(self):
+    def test_a_long_chat_arrives_in_parts_and_folds_its_turns(self):
         w = self.launch("codex")
         self.send("처음")
         self.idle()
@@ -102,35 +102,39 @@ class Timeline(DesktopFixture):
         w.new()
         self.idle()
         talk = [{"request": f"질문 {n}", "events": [(0, "codex", f"설명 {n}-{i}") for i in range(6)], "chat_model": ["codex", None],
-                 "answers": [{"role": "대화", "provider": "codex", "text": f"답변 {n}"}]} for n in range(40)]
+                 "answers": [{"role": "대화", "provider": "codex", "text": f"답변 {n}", "elapsed": n}]} for n in range(40)]
         opened = w.session.open_saved
         with mock.patch.object(window, "SLICE", 0), mock.patch.object(
                 w.session, "open_saved", lambda sid: (opened(sid), (talk, False))[1]):
             w.restore(sid)
             self.idle()
         self.assertTrue(w.chat.thread_area.updatesEnabled())
-        folds = w.thread_view.findChildren(Notes)
+        folds = w.thread_view.findChildren(TurnFold)
         self.assertEqual(len(folds), len(talk))
-        shown = [v.toPlainText() for v in w.thread_view.findChildren(TextView)]
-        wanted = [t for turn in talk for t in (turn["request"], turn["answers"][0]["text"])]
-        self.assertEqual(shown[-len(wanted):], wanted)  # in order, without the folded texts
+        self.assertEqual([x for x in self.order() if isinstance(x, str)], [t for turn in talk for t in (turn["request"], turn["answers"][0]["text"])])
         QTest.qWait(50)
         bar = w.chat.thread_area.verticalScrollBar()
         before = bar.value()
-        folds[-1].head.head.click()
+        QTest.mouseClick(folds[-1].head, Qt.MouseButton.LeftButton)
         QTest.qWait(80)
         self.assertEqual(bar.value(), before)  # the line stays under the pointer
-        self.assertEqual([v.toPlainText() for v in folds[-1].findChildren(TextView)], [t for *_, t in talk[-1]["events"]])
+        self.assertEqual(self.order()[-9:], [folds[-2], "답변 38", "질문 39", folds[-1], *[t for *_, t in talk[-1]["events"]], "답변 39"][-9:])
 
     def order(self):
-        """Everything in the conversation from top to bottom, without the empty space."""
+        """Everything in sight from top to bottom, without the empty space."""
         body, found = self.win.thread_body, []
         for i in range(body.count() - 2):
-            band = body.itemAt(i).layout()
-            widget = next(band.itemAt(n).widget() for n in range(band.count()) if band.itemAt(n).widget())
-            view = widget.findChild(TextView)
-            found.append(widget if isinstance(widget, Work) else view.toPlainText() if view else widget)
+            widget = body.itemAt(i).widget()
+            if not widget.isHidden() or not widget.testAttribute(Qt.WidgetAttribute.WA_WState_ExplicitShowHide):
+                view = None if isinstance(widget, Work) else widget.findChild(TextView)
+                found.append(view.toPlainText() if view else widget.findChild(TurnFold) or widget)
         return found
+
+    def unfold(self):
+        """What Codex folded at the end of its turn."""
+        fold, = (x for x in self.order() if isinstance(x, TurnFold))
+        fold.head.click()
+        return fold
 
     def shown(self, work):
         return [t.text() if not hasattr(t, "full") else str(t.full) for t in work.findChildren(QLabel) if t.isVisible() and t.text()]
@@ -143,7 +147,11 @@ class Timeline(DesktopFixture):
         w = self.launch("codex", language="en")
         self.send("Read the sources")
         self.idle()
-        self.assertEqual(self.shown(w.thread_view.findChild(Work)), ["Read 3 files"])
+        self.unfold()
+        work = w.thread_view.findChild(Work)
+        self.assertEqual(self.shown(work), ["3 tool calls · Read c.py"])
+        made = list(work.steps.values())
+        self.assertEqual([phrases.done(p, made) for p in ("claude", "agy")], ["Read 3 files", "Explored 3 files (a.py, b.py, c.py)"])
 
     def test_steps_sit_between_the_messages_and_fold_at_the_end(self):
         self.state(codex={"events": [*PLAN, *said("m1", "First note"), *looked("r", "read", path="app.py"), *looked("q", "search", query="main"),
@@ -157,8 +165,8 @@ class Timeline(DesktopFixture):
         self.assertEqual((asked, first, second), ("고쳐줘", "First note", "Second note"))
         bundle, change, ran = (work.inner.itemAt(i).widget() for i in range(3))
         self.assertIsInstance(bundle, Bundle)
-        self.assertEqual(self.shown(bundle), ["파일 1개 읽음 · 검색 1회"])
-        self.assertEqual(self.shown(ran), ["명령 2개 실행"])  # finished commands are quiet, and a failed one shows inside
+        self.assertEqual(self.shown(bundle), ["2 tool calls · Searched main"])
+        self.assertEqual(self.shown(ran), ["Ran 2 commands"])  # finished commands are quiet, and a failed one shows inside
         self.assertEqual((change.plus.text(), change.minus.text(), change.opened), ("+1", "−1", True))
         self.assertIn("- b", change.findChild(CodeView).toPlainText())
         self.assertTrue(w.chat.plan_view.isVisible())
@@ -171,13 +179,19 @@ class Timeline(DesktopFixture):
         self.assertFalse(w.progress.isVisible())
         self.assertFalse(w.chat.plan_view.isVisible())
         self.assertFalse(work.folded)
-        self.assertEqual(self.order()[-1], "All done")
-        self.assertTrue(change.findChild(CodeView).isVisible())  # a change stays in sight
+        asked, fold, last = self.order()  # like in Codex, only the answer stays in sight
+        self.assertEqual((asked, last), ("고쳐줘", "All done"))
+        self.assertRegex(fold.verb.text(), r"^Worked for \d+s • \d+:\d\d [AP]M$")
+        fold.head.click()
+        *rest, plan, last = self.order()
+        self.assertEqual((rest, last), (["고쳐줘", fold, "First note", work, "Second note"], "All done"))
+        self.assertEqual(self.shown(plan), ["Updated Plan", "Fix", "(1/2 complete)"])
+        self.assertTrue(change.findChild(CodeView).isVisible())
         bundle.head.click()
         self.assertEqual(bundle.rows["q"].title.full, "main")
         ran.head.click()
         run, last = ran.rows.values()
-        self.assertEqual((run.title.full, last.title.full, last.note.text()), ("pytest", "nosuch", "실패 · 코드 1"))
+        self.assertEqual((run.title.full, last.title.full, last.note.text()), ("pytest", "nosuch", "(exit 1)"))
         last.head.click()
         self.assertEqual(last.findChild(CodeView).toPlainText(), "not found")
         ran.head.click()
@@ -195,53 +209,63 @@ class Timeline(DesktopFixture):
         self.win.chat.state = "idle"
         self.win.chat.settle_work()
 
-    def test_steps_in_a_row_share_one_line_for_every_client(self):
-        for provider in ("codex", "claude", "agy"):
+    def lines(self, work):
+        return [work.inner.itemAt(i).widget().head.accessibleName() for i in range(work.inner.count())]
+
+    def test_steps_in_a_row_share_lines_like_on_the_screen_of_each_client(self):
+        for provider, wanted, after in (
+            ("codex", ["7 tool calls · Ran s7"], ["Edited a.py", "Ran last"]),
+            ("claude", ["Searched for 1 pattern, read 1 file, ran 2 shell commands", 'Web Search ("s5")', "s6", "Ran 1 shell command"],
+             ["Update (a.py)", "Ran 1 shell command"]),
+            ("agy", ["Thought for 0s", "Ran (s1)", "Explored 1 file (s2)", "Ran (s3) exit code: 1", "Searched code for s4", "Searched the web for s5",
+                     "Ran (s6)", "Ran (s7)"], ["Edited 1 file (a.py)", "Ran (last)"]),
+        ):
             with self.subTest(provider):
                 w = self.launch(provider)
                 kinds = ("think", "command", "read", "command", "search", "web", "tool", "command")
                 work = self.feed(provider, *(steps.Step(str(n), kind, f"s{n}", "failed" if n == 3 else "ok", code=1 if n == 3 else None)
                                              for n, kind in enumerate(kinds)))
-                self.assertEqual(work.inner.count(), 1)
-                self.assertEqual(self.shown(work), ["명령 3개 실행 · 파일 1개 읽음 · 검색 1회 · 웹 확인 1회 · 도구 1회 사용"])
+                self.assertEqual(self.lines(work), wanted)
                 self.feed(provider, steps.Step("e", "edit", "a.py", "ok", diff=[["+", 1, "x"]], added=1), steps.Step("z", "command", "last", "ok"))
-                self.assertEqual(work.inner.count(), 3)
+                self.assertEqual(self.lines(work), wanted + after)
                 self.assertTrue(work.lines["e"].findChild(CodeView).isVisible())
                 self.close_feed()
                 w.close()
 
     def test_a_running_command_shows_the_end_of_its_output_only_while_it_runs(self):
-        w = self.launch("codex")
-        self.addCleanup(setattr, w.chat, "state", "idle")
-        work = self.feed("codex", steps.Step("a", "command", "one", "ok", "old"), steps.Step("b", "command", "build all", output="1\n2\n3\n4\n5"))
-        group = work.lines["b"]
-        self.assertEqual(self.shown(group), ["실행 중", "build all", "2개", "3\n4\n5"])
-        group.head.click()
-        QTest.qWait(20)
-        self.assertFalse(group.peek.isVisible())  # the line inside shows it now
-        self.assertEqual(group.rows["b"].peek.text(), "3\n4\n5")
-        group.head.click()
-        self.feed("codex", steps.Step("b", "command", "build all", "ok", output="1\n2\n3\n4\n5"))
-        self.assertEqual(self.shown(group), ["명령 2개 실행"])
-        self.close_feed()
+        for provider, live, hint, over in (("codex", "Running build all", "", "Ran 2 commands"),
+                                           ("claude", "Running 2 shell commands…", "$ build all\n  ", "Ran 2 shell commands"),
+                                           ("agy", "Running (build all)", "", "Ran 2 commands (+1 · build all)")):
+            with self.subTest(provider):
+                w = self.launch(provider)
+                work = self.feed(provider, steps.Step("a", "command", "one", "ok", "old"),
+                                 steps.Step("b", "command", "build all", output="1\n2\n3\n4\n5"))
+                group = work.lines["b"]
+                self.assertEqual(self.shown(group), [live, "└ " + hint + "3\n  4\n  5"])
+                group.head.click()
+                QTest.qWait(20)
+                self.assertFalse(group.peek.isVisible())  # the line inside shows it now
+                self.assertEqual(group.rows["b"].peek.text(), "└ " + hint + "3\n  4\n  5")
+                group.head.click()
+                self.feed(provider, steps.Step("b", "command", "build all", "ok", output="1\n2\n3\n4\n5"))
+                self.assertEqual(self.shown(group), [over])
+                self.close_feed()
+                w.close()
 
-    def test_failed_reads_and_unconfirmed_actions_are_not_counted_in_either_language(self):
-        from nexus_desktop.timeline import summary
-        self.addCleanup(activate, "ko")
+    def test_failed_reads_and_unconfirmed_actions_are_not_counted_for_any_client(self):
         failed = [steps.Step(str(n), kind, f"x{n}", state).snapshot() for n, (kind, state) in enumerate((
             ("read", "failed"), ("read", "denied"), ("edit", "unknown"), ("command", "stopped")))]
         ok = steps.Step("ok", "read", "real.txt", "ok").snapshot()
-        for lang in ("ko", "en"):
-            activate(lang)
-            self.assertEqual(str(summary(failed + [ok])), str(summary([ok])))
-            self.assertNotEqual(str(summary(failed[:1])), str(summary([ok])))
+        for provider in ("codex", "claude", "agy"):
+            with self.subTest(provider):
+                self.assertEqual(phrases.done(provider, failed + [ok]), phrases.done(provider, [ok]))
+                self.assertEqual([phrases.done(provider, [s]) for s in failed], ["Failed", "Denied", "No result", "Interrupted"])
 
     def test_an_unconfirmed_change_is_not_counted(self):
         w = self.launch("claude")
         work = self.feed("claude", steps.Step("a", "edit", "a.py", "stopped", added=9))
-        self.assertFalse(work.lines["a"].plus.isVisible())
-        from nexus_desktop.timeline import summary
-        self.assertEqual(str(summary(list(work.steps.values()))), "중지됨")
+        self.assertFalse(work.lines["a"].plus.isVisible() or work.lines["a"].peek)
+        self.assertEqual(phrases.done("claude", list(work.steps.values())), "Interrupted")
         self.close_feed()
         w.close()
 
@@ -259,16 +283,16 @@ class Timeline(DesktopFixture):
         self.assertNotEqual(color(), light)
         self.close_feed()
 
-    def test_the_status_says_when_a_command_or_file_is_being_written(self):
+    def test_a_long_command_or_file_that_is_being_written_has_no_word_of_its_own(self):
         begin = lambda name: {"type": "stream_event", "event": {"type": "content_block_start", "content_block": {  # noqa: E731
             "type": "tool_use", "id": "t", "name": name, "input": {}}}}
-        for name, told in (("Bash", "명령 작성 중"), ("Write", "파일 작성 중")):
+        for name in ("Bash", "Write"):
             with self.subTest(name):
-                # Let the client finish only after the GUI has shown the writing status.
-                self.state(claude={"mode": "await_addition", "events": [begin(name)], "text": "Done"})
+                self.state(claude={"mode": "await_addition", "events": [{"pause": .3}, begin(name)], "text": "Done"})
                 w = self.launch("claude")
                 self.send("해줘")
-                self.wait(lambda: w.accept and told in str(w.chat.phase.full))
+                self.wait(lambda: w.chat.activity.direction == "output" and w.accept)
+                self.assertEqual(str(w.chat.phase.full), w.chat.verb + "…")  # as in the client
                 self.send("계속")
                 self.idle()
                 w.close()
@@ -279,33 +303,36 @@ class Timeline(DesktopFixture):
         self.launch("codex")
         self.send("해줘")
         self.idle()
+        self.unfold()
         work = next(x for x in self.order() if isinstance(x, Work))
-        self.assertEqual(self.shown(work), ["명령 2개 실행", "거부 1개"])
+        self.assertEqual(self.shown(work), ["Ran 2 commands", "(1 denied)"])
         group = work.inner.itemAt(0).widget()
         group.head.click()
         first = group.rows["a"]
-        self.assertEqual((first.verb.text(), first.note.text()), ("실행 안 함", "거부됨"))
+        self.assertEqual((first.verb.text(), first.note.text()), ("Did not run", "(denied)"))
+        refused = steps.Step("a", "command", "del x", "denied").snapshot()
+        self.assertEqual([phrases.one(p, refused) for p in ("claude", "agy")], [("Bash", "(del x)"), ("Did not run", "(del x)")])
 
     def test_green_and_red_tell_how_a_command_and_a_helper_ended(self):
         self.addCleanup(activate, "ko")
         activate("ko")
         def look(line):
-            return line.symbol.property("artname"), line.symbol.property("artcolor"), line.note.objectName()
+            return line.mark.sign, line.mark.color, line.note.objectName()
 
         good, bad = steps.Step("a", "command", "one", "ok"), steps.Step("b", "command", "two", "failed", code=2)
         group = Bundle("codex", [s.snapshot() for s in (good, bad, steps.Step("c", "read", "a.py", "ok"))])
-        self.assertEqual((look(group), group.note.text()), (("layers", "muted", "small"), ""))
+        self.assertEqual((look(group), group.note.text()), (("closed", "muted", "stepNote"), ""))
         group.expand(True)
         self.assertEqual([look(group.rows[i]) for i in "abc"],
-                         [("terminal", "good", "small"), ("terminal", "bad", "navBad"), ("file", "muted", "small")])
-        self.assertEqual(group.rows["b"].note.text(), "실패 · 코드 2")
-        for ok, mark in ((True, ("check", "good", "small")), (False, ("close", "bad", "navBad"))):
+                         [("closed", "muted", "stepNote"), ("dot", "bad", "navBad"), ("closed", "muted", "stepNote")])
+        self.assertEqual(group.rows["b"].note.text(), "(exit 2)")
+        for ok, mark in ((True, ("dot", "claude_text", "stepNote")), (False, ("dot", "bad", "navBad"))):
             helper = HelperWork("claude", "코드 작성")
             for step in (good, bad):
                 helper.add(step.snapshot())
             helper.finish({"ok": ok, "elapsed": 5, "reason": "", "files": 0})
             self.assertEqual(look(helper.head), mark)
-            self.assertNotIn("실패", str(helper.head.note.text()))
+            self.assertEqual((helper.head.verb.text(), helper.head.note.text()), ("Done" if ok else "Interrupted", "(2 tool uses · 5s)"))
 
     def test_steps_return_with_a_stored_conversation(self):
         self.state(codex={"events": [*command("a", "python app.py", "x" * 9_000), *said("m", "Note"), *CHANGE], "text": "Done"})
@@ -322,6 +349,9 @@ class Timeline(DesktopFixture):
         w.restore(sid)
         self.idle()
         self.assertEqual([x if isinstance(x, str) else "work" for x in self.order()], before)
+        self.assertEqual(before, ["해줘", "work", "Done"])  # the folded turn
+        self.unfold()
+        self.assertEqual([x if isinstance(x, str) else type(x) for x in self.order()], ["해줘", TurnFold, Work, "Note", Work, "Done"])
         work = next(x for x in self.order() if isinstance(x, Work))
         self.assertFalse(work.folded)
         self.assertEqual(work.inner.itemAt(0).widget().title.full, "python app.py")
@@ -333,7 +363,7 @@ class Timeline(DesktopFixture):
         w = self.launch("codex")
         self.send("설명해줘")
         self.wait(lambda: w.chat.draft_panel)
-        self.assertEqual(w.chat.draft_panel[1].view.toPlainText().strip(), "Writing the answer now")
+        self.assertEqual(w.chat.draft_panel.view.toPlainText().strip(), "Writing the answer now")
         self.idle()
         self.assertIsNone(w.chat.draft_panel)
         self.assertEqual(self.order(), ["설명해줘", "Writing the answer now for you."])
@@ -347,7 +377,7 @@ class Timeline(DesktopFixture):
         self.assertTrue(text.startswith("app.py를 고칩니다."), text)
         self.assertNotIn("\ufffc", text)  # no picture is loaded from an update
         w.chat.show_draft("agy", "\n\n쓰는 중")
-        self.assertEqual(w.chat.draft_panel[1].view.toPlainText(), "쓰는 중")
+        self.assertEqual(w.chat.draft_panel.view.toPlainText(), "쓰는 중")
         w.chat.clear_draft()
         w.chat.state = "idle"
 
@@ -362,15 +392,16 @@ class Timeline(DesktopFixture):
         self.wait(lambda: any(h.steps for h in w.chat.helpers.values()))
         helper = next(iter(w.chat.helpers.values()))
         self.assertIn(helper, self.order())
-        self.assertEqual((helper.who.text(), helper.head.verb.text(), helper.head.title.full), ("Claude · 코드 작성", "읽는 중", "app.py"))
-        self.assertTrue(helper.head.note.isVisible())  # the elapsed time
+        self.assertEqual((helper.who.text(), helper.head.peek.text()), ("Claude · 코드 작성", "└ Reading 1 file…\n  app.py"))
+        self.assertRegex(helper.head.note.text(), r"^\(\d+s\)$")
         helper.head.head.click()
         self.assertTrue(helper.rows.isVisible())
         helper.head.head.click()
         self.assertFalse(helper.rows.isVisible())
         self.idle()
         self.assertEqual([x for x in self.order() if isinstance(x, Work)], [helper])  # the same block, in the same place
-        self.assertEqual(helper.head.verb.text(), "완료 · 파일 1개 수정 · 파일 1개 읽음")
+        self.assertEqual(helper.head.verb.text(), "Done")
+        self.assertRegex(helper.head.note.text(), r"^\(2 tool uses · \d+s\)$")
         self.assertFalse(w.chat.helpers)
         sid = w.active_id
         w.new()
@@ -378,7 +409,8 @@ class Timeline(DesktopFixture):
         w.restore(sid)
         self.idle()
         again, = (x for x in self.order() if isinstance(x, Work))
-        self.assertEqual(again.head.verb.text(), "완료 · 파일 1개 수정 · 파일 1개 읽음")
+        self.assertEqual((again.head.verb.text(), again.head.note.text()), (helper_end := ("Done", again.head.note.text())))
+        self.assertRegex(helper_end[1], r"^\(2 tool uses · \d+s\)$")
         self.assertFalse(again.lines)
         again.head.head.click()
         self.assertTrue(again.rows.isVisible())
@@ -394,15 +426,13 @@ class Timeline(DesktopFixture):
         first, second = [x for x in self.order() if isinstance(x, HelperWork)]
         self.assertEqual((len(first.steps), len(second.steps)), (3, 3))
         first.act("asking")
-        self.assertEqual(first.head.verb.text(), "승인 대기 중")
+        self.assertEqual(first.head.peek.text(), "└ 승인 대기 중")
         first.act("read")
-        self.assertEqual(first.head.verb.text(), "승인 대기 중")
+        self.assertEqual(first.head.peek.text(), "└ 승인 대기 중")
         first.act("working")
-        self.assertEqual((first.head.verb.text(), first.head.title.full), ("실행", "run 4"))
+        self.assertEqual(first.head.peek.text(), "└ Ran 1 shell command")
         first.add(steps.Step("s9", "command", "next").snapshot())
-        self.assertEqual((first.head.verb.text(), first.head.title.full), ("실행 중", "next"))
-        first.act("compose_file")
-        self.assertEqual(first.head.verb.text(), "파일 작성 중")
+        self.assertEqual(first.head.peek.text(), "└ Running 1 shell command…\n  $ next")
         QTest.qWait(20)
         chat.end_helper("h2", {"ok": False, "elapsed": 65, "reason": "사용 한도", "files": 2})
         limit = providers.ADVICE["quota"]
@@ -415,7 +445,7 @@ class Timeline(DesktopFixture):
         self.assertEqual(done.head.title.full, limit)
         done.setParent(None)
         done.deleteLater()
-        self.assertCountEqual(self.shown(second), ["Claude · 코드 작성", "중지됨 · 명령 3개 실행 · 변경 파일 2개", "사용 한도", "1분 5초"])
+        self.assertCountEqual(self.shown(second), ["Claude · 코드 작성", "Interrupted", "사용 한도", "(3 tool uses · 2 files changed · 1m 5s)"])
         chat.helper_work("h3", "agy", "자료 조사")
         chat.drop_helpers()
         self.assertEqual(len([x for x in self.order() if isinstance(x, HelperWork)]), 2)  # one never started
@@ -430,7 +460,7 @@ class Timeline(DesktopFixture):
         w.stop()
         self.idle()
         self.assertEqual([s["state"] for s in work.steps.values()], ["stopped"])
-        self.assertIn("중지됨", self.shown(work))
+        self.assertIn("(interrupted)", self.shown(work))
 
     def test_paths_and_folder_changes_are_shortened(self):
         w = self.launch("codex")
@@ -442,15 +472,19 @@ class Timeline(DesktopFixture):
             with self.subTest(title):
                 self.assertEqual(w.session.short_title({"kind": kind, "title": title}), short)
 
-    def test_labels_follow_the_app_language(self):
+    def test_only_the_words_of_the_app_follow_its_language(self):
         self.launch("codex")
         line = StepLine(steps.Step("a", "command", "ls", "failed", code=2).snapshot(), "codex")
-        self.addCleanup(line.deleteLater)
-        self.assertEqual((line.verb.text(), line.note.text()), ("실행", "실패 · 코드 2"))
-        activate("en")
+        helper = HelperWork("claude", "코드 작성")
+        for widget in (line, helper):
+            self.addCleanup(widget.deleteLater)
         self.addCleanup(activate, "ko")
-        retranslate(line)
-        self.assertEqual((line.verb.text(), line.note.text()), ("Ran", "Failed · exit code 2"))
+        for lang, who, waits in (("ko", "Claude · 코드 작성", "└ 차례 대기 중"), ("en", "Claude · Write code", "└ Waiting its turn")):
+            activate(lang)
+            retranslate(line)
+            retranslate(helper)
+            self.assertEqual((line.verb.text(), line.title.full, line.note.text()), ("Ran", "ls", "(exit 2)"))
+            self.assertEqual((helper.who.text(), helper.head.peek.text()), (who, waits))
 
     def test_a_long_turn_stays_quick(self):
         w = self.launch("codex")

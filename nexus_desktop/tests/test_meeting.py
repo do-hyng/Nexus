@@ -23,7 +23,12 @@ class Meeting(DesktopFixture):
         self.assertEqual(len(calls), 7, (w.notice_label.text(), w.activity.log, [c["name"] for c in calls]))
         for p in PROVIDERS:
             first, second = self.turns(p)[:2]
-            self.assertIn("a new issue", first["prompt"])
+            # The user's own words come last, after everything that Nexus or the other AIs say.
+            self.assertTrue(first["prompt"].endswith("\n\n[User request]\na new issue"), first["prompt"])
+            self.assertIn(meeting.PROPOSE, first["prompt"])
+            self.assertIn(meeting.REVIEW, second["prompt"])
+            self.assertNotIn("another project", first["prompt"])
+            self.assertNotIn("a new issue", second["prompt"])
             self.assertNotIn("idea-", first["prompt"])
             for q in PROVIDERS:
                 if p != q:
@@ -61,8 +66,9 @@ class Meeting(DesktopFixture):
             self.idle()
         responses = [c for c in self.turns() if "[Nexus meeting · response]" in c["prompt"]]
         self.assertEqual([c["name"] for c in responses], ["codex"])
-        for text in ("investigate the mismatch", "claim A", "check claim A"):
+        for text in (meeting.RESPOND, "claim A", "check claim A"):
             self.assertIn(text, responses[0]["prompt"])
+        self.assertTrue(responses[0]["prompt"].endswith("[User request]\ninvestigate the mismatch"))
         self.assertEqual(len(self.turns()), 8)
         self.assertEqual(self.turns()[-1]["name"], "agy")
         self.assertIn("Codex", meeting_text({"role": meeting.LABELS["review"], "speech": "REPLY: codex"}))
@@ -110,7 +116,7 @@ class Meeting(DesktopFixture):
         self.idle()
         checks = [c for c in self.turns() if "[Nexus meeting · verify]" in c["prompt"]]
         self.assertCountEqual([c["name"] for c in checks], ["codex", "agy"])
-        self.assertTrue(all("app.py" in c["prompt"] for c in checks))
+        self.assertTrue(all("app.py" in c["prompt"] and c["prompt"].endswith("[User request]\nrepair app.py") for c in checks))
         self.assertEqual(len(self.turns("claude")), 3)
         self.assertFalse(w.session.pending)
         saved = Archive.read(w.session)[0][-1]
@@ -131,3 +137,46 @@ class Meeting(DesktopFixture):
         self.assertFalse(w.session.pending)
         saved = Archive.read(w.session)[0][-1]
         self.assertIn([1, "verification", meeting.INCOMPLETE], saved["events"])
+
+    def test_antigravity_gets_the_names_of_the_files_because_it_cannot_list_a_folder(self):
+        """It guessed names and tried commands that are not allowed here. A check then counted as uncertain."""
+        (self.project / "가격 계산.py").write_text("x = 1\n", encoding="utf-8")
+        (self.project / ".env").write_text("A=1", encoding="utf-8")
+        self.state(**{p: {"text": "REPLY: none\nVERDICT: PASS"} for p in PROVIDERS})
+        w = self.launch(*PROVIDERS)
+        w.save(lambda d: team.set_meeting(d, lead="claude"))
+        w.composer.provider.select_choice(team.MEETING)
+        self.send("repair app.py")
+        self.idle()
+        for p in PROVIDERS:
+            fresh = [c["prompt"] for c in self.turns(p) if "[User request]" in c["prompt"]]
+            self.assertTrue(fresh)
+            for text in fresh:
+                self.assertEqual("\n가격 계산.py\n" in text, p == "agy", text)
+                self.assertNotIn(".env", text)
+        again = [c["prompt"] for c in self.turns("agy") if "[Nexus meeting · review]" in c["prompt"]]
+        self.assertNotIn("가격 계산.py", again[0])  # the same client already has it
+        self.assertIn([1, "verification", meeting.PASSED], Archive.read(w.session)[0][-1]["events"])
+
+    def test_long_statements_and_a_long_answer_before_arrive_whole(self):
+        """Everything was cut to 2,200 characters once, so the others judged an opinion without its middle."""
+        said = {p: f"{p} begins. " + "detail " * 800 + f"KEY-{p} " + "detail " * 60 + "\nREPLY: none" for p in PROVIDERS}
+        self.state(codex={"text": "earlier " * 700 + "KEY-BEFORE " + "earlier " * 100}, claude={"text": said["claude"]}, agy={"text": said["agy"]})
+        w = self.launch(*PROVIDERS)
+        w.session.access.select("read", w.session.cwd)
+        self.send("Explain the plan.", provider="codex")
+        self.idle()
+        self.state(**{p: {"text": said[p]} for p in PROVIDERS})
+        w.save(lambda d: team.set_meeting(d, lead="claude"))
+        w.composer.provider.select_choice(team.MEETING)
+        self.send("Is it right?")
+        self.idle()
+        for p in PROVIDERS:
+            first, second = [c["prompt"] for c in self.turns(p) if "[Nexus meeting · " in c["prompt"]][:2]
+            self.assertIn("KEY-BEFORE", first)
+            for q in set(PROVIDERS) - {p}:
+                self.assertIn(f"KEY-{q}", second)
+        final = self.turns("claude")[-1]["prompt"]
+        for p in PROVIDERS:  # the opinion and the check of each, a fair share of them where it gets long
+            self.assertEqual(final.count(f"{p} begins."), 2)
+        self.assertLess(len(final), meeting.SPOKEN + 4_000)
